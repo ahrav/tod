@@ -441,6 +441,18 @@ mod conformance {
             let message = "a control call on one connector changes no log of another";
             assert_eq!(other.reads(), [plain.clone(), plain], "{message}");
         }
+
+        #[test]
+        fn suite_stages_its_last_clock_at_the_largest_time_under_the_largest_run() {
+            let connector = scripted();
+            conformance(&connector, &stage(&connector), u64::MAX);
+            let last = connector.read(&read("r", None));
+            assert_eq!(
+                last.observed(),
+                at(u64::MAX),
+                "the suite keeps room for its two clocks under the largest run"
+            );
+        }
     }
 
     mod destination {
@@ -956,6 +968,35 @@ mod conformance {
         #[should_panic(expected = "each handle finds the one write of round 1")]
         fn shared_suite_refuses_a_lookup_that_misses_a_raced_write() {
             Faulty::judged(Fault::LookupMissesRaced);
+        }
+
+        #[test]
+        #[should_panic(expected = "8 overlapping deliveries under id")]
+        fn shared_suite_counts_the_deliveries_of_a_refused_race() {
+            Faulty::judged(Fault::OwnReceiptInRace);
+        }
+
+        #[test]
+        fn shared_suite_draws_its_first_finding_from_its_run() {
+            let store = InMemoryDestination::new();
+            let tracker = DestinationId::new("tracker").expect("a valid destination");
+            let observe = |id: OperationId| -> Vec<Vec<u8>> {
+                let writes = store.writes(&tracker);
+                let held = writes.iter().filter(|write| write.operation_id() == id);
+                held.map(|write| write.payload().to_vec()).collect()
+            };
+            conformance_shared(&store, &store, &tracker, [b"one", b"two"], &observe, 8);
+            let (at, mint) = (Timestamp::from_millis(0), "time 0 lies inside the id range");
+            let compartment = CompartmentId::of(ScopeId::mint(at, 0x8_0000).expect(mint));
+            let task = TaskId::mint(at, 0x8_0001).expect(mint);
+            let kind = EffectKind::new("conformance-shared").expect("a valid label");
+            let finding = Serves::Finding(SubjectId::mint(at, 0x8_0003).expect(mint));
+            let first = OperationId::derive(compartment, task, finding, &kind, &tracker);
+            assert_eq!(
+                store.sends(&tracker)[0],
+                first,
+                "the first finding takes the draw 3 behind the scope's and the two tasks'"
+            );
         }
 
         /// One `deliver` or `lookup` call as a `Recording` handle received it. For `lookup`, `payload` is empty.
@@ -2646,6 +2687,25 @@ mod conformance {
             every_word_is_used(&set);
             a_key_reads_equal_in_two_workspaces();
             the_match_rule_and_the_hook();
+        }
+
+        #[test]
+        fn suite_draws_each_call_id_from_its_case_and_the_calls_ordinal() {
+            let mut set = only(FILES[1], Some("read-content"));
+            let cases = &mut set.files[0].1.cases;
+            cases.extend_from_within(..);
+            let factory = Scripted::new();
+            let _ = conformance(&factory, &set);
+            let sent: Vec<CorrelationId> = (factory.provider.requests().iter())
+                .map(|request| match request {
+                    Logged::Bind(bind) => bind.call.id,
+                    Logged::Find(find) => find.call.id,
+                    Logged::Read(read) => read.call.id,
+                })
+                .collect();
+            let drawn = [0x1_0000_0001, 0x1_0000_0002, 0x2_0000_0001, 0x2_0000_0002]
+                .map(|draw| CorrelationId::mint(Timestamp::from_millis(0), draw).expect("an id"));
+            assert_eq!(sent, drawn, "a Bind and a Read in each of two cases");
         }
 
         type Reads = Arc<Mutex<Vec<(WorkspaceId, ReadRequest, ReadAnswer)>>>;
@@ -5098,6 +5158,26 @@ mod conformance {
                 "a query gives keys in key order"
             );
         }
+
+        #[test]
+        fn suite_indexes_each_text_under_ids_drawn_from_its_run() {
+            let search = InMemorySearch::default();
+            conformance(&search, 3);
+            let (at, mint) = (Timestamp::from_millis(0), "time 0 lies inside the id range");
+            let [home, other] = [0x3_0001, 0x3_0002]
+                .map(|draw| CompartmentId::of(ScopeId::mint(at, draw).expect(mint)));
+            for (compartment, text, draw) in [
+                (home, "emerald", 0x3_0003),
+                (home, "birch", 0x3_0004),
+                (home, "amber", 0x3_0005),
+                (other, "dahlia", 0x3_0003),
+                (other, "amber", 0x3_0006),
+            ] {
+                let key = Key::Subject(SubjectId::mint(at, draw).expect(mint));
+                let found = search.query(compartment, text, 8);
+                assert_eq!(found, Ok(vec![key]), "{text} under the draw {draw:#x}");
+            }
+        }
     }
 
     mod secrets {
@@ -5147,6 +5227,24 @@ mod conformance {
                     engine.claim(third, worker),
                     Ok(Some(FencingToken::new(1).expect("a valid token"))),
                     "the holder's claims return token 1"
+                );
+            }
+        }
+
+        #[test]
+        fn suite_leaves_each_task_held_by_a_worker_drawn_from_its_run() {
+            let engine = InMemoryTaskEngine::default();
+            let (at, mint) = (Timestamp::from_millis(0), "time 0 lies inside the id range");
+            let tasks = [1, 2].map(|n| TaskId::mint(at, n).expect(mint));
+            conformance(&engine, tasks, 3);
+            let outsider = WorkerId::mint(at, 0x3_0009).expect(mint);
+            for (task, draw) in tasks.into_iter().zip([0x3_0001, 0x3_0002]) {
+                assert_eq!(engine.claim(task, outsider), Ok(None), "the task is held");
+                let holder = WorkerId::mint(at, draw).expect(mint);
+                assert_eq!(
+                    engine.claim(task, holder),
+                    Ok(FencingToken::new(1)),
+                    "the holder's claim returns token 1"
                 );
             }
         }

@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
 use tod_core::port_error::PortError;
-use tod_core::ports::record_store::{PageLimit, RecordStore};
+use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Position, SourceId, Timestamp};
+use tod_core::records::{CompartmentId, Key, Position, Scope, SourceId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
@@ -20,7 +20,8 @@ use super::Stops;
 use super::agent::UnitDirectory;
 use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
 use super::layout::{SANDBOX, SPOOL};
-use super::setup::{Opened, root_of};
+use super::projects;
+use super::setup::{Opened, root_of, scope_of};
 use super::stop::Stop;
 use crate::operator;
 use crate::stores::{BLOBS, RECORDS};
@@ -60,12 +61,25 @@ pub struct Stepper {
     worker: Worker,
     reader: Kernel,
     store: Arc<dyn RecordStore>,
-    /// `worker` lists the first source, and `step` takes in each source behind it.
     sources: Vec<Source>,
+    /// The id of `sources[0]`, followed by the ids of `projects` in ascending order.
+    worker_sources: Vec<SourceId>,
+    pub(super) stored: projects::Roster,
     more: bool,
+    /// `took` stays `false` when `sources` has one entry. When it has more, `took` records whether the last `step`
+    /// consumed a delivery from `sources[1..]`, counting duplicates.
+    took: bool,
     seeking: bool,
     passes: u64,
+    pass_held: Vec<CompartmentId>,
     pub(super) jobs: Option<Arc<UnitDirectory>>,
+}
+
+#[derive(Clone, Copy)]
+enum Parent<'a> {
+    Absent,
+    Triage(&'a Scope),
+    Unread,
 }
 
 impl Stepper {
@@ -83,9 +97,23 @@ impl Stepper {
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
     ) -> Result<Self, KernelError> {
-        let triage = policy.as_ref().map(|_| Source::Triage);
+        Self::for_projects(ports, runner, policy, Vec::new())
+    }
+
+    /// The worker lists `Source::Held` when `policy` is `None` and `projects` is empty. Otherwise it lists
+    /// `Source::Triage` and then `projects` in ascending order.
+    pub fn for_projects(
+        ports: Ports,
+        runner: Arc<dyn Runner>,
+        policy: Option<ProviderPolicy>,
+        mut projects: Vec<SourceId>,
+    ) -> Result<Self, KernelError> {
+        projects.sort_unstable();
+        let triage = policy.is_some() || !projects.is_empty();
+        let triage = triage.then_some(Source::Triage);
         let sources: Vec<_> = triage.into_iter().chain([Source::Held]).collect();
-        let mut worker = Worker::new(ports.clone(), runner, vec![sources[0].id()], LIMITS)?;
+        let worker_sources: Vec<_> = [sources[0].id()].into_iter().chain(projects).collect();
+        let mut worker = Worker::new(ports.clone(), runner, worker_sources.clone(), LIMITS)?;
         if let Some(policy) = policy {
             worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
         }
@@ -94,18 +122,25 @@ impl Stepper {
             reader: operator::kernel(&ports),
             store: ports.record_store,
             sources,
+            worker_sources,
+            stored: Vec::new(),
             more: false,
+            took: false,
             seeking: true,
             passes: 0,
+            pass_held: Vec::new(),
             jobs: None,
         })
     }
 
     pub fn step(&mut self) -> Stepped {
         self.passes = self.passes.saturating_add(1);
+        self.took = false;
         for held in &self.sources[1..] {
-            let took = self.reader.intake(&held.id(), PAGE.get());
-            self.more = took.is_ok_and(|took| took.stored.len() + took.duplicates == PAGE.get());
+            let answer = self.reader.intake(&held.id(), PAGE.get());
+            let consumed = answer.map_or(0, |taken| taken.stored.len() + taken.duplicates);
+            self.more = consumed == PAGE.get();
+            self.took |= consumed > 0;
         }
         if self.seeking {
             match self.reader.store_scope_row() {
@@ -136,26 +171,69 @@ impl Stepper {
     /// when a required read fails. `state` is `unreadable` if any of `at`, `chain`, `health`, or `accepted` is
     /// `None`, and the `acked` read feeds `unread` alone. `state`
     /// combines `health.state` with the pause status of the store and the intake cursor's scope.
-    /// `old_work` is `None` when `at`, `root` or `health` is `None`. Otherwise it is `Some(true)` when `age` exceeds
+    /// `old_work` is `None` when `at`, `own` or `health` is `None`. Otherwise it is `Some(true)` when `age` exceeds
     /// the cursor's `pending_after_ms`, and `Some(false)` when `age` is at or under it or no event is pending.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
-        self.figures_of(&Source::Held.id(), spool, refused)
+        self.figures_of(&Source::Held.id(), Parent::Absent, spool, refused)
+    }
+
+    /// `Board::new` and `Board::post` list the projects of `stored`. `for_projects` initializes `stored` to an empty
+    /// list. A successful `list_projects` replaces `stored`. When `named` is true and `projects::gain_roster_locked`
+    /// succeeds, `served` replaces `stored` with the returned roster.
+    ///
+    /// # Errors
+    ///
+    /// If `projects::roster` fails, `list_projects` returns its error and preserves `stored`.
+    pub fn list_projects(&mut self) -> Result<(), &'static str> {
+        self.stored = projects::roster(&*self.store)?;
+        Ok(())
+    }
+
+    fn projects(&self, spool: &IntakeSpool) -> Vec<(&str, &SourceId, Figures)> {
+        if self.stored.is_empty() {
+            return Vec::new();
+        }
+        let root = root_of(&*self.store, &Source::Triage.id()).map(|(_, root)| root);
+        let parent = root.as_ref().map_or(Parent::Unread, Parent::Triage);
+        let read = |source| self.figures_of(source, parent, spool, GateCounts::default());
+        let stored = self.stored.iter();
+        stored
+            .map(|(name, source)| (name.as_str(), source, read(source)))
+            .collect()
     }
 
     fn listed(&self, spool: &IntakeSpool, refused: GateCounts) -> Vec<(Source, Figures)> {
-        let read = |source: &Source| (*source, self.figures_of(&source.id(), spool, refused));
+        let read = |source: &Source| {
+            let figures = self.figures_of(&source.id(), Parent::Absent, spool, refused);
+            (*source, figures)
+        };
         self.sources.iter().map(read).collect()
     }
 
-    fn figures_of(&self, source: &SourceId, spool: &IntakeSpool, refused: GateCounts) -> Figures {
+    fn figures_of(
+        &self,
+        source: &SourceId,
+        parent: Parent<'_>,
+        spool: &IntakeSpool,
+        refused: GateCounts,
+    ) -> Figures {
         let at = self.store.now().ok().map(Timestamp::as_millis);
         let paused = self.reader.store_scope_row().ok();
         let paused = paused.map(|row| row.is_some_and(|(scope, _)| scope.paused_at.is_some()));
-        let root = root_of(&*self.store, source);
-        let pending_after_ms = root.as_ref().map(|(cursor, _)| cursor.pending_after_ms);
-        let chain = paused.zip(root);
-        let chain = chain.map(|(store, (_, scope))| store || scope.paused_at.is_some());
+        let own = scope_of(&*self.store, source).and_then(|(cursor, scope)| {
+            let above = match parent {
+                Parent::Absent => scope.parent.is_none().then_some(false),
+                Parent::Triage(root) if scope.parent == Some(root.id) => {
+                    Some(root.paused_at.is_some())
+                }
+                Parent::Triage(_) | Parent::Unread => None,
+            };
+            Some((cursor.pending_after_ms, above? || scope.paused_at.is_some()))
+        });
+        let (pending_after_ms, scopes_paused) = own.unzip();
+        let chain = paused.zip(scopes_paused);
+        let chain = chain.map(|(store, scopes)| store || scopes);
         let health = self.reader.intake_health(source).ok();
         let (accepted, last) = accepted(spool, source).unzip();
         let acked = spool.acked(source).ok().map(Position::get);
@@ -240,7 +318,8 @@ impl Board {
         refused: Refused,
     ) -> Self {
         let listed = stepper.listed(&spool, refused());
-        let mut shown = Shown::new(health.listing(&listed));
+        let projects = stepper.projects(&spool);
+        let mut shown = Shown::new(health.listing(&listed, &projects, &[]).0);
         shown.routed = listed.len() > 1;
         Self {
             shown,
@@ -250,13 +329,23 @@ impl Board {
     }
 
     /// `post` samples the figures at publication time and uses the board's status for the health document.
-    pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
-        let listed = stepper.listed(&self.spool, (self.refused)()).into_iter();
-        let listed: Vec<_> = listed.map(|row| self.failing(row)).collect();
-        self.shown.show(health.listing(&listed));
+    /// `post` returns `stepper.pass_held` when `listing` selects `degraded` with reason `log_pass_held`, and an empty
+    /// slice otherwise.
+    pub fn post<'a>(&self, stepper: &'a Stepper, health: &HealthFile) -> &'a [CompartmentId] {
+        let mut listed = stepper.listed(&self.spool, (self.refused)());
+        for (source, figures) in &mut listed {
+            self.failing(&source.id(), figures);
+        }
+        let mut projects = stepper.projects(&self.spool);
+        for (_, source, figures) in &mut projects {
+            self.failing(source, figures);
+        }
+        let (document, covered) = health.listing(&listed, &projects, &stepper.pass_held);
+        self.shown.show(document);
+        covered
     }
 
-    fn failing(&self, (source, mut figures): (Source, Figures)) -> (Source, Figures) {
+    fn failing(&self, source: &SourceId, figures: &mut Figures) {
         let (failed, since) = self.shown.sample(source, figures.at_ms);
         if let Some(kind) = failed {
             figures.state = SourceState::Unreadable.as_str();
@@ -264,7 +353,6 @@ impl Board {
             let age = figures.at_ms.zip(since);
             figures.append_failure_age_ms = age.map(|(at, since)| at.saturating_sub(since));
         }
-        (source, figures)
     }
 }
 
@@ -392,10 +480,13 @@ pub fn run(
     health: &mut HealthFile,
     board: &Board,
 ) -> u8 {
-    let (source, store) = (stepper.sources[0].id(), stepper.store.clone());
+    let store = stepper.store.clone();
+    let base = board.spool.base_position();
     let mut called: Option<Timestamp> = None;
     #[cfg(feature = "agent")]
     let streak = &mut (health.layout.data().join(SANDBOX), false);
+    let mut seen = vec![None; stepper.worker_sources.len()];
+    let mut told = Vec::new();
     loop {
         if stop_asked() {
             return 0;
@@ -408,16 +499,29 @@ pub fn run(
             let _ = faults.unsent.set(error);
             return ended(&stepper, health, board);
         }
-        let before = position(&stepper);
+        let before = positions(&stepper);
+        if any_moved(&mut seen, &before, base) {
+            faults.blobs.arrivals();
+        }
         let stepped = stepper.step();
+        let noted_held = stepper.took;
+        if noted_held {
+            faults.blobs.arrivals();
+        }
         faults.counted(&stepped);
         if let Ok(now) = store.now()
             && due(called, now)
         {
-            let _ = stepper.reader.raise_alerts(&source);
+            for source in &stepper.worker_sources {
+                let _ = stepper.reader.raise_alerts(source);
+            }
+            if let Ok(standing) = stepper.reader.unheld_alerts() {
+                health.unheld = !standing.is_empty();
+            }
             called = Some(now);
         }
-        board.post(&stepper, health);
+        stepper.pass_held = faults.blobs.pass_held();
+        tell(&mut told, board.post(&stepper, health));
         stops(Stop::Stepped(&stepped));
         if faults.any() {
             return ended(&stepper, health, board);
@@ -425,7 +529,17 @@ pub fn run(
         // `worker.midway()` reports the most recent pass, so only `Stepped::Passed(_)` gives a result for the current
         // step.
         let midway = matches!(stepped, Stepped::Passed(_)) && stepper.worker.midway();
-        if stepped.idle() && !midway && !stepper.more && !behind(before, &stepper, &board.spool) {
+        if stepped.idle() && !midway && !stepper.more {
+            let after = positions(&stepper);
+            // `any_moved` processes `after` for the next pass's comparison even when `noted_held` suppresses the
+            // `arrivals` call.
+            let advanced = any_moved(&mut seen, &after, base);
+            if advanced && !noted_held {
+                faults.blobs.arrivals();
+            }
+            if behind(&before, &after, &stepper, &board.spool) {
+                continue;
+            }
             let woke = wait(IDLE);
             if faults.any() {
                 return ended(&stepper, health, board);
@@ -435,6 +549,27 @@ pub fn run(
             }
         }
     }
+}
+
+/// `told` stores a copy of the previous `now` so `turned` can identify compartments that entered or left the covered
+/// slice.
+fn tell(told: &mut Vec<CompartmentId>, now: &[CompartmentId]) {
+    #[cfg(all(feature = "host-os", feature = "listener-https"))]
+    for line in turned(told, now) {
+        super::said(line);
+    }
+    *told = now.to_vec();
+}
+
+#[cfg(any(test, all(feature = "host-os", feature = "listener-https")))]
+fn turned(told: &[CompartmentId], now: &[CompartmentId]) -> Vec<String> {
+    let begun = "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands";
+    let ended = "the service no longer reports a held pass";
+    let line = |at: &CompartmentId, text| format!("{BLOBS}: compartment {}: {text}", at.scope());
+    let begins = now.iter().filter(|at| !told.contains(at));
+    let ends = told.iter().filter(|at| !now.contains(at));
+    let begins = begins.map(|at| line(at, begun));
+    begins.chain(ends.map(|at| line(at, ended))).collect()
 }
 
 #[cfg(feature = "agent")]
@@ -452,10 +587,11 @@ pub fn hand_over(
         super::said(Refusal::new(FAULTED, sandbox.display(), error));
     }
     streak.1 = swept.is_err();
+    let triage = Source::Triage.id();
     for arrival in swept.unwrap_or_default() {
         let order = shown.appending();
-        let appended = producer.append(&Source::Triage.id(), &arrival);
-        shown.fail(Source::Triage, appended.as_ref().err().map(PortError::kind));
+        let appended = producer.append(&triage, &arrival);
+        shown.fail(&triage, appended.as_ref().err().map(PortError::kind));
         drop(order);
         if let (Ok(_), Some(job)) = (appended, arrival.correlation_id()) {
             stops(Stop::Appended);
@@ -465,15 +601,43 @@ pub fn hand_over(
     Ok(())
 }
 
-fn position(stepper: &Stepper) -> Option<Position> {
-    root_of(&*stepper.store, &stepper.sources[0].id()).map(|(cursor, _)| cursor.position)
+/// An empty first page can move the cursor to the spool's base. Deliveries have positions above the base.
+fn moved(seen: &mut Option<Position>, read: Option<Position>, base: Position) -> bool {
+    let Some(read) = read else { return false };
+    seen.replace(read)
+        .is_some_and(|last| last != read && read > base)
 }
 
-/// An idle step that advances the cursor of `sources[0]` with spool entries remaining skips the `IDLE` wait.
-fn behind(before: Option<Position>, stepper: &Stepper, spool: &IntakeSpool) -> bool {
-    let now = position(stepper);
-    let read = (before, now, spool.last(&stepper.sources[0].id()).ok());
-    matches!(read, (Some(before), Some(now), Some(last)) if before < now && now < last)
+fn positions(stepper: &Stepper) -> Vec<Option<Position>> {
+    let read = |source: &SourceId| {
+        let row = stepper.store.get(&Key::SourceCursor(source.clone()));
+        match row.ok()??.into_record() {
+            Record::SourceCursor(cursor) => Some(cursor.position),
+            _ => None,
+        }
+    };
+    stepper.worker_sources.iter().map(read).collect()
+}
+
+fn any_moved(seen: &mut [Option<Position>], read: &[Option<Position>], base: Position) -> bool {
+    let sources = seen.iter_mut().zip(read);
+    // Evaluating `moved` first lets it update `seen` even when `any` is already `true`.
+    sources.fold(false, |any, (seen, read)| moved(seen, *read, base) || any)
+}
+
+/// An idle step that advances the cursor of a source in `worker_sources` with spool entries remaining skips the `IDLE`
+/// wait.
+fn behind(
+    before: &[Option<Position>],
+    after: &[Option<Position>],
+    stepper: &Stepper,
+    spool: &IntakeSpool,
+) -> bool {
+    let mut read = before.iter().zip(after).zip(&stepper.worker_sources);
+    read.any(|((before, after), source)| {
+        let read = (*before, *after, spool.last(source).ok());
+        matches!(read, (Some(before), Some(after), Some(last)) if before < after && after < last)
+    })
 }
 
 fn ended(stepper: &Stepper, health: &mut HealthFile, board: &Board) -> u8 {
@@ -495,10 +659,10 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, Wait, Woke, due, wait_on, waking};
+    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, moved, turned, wait_on, waking};
     use std::sync::mpsc;
     use std::time::Duration;
-    use tod_core::records::Timestamp;
+    use tod_core::records::{CompartmentId, Position, ScopeId, Timestamp};
 
     fn at(millis: u64) -> Timestamp {
         Timestamp::from_millis(millis)
@@ -529,6 +693,36 @@ mod tests {
     }
 
     #[test]
+    fn the_position_moved_where_a_reading_differs_from_the_last_one_that_answered() {
+        let mut seen = None;
+        let base = Position::new(2).unwrap();
+        for (row, read, answer) in [
+            ("the first reading", Some(3), false),
+            ("the same position", Some(3), false),
+            ("another", Some(5), true),
+            ("the same behind a move", Some(5), false),
+            ("a failed reading", None, false),
+            ("another behind a failed reading", Some(6), true),
+            ("a second failed reading", None, false),
+            ("the same behind a failed reading", Some(6), false),
+        ] {
+            assert_eq!(
+                moved(&mut seen, read.and_then(Position::new), base),
+                answer,
+                "{row}"
+            );
+        }
+    }
+
+    #[test]
+    fn reaching_the_aligned_end_of_a_full_spool_counts_as_a_delivery() {
+        let mut seen = Some(Position::START);
+        let base = Position::new(POSITIONS).unwrap();
+        assert!(!moved(&mut seen, None, base));
+        assert!(moved(&mut seen, Position::new(2 * POSITIONS), base));
+    }
+
+    #[test]
     fn the_period_counts_elapsed_store_time_up_to_the_clock_ceiling() {
         assert!(due(None, at(0)));
         assert!(due(None, at(u64::MAX)));
@@ -540,5 +734,39 @@ mod tests {
         assert!(due(Some(at(below)), at(u64::MAX)));
         assert!(!due(Some(at(below + 1)), at(u64::MAX)));
         assert!(!due(Some(at(u64::MAX)), at(u64::MAX)));
+    }
+
+    #[test]
+    fn each_held_compartment_is_told_once_at_its_begin_and_once_at_its_end() {
+        let [a, b] = [0xa, 0xb].map(|draw| ScopeId::mint(at(0), draw).expect("an id"));
+        let [a, b] = [a, b].map(CompartmentId::of);
+        let begun = |digit| {
+            format!(
+                "blobs: compartment 0000000000000000000000000000000{digit}: a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands"
+            )
+        };
+        let ended = |digit| {
+            format!(
+                "blobs: compartment 0000000000000000000000000000000{digit}: the service no longer reports a held pass"
+            )
+        };
+        let mut told = Vec::new();
+        let mut pass = |now: &[CompartmentId]| {
+            let lines = turned(&told, now);
+            told = now.to_vec();
+            lines
+        };
+        let none = Vec::<String>::new();
+        assert_eq!(pass(&[]), none);
+        assert_eq!(pass(&[a]), [begun('a')]);
+        for _ in 0..9 {
+            assert_eq!(pass(&[a]), none);
+        }
+        assert_eq!(pass(&[]), [ended('a')]);
+        assert_eq!(pass(&[]), none);
+        assert_eq!(pass(&[a, b]), [begun('a'), begun('b')]);
+        assert_eq!(pass(&[b]), [ended('a')]);
+        assert_eq!(pass(&[a]), [begun('a'), ended('b')]);
+        assert_eq!(pass(&[a, b]), [begun('b')], "one joins the other");
     }
 }

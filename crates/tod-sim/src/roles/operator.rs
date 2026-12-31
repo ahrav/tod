@@ -92,7 +92,7 @@ impl Operator {
     }
 }
 
-fn moved(scope: &Scope, destinations: &[DestinationId]) -> bool {
+pub(crate) fn moved(scope: &Scope, destinations: &[DestinationId]) -> bool {
     let narrowed = || {
         destinations
             .iter()

@@ -17,6 +17,7 @@ use tod_core::records::{
 
 use super::envelope::{Typed, decode};
 use super::judgment::{Delivery, Observed, Replay, own_ids};
+use super::projects::{MOST, NAME_MAX, Projects, scopes, tabled};
 use super::replay::{RESULT_LINE_MAX, exit};
 
 pub const ENVELOPE_MAX: u64 = 1_048_576;
@@ -61,6 +62,7 @@ pub struct Snapshot {
     pub delivered: Inputs,
     pub(super) intended: Option<(OperationId, Vec<u8>)>,
     pub(super) replay: Option<Outcome>,
+    pub(super) projects: Projects,
 }
 
 impl Snapshot {
@@ -81,20 +83,28 @@ impl From<Inputs> for Snapshot {
             delivered,
             intended: None,
             replay: None,
+            projects: Projects::new(),
         }
     }
 }
 
 /// The judgment contains at most `JUDGMENT_BYTES_MAX` bytes; the build, invariant, and delivery key together contain at
-/// most `TEXTS_MAX` bytes. The assertion charges 4 JSON bytes for each judgment byte and 6 for each text byte.
+/// most `TEXTS_MAX` bytes. The assertion charges 4 JSON bytes for each judgment byte and 6 for each text byte. It adds
+/// `PROJECTS_BYTES_MAX` for up to `MOST` pairs of a scope id and a name, plus 1,024 bytes.
 pub const INPUTS_MAX: u64 = 164_368;
 const TEXTS_MAX: usize = MAX_BUILD_LEN + MAX_INVARIANT_LEN + DeliveryKey::MAX_LEN;
-const _: () = assert!(4 * JUDGMENT_BYTES_MAX + 6 * TEXTS_MAX as u64 + 1_024 <= INPUTS_MAX);
+const SCOPE_ID_BYTES_MAX: usize = "[]".len() + 16 * "255,".len();
+const PAIR_MARKS: usize = r#"[,""],"#.len();
+const PROJECTS_BYTES_MAX: usize = MOST * (6 * NAME_MAX + SCOPE_ID_BYTES_MAX + PAIR_MARKS);
+const SNAPSHOT_BYTES_MAX: u64 =
+    4 * JUDGMENT_BYTES_MAX + (6 * TEXTS_MAX + PROJECTS_BYTES_MAX) as u64 + 1_024;
+const _: () = assert!(SNAPSHOT_BYTES_MAX <= INPUTS_MAX);
 
 type Handed = (
     Option<(DeliveryKey, EventId, ContentHash, Option<Bundle>)>,
     Option<(OperationId, Vec<u8>)>,
     Option<(CorrelationId, Option<(EventId, u8)>)>,
+    Projects,
 );
 
 impl Snapshot {
@@ -107,7 +117,7 @@ impl Snapshot {
             Outcome::Exited(Replay { job, event, exit }) => (job, Some((event, exit))),
             Outcome::Untyped(job) => (job, None),
         });
-        let handed: Handed = (delivered, self.intended, replay);
+        let handed: Handed = (delivered, self.intended, replay, self.projects);
         serde_json::to_vec(&handed).expect("each part of the inputs has a JSON form")
     }
 
@@ -119,7 +129,10 @@ impl Snapshot {
             return Err(ErrorKind::FileTooLarge.into());
         }
         let handed: Result<Handed, _> = serde_json::from_slice(&bytes);
-        let (delivered, intended, replay) = handed.map_err(|_| ErrorKind::InvalidData)?;
+        let (delivered, intended, replay, projects) = handed.map_err(|_| ErrorKind::InvalidData)?;
+        if !tabled(&projects) {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let delivered = delivered.map(|(key, event, payload, bundle)| Delivered {
             delivery: Delivery {
                 key,
@@ -136,6 +149,7 @@ impl Snapshot {
             delivered,
             intended,
             replay,
+            projects,
         })
     }
 }
@@ -155,6 +169,7 @@ pub(super) fn snapshot(
         delivered: arrived(records, blobs, &task)?,
         intended: intended(records, blobs, &task)?,
         replay: replayed(records, blobs, &task)?,
+        projects: scopes(records, task.compartment)?,
     })
 }
 
@@ -284,9 +299,13 @@ fn owns(task: &Task, holder: Option<TaskId>, compartment: CompartmentId) -> bool
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/triage_inputs_doubles.rs"]
+mod doubles;
+
+#[cfg(test)]
 mod tests {
-    use tod_core::port_error::PortError;
-    use tod_core::ports::blob_store::{BlobStore, BoundedBlob, InMemoryBlobStore};
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
     use tod_core::ports::failure_bundles::finding;
     use tod_core::ports::record_store::{
         Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
@@ -298,20 +317,22 @@ mod tests {
 
     use super::{Bundle, Delivered, Delivery, ENVELOPE_MAX, Observed, delivered, typed};
 
-    use tod_core::port_error::PortErrorKind;
-    use tod_core::ports::record_store::{
-        CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, Versioned,
-    };
     use tod_core::records::{CorrelationId, Key};
 
-    use super::{Outcome, intended, judgment, replayed, snapshot};
+    use super::doubles::{Away, Bounded, Bounds, Down, Unscanned, away};
+    use super::{Outcome, arrived, intended, judgment, replayed, snapshot};
+    use crate::peer::{Course, Event as Woken, Move};
+    use crate::triage::course::Triage;
     use crate::triage::judgment::{Replay, operation_id, report, verdict};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tod_core::message::OWNER;
+    use tod_core::records::{Alias, AliasSet, Authority, Budget, Cost, Scope, SourceCursor};
     use tod_core::records::{
         CancelRule, DestinationId, EffectKind, EventStatus, Operation, OperationId, OperationState,
         Trigger, Wait, WaitState,
     };
+    use tod_core::run::RunRequest;
+    use tod_core::verbs::WakeContext;
 
     const AT: Timestamp = Timestamp::from_millis(5);
     const BUNDLE: &str =
@@ -329,28 +350,6 @@ mod tests {
 
     fn found() -> Serves {
         Serves::Finding(finding("b", 7, "i").unwrap())
-    }
-
-    struct Bounded<'a>(Option<&'a InMemoryBlobStore>);
-
-    impl BlobStore for Bounded<'_> {
-        fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
-            panic!("a read puts a blob")
-        }
-
-        fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
-            panic!("a blob is read with no bound")
-        }
-
-        fn get_within(
-            &self,
-            home: CompartmentId,
-            hash: &ContentHash,
-            bound: u64,
-        ) -> Result<BoundedBlob, PortError> {
-            let blobs = self.0.expect("no blob is read");
-            blobs.get_within(home, hash, bound)
-        }
     }
 
     struct Stores {
@@ -547,84 +546,6 @@ mod tests {
         }
     }
 
-    struct Away {
-        rows: InMemoryRecordStore,
-        task: bool,
-        pending: Rows,
-    }
-
-    fn away() -> PortError {
-        PortError::new(PortErrorKind::Unavailable, "the store is away")
-    }
-
-    type Rows = Result<Vec<Versioned>, PortError>;
-
-    impl RecordStore for Away {
-        fn max_version(&self) -> u64 {
-            self.rows.max_version()
-        }
-
-        fn now(&self) -> Result<Timestamp, PortError> {
-            self.rows.now()
-        }
-
-        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            if self.task {
-                return Err(away());
-            }
-            self.rows.get(key)
-        }
-
-        fn scan(&self, kind: RecordKind) -> Rows {
-            self.rows.scan(kind)
-        }
-
-        fn event_by_delivery(&self, id: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-            self.rows.event_by_delivery(id)
-        }
-
-        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-            self.rows.pending_event_summary(source)
-        }
-
-        fn pending_events_by_correlation(
-            &self,
-            correlation: CorrelationId,
-            after: Option<EventId>,
-            limit: PageLimit,
-        ) -> Rows {
-            let rows = &self.rows;
-            rows.pending_events_by_correlation(correlation, after, limit)
-        }
-
-        fn open_waits_of_task(
-            &self,
-            task: TaskId,
-            after: Option<CorrelationId>,
-            limit: PageLimit,
-        ) -> Rows {
-            self.rows.open_waits_of_task(task, after, limit)
-        }
-
-        fn records_with(&self, _: &IndexEntry, _: Option<&Key>, _: PageLimit) -> Rows {
-            self.pending.clone()
-        }
-
-        fn records_due(
-            &self,
-            index: DueIndex,
-            through: Timestamp,
-            after: Option<&(Timestamp, Key)>,
-            limit: PageLimit,
-        ) -> Rows {
-            self.rows.records_due(index, through, after, limit)
-        }
-
-        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-            self.rows.commit(transaction)
-        }
-    }
-
     #[test]
     fn a_failed_read_of_the_task_or_of_its_pending_events_is_an_error() {
         for (task, pending) in [(true, Ok(Vec::new())), (false, Err(away()))] {
@@ -633,10 +554,13 @@ mod tests {
             let records = Away {
                 rows,
                 task,
+                sources: Vec::new(),
                 pending,
             };
             let read = delivered(&records, &stores.blobs, stores.task.id);
             assert_eq!(read, Err(away()), "the task's read fails: {task}");
+            let own = arrived(&records, &stores.blobs, &stores.task);
+            assert_eq!(own, if task { Ok(None) } else { Err(away()) });
         }
     }
 
@@ -651,6 +575,7 @@ mod tests {
         let records = Away {
             rows: stores.records.worker(),
             task: false,
+            sources: Vec::new(),
             pending: Ok(vec![listed]),
         };
         let read = delivered(&records, &stores.blobs, stores.task.id);
@@ -902,32 +827,6 @@ mod tests {
         replays(&stores, &stores.blobs, Some(Outcome::Untyped(job(1))));
     }
 
-    struct Bounds<'a>(&'a InMemoryBlobStore, AtomicU64);
-
-    impl BlobStore for Bounds<'_> {
-        fn put(&self, home: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
-            self.0.put(home, bytes)
-        }
-
-        fn get(
-            &self,
-            home: CompartmentId,
-            hash: &ContentHash,
-        ) -> Result<Option<Vec<u8>>, PortError> {
-            self.0.get(home, hash)
-        }
-
-        fn get_within(
-            &self,
-            home: CompartmentId,
-            hash: &ContentHash,
-            bound: u64,
-        ) -> Result<BoundedBlob, PortError> {
-            self.1.store(bound, Ordering::Relaxed);
-            self.0.get_within(home, hash, bound)
-        }
-    }
-
     #[test]
     fn a_result_line_is_asked_of_the_blob_store_at_16_bytes() {
         let stores = waited(WaitState::Completed);
@@ -938,97 +837,17 @@ mod tests {
         assert_eq!(blobs.1.load(Ordering::Relaxed), 16);
     }
 
-    struct Down;
-
-    impl BlobStore for Down {
-        fn put(&self, _: CompartmentId, _: &[u8]) -> Result<ContentHash, PortError> {
-            Err(away())
-        }
-
-        fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
-            Err(away())
-        }
-    }
-
     #[test]
     fn a_failed_read_behind_the_delivery_is_an_error_and_no_absent_value() {
         let stores = Stores::new(found());
         let records = Away {
             rows: stores.records.worker(),
             task: false,
+            sources: Vec::new(),
             pending: Err(away()),
         };
         assert_eq!(replayed(&records, &stores.blobs, &stores.task), Err(away()));
         assert_eq!(intended(&records, &stores.blobs, &stores.task), Err(away()));
-    }
-
-    struct Unscanned {
-        rows: InMemoryRecordStore,
-        gets: AtomicUsize,
-    }
-
-    impl RecordStore for Unscanned {
-        fn max_version(&self) -> u64 {
-            self.rows.max_version()
-        }
-
-        fn now(&self) -> Result<Timestamp, PortError> {
-            self.rows.now()
-        }
-
-        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            self.gets.fetch_add(1, Ordering::Relaxed);
-            self.rows.get(key)
-        }
-
-        fn scan(&self, _: RecordKind) -> Rows {
-            Err(away())
-        }
-
-        fn event_by_delivery(&self, id: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-            self.rows.event_by_delivery(id)
-        }
-
-        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-            self.rows.pending_event_summary(source)
-        }
-
-        fn pending_events_by_correlation(
-            &self,
-            correlation: CorrelationId,
-            after: Option<EventId>,
-            limit: PageLimit,
-        ) -> Rows {
-            let rows = &self.rows;
-            rows.pending_events_by_correlation(correlation, after, limit)
-        }
-
-        fn open_waits_of_task(
-            &self,
-            task: TaskId,
-            after: Option<CorrelationId>,
-            limit: PageLimit,
-        ) -> Rows {
-            self.rows.open_waits_of_task(task, after, limit)
-        }
-
-        fn records_with(&self, entry: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Rows {
-            self.rows.records_with(entry, after, limit)
-        }
-
-        fn records_due(
-            &self,
-            index: DueIndex,
-            through: Timestamp,
-            after: Option<&(Timestamp, Key)>,
-            limit: PageLimit,
-        ) -> Rows {
-            self.rows.records_due(index, through, after, limit)
-        }
-
-        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-            self.rows.commit(transaction)
-        }
     }
 
     #[test]
@@ -1042,6 +861,10 @@ mod tests {
         let (blobs, task) = (&waited.blobs, &waited.task);
         assert_eq!(snapshot(&unscanned, blobs, task.id), Err(away()));
         assert_eq!(snapshot(&waited.records, &Down, task.id), Err(away()));
+        let sent = Stores::new(found());
+        sent.pend(sent.event(1, BUNDLE.as_bytes()));
+        let read = snapshot(&sent.records, &Down, sent.task.id);
+        assert_eq!(read, Err(away()), "the delivery's payload alone");
         let judged = Stores::new(found());
         let row = stored(&judged, OperationState::Intended, &report(), b"judged");
         keep(&judged, Record::Operation(row));
@@ -1067,13 +890,212 @@ mod tests {
         assert_eq!(records.gets.load(Ordering::Relaxed), 1);
     }
 
+    fn stored_project(stores: &Stores, label: &str, own: ScopeId, scope: Option<Scope>) {
+        let (source, home) = (SourceId::new(label).unwrap(), stores.task.compartment);
+        let cursor = SourceCursor::new(source, 60_000, own, home, AT);
+        keep(stores, Record::SourceCursor(cursor));
+        if let Some(scope) = scope {
+            keep(stores, Record::Scope(scope));
+        }
+    }
+
+    fn project_snapshot(
+        scope_home: u128,
+        cursor_home: u128,
+        name: &str,
+    ) -> Result<super::Snapshot, PortError> {
+        let stores = Stores::new(Serves::Goal);
+        let parent = scope(2);
+        stored_project(&stores, "triage", parent, None);
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let mut project = Scope::new(
+            scope(3),
+            Authority::empty(),
+            budget,
+            CompartmentId::of(scope(scope_home)),
+            AT,
+        );
+        project.parent = Some(parent);
+        let label = "p-e34aecf15fe84f1e11c304b7";
+        project.name = tod_core::records::ScopeName::new(label).unwrap();
+        project.aliases = AliasSet::new([Alias::new(name).unwrap()]).unwrap();
+        let source = SourceId::new(label).unwrap();
+        let cursor = SourceCursor::new(
+            source,
+            60_000,
+            project.id,
+            CompartmentId::of(scope(cursor_home)),
+            AT,
+        );
+        keep(&stores, Record::Scope(project));
+        keep(&stores, Record::SourceCursor(cursor));
+        snapshot(&stores.records, &stores.blobs, stores.task.id)
+    }
+
+    #[test]
+    fn project_metadata_requires_the_task_compartment_on_both_rows() {
+        let name = "acme/alpha";
+        let read = project_snapshot(1, 1, name).unwrap();
+        assert_eq!(read.projects, [(scope(3), name.to_owned())]);
+        for (scope_home, cursor_home) in [(2, 1), (1, 2), (2, 2)] {
+            let error = project_snapshot(scope_home, cursor_home, name).unwrap_err();
+            assert_eq!(error.kind(), PortErrorKind::Unavailable);
+        }
+    }
+
+    #[test]
+    fn project_metadata_requires_the_cursor_label_of_its_single_alias() {
+        let error = project_snapshot(1, 1, "acme/beta").unwrap_err();
+        assert_eq!(error.kind(), PortErrorKind::Unavailable);
+    }
+
+    #[test]
+    fn a_project_s_cursor_whose_scope_no_store_holds_is_the_snapshot_s_error() {
+        let stores = Stores::new(found());
+        stores.pend(stores.event(1, BUNDLE.as_bytes()));
+        stored_project(&stores, "p-1", scope(2), None);
+        let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
+        let error = read.expect_err("a table that lacks a project");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable);
+        assert!(error.detail().contains(&scope(2).to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_project_s_scope_with_no_parent_is_the_snapshot_s_error_where_no_triage_cursor_stands() {
+        let stores = Stores::new(found());
+        let (home, no) = (stores.task.compartment, Authority::empty());
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let mut own = Scope::new(scope(2), no, budget, home, AT);
+        let name = "acme/alpha";
+        own.aliases = AliasSet::new([Alias::new(name).unwrap()]).unwrap();
+        stored_project(
+            &stores,
+            &crate::triage::projects::label(name),
+            own.id,
+            Some(own),
+        );
+        let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
+        let error = read.expect_err("a project under no triage root");
+        assert!(error.detail().contains(&scope(2).to_string()), "{error}");
+    }
+
+    #[test]
+    fn a_further_label_over_a_scope_with_no_parent_is_the_snapshot_s_error() {
+        let stores = Stores::new(found());
+        let root = |label: &str, draw: u128| {
+            let (home, no) = (stores.task.compartment, Authority::empty());
+            let budget = Budget::capped_at(Cost::from_billionths(1));
+            let own = Scope::new(scope(draw), no, budget, home, AT);
+            stored_project(&stores, label, own.id, Some(own));
+        };
+        let read = || snapshot(&stores.records, &stores.blobs, stores.task.id);
+        root("intake", 2);
+        root("triage", 3);
+        assert_eq!(read().map(|read| read.projects), Ok(Vec::new()));
+        root("held", 4);
+        let error = read().expect_err("a scope that is no project's");
+        let found = format!(
+            "a stored project's scope {}, its parent or its one name bound to the cursor did not read",
+            scope(4)
+        );
+        assert_eq!(error, PortError::new(PortErrorKind::Unavailable, &found));
+    }
+
+    #[test]
+    fn a_row_of_the_source_index_that_is_no_cursor_is_the_snapshot_s_error() {
+        let stores = Stores::new(found());
+        let event = stores.event(1, BUNDLE.as_bytes());
+        let unstored = Key::SourceCursor(SourceId::new("p-1").unwrap());
+        let keys = [unstored, Key::Event(event.id)];
+        stores.pend(event);
+        stored_project(&stores, "p-1", scope(2), None);
+        let listed = keys.map(|key| stores.records.get(&key).unwrap().unwrap());
+        let full = vec![listed[1].clone(); crate::triage::projects::CURSORS.get()];
+        let records = Away {
+            rows: stores.records.worker(),
+            task: false,
+            sources: listed.into(),
+            pending: Ok(Vec::new()),
+        };
+        let read = snapshot(&records, &stores.blobs, stores.task.id);
+        let found = "a row of the source index is no source cursor";
+        let error = PortError::new(PortErrorKind::Unavailable, found);
+        assert_eq!(read, Err(error));
+        let sources = full;
+        let read = snapshot(&Away { sources, ..records }, &stores.blobs, stores.task.id);
+        let crowded = "the store holds more source cursors than a start admits";
+        let error = PortError::new(PortErrorKind::Unavailable, crowded);
+        assert_eq!(read, Err(error));
+    }
+
+    #[test]
+    fn no_further_label_is_passed_over_with_a_parentless_scope_or_with_none() {
+        for (label, stored) in [("intake-2", true), ("triage-2", true), ("held", false)] {
+            let stores = Stores::new(found());
+            let (home, no) = (stores.task.compartment, Authority::empty());
+            let budget = Budget::capped_at(Cost::from_billionths(1));
+            let own = Scope::new(scope(2), no, budget, home, AT);
+            stored_project(&stores, label, own.id, stored.then_some(own));
+            let read = snapshot(&stores.records, &stores.blobs, stores.task.id);
+            assert_eq!(read.expect_err(label).kind(), PortErrorKind::Unavailable);
+        }
+    }
+
+    #[test]
+    fn a_task_s_row_in_the_source_index_is_the_snapshot_s_error() {
+        let stores = Stores::new(found());
+        let row = stores.records.get(&Key::Task(stores.task.id)).unwrap();
+        let records = Away {
+            rows: stores.records.worker(),
+            task: false,
+            sources: row.into_iter().collect(),
+            pending: Ok(Vec::new()),
+        };
+        let read = snapshot(&records, &stores.blobs, stores.task.id);
+        assert_eq!(read.unwrap_err().kind(), PortErrorKind::Unavailable);
+    }
+
+    #[test]
+    fn a_task_of_a_stored_project_is_judged_with_its_members_in_every_build() {
+        let stores = Stores::new(Serves::Goal);
+        let event = stores.event(1, EMPTY.as_bytes());
+        stores.pend(event.clone());
+        let (home, no) = (stores.task.compartment, Authority::empty());
+        let budget = Budget::capped_at(Cost::from_billionths(1));
+        let root = Scope::new(scope(2), no.clone(), budget, home, AT);
+        let mut own = Scope::new(stores.task.scope, no, budget, home, AT);
+        own.parent = Some(root.id);
+        own.aliases = AliasSet::new([Alias::new("acme/alpha").unwrap()]).unwrap();
+        stored_project(&stores, "triage", root.id, Some(root));
+        stored_project(
+            &stores,
+            &crate::triage::projects::label("acme/alpha"),
+            own.id,
+            Some(own),
+        );
+        let read = snapshot(&stores.records, &stores.blobs, stores.task.id).unwrap();
+        let to = DestinationId::new("reports").unwrap();
+        let task = stores.task.clone();
+        let woken = WakeContext::new(task, vec![], vec![], vec![], vec![event.id]);
+        let step = Triage::new(to, read).next(Woken::Context(woken));
+        let Move::Ask(RunRequest::RequestEffect(effect)) = step else {
+            panic!("a judgment: {step:?}");
+        };
+        let judgment = String::from_utf8(effect.payload).unwrap();
+        let members = r#","home":"acme/alpha","cited":["acme/alpha"]}"#;
+        assert!(judgment.ends_with(members), "{judgment}");
+    }
+
     #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
     mod file {
+        use std::io::ErrorKind;
+        use std::slice::from_ref;
         use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN};
 
         use super::*;
         use crate::stores::Scratch;
         use crate::triage::inputs::{INPUTS_MAX, JUDGMENT_BYTES_MAX, Snapshot};
+        use crate::triage::projects::{MOST, NAME_MAX};
 
         fn round(name: &str, inputs: Snapshot) -> (usize, Snapshot) {
             let binary = std::env::current_exe().unwrap();
@@ -1083,6 +1105,73 @@ mod tests {
             let read = Snapshot::read(&file).unwrap();
             case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
             (bytes.len(), read)
+        }
+
+        #[test]
+        fn a_table_past_its_bounds_does_not_read_and_one_at_them_does() {
+            let binary = std::env::current_exe().unwrap();
+            let case = Scratch::new(binary.parent().unwrap(), "inputs-bounds").unwrap();
+            let file = case.path().join("inputs");
+            let read = |pairs: &[(ScopeId, String)]| {
+                let mut inputs = Snapshot::from(None);
+                inputs.projects = pairs.to_vec();
+                let bytes = inputs.clone().into_bytes();
+                assert!(bytes.len() as u64 <= INPUTS_MAX);
+                std::fs::write(&file, bytes).unwrap();
+                let read = Snapshot::read(&file).map_err(|error| error.kind());
+                read.map(|read| read == inputs)
+            };
+            let own = |draw: u128, name: &str| (scope(draw), name.to_owned());
+            let (most, short) = (longest_names(), own(9, "a/b"));
+            let longer = own(1, &format!("{}n", most[0].1));
+            assert_eq!([most[0].1.len(), longer.1.len()], [201, 202]);
+            for pairs in [&[][..], from_ref(&short), &most] {
+                assert_eq!(read(pairs), Ok(true), "{pairs:?}");
+            }
+            let ninth = [&most[..], from_ref(&short)].concat();
+            let empty = own(1, "");
+            for pairs in [
+                &[empty][..],
+                from_ref(&longer),
+                &[short, longer.clone()],
+                &ninth,
+            ] {
+                assert_eq!(read(pairs), Err(ErrorKind::InvalidData), "{pairs:?}");
+            }
+            case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
+        }
+
+        fn longest_names() -> Vec<(ScopeId, String)> {
+            let (owner, rest) = ("o".repeat(100), "n".repeat(99));
+            let pair = |at: u128| (scope(at), format!("{owner}/{at}{rest}"));
+            (1..9).map(pair).collect()
+        }
+
+        #[test]
+        fn a_table_with_a_name_outside_the_form_or_a_scope_or_a_name_twice_does_not_read() {
+            let binary = std::env::current_exe().unwrap();
+            let case = Scratch::new(binary.parent().unwrap(), "inputs-form").unwrap();
+            let file = case.path().join("inputs");
+            let read = |second: (u128, &str)| {
+                let mut inputs = Snapshot::from(None);
+                let own = |(draw, name): (u128, &str)| (scope(draw), name.to_owned());
+                inputs.projects = [(1, "acme/alpha"), second].map(own).into();
+                std::fs::write(&file, inputs.clone().into_bytes()).unwrap();
+                let read = Snapshot::read(&file).map_err(|error| error.kind());
+                read.map(|read| read == inputs)
+            };
+            for name in ["acme/beta", "acme/Alpha"] {
+                assert_eq!(read((2, name)), Ok(true), "{name}");
+            }
+            for name in ["x", "acme/", "acme/al pha", "acme/alpha/beta", "acme/\u{1}"] {
+                let found = read((2, name));
+                assert_eq!(found, Err(ErrorKind::InvalidData), "{name:?}");
+            }
+            let twice = read((1, "acme/beta"));
+            assert_eq!(twice, Err(ErrorKind::InvalidData), "one scope, two names");
+            let twice = read((2, "acme/alpha"));
+            assert_eq!(twice, Err(ErrorKind::InvalidData), "one name, two scopes");
+            case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
         }
 
         #[test]
@@ -1120,13 +1209,34 @@ mod tests {
                     event,
                     exit: 255,
                 })),
+                projects: longest_names(),
             };
+            let names: Vec<_> = whole.projects.iter().map(|(_, name)| name.len()).collect();
+            assert_eq!(names, [NAME_MAX; MOST]);
             let (len, read) = round("inputs-most", whole.clone());
             assert_eq!(read, whole);
             assert!(len as u64 <= INPUTS_MAX, "{len} bytes");
+            let charge = crate::triage::inputs::SNAPSHOT_BYTES_MAX;
+            assert!(
+                len as u64 <= charge,
+                "{len} bytes exceed the {charge}-byte charge"
+            );
             let mut untyped = Snapshot::from(None);
             untyped.replay = Some(Outcome::Untyped(job(2)));
             assert_eq!(round("inputs-untyped", untyped.clone()).1, untyped);
+        }
+
+        #[test]
+        fn the_table_stands_as_the_fourth_part_behind_the_three_landed_parts() {
+            let mut inputs = Snapshot::from(None);
+            inputs.projects = vec![(scope(2), "acme/alpha".to_owned())];
+            let id = serde_json::to_string(&scope(2)).unwrap();
+            let written = String::from_utf8(inputs.clone().into_bytes()).unwrap();
+            assert_eq!(
+                written,
+                format!(r#"[null,null,null,[[{id},"acme/alpha"]]]"#)
+            );
+            assert_eq!(round("inputs-table", inputs.clone()).1, inputs);
         }
     }
 }

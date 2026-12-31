@@ -211,6 +211,20 @@ struct LiveConnection {
 static INDEXES: Mutex<BTreeMap<(u64, u64), Indexed>> = Mutex::new(BTreeMap::new());
 static RELEASED: Condvar = Condvar::new();
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Hold {
+    #[default]
+    Open,
+    Held,
+    Folding,
+}
+
+impl Hold {
+    fn settled(held: bool) -> Self {
+        if held { Self::Held } else { Self::Open }
+    }
+}
+
 #[derive(Default)]
 struct Indexed {
     shares: usize,
@@ -227,6 +241,7 @@ struct Indexed {
     #[cfg(test)]
     waits: usize,
     sole: Option<File>,
+    hold: Hold,
     /// `closing` counts shares for which `IntakeSpool::drop` observed `entry.owned() == true`, until
     /// `Share::drop` releases them.
     closing: usize,
@@ -264,6 +279,10 @@ impl Share {
     fn with<T>(&self, read: impl FnOnce(&mut Indexed) -> T) -> T {
         let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
         read(list.entry(self.0).or_default())
+    }
+
+    fn hold(&self) -> Hold {
+        self.with(|entry| entry.hold)
     }
 
     fn clear(self) -> Result<Self, OpenError> {
@@ -391,6 +410,7 @@ enum Lock {
     Kept,
     Shared,
     Sole,
+    Held,
 }
 
 impl std::fmt::Debug for IntakeSpool {
@@ -414,8 +434,11 @@ impl Drop for IntakeSpool {
         let (sole, last) = share.with(|entry| {
             let sole = entry.owned();
             entry.closing += usize::from(sole);
-            let last =
-                sole && entry.closing == entry.shares && !entry.faulted && entry.gate.is_none();
+            let last = sole
+                && entry.closing == entry.shares
+                && !entry.faulted
+                && entry.hold == Hold::Open
+                && entry.gate.is_none();
             if last {
                 entry.gate = Some(std::thread::current().id());
             }
@@ -721,9 +744,41 @@ impl IntakeSpool {
     }
 
     pub fn open_sole(dir: &Path) -> Result<Self, OpenError> {
+        Self::enter_sole(dir, Lock::Sole)
+    }
+
+    pub fn open_sole_held(dir: &Path) -> Result<Self, OpenError> {
+        Self::enter_sole(dir, Lock::Held)
+    }
+
+    fn enter_sole(dir: &Path, lock: Lock) -> Result<Self, OpenError> {
         let (hold, now) = (|dir: &Path| File::open(dir), std::time::Instant::now);
         let sync = &File::sync_all;
-        Self::enter_as(true, dir, connect, hold, sync, now, sleep_to_retry)
+        Self::enter_by(Some(lock), dir, connect, hold, sync, now, sleep_to_retry)
+    }
+
+    /// The file's hold stands through the fold's last sync and remains set if the fold fails.
+    pub fn fold(&self) -> Result<(), OpenError> {
+        let mut slot = self.lock();
+        let (step, code) = (CLOSED, 0);
+        let connection = slot.as_mut().ok_or(OpenError::Failed { step, code })?;
+        let share = connection.indexed.as_ref().ok_or(MISMATCH)?;
+        let _gate = Gate(Some(share.0));
+        let turn = share.turn(Asker::Ack, std::time::Instant::now(), BUSY_TIMEOUT);
+        let (step, code) = (EMPTY, 5);
+        turn.ok_or(OpenError::Failed { step, code })?;
+        if share.hold() == Hold::Open {
+            return Ok(());
+        }
+        share.with(|entry| entry.hold = Hold::Folding);
+        let (share, owed) = (Some(share), Owed::Stood);
+        let folded = empty_log(&mut connection.db, share, &self.path, owed, &self.log_sync);
+        connection.file(|entry| entry.hold = Hold::settled(folded.is_err()));
+        if !connection.is_autocommit() {
+            *slot = None;
+            self.dead.store(true, Ordering::Relaxed);
+        }
+        folded
     }
 
     /// Dropping `create`'s handle releases `dir`'s advisory lock before `open_sole` tries to acquire it. Where
@@ -771,6 +826,19 @@ impl IntakeSpool {
         hold: impl FnOnce(&Path) -> std::io::Result<File>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
         now: impl Fn() -> std::time::Instant,
+        retry: impl FnMut(&dyn Fn() -> Duration, &OpenError) -> bool,
+    ) -> Result<Self, OpenError> {
+        let sole = sole.then_some(Lock::Sole);
+        Self::enter_by(sole, dir, connect, hold, sync, now, retry)
+    }
+
+    fn enter_by(
+        sole: Option<Lock>,
+        dir: &Path,
+        connect: impl Fn(&Path) -> Result<Connection, OpenError>,
+        hold: impl FnOnce(&Path) -> std::io::Result<File>,
+        sync: &dyn Fn(&File) -> std::io::Result<()>,
+        now: impl Fn() -> std::time::Instant,
         mut retry: impl FnMut(&dyn Fn() -> Duration, &OpenError) -> bool,
     ) -> Result<Self, OpenError> {
         let dir = &resolve(dir).map_err(|error| match error.kind() {
@@ -802,7 +870,7 @@ impl IntakeSpool {
             // Exclusive: no live handle. Shared: other holders, which the check below tells apart.
             let exclusive = match live.try_lock() {
                 Ok(()) => Some(true),
-                Err(TryLockError::WouldBlock) if sole || !gated => None,
+                Err(TryLockError::WouldBlock) if sole.is_some() || !gated => None,
                 Err(TryLockError::WouldBlock) => match live.try_lock_shared() {
                     Ok(()) => Some(false),
                     Err(TryLockError::WouldBlock) => None,
@@ -827,9 +895,9 @@ impl IntakeSpool {
                         };
                         let mut live = Some(live);
                         let lock = match (sole, gated) {
-                            (true, _) => Lock::Sole,
-                            (false, true) => Lock::Shared,
-                            (false, false) => Lock::Kept,
+                            (Some(lock), _) => lock,
+                            (None, true) => Lock::Shared,
+                            (None, false) => Lock::Kept,
                         };
                         let opened = kept(&connect, &path, user).and_then(|kept| {
                             Self::admit_as(kept, &path, &mut live, Some(base), sync, lock, owed)
@@ -876,7 +944,11 @@ impl IntakeSpool {
                     Err(error) => return Err(error),
                 }
             } else if gated
-                && let Some(_owner) = Share::take(&path).filter(|share| share.with(Indexed::owned))
+                && let Some(owner) = Share::take(&path)
+                    .filter(|share| share.with(Indexed::owned))
+                    .map(Share::clear)
+                    .transpose()?
+                && (sole != Some(Lock::Held) || owner.hold() == Hold::Held)
                 && let Some(kept) = joined(&connect, &path, user)?
             {
                 return Self::admit(kept, &path, &mut None, None, sync, true, Owed::Nothing);
@@ -979,6 +1051,7 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
+            connection.file(|entry| entry.hold = Hold::settled(lock == Lock::Held));
             empty_log(
                 &mut connection.db,
                 connection.indexed.as_ref(),
@@ -1001,7 +1074,7 @@ impl IntakeSpool {
         connection
             .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
             .map_err(OpenError::engine("turn the automatic checkpoint off"))?;
-        if lock == Lock::Sole {
+        if matches!(lock, Lock::Sole | Lock::Held) {
             connection.file(|entry| entry.sole = entry.sole.take().or(held.take()));
         }
         if !connection.sole() {
@@ -1108,12 +1181,10 @@ impl IntakeSpool {
     }
 
     /// `replacement` creates the successor spool at `dir` with the creation time `now` and returns its handle.
-    /// It answers [`OpenError::NowOutOfRange`] for a `now` of 0 or of 2^43 milliseconds or more, then
-    /// [`OpenError::NowNotLater`] for a `now` less than 2 milliseconds after this spool's creation time, which
-    /// it takes from the base this handle holds in memory. Both answers come before any path is resolved, also
-    /// on a failed handle. Otherwise `replacement` returns the result of [`IntakeSpool::create`]`(dir, now)`,
-    /// on a failed handle too. The host passes a `dir` that follows `create`'s rules for a spool directory and
-    /// lies outside this spool's directory.
+    /// The method returns [`OpenError::NowOutOfRange`] if `now` is zero or at least 2^43 milliseconds.
+    /// The method returns [`OpenError::NowNotLater`] if `now` is less than 2 milliseconds after the creation time in this handle's base.
+    /// Both time checks precede path resolution, even on a closed handle.
+    /// The host supplies a `dir` outside this spool's directory that meets the requirements of [`IntakeSpool::create`].
     /// A passed call gives a base of this spool's base plus 2^21 or more, above this spool's ceiling, so each
     /// position of the successor stands above every position this spool issued and every cursor a kernel kept
     /// from it. For a spool created in the last two milliseconds under 2^43 the call refuses every `now`.
@@ -1149,8 +1220,8 @@ impl IntakeSpool {
     ///
     /// # Errors
     ///
-    /// `NowOutOfRange`, then `NowNotLater` with this spool's creation time as `earlier`, then each answer of
-    /// [`IntakeSpool::create`].
+    /// If the source file carries a failed-sync mark, the method returns `Failed` at "find the spool's log clear of a failed sync", even on a closed handle.
+    /// If the source file remains held, the method returns `Failed` at "begin the write" with code 5.
     pub fn replacement(&self, dir: &Path, now: Timestamp) -> Result<IntakeSpool, OpenError> {
         let millis = now.as_millis();
         if millis == 0 || millis >= NOW_LIMIT {
@@ -1162,7 +1233,17 @@ impl IntakeSpool {
                 earlier: Timestamp::from_millis(earlier),
             });
         }
-        Share::take(&self.path).map(Share::clear).transpose()?;
+        if let Some(share) = Share::take(&self.path) {
+            let me = std::thread::current().id();
+            if share.with(|entry| entry.hold == Hold::Folding && entry.gate != Some(me)) {
+                let _gate = Gate(Some(share.0));
+                share.turn(Asker::Append, std::time::Instant::now(), BUSY_TIMEOUT);
+            }
+            let (step, code) = (WRITE, 5);
+            if share.clear()?.hold() != Hold::Open {
+                return Err(OpenError::Failed { step, code });
+            }
+        }
         Self::create(dir, now)
     }
 
@@ -1186,7 +1267,13 @@ impl IntakeSpool {
         })
     }
 
-    /// `last` returns the source's last position, B for a source with no append.
+    /// Returns the position before the first delivery of every source in this spool.
+    #[must_use]
+    pub const fn base_position(&self) -> Position {
+        Position::new(self.base.unsigned_abs()).expect("the spool base is positive")
+    }
+
+    /// `last` returns the source's last position, or [`Self::base_position`] if the source has never appended.
     ///
     /// # Errors
     ///
@@ -1610,7 +1697,7 @@ fn run_checkpoint(
     let interrupt = connection.get_interrupt_handle();
     let started = std::time::Instant::now();
     let handler = move |_| {
-        if patient && started.elapsed() < wait {
+        if patient && remains(started.elapsed(), wait) {
             std::thread::sleep(STEP);
             return true;
         }
@@ -1683,6 +1770,9 @@ fn empty_log(
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
         rewrite(connection, share, path, &log, sync)?;
+        if share.is_some_and(|share| share.hold() == Hold::Held) {
+            return Ok(());
+        }
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1714,9 +1804,29 @@ fn rewrite(
         let code = if busy(&error) { 5 } else { code(&error) };
         return Err(OpenError::Failed { step: EMPTY, code });
     }
-    let written = compare(share, path, log, 24 + page.unsigned_abs(), sync);
+    let frame = 24 + page.unsigned_abs();
+    let sql = "SELECT rootpage, base.position,
+               (SELECT coalesce(sum(last - base.position), 0) FROM main.source)
+               FROM main.sqlite_schema, main.base WHERE type = 'table' AND name = 'source' AND id = 1";
+    let positions = |row: &rusqlite::Row<'_>| {
+        Ok(Positions {
+            root: row.get(0)?,
+            base: row.get(1)?,
+            admitted: row.get(2)?,
+        })
+    };
+    let unread = std::cell::Cell::new(Ok(()));
+    let read = &|| match connection.query_row(sql, [], positions) {
+        Ok(positions) => Ok(Some(positions)),
+        Err(error) if connection.is_autocommit() => Err(OpenError::engine(EMPTY)(error)),
+        Err(error) => {
+            unread.set(Err(OpenError::engine(EMPTY)(error)));
+            Ok(None)
+        }
+    };
+    let written = compare(share, path, log, Source { frame, read }, sync);
     let ended = connection.execute_batch("ROLLBACK");
-    written?;
+    written.and(unread.into_inner())?;
     ended.map_err(OpenError::engine(EMPTY))
 }
 
@@ -1725,13 +1835,27 @@ const MISMATCH: OpenError = OpenError::Failed {
     code: 0,
 };
 
+struct Positions {
+    root: u32,
+    base: i64,
+    admitted: i64,
+}
+
+struct Source<'a> {
+    frame: u64,
+    read: &'a dyn Fn() -> Result<Option<Positions>, OpenError>,
+}
+
+const PIECE: usize = 1 << 20;
+const ZERO_RUN: usize = PIECE / 4_096;
+
 /// `compare` reads the index header's `iVersion` at byte 0, `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28
 /// and `aCksum` at bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
-fn compare(
+fn compare<'a>(
     share: Option<&Share>,
     path: &Path,
     log: &File,
-    frame: u64,
+    source: impl Into<Source<'a>>,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
     #[cfg(not(test))]
@@ -1739,6 +1863,7 @@ fn compare(
     #[cfg(test)]
     use tests::recorded::FileExt;
     let io = OpenError::io(LOG_SYNC);
+    let Source { frame, read } = source.into();
     let index = index_header(share, path).ok_or(MISMATCH)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
@@ -1748,43 +1873,247 @@ fn compare(
         return Err(MISMATCH);
     }
     (word(0) == 3_007_000).then_some(()).ok_or(MISMATCH)?;
-    if frames == 0 {
-        if log.metadata().map_err(&io)?.len() < 32 {
-            return Ok(());
-        }
-        let mut header = [0; 32];
-        log.read_exact_at(&mut header, 0).map_err(&io)?;
-        return whole_header(&header).then_some(()).ok_or(MISMATCH);
+    let length = log.metadata().map_err(&io)?.len();
+    if frames == 0 && length < 32 {
+        return Ok(());
     }
     let end = 32 + frames * frame;
-    if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
+    if frames > 0 && (u64::from(word(96)) > frames || length < end) {
         return Err(MISMATCH);
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
-    if header[16..24] != index[32..40] || !whole_header(&header) {
+    if !whole_header(&header) || (frames > 0 && header[16..24] != index[32..40]) {
         return Err(MISMATCH);
     }
-    log.write_all_at(&header, 0).map_err(&io)?;
+    if not_as_written(log, end..length, frame, &header).map_err(&io)? {
+        return Err(OpenError::FirstBlockNotAsWritten);
+    }
+    if header[16..24] != index[32..40] {
+        return Ok(());
+    }
     let big = header[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &header[..24]);
-    let most = ((1 << 20) / frame).max(1) * frame;
-    let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
+    let last = (word(24), word(28));
+    let from = if frames == 0 { sum } else { last };
+    let positions = read()?;
+    let read_only = positions.is_none() || share.is_some_and(|share| share.hold() == Hold::Held);
+    if walk(log, end..length, &header, from, frame, positions).map_err(&io)? {
+        return Err(OpenError::CommitsBehindFailingFrame);
+    }
+    if frames == 0 {
+        return Ok(());
+    }
+    if !read_only {
+        log.write_all_at(&header, 0).map_err(&io)?;
+    }
+    let size = piece_size(frame);
     let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
     let mut at = 32;
     while at < end {
         let bytes = &mut piece[..size(end - at)];
         log.read_exact_at(bytes, at).map_err(&io)?;
         for one in bytes.chunks(each) {
-            sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
+            sum = continued(big, sum, one);
         }
-        log.write_all_at(bytes, at).map_err(&io)?;
+        if !read_only {
+            log.write_all_at(bytes, at).map_err(&io)?;
+        }
         at += bytes.len() as u64;
     }
-    if sum != (word(24), word(28)) {
+    if sum != last {
         return Err(MISMATCH);
     }
+    if read_only {
+        return Ok(());
+    }
     sync(log).map_err(&io)
+}
+
+fn piece_size(frame: u64) -> impl Fn(u64) -> usize {
+    let most = ((1 << 20) / frame).max(1) * frame;
+    move |left| usize::try_from(left.min(most)).unwrap_or(usize::MAX)
+}
+
+/// `walk` skips whole pieces within file-system-reported holes because reads from holes return zeros.
+fn walk(
+    log: &File,
+    behind: std::ops::Range<u64>,
+    header: &[u8; 32],
+    sum: (u32, u32),
+    frame: u64,
+    positions: Option<Positions>,
+) -> std::io::Result<bool> {
+    #[cfg(not(test))]
+    use rustix::fs::seek;
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::unnoted::{FileExt, seek};
+    let (big, size) = (header[3] & 1 == 1, piece_size(frame));
+    let end = behind.end - (behind.end - behind.start) % frame;
+    let (mut sums, mut more) = (vec![sum], 0);
+    let (mut failed, mut told_mark_chained) = (false, None);
+    let blank = vec![0; size(end - behind.start)];
+    let mut piece = blank.clone();
+    let (each, mut next) = (size(u64::MAX) as u64, behind.start);
+    while next < end {
+        if failed && more > 1 {
+            return Ok(true);
+        }
+        let at = next;
+        next += each;
+        piece.truncate(size(end - at));
+        log.read_exact_at(&mut piece, at)?;
+        if piece == blank[..piece.len()] {
+            (sums, failed, told_mark_chained) = (vec![(0, 0)], true, None);
+            next = match seek(log, rustix::fs::SeekFrom::Data(next)) {
+                Ok(data) => next + data.saturating_sub(next) / each * each,
+                Err(rustix::io::Errno::NXIO) => end,
+                Err(_) => next,
+            };
+            continue;
+        }
+        for one in piece.chunks_exact(size(frame)) {
+            let word = |at: usize| u32::from_be_bytes(one.as_chunks::<4>().0[at / 4]);
+            let (page, mark, stored) = (word(0), word(4) > 0, (word(16), word(20)));
+            let over: Vec<_> = sums.iter().map(|sum| continued(big, *sum, one)).collect();
+            let chains = page > 0 && one[8..16] == header[16..24] && over.contains(&stored);
+            if chains {
+                if told_mark_chained == Some(true) {
+                    return Ok(true);
+                }
+                sums = vec![stored];
+                if let Some(positions) = &positions
+                    && page == positions.root
+                    && let Some(told) = told(&one[24..], positions.base)
+                {
+                    more = more.max(told.saturating_sub(positions.admitted));
+                }
+            } else {
+                sums = std::iter::once(stored).chain(over).take(3).collect();
+                (failed, told_mark_chained) = (true, None);
+            }
+            if mark && failed {
+                if more > 1 || told_mark_chained.is_some() {
+                    return Ok(true);
+                }
+                told_mark_chained = (more > 0).then_some(chains);
+            }
+        }
+    }
+    Ok(failed && more > 1)
+}
+
+/// `told` subtracts `base` from each decoded second-column value and sums the differences. Subtraction or sum overflow
+/// returns `None`.
+fn told(page: &[u8], base: i64) -> Option<i64> {
+    let short = |at| Some(u16::from_be_bytes(*page.get(at..)?.first_chunk()?).into());
+    page.first().filter(|kind| **kind == 10)?;
+    let rows: usize = short(3)?;
+    let most = (page.len().checked_sub(12)? * 64 / 255).checked_sub(23)?;
+    let mut told = 0_i64;
+    for row in 0..rows {
+        let mut cell = page.get(short(8 + 2 * row)?..)?;
+        let payload = varint(&mut cell).filter(|payload| *payload <= most)?;
+        let record = cell.get(..payload)?;
+        let mut header = record;
+        let length = varint(&mut header)?;
+        let mut types = record.get(record.len() - header.len()..length)?;
+        let (name_type, last_type) = (varint(&mut types)?, varint(&mut types)?);
+        let width = *[1, 2, 3, 4, 6, 8].get(last_type.checked_sub(1)?)?;
+        let name = name_type.checked_sub(12)? / 2;
+        let last = record.get(length + name..)?.get(..width)?;
+        let sign = i64::from(last[0].cast_signed() >> 7);
+        let value = |high, byte: &u8| high << 8 | i64::from(*byte);
+        told = told.checked_add(last.iter().fold(sign, value).checked_sub(base)?)?;
+    }
+    Some(told)
+}
+
+fn varint(bytes: &mut &[u8]) -> Option<usize> {
+    let end = bytes.iter().take(3).position(|byte| *byte < 0x80)?;
+    let value = |high, byte: &u8| high << 7 | usize::from(byte & 0x7f);
+    Some(bytes.split_off(..=end)?.iter().fold(0, value))
+}
+
+fn continued(big: bool, sum: (u32, u32), frame: &[u8]) -> (u32, u32) {
+    checksum(big, checksum(big, sum, &frame[..8]), &frame[24..])
+}
+
+/// `not_as_written` reads bytes 0 to 11 of each whole frame of `behind`, `frame` bytes each, and returns `Ok(true)` at the
+/// first whose page number is above 0 where either `ignored` holds or its nonzero first salt, bytes 8 to 11, is 1 to
+/// 65,536 above the header's. `behind` starts at byte offset 32 only when the engine admits zero frames.
+/// After `ZERO_RUN` consecutive frames with all-zero 12-byte prefixes, `not_as_written` skips to the frame containing the
+/// next nonzero byte. If the remaining bytes are all zero, the scan ends.
+fn not_as_written(
+    log: &File,
+    behind: std::ops::Range<u64>,
+    frame: u64,
+    header: &[u8; 32],
+) -> std::io::Result<bool> {
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::FileExt;
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
+    let [magic, size, salt] = [0, 8, 16].map(|at| word(header, at));
+    let sized = (512..=65_536).contains(&size) && size.is_power_of_two();
+    let none_admitted = behind.start == 32;
+    let ignored = none_admitted && (magic & !1 != 0x377f_0682 || !sized);
+    let (mut at, mut zeros, mut first) = (behind.start, 0, [0; 12]);
+    while at + frame <= behind.end {
+        log.read_exact_at(&mut first, at)?;
+        let (number, frame_salt) = (word(&first, 0), word(&first, 8));
+        let newer = frame_salt > 0 && (1..=65_536).contains(&frame_salt.wrapping_sub(salt));
+        if number > 0 && (ignored || newer) {
+            return Ok(true);
+        }
+        at += frame;
+        zeros = if first == [0; 12] { zeros + 1 } else { 0 };
+        if zeros == ZERO_RUN {
+            let end = behind.end - (behind.end - at) % frame;
+            if at == end {
+                break;
+            }
+            let byte = past_zeros(log, at..end)?;
+            at = byte - (byte - behind.start) % frame;
+            zeros = 0;
+        }
+    }
+    Ok(false)
+}
+
+/// `past_zeros` reads `within` in pieces of at most `PIECE` bytes and returns the offset of the first byte above 0, or
+/// the end of `within` where every byte is 0.
+/// `past_zeros` skips whole pieces within file-system-reported holes because reads from holes return zeros.
+/// When `seek` finds data at or beyond the range end, `past_zeros` stops. `walk` rounds the data offset down to a piece
+/// boundary and can read one more zero piece if that boundary falls inside the range.
+fn past_zeros(log: &File, within: std::ops::Range<u64>) -> std::io::Result<u64> {
+    #[cfg(not(test))]
+    use rustix::fs::seek;
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::{FileExt, unnoted::seek};
+    let mut piece = vec![0; PIECE];
+    let (blank, each, mut at) = (piece.clone(), PIECE as u64, within.start);
+    while at < within.end {
+        let left = usize::try_from(within.end - at).map_or(PIECE, |left| left.min(PIECE));
+        let read = &mut piece[..left];
+        log.read_exact_at(read, at)?;
+        if *read != blank[..left] {
+            let zeros = read.iter().take_while(|byte| **byte == 0).count();
+            return Ok(at + zeros as u64);
+        }
+        at += each;
+        at = match seek(log, rustix::fs::SeekFrom::Data(at)) {
+            Ok(data) if data < within.end => at + data.saturating_sub(at) / each * each,
+            Ok(_) | Err(rustix::io::Errno::NXIO) => within.end,
+            Err(_) => at,
+        };
+    }
+    Ok(within.end)
 }
 
 /// `index_header` requires an `INDEXES` entry keyed by `share.0` and reuses `entry.index` only when its device
@@ -1851,9 +2180,10 @@ fn begin(connection: &LiveConnection, asker: Asker) -> Result<Transaction<'_>, F
     let begun = match share.map(|share| share.turn(asker, started, timeout)) {
         Some(Some(true)) => return Err(Fault::Closed),
         Some(None) => Err(held()),
+        _ if share.is_some_and(|share| share.hold() != Hold::Open) => Err(held()),
         None | Some(Some(false)) => loop {
             match Transaction::new_unchecked(connection, TransactionBehavior::Immediate) {
-                Err(error) if busy(&error) && started.elapsed() < timeout => {
+                Err(error) if busy(&error) && remains(started.elapsed(), timeout) => {
                     std::thread::sleep(STEP);
                 }
                 begun => break begun,
@@ -2433,7 +2763,11 @@ fn wait_to_retry(elapsed: impl Fn() -> Duration, sleep: impl FnOnce(Duration)) -
         return false;
     }
     sleep(RETRY.min(remaining));
-    elapsed() < BUSY_TIMEOUT
+    remains(elapsed(), BUSY_TIMEOUT)
+}
+
+fn remains(elapsed: Duration, wait: Duration) -> bool {
+    elapsed < wait
 }
 
 fn gate(dir: &Path) -> Option<File> {

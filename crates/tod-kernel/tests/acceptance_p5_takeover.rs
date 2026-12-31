@@ -36,10 +36,17 @@ use tod_kernel::{
     DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, TakeIn, Worker,
 };
 
+#[path = "support/p5_model.rs"]
+#[allow(
+    dead_code,
+    reason = "the model path's support serves its own cases too"
+)]
+mod p5_model;
 #[path = "support/script.rs"]
 mod script;
 mod support;
 
+use p5_model::Draws;
 use script::{Role, Step};
 use support::*;
 
@@ -59,6 +66,8 @@ struct World {
     compute: Option<Arc<dyn Compute>>,
     /// Where set, `hand` builds each worker with this row limit as its `RunLimits::page`.
     page: Option<PageLimit>,
+    /// `hand` replaces `draws` with the counter of the worker that it builds.
+    draws: Mutex<Option<Arc<Draws>>>,
 }
 
 /// One worker over a hooked handle of the rig's records, with its own scripted runner and a put log in front
@@ -79,6 +88,7 @@ impl World {
             sandbox: None,
             compute: None,
             page: None,
+            draws: Mutex::default(),
         }
     }
 
@@ -103,6 +113,7 @@ impl World {
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
             puts: Mutex::new(Vec::new()),
+            fail_put: Mutex::new(None),
             fail_get: AtomicBool::new(false),
             miss_get: AtomicBool::new(false),
             before_get: Mutex::new(None),
@@ -111,6 +122,9 @@ impl World {
             withins: Mutex::new(Vec::new()),
         });
         ports.blob_store = puts.clone();
+        let draws = Draws::over(ports.entropy.clone());
+        ports.entropy = draws.clone();
+        *locked(&self.draws) = Some(draws);
         let runner = Arc::new(InMemoryRunner::default());
         let page = PageLimit::new(16).unwrap();
         let page = self.page.unwrap_or(page);
@@ -184,6 +198,7 @@ impl World {
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
             puts: Mutex::new(Vec::new()),
+            fail_put: Mutex::new(None),
             fail_get: AtomicBool::new(false),
             miss_get: AtomicBool::new(false),
             before_get: Mutex::new(None),
@@ -391,6 +406,8 @@ fn loses_its_settle(hand: &mut Hand) {
 struct PutLog {
     inner: Arc<dyn BlobStore>,
     puts: Mutex<Vec<Vec<u8>>>,
+    /// The next `put` of the armed bytes fails, once.
+    fail_put: Mutex<Option<&'static [u8]>>,
     fail_get: AtomicBool,
     /// `fail_get` takes precedence and leaves `miss_get` armed. The next `get` or `get_within` that reaches
     /// `miss_get` consumes the flag and answers that the store holds no blob.
@@ -444,6 +461,15 @@ impl PutLog {
 impl BlobStore for PutLog {
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
         locked(&self.puts).push(bytes.to_vec());
+        if locked(&self.fail_put)
+            .take_if(|armed| *armed == bytes)
+            .is_some()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "an armed failure of put",
+            ));
+        }
         self.inner.put(compartment, bytes)
     }
 
@@ -2133,7 +2159,7 @@ mod dead_holds_plants {
 
 mod dead_holds {
     use super::*;
-    use tod_core::records::TraceEntry;
+    use tod_core::records::{TraceEntry, TraceId};
     use tod_core::verbs::ProviderPolicy;
 
     type Held = (u64, u64, Option<(RunId, u64)>);
@@ -3065,6 +3091,865 @@ mod dead_holds {
             (price(&bodies[0]), vec![]),
             "the charge once and no hold"
         );
+    }
+
+    /// Each stored entry but those of kind `bind` and `checkpoint`, which a new task and a start add.
+    fn of_calls(world: &World) -> Vec<TraceEntry> {
+        let mut found = world.rig.trace_entries();
+        found.retain(|entry| !["bind", "checkpoint"].contains(&entry.kind.as_str()));
+        found
+    }
+
+    /// Two runs of `task` each leave a hold and a `request` entry with no end entry.
+    fn two_unended(world: &World, policy: &ProviderPolicy, bodies: &[Vec<u8>; 2], task: TaskId) {
+        let mut first = started(world, policy, &bodies[..1]);
+        dies_in_its_call(&mut first, 3);
+        past_the_lease(world, task);
+        let mut second = started(world, policy, &bodies[1..]);
+        dies_in_its_call(&mut second, 3);
+    }
+
+    #[test]
+    fn a_call_cut_by_a_kill_leaves_one_fault_entry_in_the_commit_that_settles_it_at_the_bound() {
+        use tod_core::ports::record_store::Expect;
+        let name = "a_call_cut_by_a_kill_leaves_one_fault_entry_in_the_commit_that_settles_it_at_the_bound";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let hold = quote(&bodies[0]);
+        let world = World::new();
+        world.set_cap(hold + draws.between(0, 1 << 20));
+        let task = world.task("cut");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        let request = entries(&world, task, TraceLabel::Request).remove(0);
+        let standing = (0, vec![(hold, START, Some((request.run, 0)))]);
+        assert_eq!(spent(&world), standing);
+
+        world.at(START + 60_000);
+        let mut second = caller(&world, &policy, &[]);
+        assert_eq!(second.did(), PassKind::Claimed);
+        let records = second.store.records();
+        records.kill_after(records.commits() + 1);
+        assert_eq!(second.did(), PassKind::Started);
+        assert!(second.store.records().killed(), "a kill at the settle");
+        assert_eq!(spent(&world), standing);
+        assert_eq!(of_calls(&world), std::slice::from_ref(&request));
+
+        past_the_lease(&world, task);
+        let row = Key::Spend(world.rig.scope);
+        let version = world.rig.row(&row).version();
+        let mut third = caller(&world, &policy, &[]);
+        let minted_at = world.rig.observer().now().unwrap();
+        world.at(minted_at.as_millis() + 1);
+        let created_at = world.rig.observer().now().unwrap();
+        let commits = applied(&third);
+        third.start();
+        assert_eq!(spent(&world), (hold, vec![]));
+        let faults = entries(&world, task, TraceLabel::Fault);
+        let [entry] = &faults[..] else {
+            panic!("one entry of the dead call: {faults:?}")
+        };
+        let word = ContentHash::of(b"unknown");
+        let expected = TraceEntry {
+            id: entry.id,
+            kind: TraceLabel::Fault.kind(),
+            payload_ref: PayloadRef::Stored(word),
+            cost: Cost::from_billionths(hold),
+            inputs: vec![Key::TraceEntry(request.id)],
+            created_at,
+            ..request.clone()
+        };
+        assert_eq!(*entry, expected);
+        let of_the_call = run_entry_id(request.run, TraceLabel::Fault, 0);
+        assert_ne!(entry.id, of_the_call, "the entry's id is its own");
+        let minted = TraceId::mint(minted_at, 0).expect("an id").to_bytes();
+        let own = entry.id.to_bytes();
+        assert_eq!(own[..6], minted[..6], "minted from the worker's clock");
+        let blobs = world.rig.ports.ports().blob_store;
+        let stored = blobs.get(request.compartment, &word);
+        assert_eq!(stored, Ok(Some(b"unknown".to_vec())));
+        let settles = putting(&commits, &row);
+        let [settle] = &settles[..] else {
+            panic!("one commit of the spend row: {settles:?}")
+        };
+        let token = world.rig.task(task).0.fencing_token;
+        assert_eq!(settle.guards(), [Guard::Fence(task, token)]);
+        let puts = settle.puts().iter().map(|put| (put.key(), put.expect()));
+        let own = (Key::TraceEntry(entry.id), Expect::Absent);
+        assert_eq!(
+            puts.collect::<Vec<_>>(),
+            [(row, Expect::Version(version)), own]
+        );
+
+        past_the_lease(&world, task);
+        let _fourth = started(&world, &policy, &[]);
+        assert_eq!(spent(&world), (hold, vec![]));
+        let after = of_calls(&world).len();
+        assert_eq!(after, 2, "a later start writes no second entry");
+    }
+
+    #[test]
+    fn the_entry_of_a_run_s_later_call_names_that_call_s_own_request() {
+        let name = "the_entry_of_a_run_s_later_call_names_that_call_s_own_request";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + quote(&bodies[1]));
+        let task = world.task("second cut");
+        let mut first = started(&world, &policy, &bodies);
+        answers(&mut first, 1);
+        dies_in_its_call(&mut first, 3);
+        let own = run_entry_id(run_of(&world, task), TraceLabel::Request, 1);
+        world.at(START + 60_000);
+        let _second = started(&world, &policy, &[]);
+        let faults = entries(&world, task, TraceLabel::Fault);
+        let inputs: Vec<_> = faults.into_iter().map(|one| one.inputs).collect();
+        assert_eq!(inputs, [[Key::TraceEntry(own)]]);
+    }
+
+    #[test]
+    fn a_call_that_ended_or_was_never_sent_gains_no_entry_at_a_start_behind_the_bound() {
+        let name = "a_call_that_ended_or_was_never_sent_gains_no_entry_at_a_start_behind_the_bound";
+        let mut draws = Stream::new(tod_seed(), name);
+        let legs: [(&str, &[TraceLabel]); 4] = [
+            ("answered", &[TraceLabel::Request, TraceLabel::Output]),
+            ("never sent", &[]),
+            ("ended", &[TraceLabel::Request, TraceLabel::Output]),
+            ("cut by a stop", &[TraceLabel::Request, TraceLabel::Fault]),
+        ];
+        for (leg, labels) in legs {
+            let policy = provider_policy(&mut draws);
+            let bodies = [drawn_bytes(&mut draws, 1, 400)];
+            let world = World::new();
+            world.set_cap(quote(&bodies[0]) + draws.between(0, 1 << 20));
+            let task = world.task(leg);
+            let mut first = started(&world, &policy, &bodies);
+            let charge = match leg {
+                "answered" => {
+                    answers(&mut first, 1);
+                    price(&bodies[0])
+                }
+                "never sent" => {
+                    dies_in_its_call(&mut first, 2);
+                    0
+                }
+                "ended" => {
+                    dies_in_its_call(&mut first, 4);
+                    price(&bodies[0])
+                }
+                _ => {
+                    let cut = ModelError::new(ModelFault::Unknown, "a stop");
+                    world.rig.ports.model_access().fail_next(cut);
+                    turn(first.did(), RequestKind::ProviderCall);
+                    quote(&bodies[0])
+                }
+            };
+            let left = of_calls(&world);
+            let run = run_of(&world, task);
+            let mut ids: Vec<_> = left.iter().map(|entry| entry.id).collect();
+            let own = labels.iter().map(|&label| run_entry_id(run, label, 0));
+            let mut own: Vec<_> = own.collect();
+            ids.sort_unstable();
+            own.sort_unstable();
+            assert_eq!(ids, own, "{leg}: the entries of the call alone");
+            let costs = left.iter().map(|entry| entry.cost.billionths());
+            assert_eq!(costs.sum::<u64>(), charge, "{leg}");
+            for fault in entries(&world, task, TraceLabel::Fault) {
+                let word = PayloadRef::Stored(ContentHash::of(b"unknown"));
+                assert_eq!(fault.payload_ref, word, "{leg}");
+            }
+            world.at(START + 60_000);
+            let _second = started(&world, &policy, &[]);
+            assert_eq!(spent(&world), (charge, vec![]), "{leg}");
+            assert_eq!(of_calls(&world), left, "{leg}");
+        }
+    }
+
+    #[test]
+    fn a_settle_at_the_bound_that_fails_ends_the_pass_with_each_hold_and_no_entry() {
+        let name = "a_settle_at_the_bound_that_fails_ends_the_pass_with_each_hold_and_no_entry";
+        let mut draws = Stream::new(tod_seed(), name);
+        let mut drawn = Vec::new();
+        for leg in ["put", "clock", "fence"] {
+            let policy = provider_policy(&mut draws);
+            let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+            let world = World::new();
+            world.set_cap(quote(&bodies[0]) + quote(&bodies[1]) + draws.between(0, 1 << 20));
+            let task = world.task(leg);
+            two_unended(&world, &policy, &bodies, task);
+            let (standing, left) = (spent(&world), of_calls(&world));
+            assert_eq!((standing.1.len(), left.len()), (2, 2), "{leg}");
+            let (run, _) = standing.1[0].2.expect("the first dead call");
+
+            world.at(world.expiry(task) + 30_000);
+            let mut third = caller(&world, &policy, &[]);
+            let store = third.store.clone();
+            if leg == "put" {
+                *locked(&third.puts.fail_put) = Some(b"unknown");
+            }
+            assert_eq!(third.did(), PassKind::Claimed);
+            if leg == "clock" {
+                let last = run_entry_id(run, TraceLabel::LateOutput, 0);
+                let clock = third.store.clone();
+                store.after_get(Key::TraceEntry(last), move || {
+                    clock.fail_next_clock(PortErrorKind::Unavailable);
+                });
+            } else if leg == "fence" {
+                before_commit_number(&third, 2, later_claim(&world, task));
+            }
+            let tried = store.commit_attempts().len();
+            let counter = locked(&world.draws).clone().expect("the third worker's");
+            let ahead = counter.drawn();
+            assert_eq!(third.did(), PassKind::Started, "{leg}");
+            drawn.push(counter.drawn() - ahead);
+            assert_eq!(store.ran().clock_faults, usize::from(leg == "clock"));
+            let settles = store.commit_attempts()[tried + 1..].to_vec();
+            let refused = Err(CommitError::Fenced(task));
+            let want = if leg == "fence" {
+                vec![refused]
+            } else {
+                vec![]
+            };
+            assert_eq!(settles, want, "{leg}: the commits behind the checkpoint's");
+            assert_eq!(spent(&world), standing, "{leg}");
+            assert_eq!(of_calls(&world), left, "{leg}");
+
+            past_the_lease(&world, task);
+            let _fourth = started(&world, &policy, &[]);
+            let both = quote(&bodies[0]) + quote(&bodies[1]);
+            assert_eq!(spent(&world), (both, vec![]), "{leg}");
+            let faults = entries(&world, task, TraceLabel::Fault);
+            let mut named: Vec<_> = faults.iter().flat_map(|entry| &entry.inputs).collect();
+            named.sort_unstable();
+            let mut requests: Vec<_> = left.iter().map(|one| Key::TraceEntry(one.id)).collect();
+            requests.sort_unstable();
+            assert_eq!(named, requests.iter().collect::<Vec<_>>(), "{leg}");
+        }
+        let minted = drawn[0] + 1;
+        assert_eq!(drawn[1..], [minted; 2], "a refused put draws no id");
+    }
+
+    #[test]
+    fn a_settle_at_the_bound_whose_reply_was_lost_ends_the_pass_and_is_made_once() {
+        let name = "a_settle_at_the_bound_whose_reply_was_lost_ends_the_pass_and_is_made_once";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let costs = bodies.each_ref().map(|body| quote(body));
+        let world = World::new();
+        world.set_cap(costs[0] + costs[1] + draws.between(0, 1 << 20));
+        let task = world.task("lost reply");
+        two_unended(&world, &policy, &bodies, task);
+        let (_, holds) = spent(&world);
+        assert_eq!(holds.len(), 2, "{holds:?}");
+        let paid = |at: usize| {
+            let (run, position) = holds[at].2.expect("a dead call");
+            let request = run_entry_id(run, TraceLabel::Request, position);
+            (vec![Key::TraceEntry(request)], costs[at])
+        };
+        let faults = || {
+            let found = entries(&world, task, TraceLabel::Fault).into_iter();
+            let found = found.map(|one| (one.inputs, one.cost.billionths()));
+            let mut found: Vec<_> = found.collect();
+            found.sort_unstable();
+            found
+        };
+
+        world.at(world.expiry(task) + 30_000);
+        let mut third = caller(&world, &policy, &[]);
+        assert_eq!(third.did(), PassKind::Claimed);
+        let tried = third.store.commit_attempts().len();
+        third.store.lose_commit_reply_after(1);
+        assert_eq!(third.did(), PassKind::Started);
+        let lost = Err(CommitError::Unavailable);
+        assert_eq!(third.store.commit_attempts()[tried..], [Ok(()), lost]);
+        assert_eq!(spent(&world), (costs[0], vec![holds[1]]));
+        assert_eq!(faults(), [paid(0)], "the first settle applied whole");
+
+        past_the_lease(&world, task);
+        let _fourth = started(&world, &policy, &[]);
+        assert_eq!(spent(&world), (costs[0] + costs[1], vec![]));
+        let mut both = [paid(0), paid(1)];
+        both.sort_unstable();
+        assert_eq!(faults(), both, "one entry for each request");
+    }
+
+    #[test]
+    fn a_settle_at_the_bound_whose_hold_is_gone_at_the_plan_writes_no_entry() {
+        let name = "a_settle_at_the_bound_whose_hold_is_gone_at_the_plan_writes_no_entry";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + draws.between(0, 1 << 20));
+        let task = world.task("gone");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        world.at(START + 60_000);
+        let id = world.spend().expect("a spend row").holds[0].correlation;
+        let charge = draws.between(1, 900);
+        let scope = world.rig.scope;
+        let (peer, _, _) = world.second();
+        let mut second = caller(&world, &policy, &[]);
+        assert_eq!(second.did(), PassKind::Claimed);
+        before_commit_number(&second, 2, move || {
+            let charge = Cost::from_billionths(charge);
+            peer.settle_spend(scope, id, charge).unwrap();
+        });
+        assert_eq!(second.did(), PassKind::Started);
+        let met = Err(CommitError::Conflict(Key::Spend(scope)));
+        assert!(second.store.commit_attempts().ends_with(&[Ok(()), met]));
+        assert_eq!(spent(&world), (charge, vec![]), "the peer's charge");
+        assert_eq!(entries(&world, task, TraceLabel::Fault), []);
+    }
+
+    #[test]
+    fn a_settle_at_the_bound_replaces_no_record_that_stands_at_its_entry_s_id() {
+        use tod_core::ports::entropy::Entropy;
+        use tod_core::records::TraceId;
+
+        struct Same(u128);
+
+        impl Entropy for Same {
+            fn next_u128(&self) -> u128 {
+                self.0
+            }
+        }
+
+        let name = "a_settle_at_the_bound_replaces_no_record_that_stands_at_its_entry_s_id";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]));
+        let task = world.task("one id");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        let standing = spent(&world);
+        assert_eq!(standing.1.len(), 1);
+        let (at, draw) = (Timestamp::from_millis(START + 60_000), world.rig.draw());
+        let mut taken = entries(&world, task, TraceLabel::Request).remove(0);
+        taken.id = TraceId::mint(at, draw).unwrap();
+        let stands = Record::TraceEntry(taken);
+        world.rig.put(stands.clone());
+        world.at(at.as_millis());
+        let mut second = caller(&world, &policy, &[]);
+        let own = world.rig.ports.worker();
+        own.clock().set(at);
+        let mut ports = own.ports();
+        ports.record_store = second.store.clone();
+        ports.entropy = Arc::new(Same(draw));
+        let limits = RunLimits::new(64, LONG, PageLimit::new(16).unwrap());
+        let sources = vec![world.rig.source.clone()];
+        second.worker = Worker::new(ports, second.runner.clone(), sources, limits).unwrap();
+        second.start();
+        let met = Err(CommitError::Conflict(stands.key()));
+        assert!(second.store.commit_attempts().contains(&met));
+        assert_eq!(world.rig.row(&stands.key()).into_record(), stands);
+        assert_eq!(spent(&world), standing);
+    }
+
+    #[test]
+    fn the_entry_of_a_dead_call_names_its_own_task_and_run_where_another_task_s_start_settles_it() {
+        let name = "the_entry_of_a_dead_call_names_its_own_task_and_run_where_another_task_s_start_settles_it";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + draws.between(0, 1 << 20));
+        let cut = world.task("cut");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        let run = run_of(&world, cut);
+        world.rig.kernel.cancel_task(cut).unwrap();
+        world.at(START + 60_000);
+        let starts = world.task("starts");
+        let _second = started(&world, &policy, &[]);
+        assert_eq!(spent(&world), (quote(&bodies[0]), vec![]));
+        let faults = entries(&world, cut, TraceLabel::Fault);
+        let seen: Vec<_> = faults.iter().map(|one| (one.run, one.cost)).collect();
+        assert_eq!(seen, [(run, Cost::from_billionths(quote(&bodies[0])))]);
+        assert_eq!(entries(&world, starts, TraceLabel::Fault), []);
+    }
+
+    #[test]
+    fn a_dead_call_whose_request_is_placed_elsewhere_is_charged_with_no_entry() {
+        let name = "a_dead_call_whose_request_is_placed_elsewhere_is_charged_with_no_entry";
+        let mut draws = Stream::new(tod_seed(), name);
+        let legs = [
+            ("a request of another scope", [false, true, false]),
+            ("a request of another compartment", [false, false, true]),
+            ("a task and a request of another scope", [true, true, false]),
+            ("a task of another scope", [true, false, false]),
+        ];
+        for (leg, [task_moves, scope_moves, compartment_moves]) in legs {
+            let policy = provider_policy(&mut draws);
+            let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+            let costs = bodies.each_ref().map(|body| quote(body));
+            let world = World::new();
+            let rig = &world.rig;
+            world.set_cap(costs[0] + costs[1] + draws.between(0, 1 << 20));
+            let [mut damaged, whole] = [0, 1].map(|at| {
+                let task = world.task(["damaged", "whole"][at]);
+                let mut hand = started(&world, &policy, &bodies[at..=at]);
+                dies_in_its_call(&mut hand, 3);
+                rig.kernel.cancel_task(task).unwrap();
+                entries(&world, task, TraceLabel::Request).remove(0)
+            });
+            let holds = [(costs[0], damaged.run), (costs[1], whole.run)];
+            let holds = holds.map(|(cost, run)| (cost, START, Some((run, 0))));
+            assert_eq!(spent(&world), (0, holds.to_vec()), "{leg}");
+
+            let other = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+            let mut scope = rig.scope_record(other, Some(rig.scope), &[rig.scope]);
+            scope.compartment = damaged.compartment;
+            rig.put(Record::Scope(scope));
+            if task_moves {
+                let (mut owner, _) = rig.task(damaged.task);
+                (owner.scope, owner.state) = (other, TaskState::Done);
+                rig.put(Record::Task(owner));
+            }
+            if scope_moves {
+                damaged.scope = other;
+            }
+            if compartment_moves {
+                damaged.compartment = CompartmentId::of(other);
+            }
+            rig.put(Record::TraceEntry(damaged));
+            let left = of_calls(&world);
+
+            world.at(START + 60_000);
+            world.task("starts");
+            let hand = started(&world, &policy, &[]);
+            assert_eq!(spent(&world), (costs[0] + costs[1], vec![]), "{leg}");
+            let mut gained = of_calls(&world);
+            gained.retain(|entry| !left.contains(entry));
+            let gained = gained.into_iter();
+            let gained = gained.map(|one| (one.scope, one.cost.billionths(), one.inputs));
+            let own = (rig.scope, costs[1], vec![Key::TraceEntry(whole.id)]);
+            assert_eq!(gained.collect::<Vec<_>>(), [own], "{leg}");
+            let mut words = locked(&hand.puts.puts).clone();
+            words.retain(|put| put == b"unknown");
+            assert_eq!(words.len(), 1, "{leg}: the word of the whole call alone");
+            let blobs = rig.ports.ports().blob_store;
+            let word = blobs.get(CompartmentId::of(other), &ContentHash::of(b"unknown"));
+            assert_eq!(word, Ok(None), "{leg}");
+        }
+    }
+
+    #[test]
+    fn a_settle_at_the_bound_whose_row_moved_is_planned_again_with_one_entry() {
+        let name = "a_settle_at_the_bound_whose_row_moved_is_planned_again_with_one_entry";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let amount = draws.between(1, 1 << 20);
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + amount);
+        let task = world.task("moved");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        world.at(START + 60_000);
+        let (peer, _, _) = world.second();
+        let beside = peer.claim(world.task("beside")).unwrap();
+        let mut second = caller(&world, &policy, &[]);
+        assert_eq!(second.did(), PassKind::Claimed);
+        let id = world.rig.correlation();
+        before_commit_number(&second, 2, move || {
+            let amount = Cost::from_billionths(amount);
+            peer.reserve_spend(&beside, id, amount).unwrap();
+        });
+        assert_eq!(second.did(), PassKind::Started);
+        let met = Err(CommitError::Conflict(Key::Spend(world.rig.scope)));
+        assert!(second.store.commit_attempts().ends_with(&[met, Ok(())]));
+        let peers = vec![(amount, START + 60_000, None)];
+        assert_eq!(spent(&world), (quote(&bodies[0]), peers));
+        assert_eq!(entries(&world, task, TraceLabel::Fault).len(), 1);
+    }
+
+    #[test]
+    fn a_hold_that_a_peer_settles_behind_its_judgment_gains_no_entry() {
+        let name = "a_hold_that_a_peer_settles_behind_its_judgment_gains_no_entry";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]));
+        let task = world.task("settled by a peer");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        let id = world.spend().expect("a spend row").holds[0].correlation;
+        let last = run_entry_id(run_of(&world, task), TraceLabel::LateOutput, 0);
+        world.at(START + 60_000);
+        let mut second = caller(&world, &policy, &[]);
+        assert_eq!(second.did(), PassKind::Claimed);
+        let (peer, _, _) = world.second();
+        let (scope, paid) = (world.rig.scope, price(&bodies[0]));
+        second.store.after_get(Key::TraceEntry(last), move || {
+            let charge = Cost::from_billionths(paid);
+            peer.settle_spend(scope, id, charge).unwrap();
+        });
+        assert_eq!(second.did(), PassKind::Started);
+        assert_eq!(spent(&world), (paid, vec![]));
+        assert_eq!(entries(&world, task, TraceLabel::Fault), []);
+    }
+
+    #[test]
+    fn two_dead_holds_of_one_position_each_gain_an_entry_that_names_the_one_request() {
+        let name = "two_dead_holds_of_one_position_each_gain_an_entry_that_names_the_one_request";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]) + quote(&bodies[1]));
+        let task = world.task("one position");
+        let mut first = started(&world, &policy, &bodies);
+        first.store.lose_commit_reply_after(0);
+        let refused = turn(first.did(), RequestKind::ProviderCall).refused;
+        assert_eq!(refused, Some(KernelError::Unavailable));
+        dies_in_its_call(&mut first, 3);
+        let requests = entries(&world, task, TraceLabel::Request);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        world.at(START + 60_000);
+        let _second = started(&world, &policy, &[]);
+        let costs = bodies.each_ref().map(|body| quote(body));
+        assert_eq!(spent(&world), (costs[0] + costs[1], vec![]));
+        let mut faults = entries(&world, task, TraceLabel::Fault);
+        faults.sort_by_key(|entry| entry.cost.billionths() != costs[0]);
+        let seen = faults
+            .into_iter()
+            .map(|one| (one.cost.billionths(), one.inputs));
+        let named = vec![Key::TraceEntry(requests[0].id)];
+        let want = costs.map(|cost| (cost, named.clone()));
+        assert_eq!(seen.collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn the_costs_of_a_scope_s_entries_sum_to_its_settled_spend() {
+        let name = "the_costs_of_a_scope_s_entries_sum_to_its_settled_spend";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [(); 3].map(|()| drawn_bytes(&mut draws, 1, 400));
+        let world = World::new();
+        world.set_cap(bodies.iter().map(|body| quote(body)).sum());
+        world.task("three ends");
+        let mut first = started(&world, &policy, &bodies);
+        answers(&mut first, 1);
+        let cut = ModelError::new(ModelFault::Unknown, "a stop");
+        world.rig.ports.model_access().fail_next(cut);
+        assert_eq!(turn(first.did(), RequestKind::ProviderCall).refused, None);
+        dies_in_its_call(&mut first, 3);
+        world.at(START + 60_000);
+        let _second = started(&world, &policy, &[]);
+        let settled = price(&bodies[0]) + quote(&bodies[1]) + quote(&bodies[2]);
+        assert_eq!(spent(&world), (settled, vec![]));
+        let entries = world.rig.trace_entries();
+        let own = entries.iter().filter(|one| one.scope == world.rig.scope);
+        assert_eq!(own.map(|one| one.cost.billionths()).sum::<u64>(), settled);
+    }
+}
+
+mod renewal_left_due {
+    use super::*;
+    use tod_core::verbs::{EffectRequest, ProviderPolicy};
+    use tod_kernel::TAKE_IN_MS;
+
+    const DUE: u64 = START + LEASE_TERM_MS / 3;
+
+    macro_rules! kinds {
+        (held: $($held:ident),+; relayed: $($relayed:ident),+ $(,)?) => {
+            const HELD: &[RequestKind] = &[$(RequestKind::$held),+];
+            const RELAYED: &[RequestKind] = &[$(RequestKind::$relayed),+];
+            const _: fn(&RunRequest) = |request| match request {
+                $(RunRequest::$held { .. })|+ | $(RunRequest::$relayed { .. })|+ => {}
+            };
+        };
+    }
+    kinds! {
+        held: ProviderCall, ModelCall;
+        relayed: WakeContext, Read, RequestEffect, RegisterWait, RunTool, AskPerson, JobRead, RowKeys, CommitStep,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Left {
+        Refused,
+        Conflicted,
+        Lost,
+    }
+
+    fn at_due(kind: RequestKind, served: bool, turns: u32) -> (World, TaskId, Hand) {
+        let mut draws = Stream::new(tod_seed(), "renewal_left_due");
+        let policy = policy(&mut draws);
+        let body = drawn_bytes(&mut draws, 1, 400);
+        let world = World::new();
+        world.set_cap(ROOMY);
+        let task = world.task("renewing");
+        let mut hand = world.hand(turns, Some(&policy), |store| store);
+        if (kind == RequestKind::ProviderCall) == served {
+            let policy = ProviderPolicy::new(policy.model, policy.instructions, 64);
+            hand.worker = hand.worker.with_provider(policy, Cost::from_billionths(0));
+        }
+        let call = match kind {
+            RequestKind::ProviderCall => RunRequest::ProviderCall(body),
+            RequestKind::ModelCall => RunRequest::ModelCall(body),
+            other => panic!("no held call of the kind {other:?}"),
+        };
+        let steps = [RunRequest::WakeContext, call].map(Step::Ask).to_vec();
+        hand.play(tod_seed(), move |_| Role::once(steps.clone()));
+        hand.start();
+        world.at(DUE - 1);
+        assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+        world.at(DUE);
+        (world, task, hand)
+    }
+
+    fn refuse_renewal(hand: &Hand) {
+        let made = hand.store.commit_attempts().len();
+        hand.store
+            .refuse_attempt_after(made, CommitError::Unavailable);
+    }
+
+    /// `leave_due` configures the next renewal and returns its expected commit results and post-renewal lease expiry.
+    fn leave_due(
+        world: &World,
+        task: TaskId,
+        hand: &Hand,
+        left: Left,
+    ) -> (Vec<Result<(), CommitError>>, u64) {
+        let granted = world.expiry(task);
+        match left {
+            Left::Refused => {
+                refuse_renewal(hand);
+                (vec![Err(CommitError::Unavailable)], granted)
+            }
+            Left::Conflicted => {
+                for _ in 0..8 {
+                    let row = Record::Task(world.rig.task(task).0);
+                    hand.store.before_commit(peer_put(&world.rig, row));
+                }
+                let conflict = Err(CommitError::Conflict(Key::Task(task)));
+                (vec![conflict; 8], granted)
+            }
+            Left::Lost => {
+                hand.store.lose_commit_reply_after(0);
+                (vec![Err(CommitError::Unavailable)], DUE + LEASE_TERM_MS)
+            }
+        }
+    }
+
+    #[track_caller]
+    fn renewing(hand: &mut Hand, refusals: &[Result<(), CommitError>]) -> PassKind {
+        let made = hand.store.commit_attempts().len();
+        let pass = hand.worker.pass();
+        assert!(pass.renewed, "the renewal is due");
+        let tried = &hand.store.commit_attempts()[made..];
+        assert_eq!(tried, refusals, "the renewal's attempts alone");
+        pass.did
+    }
+
+    fn calls(world: &World) -> usize {
+        let stand_in = world.rig.ports.model_access();
+        stand_in.calls().len() + stand_in.forwards().len()
+    }
+
+    #[test]
+    fn a_call_waits_for_a_pass_whose_renewal_stands() {
+        let unavailable = [Err(CommitError::Unavailable)];
+        let legs = [
+            (Left::Refused, true),
+            (Left::Conflicted, true),
+            (Left::Lost, true),
+            (Left::Refused, false),
+        ];
+        let legs = legs.into_iter();
+        for (kind, (left, served)) in legs.flat_map(|leg| HELD.iter().map(move |kind| (*kind, leg)))
+        {
+            let leg = format!("{kind:?}, {left:?}, served: {served}");
+            let (world, task, mut hand) = at_due(kind, served, 64);
+            let (attempts, expiry) = leave_due(&world, task, &hand, left);
+            assert_eq!(renewing(&mut hand, &attempts), PassKind::Quiet, "{leg}");
+            assert_eq!(world.expiry(task), expiry, "{leg}");
+            assert_eq!(hand.log().last(), Some(&RunEvent::Asked(2)), "{leg}");
+            assert_eq!(calls(&world), 0, "{leg}");
+
+            let next = DUE + TAKE_IN_MS - 1;
+            world.at(next);
+            let observer = world.rig.worker_store();
+            let due_again = Timestamp::from_millis(next + LEASE_TERM_MS / 3);
+            before_commit_number(&hand, 2, move || observer.set(due_again));
+            let pass = hand.worker.pass();
+            assert!(pass.renewed, "{leg}");
+            assert_eq!(turn(pass.did, kind).refused, None, "{leg}");
+            assert_eq!(world.expiry(task), next + LEASE_TERM_MS, "{leg}");
+            let cursor = world.rig.row(&Key::SourceCursor(world.rig.source.clone()));
+            let taken = matches!(cursor.record(), Record::SourceCursor(cursor)
+                if cursor.checked_at == Some(Timestamp::from_millis(next)));
+            assert!(taken, "the pass that renews takes in: {leg}");
+            let invalid = hand.answered(2) == RunReply::Refused(RunRefusal::Invalid);
+            assert_eq!((invalid, calls(&world)), (!served, served.into()), "{leg}");
+        }
+
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 1);
+        refuse_renewal(&hand);
+        let did = renewing(&mut hand, &unavailable);
+        assert_eq!(did, PassKind::Ended(EndCause::TurnCap));
+        assert_eq!(calls(&world), 0);
+
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 64);
+        for at in (DUE..START + LONG).step_by(5_000) {
+            world.at(at);
+            refuse_renewal(&hand);
+            assert_eq!(renewing(&mut hand, &unavailable), PassKind::Quiet, "{at}");
+        }
+        world.at(START + LONG);
+        assert_eq!(hand.did(), PassKind::Ended(EndCause::Deadline));
+        assert_eq!((calls(&world), hand.reply(2)), (0, None));
+    }
+
+    #[test]
+    fn every_other_request_is_relayed_in_the_pass_of_a_refused_renewal() {
+        let name = "every_other_request_is_relayed_in_the_pass_of_a_refused_renewal";
+        let mut draws = Stream::new(tod_seed(), name);
+        for left in [Left::Refused, Left::Lost] {
+            let world = World::new();
+            let task = world.task("renewing");
+            let (wait, job) = (world.rig.correlation(), world.rig.correlation());
+            let mut request = |kind| match kind {
+                RequestKind::WakeContext => RunRequest::WakeContext,
+                RequestKind::Read => RunRequest::Read(Key::Task(task)),
+                RequestKind::RequestEffect => {
+                    let effect = EffectKind::new("report").unwrap();
+                    let effect = EffectRequest::new(effect, tracker(), b"body".to_vec());
+                    RunRequest::RequestEffect(effect)
+                }
+                RequestKind::RegisterWait => RunRequest::RegisterWait(wait_on(wait, START + LONG)),
+                RequestKind::RunTool => RunRequest::RunTool(tool_input(&mut draws)),
+                RequestKind::AskPerson => {
+                    let question = Statement::new("which build?").unwrap();
+                    RunRequest::AskPerson(Question::new(question))
+                }
+                RequestKind::JobRead => {
+                    let (from, max) = (0, 1);
+                    RunRequest::JobRead { job, from, max }
+                }
+                RequestKind::RowKeys => RunRequest::RowKeys { after: None },
+                RequestKind::CommitStep => {
+                    let step = Committed::new(vec![], vec![], vec![], StepEnd::Continue);
+                    RunRequest::CommitStep(step)
+                }
+                RequestKind::ProviderCall | RequestKind::ModelCall => panic!("{kind:?} is held"),
+            };
+            let steps: Vec<_> = RELAYED
+                .iter()
+                .map(|kind| Step::Ask(request(*kind)))
+                .collect();
+            let mut hand = world.plain(64);
+            hand.play(tod_seed(), move |_| Role::once(steps.clone()));
+            hand.start();
+            world.at(DUE);
+            for &kind in RELAYED {
+                let leg = format!("{kind:?}, {left:?}");
+                let (attempts, expiry) = leave_due(&world, task, &hand, left);
+                let made = hand.store.commit_attempts().len();
+                let pass = hand.worker.pass();
+                assert!(pass.renewed, "{leg}");
+                turn(pass.did, kind);
+                let refusal = &hand.store.commit_attempts()[made];
+                assert_eq!(*refusal, attempts[0], "{leg}");
+                assert_eq!(world.expiry(task), expiry, "{leg}");
+            }
+        }
+    }
+
+    const UNAVAILABLE: [Result<(), CommitError>; 1] = [Err(CommitError::Unavailable)];
+
+    fn started(hand: &mut Hand, asked: Vec<RunRequest>) {
+        hand.play(tod_seed(), move |_| {
+            Role::once(asked.iter().cloned().map(Step::Ask).collect())
+        });
+        hand.start();
+        turn(hand.did(), RequestKind::WakeContext);
+    }
+
+    #[test]
+    fn an_ended_run_ends_in_the_pass_of_a_refused_renewal() {
+        let world = World::new();
+        world.task("renewing");
+        let mut hand = world.plain(64);
+        started(&mut hand, vec![RunRequest::WakeContext]);
+        world.at(DUE);
+        refuse_renewal(&hand);
+        let did = renewing(&mut hand, &UNAVAILABLE);
+        assert_eq!(did, PassKind::Ended(EndCause::PeerGone));
+    }
+
+    #[test]
+    fn a_held_call_ends_at_the_deadline_while_the_store_refuses() {
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 64);
+        world.at(START + LONG - 1);
+        refuse_renewal(&hand);
+        assert_eq!(renewing(&mut hand, &UNAVAILABLE), PassKind::Quiet);
+        world.at(START + LONG);
+        refuse_renewal(&hand);
+        let pass = hand.worker.pass();
+        assert_eq!(pass.did, PassKind::Ended(EndCause::Deadline));
+        assert!(!pass.renewed, "the deadline is judged ahead of the renewal");
+        assert_eq!((calls(&world), hand.stops()), (0, 1));
+    }
+
+    #[test]
+    fn a_held_call_stores_no_body_and_is_the_run_s_first_request() {
+        let (world, _, mut hand) = at_due(RequestKind::ProviderCall, true, 64);
+        let puts = hand.puts();
+        refuse_renewal(&hand);
+        assert_eq!(renewing(&mut hand, &UNAVAILABLE), PassKind::Quiet);
+        assert_eq!(hand.puts(), puts, "the held pass stores no body");
+        assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
+        let rows = world.rig.observer().scan(RecordKind::TraceEntry).unwrap();
+        let requests = rows.into_iter().filter_map(|row| match row.into_record() {
+            Record::TraceEntry(entry) if entry.kind == TraceLabel::Request.kind() => Some(entry),
+            _ => None,
+        });
+        let requests: Vec<_> = requests.map(|entry| (entry.id, entry.run)).collect();
+        let [(id, run)] = requests[..] else {
+            panic!("one `request` entry stands: {requests:?}");
+        };
+        assert_eq!(id, run_entry_id(run, TraceLabel::Request, 0));
+    }
+
+    #[test]
+    fn a_held_call_leaves_the_run_s_wait_rule_as_it_stood() {
+        let name = "a_held_call_leaves_the_run_s_wait_rule_as_it_stood";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = policy(&mut draws);
+        let world = World::new();
+        world.set_cap(ROOMY);
+        world.task("renewing");
+        let mut hand = world.plain(64);
+        let policy = ProviderPolicy::new(policy.model, policy.instructions, 64);
+        hand.worker = hand.worker.with_provider(policy, Cost::from_billionths(0));
+        let effect = EffectKind::new("report").unwrap();
+        let effect = EffectRequest::new(effect, tracker(), b"body".to_vec());
+        let asked = vec![
+            RunRequest::WakeContext,
+            RunRequest::RegisterWait(wait_on(world.rig.correlation(), START + LONG)),
+            RunRequest::ProviderCall(drawn_bytes(&mut draws, 1, 400)),
+            RunRequest::RequestEffect(effect),
+        ];
+        started(&mut hand, asked);
+        turn(hand.did(), RequestKind::RegisterWait);
+        world.at(DUE);
+        refuse_renewal(&hand);
+        assert_eq!(renewing(&mut hand, &UNAVAILABLE), PassKind::Quiet);
+        turn(hand.did(), RequestKind::ProviderCall);
+        let quiet = RunReply::Refused(RunRefusal::Quiet);
+        assert_eq!(hand.answered(3), quiet, "no budget under an open wait");
+        assert_eq!(calls(&world), 0);
+        turn(hand.did(), RequestKind::RequestEffect);
+        let effect = hand.answered(4);
+        assert!(matches!(effect, RunReply::Effect(..)), "{effect:?}");
     }
 }
 

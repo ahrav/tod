@@ -27,7 +27,7 @@ pub fn intake_connection() -> ConnectionId {
 
 /// When `chunk.seeking`, `end == start`, and `cursor.last_failure.is_none()`, `take_chunk` preserves an existing
 /// `cursor.checked_at` up to `cursor.stale_after_ms / FRESH_SHARE` milliseconds old.
-const FRESH_SHARE: u64 = 64;
+pub const FRESH_SHARE: u64 = 64;
 
 enum Unread {
     Failed(IntakeFailure, u64),

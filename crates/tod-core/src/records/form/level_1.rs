@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{Bounded, FormError, MAX_BODY_LEN, whole};
+use super::{FormError, Unmatched, whole};
 use crate::ports::record_store::RecordKind;
 use crate::records::{
     Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveredBy, DeliveryId, Event,
@@ -72,9 +72,10 @@ fn frozen<T: Serialize + DeserializeOwned>(
     if body != tag {
         return Err(FormError::TagMismatch { kind, tag, body });
     }
-    match postcard::serialize_with_flavor(&(tag, &value), Bounded::new(MAX_BODY_LEN)) {
-        Ok(again) if again == bytes => Ok(value),
-        _ => Err(FormError::NotCanonical),
+    match postcard::serialize_with_flavor(&(tag, &value), Unmatched(bytes)) {
+        Ok(()) => Ok(value),
+        // `Err` covers both a byte mismatch in `Unmatched` and a serialization error from `T`.
+        Err(_) => Err(FormError::NotCanonical),
     }
 }
 

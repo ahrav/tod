@@ -73,7 +73,7 @@ impl World {
         ports.clock().set(START);
         let publish = Authority::empty().with_publish(private_destination());
         let triage = home(&ports, "triage", publish);
-        let held = home(&ports, "held", Authority::empty());
+        let held = home(&ports, "intake", Authority::empty());
         let run_tasks = Arc::new(Mutex::new(Vec::new()));
         let runner = Arc::new(InMemoryRunner::default());
         let submitted = run_tasks.clone();

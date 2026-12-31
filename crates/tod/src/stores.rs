@@ -15,22 +15,26 @@ use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tod_blob_fs::{Durability, FsBlobStore};
+use tod_blob_fs::{Durability, FsBlobStore, SyncRange};
 use tod_core::records::CompartmentId;
 use tod_store_sqlite::{HeldRead, HostClock, READ_FLAGS, SqliteStore, system_clock};
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
-const PIECE: usize = 1 << 20;
+pub(crate) const PIECE: usize = 1 << 20;
 /// SQLite's `unixOpenSharedMemory` path also truncates a `-shm` file to 3 bytes when the first connection attaches.
 const CUT: u64 = 3;
+#[cfg(all(feature = "host-os", target_os = "linux"))]
+const SYNC_RANGE: Option<SyncRange> = Some(tod_host_os::cache::sync_range);
+#[cfg(not(all(feature = "host-os", target_os = "linux")))]
+const SYNC_RANGE: Option<SyncRange> = None;
 
 #[derive(Debug)]
 pub struct Stores {
@@ -187,6 +191,7 @@ fn create_with(
     let records = SqliteStore::create(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
     let blobs = FsBlobStore::create(&root.join(BLOBS), Durability::Full).map_err(Error::Blobs)?;
+    let blobs = blobs.ranged(SYNC_RANGE);
     Ok(Stores { records, blobs })
 }
 
@@ -217,7 +222,11 @@ pub fn open_as_found(root: &Path) -> Result<Stores, Error> {
 ///
 /// The errors of `open`.
 pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
-    open_by(root, clock, SqliteStore::open)
+    folded(open_held_on(root, clock)?)
+}
+
+pub(crate) fn open_held_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
+    open_by(root, clock, SqliteStore::open_held)
 }
 
 /// `open_as_found_on` preserves the record store's existing form level.
@@ -226,7 +235,16 @@ pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
 ///
 /// `open_as_found_on` returns `Error::Records` when a layout step is pending.
 pub fn open_as_found_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
-    open_by(root, clock, SqliteStore::open_as_found)
+    folded(open_held_as_found_on(root, clock)?)
+}
+
+pub(crate) fn open_held_as_found_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
+    open_by(root, clock, SqliteStore::open_held_as_found)
+}
+
+fn folded(stores: Stores) -> Result<Stores, Error> {
+    stores.records.fold().map_err(Error::Records)?;
+    Ok(stores)
 }
 
 fn open_by(
@@ -243,6 +261,7 @@ fn open_by(
     }
     let records = open_records(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
+    let blobs = blobs.ranged(SYNC_RANGE);
     Ok(Stores { records, blobs })
 }
 
@@ -287,6 +306,17 @@ pub fn drop_logs(
     read: fn(&File, &File, &Path) -> Option<HeldRead>,
     lock: fn(&File) -> io::Result<()>,
 ) -> Result<(), Error> {
+    drop_logs_advised(mains, sole, advise, leased, read, lock).map(drop)
+}
+
+pub fn drop_logs_advised(
+    mains: &[PathBuf],
+    sole: fn(&Path) -> io::Result<Option<File>>,
+    advise: fn(&File) -> io::Result<bool>,
+    leased: fn(&File) -> io::Result<bool>,
+    read: fn(&File, &File, &Path) -> Option<HeldRead>,
+    lock: fn(&File) -> io::Result<()>,
+) -> Result<Vec<PathBuf>, Error> {
     let mut held = Vec::new();
     for main in mains {
         let log = beside(main, "-wal");
@@ -296,10 +326,10 @@ pub fn drop_logs(
             _ => {}
         }
         let Some(main_lease) = sole(main).map_err(|_| Error::Held(main.clone()))? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let Some(log_lease) = sole(&log).map_err(|_| Error::Held(main.clone()))? else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         held.push((main, main_lease, log_lease));
     }
@@ -344,7 +374,92 @@ pub fn drop_logs(
     for (main, main_lease, log_lease) in &held {
         read_back(main, main_lease, log_lease)?;
     }
-    Ok(())
+    Ok(held.iter().map(|(main, ..)| (*main).clone()).collect())
+}
+
+#[cfg(any(test, all(feature = "intake-spool", feature = "destination-file")))]
+pub(crate) use readback::read_named_blocks;
+
+#[cfg(any(test, all(feature = "intake-spool", feature = "destination-file")))]
+mod readback {
+    use super::{File, FileExt, OpenOptionsExt, PIECE, Path, PathBuf, READ_FLAGS, beside, io};
+    use std::collections::BTreeSet;
+    use std::ops::Range;
+
+    use tod_blob_fs::{LONG_LOG, LONGEST_PIECE, ReadRange, is_compartment_file};
+
+    const LOG_HEADER: usize = 32;
+    /// `PAGE` equals the `page_size` that `layout` sets in `crates/tod-blob-fs/src/build.rs`.
+    const PAGE: u64 = 512;
+    const FRAME: usize = 24 + PAGE as usize;
+    const BLOCK: u64 = 4_096;
+    /// `read_blocks_of` groups successive named blocks into the same run when at most `GAP` blocks lie between them.
+    const GAP: u64 = 16;
+    const CUT_BLOCKS: u64 = LONGEST_PIECE / BLOCK;
+
+    pub(crate) fn read_named_blocks(
+        mains: &[PathBuf],
+        read: ReadRange,
+    ) -> Vec<(PathBuf, Vec<Range<u64>>)> {
+        let mut named = Vec::new();
+        for main in mains {
+            let left = read_blocks_of(main, read).unwrap_or_default();
+            if !left.is_empty() {
+                named.push((main.clone(), left));
+            }
+        }
+        named
+    }
+
+    fn read_blocks_of(main: &Path, read: ReadRange) -> io::Result<Vec<Range<u64>>> {
+        let mut options = File::options();
+        let options = options.read(true).custom_flags(READ_FLAGS);
+        let (file, log) = (options.open(main)?, options.open(beside(main, "-wal"))?);
+        let (frames, blocks) = named_blocks(&log, file.metadata()?.len())?;
+        let long = frames >= LONG_LOG && main.file_name().is_some_and(is_compartment_file);
+        let parted = |one: &u64, next: &u64| long && one / CUT_BLOCKS != next / CUT_BLOCKS;
+        let mut left = Vec::new();
+        for run in blocks.chunk_by(|one, next| next - one <= GAP + 1 && !parted(one, next)) {
+            let (first, last) = (run[0], run[run.len() - 1]);
+            if long {
+                left.push(first * BLOCK..(last + 1) * BLOCK);
+            } else {
+                read(&file, first * BLOCK, (last - first + 1) * BLOCK)?;
+            }
+        }
+        Ok(left)
+    }
+
+    /// `named_blocks` returns, in rising order, the blocks of the pages that the log's frames name, up to the first frame
+    /// whose salts differ from the header's. A log of another page size than `PAGE` yields `(0, Vec::new())`. See item 3 of
+    /// "The read back" in
+    /// `docs/decisions/608-a-start-reads-back-the-main-file-s-blocks-that-its-log-names.md`.
+    fn named_blocks(log: &File, main_length: u64) -> io::Result<(i64, Vec<u64>)> {
+        let word = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut header = [0; LOG_HEADER];
+        log.read_exact_at(&mut header, 0)?;
+        if u64::from(word(&header[8..])) != PAGE {
+            return Ok((0, Vec::new()));
+        }
+        let (mut frames, mut blocks) = (0, BTreeSet::new());
+        let end = log.metadata()?.len();
+        let span = PIECE / FRAME * FRAME;
+        let mut piece = vec![0; span];
+        'walk: for at in (LOG_HEADER as u64..end).step_by(span) {
+            piece.truncate(usize::try_from(end - at).unwrap_or(span));
+            log.read_exact_at(&mut piece, at)?;
+            for frame in piece.as_chunks::<FRAME>().0 {
+                if frame[8..16] != header[16..24] {
+                    break 'walk;
+                }
+                frames += 1;
+                let index = word(frame).checked_sub(1);
+                let block = index.map(|index| u64::from(index) * PAGE / BLOCK);
+                blocks.extend(block.filter(|block| block * BLOCK < main_length));
+            }
+        }
+        Ok((frames, blocks.into_iter().collect()))
+    }
 }
 
 fn digest(log: &File) -> io::Result<u64> {
@@ -390,7 +505,8 @@ fn cut_named(index: &Path, named: &Metadata, lock: fn(&File) -> io::Result<()>) 
     file.set_len(CUT)
 }
 
-fn beside(main: &Path, suffix: &str) -> PathBuf {
+/// `beside` appends `suffix` to the full path `main`: `store.db` with `-wal` yields `store.db-wal`.
+pub fn beside(main: &Path, suffix: &str) -> PathBuf {
     let mut path = main.as_os_str().to_owned();
     path.push(suffix);
     PathBuf::from(path)
@@ -500,7 +616,7 @@ pub(crate) fn check_private_root(root: &Path) -> io::Result<Metadata> {
     }
 }
 
-pub(crate) fn stands(path: &Path) -> io::Result<bool> {
+pub fn stands(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         found => found.map(|_| true),
@@ -541,6 +657,56 @@ impl Lock {
     pub fn stands(&self, dir: &Path) -> bool {
         self.holds(dir).unwrap_or(false)
     }
+
+    /// `path` names the locked directory through this process's descriptor in `/proc/self/fd`. It resolves to the
+    /// locked directory across renames while `self` lives. The lookup needs a mounted procfs. Dropping `self` closes the
+    /// descriptor, and a later open can reuse its number for another file.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        path_of(&self.dir)
+    }
+}
+
+/// While `file` stays open and procfs is mounted, the returned path resolves to `file` in this process. Other processes
+/// resolve the same descriptor number in their own descriptor tables. After `file` closes, a later open can reuse the
+/// number for another file.
+#[must_use]
+pub fn path_of(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// `stands_at` returns `true` when the entry at `path` has the device and the inode of `dir`. When the final component
+/// of `path` is a symlink, `stands_at` compares the symlink's own identity with `dir`. A failed metadata read yields
+/// `false`.
+#[must_use]
+pub fn stands_at(dir: &File, path: &Path) -> bool {
+    let named = fs::symlink_metadata(path).map(|named| (named.dev(), named.ino()));
+    let held = dir.metadata();
+    held.is_ok_and(|held| named.is_ok_and(|named| Lock::matches_identity(&held, named)))
+}
+
+/// `Stamp` stores `(inode number, byte length, ctime seconds, ctime nanoseconds)`.
+pub type Stamp = (u64, u64, i64, i64);
+
+/// When `at` comes from an open file, `stamp(at)` describes that file even if another file replaces it at its path.
+#[must_use]
+pub fn stamp(at: &Metadata) -> Stamp {
+    (at.ino(), at.len(), at.ctime(), at.ctime_nsec())
+}
+
+pub(crate) fn stamp_of(path: &Path) -> io::Result<Option<Stamp>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        found => found.map(|at| Some(stamp(&at))),
+    }
+}
+
+/// `stamps` reads metadata for `main` and its `-wal`, `-shm` and `-journal` names, in that order. When the final path
+/// component is a symlink, `stamps` reads the symlink's own metadata. An absent name reads as `None`.
+/// When a metadata read fails with a kind other than `NotFound`, `stamps` returns that error.
+pub fn stamps(main: &Path) -> io::Result<[Option<Stamp>; 4]> {
+    let read = |suffix| stamp_of(&beside(main, suffix));
+    Ok([read("")?, read("-wal")?, read("-shm")?, read("-journal")?])
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -796,6 +962,7 @@ mod tests {
 
     use super::{
         BLOBS, Error, Place, RECORDS, Scratch, Unremoved, closed, create_with, restore_private,
+        stamp, stamps, stands_at,
     };
 
     fn index_read(mismatch: bool) -> Option<HeldRead> {
@@ -1523,6 +1690,27 @@ mod tests {
             .expect("the case's names are removed");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_locks_path_names_the_locked_directory_behind_a_rename() {
+        let case = scratch("lock-path");
+        let (dir, moved) = (case.path().join("data"), case.path().join("moved"));
+        fs::create_dir(&dir).expect("a directory");
+        fs::write(dir.join("file"), "locked").expect("its file");
+        let lease = super::lock(&dir).expect("the lock");
+        let path = lease.path();
+        fs::rename(&dir, &moved).expect("the locked directory moves");
+        fs::create_dir(&dir).expect("another directory at its name");
+        fs::write(dir.join("file"), "other").expect("its file");
+        let read = |at: PathBuf| fs::read_to_string(at.join("file")).expect("a file");
+        assert_eq!(read(path), "locked");
+        assert_eq!(read(dir.clone()), "other", "the control");
+        drop(lease);
+        let files = [&dir, &moved].map(|dir| dir.join("file"));
+        case.remove(&files, &[dir, moved, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
     #[test]
     fn holds_tells_two_devices_apart_where_their_inode_numbers_are_equal() {
         let roots = ["/proc", "/sys", "/dev/shm", "/dev", "/run"];
@@ -1690,6 +1878,54 @@ mod tests {
         let stands = |path: &Path| fs::symlink_metadata(path).is_ok_and(|one| entry(one) == held);
         let found = named.iter().find(|(_, path)| stands(path));
         found.expect("a file of the two stores").0
+    }
+
+    #[cfg(all(feature = "host-os", target_os = "linux"))]
+    #[test]
+    fn slices_run_the_host_s_call_on_the_store_s_descriptor_until_the_word_is_cleared() {
+        use std::os::unix::fs::FileExt as _;
+        use tod_core::ports::blob_store::BlobStore as _;
+        use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
+
+        let case = scratch("sliced");
+        let data = case.path().join("data");
+        let stores = super::create(&data).expect("the stores");
+        let scope = ScopeId::mint(Timestamp::from_millis(7), 677).expect("a scope");
+        let compartment = CompartmentId::of(scope);
+        let long = vec![7; 2_200_000];
+        stores.blobs.put(compartment, &long).expect("a long put");
+        let index = data.join(BLOBS).join(format!("{scope}.db-shm"));
+        let index = File::open(index).expect("the live index");
+        let word = || {
+            let mut word = [0; 4];
+            index.read_exact_at(&mut word, 132).expect("the word");
+            u32::from_ne_bytes(word)
+        };
+        assert_eq!(word(), 1, "a copy stands unsynced");
+        let mut rows = vec![long];
+        while word() == 1 {
+            let n = rows.len();
+            assert!(n < 64, "the round ends");
+            let row = n.to_be_bytes().to_vec();
+            let stored = stores.blobs.put(compartment, &row);
+            assert!(stored.is_ok(), "slice {n}: {stored:?}");
+            rows.push(row);
+        }
+        assert_eq!(stores.blobs.fault(), None);
+        let read = stores.blobs.get(compartment, &ContentHash::of(&rows[0]));
+        assert!(read.is_ok_and(|read| read.as_ref() == rows.first()));
+        drop(stores);
+        drop(index);
+        let stores = super::open(&data).expect("the stores open again");
+        for row in rows {
+            let read = stores.blobs.get(compartment, &ContentHash::of(&row));
+            assert!(read == Ok(Some(row)), "a payload behind the close");
+        }
+        drop(stores);
+        case.remove_stores(&data, &[compartment])
+            .expect("the stores are removed");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case's directory is removed");
     }
 
     #[test]
@@ -2083,6 +2319,271 @@ mod tests {
             bytes[at] = 7;
         }
         case.remove(&[log], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    type Member = fn(&File, u64, u64) -> std::io::Result<u64>;
+
+    thread_local! {
+        static RANGES: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn ranged(_: &File, offset: u64, length: u64) -> std::io::Result<u64> {
+        assert_eq!((offset % 4_096, length % 4_096), (0, 0), "whole blocks");
+        let blocks = (offset / 4_096, (offset + length) / 4_096 - 1);
+        RANGES.with_borrow_mut(|ranges| ranges.push(blocks));
+        Ok(length)
+    }
+
+    fn header(page_size: u32) -> Vec<u8> {
+        let mut header = vec![9; 32];
+        header[8..12].copy_from_slice(&page_size.to_be_bytes());
+        header[16..24].copy_from_slice(&[7; 8]);
+        header
+    }
+
+    fn frame(page: u32, salts: [u8; 8]) -> Vec<u8> {
+        let mut frame = vec![5; 536];
+        frame[..4].copy_from_slice(&page.to_be_bytes());
+        frame[8..16].copy_from_slice(&salts);
+        frame
+    }
+
+    #[test]
+    fn the_read_back_takes_the_runs_of_the_blocks_that_the_frames_of_the_header_s_salts_name() {
+        let case = scratch("named-blocks");
+        let [absent, main] = ["absent.db", "a.db"].map(|name| case.path().join(name));
+        let log = super::beside(&main, "-wal");
+        let file = File::create(&main).expect("a main file");
+        let blocks = |count: u64, bytes| file.set_len(count * 4_096 + bytes);
+        blocks(100, 1).expect("100 blocks and one byte");
+        let (first, last) = (|block: u32| block * 8 + 1, |block: u32| block * 8 + 8);
+        let laid = |page_size, pages: &[u32]| {
+            let frames = pages.iter().flat_map(|page| frame(*page, [7; 8]));
+            header(page_size).into_iter().chain(frames).collect()
+        };
+        let read = |mains: &[PathBuf], member: Member| {
+            super::read_named_blocks(mains, member);
+            RANGES.take()
+        };
+        let named = [
+            last(40),
+            last(3),
+            first(4),
+            last(21),
+            first(57),
+            0,
+            first(101),
+            first(58),
+            first(100),
+            last(3),
+        ];
+        let ended = |mut log: Vec<u8>, salts| {
+            log.extend([frame(first(30), salts), frame(first(90), [7; 8])].concat());
+            log
+        };
+        let mixed = ended(laid(512, &named), [8, 7, 7, 7, 7, 7, 7, 7]);
+        let other_salt = ended(laid(512, &[last(3)]), [7, 7, 7, 7, 7, 7, 7, 8]);
+        let falling: Vec<u32> = (0..101).rev().map(last).collect();
+        let mut long = vec![0; 1_999];
+        long[0] = first(3);
+        long.push(first(90));
+        let mut stopped: Vec<u8> = laid(512, &long);
+        stopped[32 + 536 + 8] = 8;
+        let apart = [first(3), first(21)];
+        let mut cut: Vec<u8> = laid(512, &apart);
+        cut.pop();
+        for (leg, bytes, runs) in [
+            ("a gap of 17", laid(512, &apart), &[(3, 3), (21, 21)][..]),
+            ("every block", laid(512, &falling), &[(0, 100)]),
+            ("2,000 frames", laid(512, &long), &[(3, 3), (90, 90)]),
+            ("other salts ahead of a second piece", stopped, &[(3, 3)]),
+            ("a cut frame", cut, &[(3, 3)]),
+            ("a page of 4,096 bytes", laid(4_096, &apart), &[]),
+            ("31 bytes", header(512)[..31].to_vec(), &[]),
+            ("another second salt", other_salt, &[(3, 3)]),
+        ] {
+            fs::write(&log, bytes).expect("a log");
+            let mains = [absent.clone(), main.clone()];
+            assert_eq!(read(&mains, ranged), runs, "{leg}");
+        }
+        fs::write(&log, mixed).expect("a mixed log");
+        let runs = [(3, 21), (40, 58), (100, 100)];
+        assert_eq!(read(&[absent, main.clone()], ranged), runs, "a mixed log");
+        let second = case.path().join("b.db");
+        let second_log = super::beside(&second, "-wal");
+        fs::write(&second, [0; 4_096]).expect("a second main file");
+        fs::write(&second_log, laid(512, &[first(0)])).expect("a second log");
+        let both = read(&[main.clone(), second.clone()], ranged);
+        assert_eq!(both, [&runs[..], &[(0, 0)]].concat(), "two stores");
+        let failing: Member = |file, offset, length| {
+            ranged(file, offset, length)?;
+            Err(ErrorKind::Other.into())
+        };
+        let once_each = read(&[main.clone(), main.clone()], failing);
+        assert_eq!(once_each, [(3, 21), (3, 21)], "one call a store");
+        blocks(100, 0).expect("100 blocks");
+        let one = std::slice::from_ref(&main);
+        let runs = [(3, 21), (40, 58)];
+        assert_eq!(read(one, ranged), runs, "a block at the end is left");
+        let aside = case.path().join("aside");
+        for name in [&log, &main] {
+            fs::rename(name, &aside).expect("the file leaves its name");
+            assert_eq!(read(one, ranged), [], "no file at {name:?}");
+            symlink(&aside, name).expect("a link at the file's name");
+            if super::READ_FLAGS != 0 {
+                assert_eq!(read(one, ranged), [], "a link at {name:?}");
+            }
+            fs::remove_file(name).expect("the link is removed");
+            let made = std::process::Command::new("mkfifo").arg(name).status();
+            assert!(made.expect("mkfifo runs").success(), "a named pipe");
+            if super::READ_FLAGS != 0 {
+                assert_eq!(read(one, ranged), [], "a pipe at {name:?}");
+            }
+            fs::remove_file(name).expect("the pipe is removed");
+            fs::rename(&aside, name).expect("the file is put back");
+        }
+        assert_eq!(read(one, ranged), runs, "both files at their names");
+        let files = [log, main, second_log, second];
+        case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_read_back_opens_both_files_for_reading_alone_and_goes_on_behind_a_store_with_no_log() {
+        let case = scratch("named-blocks-opens");
+        let names = ["bare.db", "a.db", "link.db"];
+        let [bare, main, link] = names.map(|name| case.path().join(name));
+        let [log, link_log] = [&main, &link].map(|main| super::beside(main, "-wal"));
+        for file in [&bare, &main] {
+            let file = File::create(file).expect("a main file");
+            file.set_len(8 * 4_096).expect("8 blocks");
+        }
+        let frames = [1, 41].map(|page| frame(page, [7; 8])).concat();
+        let bytes = [header(512), frames].concat();
+        fs::write(&log, &bytes).expect("a log");
+        let read = |mains: &[PathBuf]| {
+            super::read_named_blocks(mains, ranged);
+            RANGES.take()
+        };
+        let behind = read(&[bare.clone(), main.clone()]);
+        assert_eq!(behind, [(0, 5)], "the store behind one with no log");
+        let modes = |mode| {
+            for file in [&main, &log] {
+                fs::set_permissions(file, Permissions::from_mode(mode)).expect("the mode");
+            }
+        };
+        modes(0o400);
+        let one = std::slice::from_ref(&main);
+        assert_eq!(read(one), [(0, 5)], "two files that admit no write");
+        modes(0o600);
+        symlink(&main, &link).expect("a link at a main file's name");
+        fs::write(&link_log, &bytes).expect("a log beside the link");
+        if super::READ_FLAGS != 0 {
+            let linked = read(std::slice::from_ref(&link));
+            assert_eq!(linked, [], "a linked main file");
+        }
+        let files = [bare, log, link_log, link, main];
+        case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_read_back_goes_on_behind_a_store_whose_log_is_shorter_than_its_header() {
+        let case = scratch("named-blocks-short-log");
+        let [short, main] = ["a.db", "b.db"].map(|name| case.path().join(name));
+        let [short_log, log] = [&short, &main].map(|main| super::beside(main, "-wal"));
+        for file in [&short, &main] {
+            let file = File::create(file).expect("a main file");
+            file.set_len(8 * 4_096).expect("8 blocks");
+        }
+        fs::write(&short_log, &header(512)[..31]).expect("a log of 31 bytes");
+        let bytes = [header(512), frame(1, [7; 8])].concat();
+        fs::write(&log, bytes).expect("a log of one frame");
+        super::read_named_blocks(&[short.clone(), main.clone()], ranged);
+        assert_eq!(RANGES.take(), [(0, 0)], "the store behind the short log");
+        let files = [short_log, log, short, main];
+        case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_read_back_hands_on_the_pieces_of_a_compartments_long_log_and_reads_every_other_store() {
+        let case = scratch("named-blocks-long");
+        let compartment = "0".repeat(32) + ".db";
+        let mut files = Vec::new();
+        for (name, frames, handed) in [
+            (compartment.as_str(), 4_096, true),
+            (&"1".repeat(32), 4_096, false),
+            (compartment.as_str(), 4_095, false),
+            ("store.db", 4_096, false),
+        ] {
+            let main = case.path().join(name);
+            let log = super::beside(&main, "-wal");
+            let file = File::create(&main).expect("a main file");
+            file.set_len(100 * 4_096).expect("100 blocks");
+            let pages = [30, 33, 60, 70].map(|block| 8 * block + 1).into_iter();
+            let pages = pages.cycle().take(frames);
+            let frames = pages.flat_map(|page| frame(page, [7; 8]));
+            let bytes: Vec<u8> = header(512).into_iter().chain(frames).collect();
+            fs::write(&log, bytes).expect("a log");
+            let left = super::read_named_blocks(std::slice::from_ref(&main), ranged);
+            let pieces = [30..34, 60..61, 70..71].map(|run| run.start * 4_096..run.end * 4_096);
+            let expected = [(main.clone(), pieces.to_vec())];
+            assert_eq!(left, expected[..usize::from(handed)], "{name}");
+            let read = [(30, 33), (60, 70)];
+            assert_eq!(RANGES.take(), read[usize::from(handed) * 2..], "{name}");
+            files.extend([log, main]);
+        }
+        case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_read_back_lays_a_page_whose_first_byte_stands_at_four_gibibytes_to_its_own_block() {
+        let case = scratch("named-blocks-far-page");
+        let main = case.path().join("a.db");
+        let log = super::beside(&main, "-wal");
+        let file = File::create(&main).expect("a main file");
+        let far = 1 << 20;
+        let sparse = file.set_len((far + 1) * 4_096);
+        sparse.expect("a sparse file of 4 GiB and one block");
+        let bytes = [header(512), frame((1 << 23) + 1, [7; 8])].concat();
+        fs::write(&log, bytes).expect("a log of one frame");
+        super::read_named_blocks(std::slice::from_ref(&main), ranged);
+        assert_eq!(RANGES.take(), [(far, far)], "the block at 4 GiB");
+        case.remove(&[log, main], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_step_lists_each_advised_store_and_none_where_one_file_proves_nothing() {
+        let case = scratch("advised-list");
+        let mains = ["a.db", "b.db"].map(|name| case.path().join(name));
+        let logs = mains.each_ref().map(|main| super::beside(main, "-wal"));
+        for file in mains.iter().chain(&logs) {
+            fs::write(file, "x").expect("a file of one byte");
+        }
+        let listed = |sole| {
+            let (advise, leased) = (|_: &File| Ok(true), |_: &File| Ok(true));
+            let read = |_: &File, _: &File, _: &Path| Some(Silent);
+            super::drop_logs_advised(&mains, sole, advise, leased, read, |_| Ok(()))
+        };
+        assert_eq!(
+            listed(|path| File::open(path).map(Some)),
+            Ok(mains.to_vec())
+        );
+        let unproven = listed(|path| match path.ends_with("b.db-wal") {
+            true => Ok(None),
+            false => File::open(path).map(Some),
+        });
+        assert_eq!(unproven, Ok(Vec::new()), "the last log proves nothing");
+        for held in [1, 0] {
+            fs::write(&logs[held], "").expect("a log of no byte");
+            let found = listed(|path| File::open(path).map(Some));
+            assert_eq!(found, Ok(mains[..held].to_vec()), "{held} held stores");
+        }
+        case.remove(&[mains, logs].concat(), &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 
@@ -2496,5 +2997,93 @@ mod tests {
             assert!(!error.is_newer(), "{error:?}");
             assert!(error.source().is_some(), "{error:?}: the adapter's error");
         }
+    }
+
+    #[test]
+    fn a_look_reads_the_inode_length_and_time_of_change_of_each_of_the_four_names() {
+        let case = scratch("stamps");
+        let main = case.path().join("store.db");
+        let names = [
+            "store.db",
+            "store.db-wal",
+            "store.db-shm",
+            "store.db-journal",
+        ];
+        let names = names.map(|name| case.path().join(name));
+        assert_eq!(stamps(&main).expect("four absent names"), [None; 4]);
+        for (at, name) in names.iter().enumerate() {
+            let file = File::create(name).expect("a file of the store");
+            file.set_len(at as u64 + 1).expect("the file's length");
+            file.set_modified(std::time::UNIX_EPOCH)
+                .expect("an old time of write");
+        }
+        let made = names.each_ref().map(|name| {
+            let found = fs::symlink_metadata(name).expect("the file's metadata");
+            let [seconds, nanos] = [found.ctime(), found.ctime_nsec()];
+            assert_ne!(found.mtime(), seconds, "the two times differ");
+            Some((found.ino(), found.size(), seconds, nanos))
+        });
+        assert_eq!(stamps(&main).expect("four files"), made);
+        let other = case.path().join("other");
+        for (at, name) in names.iter().enumerate() {
+            let read = || stamps(&main).expect("four files")[at].expect("a stamp");
+            let first = read();
+            let file = File::options().append(true).open(name);
+            let longer = file.and_then(|mut file| file.write_all(b"x"));
+            longer.expect("a byte more");
+            let longer = read();
+            assert_eq!((longer.0, longer.1), (first.0, first.1 + 1), "{name:?}");
+            fs::copy(name, &other).expect("another file of the same length");
+            fs::rename(&other, name).expect("the file is replaced");
+            let replaced = read();
+            assert_ne!(replaced.0, longer.0, "{name:?}");
+            assert_eq!(replaced.1, longer.1, "{name:?}");
+        }
+        fs::remove_file(&names[1]).expect("the log goes");
+        symlink("absent", &names[1]).expect("a link at the log's name");
+        let linked = stamps(&main).expect("a link is no absent name");
+        let link = fs::symlink_metadata(&names[1]).expect("the link's metadata");
+        let own = (link.ino(), link.size(), link.ctime(), link.ctime_nsec());
+        assert_eq!(linked[1], Some(own), "the link's own stamp");
+        let beneath = stamps(&main.join("file")).map_err(|error| error.kind());
+        assert_eq!(beneath, Err(ErrorKind::NotADirectory));
+        case.remove(&names, &[case.path().to_path_buf()])
+            .expect("the case's files and its directory go");
+    }
+
+    #[test]
+    fn a_handle_opened_in_another_directory_reads_another_stamp_behind_equal_names() {
+        let case = scratch("stamps-handle");
+        let [records, other, aside] = ["records", "other", "aside"].map(|at| case.path().join(at));
+        for dir in [&records, &other] {
+            fs::create_dir(dir).expect("a directory of a store");
+            fs::write(dir.join("store.db"), "one page").expect("a main file");
+        }
+        let main = records.join("store.db");
+        let opened = || {
+            let file = File::open(&main).and_then(|file| file.metadata());
+            Some(stamp(&file.expect("the opened file's metadata")))
+        };
+        let held = File::open(&records).expect("the directory");
+        let ahead = stamps(&main).expect("a main file alone");
+        assert_eq!(opened(), ahead[0], "the file that the name gives");
+        assert!(stands_at(&held, &records));
+
+        fs::rename(&records, &aside).expect("the directory moves");
+        assert!(!stands_at(&held, &records), "an absent name");
+        symlink(&aside, &records).expect("a link to the directory");
+        assert!(!stands_at(&held, &records), "a link to the same directory");
+        fs::remove_file(&records).expect("the link goes");
+        fs::rename(&other, &records).expect("another directory takes the name");
+        assert!(!stands_at(&held, &records), "another directory");
+        let elsewhere = opened();
+        fs::rename(&records, &other).expect("the other directory goes back");
+        fs::rename(&aside, &records).expect("the first directory goes back");
+        assert!(stands_at(&held, &records));
+        assert_eq!(stamps(&main).expect("a main file alone"), ahead);
+        assert_ne!(elsewhere, ahead[0], "the file of the other directory");
+        let files = [main.clone(), other.join("store.db")];
+        case.remove(&files, &[records, other, case.path().to_path_buf()])
+            .expect("the case's files and its directories go");
     }
 }

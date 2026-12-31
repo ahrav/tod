@@ -131,7 +131,7 @@ pub use workloads::{
     feature = "destination-file"
 ))]
 mod workloads {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, VecDeque};
     use std::fs::{self, DirBuilder, Permissions};
     use std::io;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -149,7 +149,7 @@ mod workloads {
         CompartmentId, DeliveryKey, EventKind, EventStatus, Key, Position, ScopeId, SourceCursor,
         TaskState,
     };
-    use tod_host_os::{OsClock, RANDOM_DEVICE};
+    use tod_host_os::{OsClock, OsEntropy, RANDOM_DEVICE};
     use tod_kernel::{EndCause, PassKind};
     use tod_store_sqlite::{HostClock, system_clock};
 
@@ -168,16 +168,20 @@ mod workloads {
     pub const STALL: usize = 64;
     pub const KIND: &str = "load.concurrent";
 
-    #[derive(Default)]
-    struct Draws(Mutex<Vec<[u8; 16]>>);
+    #[derive(Clone, Default)]
+    struct Draws(Arc<Mutex<VecDeque<u8>>>);
 
     impl Draws {
+        /// `prepare` fills the queue up to `count` draws of 16 bytes. `OsEntropy::next_u128` panics with `SHORT_READ`
+        /// when `Draws` holds fewer than 16 bytes. If `read_exact` fails, `prepare` truncates the queue to its earlier
+        /// length and returns `Word::Workload`.
         fn prepare(&self, device: &mut impl io::Read, count: usize) -> Result<(), Word> {
             let mut draws = self.0.lock().expect("exclusive access to load entropy");
-            let len = draws.len();
-            if len < count {
-                draws.resize(count, [0; 16]);
-                if device.read_exact(draws[len..].as_flattened_mut()).is_err() {
+            let (len, bytes) = (draws.len(), count * 16);
+            if len < bytes {
+                draws.resize(bytes, 0);
+                let added = &mut draws.make_contiguous()[len..];
+                if device.read_exact(added).is_err() {
                     draws.truncate(len);
                     return Err(Word::Workload);
                 }
@@ -186,10 +190,10 @@ mod workloads {
         }
     }
 
-    impl Entropy for Draws {
-        fn next_u128(&self) -> u128 {
+    impl io::Read for Draws {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
             let mut draws = self.0.lock().expect("exclusive access to load entropy");
-            u128::from_le_bytes(draws.pop().expect("prepared draws cover the operation"))
+            draws.read(bytes)
         }
     }
 
@@ -309,9 +313,9 @@ mod workloads {
         store_clock: &HostClock,
         mut device: impl io::Read,
     ) -> Result<Opened, Word> {
-        let entropy = Draws::default();
-        entropy.prepare(&mut device, 2)?; // Staging name and scope id.
-        let ids: (&dyn Clock, &dyn Entropy) = (&OsClock::system(), &entropy);
+        let draws = Draws::default();
+        draws.prepare(&mut device, 2)?; // Staging name and scope id.
+        let ids: (&dyn Clock, &dyn Entropy) = (&OsClock::system(), &OsEntropy::new(draws));
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let publish = BTreeSet::new();
         let layout = Layout::new(root).map_err(|_| Word::Workload)?;
@@ -398,16 +402,17 @@ mod workloads {
 
     fn steps_from(opened: &Opened, mut device: impl io::Read) -> Result<Vec<Figure>, Word> {
         let fixed = Fixed::default();
-        let entropy = Arc::new(Draws::default());
-        entropy.prepare(&mut device, 1)?; // Worker id in Stepper::new.
+        let draws = Draws::default();
+        draws.prepare(&mut device, 1)?; // Worker id in Stepper::new.
         let clock = Arc::new(OsClock::system());
-        let ports = wire::service_ports(opened, &fixed, clock, entropy.clone());
+        let entropy = Arc::new(OsEntropy::new(draws.clone()));
+        let ports = wire::service_ports(opened, &fixed, clock, entropy);
         drive_with(opened, ports, fixed.runner, |stepper| {
             // A seeking step takes at most one page of admissible arrivals and binds one page of
             // events. Each transaction has eight attempts, each with one id per item.
             // A waking step needs two ids; the fixed peer consumes zero entropy draws while running.
             let bound = 2 * crate::serve::run::PAGE.get() * 8;
-            entropy.prepare(&mut device, bound)?;
+            draws.prepare(&mut device, bound)?;
             Ok(stepper.step())
         })
     }
@@ -581,6 +586,79 @@ mod workloads {
             assert_eq!(fs::read(&kept).expect("the file reads"), b"kept");
             case.remove(&[kept], &[dir, case.path().to_path_buf()])
                 .expect("the case's names are removed");
+        }
+
+        #[test]
+        fn the_set_up_and_the_steps_draw_from_the_prepared_queue_alone() {
+            use super::{Load, Record, RecordKind, RecordStore, Word};
+            use super::{cursor, host_clock, private, removed, set_up_from, steps_from};
+
+            let device = |draws| (1..=draws).flat_map(u128::to_le_bytes).collect::<Vec<u8>>();
+            let drawn = |id: [u8; 16]| u128::from_be_bytes(id) & ((1 << 80) - 1);
+            let binary = std::env::current_exe().expect("the test binary");
+            let case = Scratch::new(binary.parent().unwrap(), "load-queue-wired").unwrap();
+            let dir = private(case.path()).unwrap();
+            let run = Scratch::new(&dir, Load::Concurrent.name()).unwrap();
+            let setup = std::io::Cursor::new(device(2));
+            let opened = set_up_from(run.path(), &host_clock(), setup).unwrap();
+            let found = cursor(&*opened.records).unwrap();
+            assert_eq!(drawn(found.scope.to_bytes()), 2);
+
+            let draws = 1 + 2 * crate::serve::run::PAGE.get() as u128 * 8;
+            let result = steps_from(&opened, std::io::Cursor::new(device(draws)));
+            assert_eq!(result, Err(Word::Workload));
+            let events = opened.records.scan(RecordKind::Event).unwrap();
+            assert!(!events.is_empty());
+            for event in &events {
+                let Record::Event(event) = event.record() else {
+                    panic!("{event:?}");
+                };
+                assert!((2..=draws).contains(&drawn(event.id.to_bytes())));
+            }
+            drop(opened);
+            removed(&run, found.compartment).unwrap();
+            case.remove(&[], &[case.path().to_owned()]).unwrap();
+        }
+
+        #[test]
+        fn a_top_up_keeps_the_unused_draws_and_a_short_one_leaves_the_queue_as_it_stood() {
+            use std::io::{Cursor, Read};
+
+            use super::{Draws, Word};
+
+            let mut device = Cursor::new((1..=63).collect::<Vec<u8>>());
+            let (mut draws, mut first) = (Draws::default(), [0; 16]);
+            draws.prepare(&mut device, 2).unwrap();
+            draws.read_exact(&mut first).unwrap();
+            assert_eq!(first.to_vec(), (1..=16).collect::<Vec<u8>>());
+            draws.clone().prepare(&mut device, 2).unwrap();
+            assert_eq!(draws.prepare(&mut device, 3), Err(Word::Workload));
+            let mut left = Vec::new();
+            draws.read_to_end(&mut left).unwrap();
+            assert_eq!(left, (17..=48).collect::<Vec<u8>>());
+        }
+
+        #[test]
+        fn a_device_one_byte_short_of_a_steps_draws_ends_the_load_ahead_of_that_step() {
+            use super::{Word, cursor, open_on_host, removed, steps_from};
+
+            let binary = std::env::current_exe().expect("the test binary");
+            let (worker, step) = (1, 2 * crate::serve::run::PAGE.get() * 8);
+            let draws = (1..=(worker + step) as u128).flat_map(u128::to_le_bytes);
+            let whole: Vec<u8> = draws.collect();
+            for (len, stepped) in [(whole.len() - 1, false), (whole.len(), true)] {
+                let case = Scratch::new(binary.parent().unwrap(), "load-step-draws").unwrap();
+                let (run, opened) = open_on_host(case.path()).unwrap();
+                let ahead = cursor(&*opened.records).unwrap();
+                let device = std::io::Cursor::new(whole[..len].to_vec());
+                let result = steps_from(&opened, device);
+                assert_eq!(result, Err(Word::Workload));
+                let behind = cursor(&*opened.records).unwrap();
+                assert_eq!(behind.position > ahead.position, stepped);
+                drop(opened);
+                removed(&run, ahead.compartment).unwrap();
+                case.remove(&[], &[case.path().to_owned()]).unwrap();
+            }
         }
     }
 }

@@ -307,6 +307,14 @@ pub fn run_case(
     seed: Result<u64, String>,
     out: &mut dyn io::Write,
 ) -> Result<Report, String> {
+    told(found(cases, name, seed)?, out)
+}
+
+pub(crate) fn found(
+    cases: &[Case],
+    name: &str,
+    seed: Result<u64, String>,
+) -> Result<Report, String> {
     if let Some(twice) = duplicate(cases) {
         return Err(format!("tod-sim: the list holds two cases named {twice}"));
     }
@@ -316,7 +324,11 @@ pub fn run_case(
         .ok_or_else(|| format!("tod-sim: no case of the list is named {name}"))?;
     let seed =
         seed.map_err(|error| format!("tod-sim: case {name}: TOD_SEED does not parse: {error}"))?;
-    let report = checked(case, seed, Oracle::On).map_err(|error| format!("tod-sim: {error}"))?;
+    checked(case, seed, Oracle::On).map_err(|error| format!("tod-sim: {error}"))
+}
+
+pub(crate) fn told(report: Report, out: &mut dyn io::Write) -> Result<Report, String> {
+    let name = report.case;
     let written = report.write_line(out);
     match (report.failure_text(), written) {
         (None, Ok(())) => Ok(report),

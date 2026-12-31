@@ -40,13 +40,14 @@ use crate::ports::{
     PassMark, Port, Probe, Reading, Slack, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
+use crate::roles::operator::moved;
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
 use crate::roles::{Did, Role, classify, passed_unknowns};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, opens, pass_fence, registration, rests, watched, woke,
+    found, grounds, lease_floor, opens, over_bound, pass_fence, registration, rests, watched, woke,
 };
 use crate::world::World;
 
@@ -72,6 +73,8 @@ struct Flight {
     mark: Mark,
     /// The run's last snapshot at the start mark.
     start: Option<Arc<Snapshot>>,
+    /// The store's time at the start mark.
+    at: Timestamp,
     has_applied: bool,
     /// A completion eligible for the marked registration was pending at the verb's start.
     pending_completion: bool,
@@ -91,6 +94,11 @@ struct Flight {
     /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
     /// the start mark. Otherwise, `completion_pending` is `false`.
     completion_pending: bool,
+    /// `first_reads` holds each `Key` that `credits` in `Run::reading` accepted as the sole row key of a `Reading`.
+    first_reads: BTreeSet<Key>,
+    /// `refused_calls` counts the port calls of a `Bind` or a `Dispatch` that started in the liveness phase while
+    /// `stands_moved` returned `true`. An applied commit of the verb sets `refused_calls` to `None`.
+    refused_calls: Option<u32>,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -219,6 +227,8 @@ struct SeenClaim {
 
 #[derive(Debug, Default)]
 struct CurrentPass {
+    /// The store's time at the pass's start mark.
+    at: Option<Timestamp>,
     faulted: bool,
     read_intake: bool,
     seek_credited: bool,
@@ -278,6 +288,15 @@ struct Core {
     /// `landed_credit[phase]` sums `credited`'s calls less those that `credited_outside` moves to `passed_credit`.
     landed_credit: [u32; 2],
     passed_credit: [u32; 2],
+    /// `rung_credit` counts the inserts into each flight's `first_reads`, up to `PASS_CREDIT`: a ladder rung's key and,
+    /// when `over_bound` holds for the flight's verb, a `Key::Operation`. In either case, the key must identify the sole
+    /// row in an `Asked::Row` reading.
+    /// `Run::fail_at_bound` adds
+    /// `rung_credit` to the run's cap; the liveness phase retains its own bound.
+    rung_credit: u32,
+    /// `refused_calls` accumulates `Flight::refused_calls` from flights that `end` removes, treating `None` as zero and
+    /// saturating at `u32::MAX`.
+    refused_calls: u32,
     passed_claims: [BTreeMap<TaskId, u32>; 2],
     /// `late_first[phase]` holds each task whose first claim in `passed_claims[phase]` was counted with `claiming_pass` false.
     late_first: [BTreeSet<TaskId>; 2],
@@ -393,6 +412,12 @@ impl Core {
         self.credit[phase] = landed.saturating_add(self.passed_credit[phase]);
     }
 
+    /// `refused` includes verbs in flight. A flight with `refused_calls == None` contributes zero.
+    fn refused(&self) -> u32 {
+        let flights = self.flights.values().filter_map(|f| f.refused_calls);
+        flights.fold(self.refused_calls, u32::saturating_add)
+    }
+
     fn most_admitted(&self, phase: usize, task: TaskId) -> u32 {
         most_claims() + u32::from(self.late_first[phase].contains(&task))
     }
@@ -454,10 +479,35 @@ pub(crate) type TestTimestamps = Box<dyn Fn(&[Timestamp]) + Send + Sync>;
 #[cfg(test)]
 type TestJudgment = Box<dyn Fn(&Run, &Point<'_>, &Report) + Send + Sync>;
 
+/// `Run::judge` drops each violation of `rule` and `clause` at a task that `row` accepts, and adds it to `count`.
+#[cfg(test)]
+pub(crate) struct TestAside {
+    pub(crate) rule: &'static str,
+    pub(crate) clause: &'static str,
+    pub(crate) row: Box<dyn Fn(&tod_core::records::Task) -> bool + Send + Sync>,
+    pub(crate) count: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+impl TestAside {
+    fn takes(&self, found: &tod_core::predicates::Violation, after: &Snapshot) -> bool {
+        let row = match found.concern {
+            Concern::Key(Key::Task(id)) => after.task(id),
+            _ => None,
+        };
+        let named = (found.function, found.clause) == (self.rule, self.clause);
+        let taken = named && row.is_some_and(&self.row);
+        self.count.fetch_add(u64::from(taken), Ordering::Relaxed);
+        taken
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Hooks {
     #[cfg(test)]
     judgment: Option<TestJudgment>,
+    #[cfg(test)]
+    pub(crate) aside: Option<TestAside>,
     #[cfg(test)]
     pub(crate) check: Option<TestCheck>,
     #[cfg(test)]
@@ -634,6 +684,8 @@ fn launch(
         credit: [0; 2],
         landed_credit: [0; 2],
         passed_credit: [0; 2],
+        rung_credit: 0,
+        refused_calls: 0,
         passed_claims: Default::default(),
         late_first: Default::default(),
         guarded: [None; 2],
@@ -741,7 +793,13 @@ impl Run {
     fn phase_bound(&self, core: &Core) -> u32 {
         let tasked = !self.expected.tasks.is_empty();
         let bound = core.intake_cost.bound(self.planned_bound, tasked);
-        bound.saturating_add(core.credit[1])
+        bound.saturating_add(core.credit[1].saturating_add(core.refused()))
+    }
+
+    fn stands_moved(&self) -> bool {
+        let to = &self.world.fixture().destinations;
+        let stands = |row: &Record| matches!(row, Record::Scope(scope) if moved(scope, to));
+        self.scan(RecordKind::Scope).iter().any(stands)
     }
 
     pub(crate) fn in_liveness(&self) -> bool {
@@ -778,7 +836,10 @@ impl Run {
             return true;
         }
         let [fault, liveness] = core.credit;
-        let cap = RUN_BOUND.saturating_add(fault).saturating_add(liveness);
+        let cap = RUN_BOUND
+            .saturating_add(fault)
+            .saturating_add(liveness)
+            .saturating_add(core.rung_credit);
         let mut clipped = core.landed_credit.map(|landed| landed > PASS_CREDIT);
         let mut guarded = core.guarded;
         let mut detail = if core.spent[0].saturating_add(core.spent[1]) >= cap {
@@ -787,12 +848,14 @@ impl Run {
             && core.spent[1].saturating_add(core.silent[1]) >= self.phase_bound(&core)
         {
             let (bound, intake) = (self.phase_bound(&core), core.intake_cost.calls());
+            let refused = core.refused();
             let planned = self.planned_bound;
-            let adds_intake = !self.expected.tasks.is_empty() && intake > 0;
+            let tasked = !self.expected.tasks.is_empty();
+            let adds_intake = tasked && intake > 0;
             clipped[0] = false;
             guarded[0] = None;
             let terms = match (adds_intake, liveness) {
-                (false, 0) => String::new(),
+                (false, 0) if refused == 0 => String::new(),
                 (true, 0) => {
                     format!(" {planned} planned and {intake} for the intake of its arrivals,")
                 }
@@ -800,17 +863,27 @@ impl Run {
                     " {planned} planned, {intake} for the intake of its arrivals and {liveness} for the passes of its workers,"
                 ),
                 (false, _) => {
-                    let rest = bound.saturating_sub(liveness);
+                    let rest = core.intake_cost.bound(planned, tasked);
                     let term = if rest == planned {
                         "planned"
                     } else {
                         "for the intake of its arrivals with one call of headroom"
                     };
-                    format!(" {rest} {term} and {liveness} for the passes of its workers,")
+                    let passes = match liveness {
+                        0 => String::new(),
+                        _ => format!(" and {liveness} for the passes of its workers"),
+                    };
+                    format!(" {rest} {term}{passes},")
                 }
             };
+            let clause = match refused {
+                0 => String::new(),
+                calls => format!(
+                    "; the bound holds {calls} port calls of binds and dispatches that applied no commit while a scope row stood paused or narrowed"
+                ),
+            };
             format!(
-                "the liveness phase reached its bound of {bound} port calls,{terms} where a role step that acted with no port call counts one"
+                "the liveness phase reached its bound of {bound} port calls,{terms} where a role step that acted with no port call counts one{clause}"
             )
         } else {
             return false;
@@ -1449,6 +1522,9 @@ impl Run {
         if let Some(before) = before.as_deref() {
             tally = tally.join(woke(before, &after));
             tally = tally.join(rests(before, &after));
+            if let Some(opened) = rules.opened {
+                tally = tally.join(lease_floor(before, &after, opened));
+            }
             if let Some((slot, guards)) = &rules.pass {
                 let mut core = self.core();
                 if let Some(passes) = core.passes.get_mut(slot) {
@@ -1460,6 +1536,10 @@ impl Run {
         }
         if let Some(mark) = &rules.finished {
             tally = tally.join(finished(mark, window));
+        }
+        #[cfg(test)]
+        if let Some(aside) = &self.hooks.aside {
+            tally.violations.retain(|found| !aside.takes(found, &after));
         }
         fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
@@ -1614,6 +1694,7 @@ impl Run {
 /// `finished` records the finishing step's mark when `done` is true and `self.world.judged()` returns `Some`.
 /// `pass` records the slot and fence guards for an applied commit between the slot's pass marks when the slot has no
 /// `Flight`. `pass_fence` checks those guards against the slot's held lease.
+/// `opened` records the store's time at the start mark of an applied commit's `Claim` or pass.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
@@ -1621,6 +1702,7 @@ struct Rules {
     admitted: Option<Mark>,
     finished: Option<Mark>,
     pass: Option<(SlotId, Vec<Leased>)>,
+    opened: Option<Timestamp>,
 }
 
 fn minted(before: &Snapshot, after: &Snapshot) -> Option<Leased> {
@@ -1716,16 +1798,31 @@ impl Engine for Run {
 
     fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
         let core = &mut *self.core();
-        if !core.flights.contains_key(&slot) {
+        let Some(flight) = core.flights.get_mut(&slot) else {
             return;
-        }
+        };
+        let ladders = self.world.ladders();
         let mut held = core.windows.get_mut(&slot).into_iter().flatten();
         let held = held.find(|held| held.ground.stage() == Stage::Size);
         let sought = core.sought.get_mut(&slot);
-        if held.is_none() && sought.is_none() {
+        let over = over_bound(&flight.mark.verb);
+        if held.is_none() && sought.is_none() && ladders.is_empty() && !over {
             return;
         }
         let reading = read();
+        // `Asked::Row` marks a `get`. A page can also return a single row, and its `asked` names the query.
+        let credits = |key: &Key| match key {
+            Key::Scope(scope) => ladders.iter().any(|rungs| rungs.contains(scope)),
+            Key::Operation(_) => over,
+            _ => false,
+        };
+        if reading.asked == crate::ports::Asked::Row
+            && let [(key, _)] = reading.rows.as_slice()
+            && credits(key)
+            && flight.first_reads.insert(key.clone())
+        {
+            core.rung_credit = PASS_CREDIT.min(core.rung_credit + 1);
+        }
         if let Some(held) = held {
             held.read(&reading);
         }
@@ -1840,6 +1937,9 @@ impl Engine for Run {
             core.calls[at] = core.calls[at].saturating_add(1);
             let phase = core.phase_index();
             core.spent[phase] = core.spent[phase].saturating_add(1);
+            if let Some(flight) = core.flights.get_mut(&slot) {
+                flight.refused_calls = flight.refused_calls.map(|calls| calls.saturating_add(1));
+            }
             if bounded {
                 // Once the fault phase's spent and silent counts total at least FAULT_BOUND, each fault-phase
                 // call still counts against the budget and receives Answer::PLAIN.
@@ -2154,16 +2254,22 @@ impl Engine for Run {
                 for (task, event) in starts {
                     core.paths.starts.entry(task).or_insert(event);
                 }
+                let opened = core.passes.get(&slot).and_then(|passes| passes.current.at);
                 drop(core);
                 let fence = call.fences.first().copied().filter(|_| passing);
+                let pass = (passing && applied).then(|| (slot, call.fences.clone()));
                 let rules = Rules {
-                    pass: (passing && applied).then(|| (slot, call.fences.clone())),
+                    opened: pass.as_ref().and(opened),
+                    pass,
                     ..Rules::default()
                 };
                 self.judged(changed, fence, rules);
                 return;
             };
             flight.has_applied |= applied;
+            if applied {
+                flight.refused_calls = None;
+            }
             let dispatched = |put: &OperationPut| put.state == OperationState::Dispatched;
             let mut sent = false;
             if applied
@@ -2181,6 +2287,7 @@ impl Engine for Run {
             let start = flight.start.clone();
             let mut rules = Rules::default();
             match &mark.verb {
+                Verb::Claim(_) if applied => rules.opened = Some(flight.at),
                 Verb::Bind(event) if applied => {
                     for key in puts {
                         if let Key::Task(task) = key {
@@ -2278,6 +2385,7 @@ impl Engine for Run {
                 .task(lease.task)
                 .is_none_or(|task| task.fencing_token != lease.token)
         });
+        let at = self.world.store_time();
         let position = match verb {
             Verb::Intake(source) => Some(self.stored_position(source)),
             _ => None,
@@ -2290,6 +2398,9 @@ impl Engine for Run {
             }
             _ => false,
         };
+        let counted = matches!(verb, Verb::Bind(_) | Verb::Dispatch(_))
+            && self.in_liveness()
+            && self.stands_moved();
         let held: Vec<Held> = if opens(verb) && self.oracle == Oracle::On {
             let state = self.world.snapshot();
             let judged = self.world.judged().is_some();
@@ -2318,6 +2429,7 @@ impl Engine for Run {
                 lease: lease.cloned(),
             },
             start: core.last.clone(),
+            at,
             has_applied: false,
             pending_completion,
             commit_attempts: 0,
@@ -2328,6 +2440,8 @@ impl Engine for Run {
             backlog: 0,
             marked: None,
             completion_pending,
+            first_reads: BTreeSet::new(),
+            refused_calls: counted.then_some(0),
         };
         core.flights.insert(slot, flight);
     }
@@ -2361,6 +2475,8 @@ impl Engine for Run {
                 core.probed_failures = core.probed_failures.wrapping_add(1);
             }
             let flight = core.flights.remove(&slot);
+            let counted = flight.as_ref().and_then(|flight| flight.refused_calls);
+            core.refused_calls = core.refused_calls.saturating_add(counted.unwrap_or(0));
             core.acks.ended(slot);
             if core
                 .stale
@@ -2450,6 +2566,7 @@ impl Run {
         let woken =
             last.filter_map(|&entry| Some((entry, self.stands(entry, TaskState::Pending)?)));
         let mut start = CurrentPass {
+            at: Some(at),
             lease,
             kept: kept.to_vec(),
             woken: woken.collect(),

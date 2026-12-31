@@ -313,7 +313,7 @@ impl Intake for Counted<InMemoryIntake> {
     }
 
     fn last(&self, source: &SourceId) -> Result<Position, PortError> {
-        self.inner.last(source)
+        self.count().last(source)
     }
 }
 
@@ -710,6 +710,16 @@ fn fleet(
     held.extend(cursors.iter().cloned().map(Record::SourceCursor));
     put(records, held);
     (at, cursors)
+}
+
+#[test]
+fn the_counting_intake_counts_each_call_of_last() {
+    let memory = Memory::new(Timestamp::from_millis(HOUR));
+    let intake = memory.ports(memory.records.worker()).intake;
+    for calls in 1..=2 {
+        intake.last(&SourceId::new("counted").unwrap()).unwrap();
+        assert_eq!(memory.unused(), [0, 0, calls, 0]);
+    }
 }
 
 mod acceptance {
@@ -2277,10 +2287,13 @@ mod acceptance {
             let memory = Memory::new(at);
             let scope = ScopeId::mint(at, 1).unwrap();
             let mut intake = cursor("intake", scope, at);
-            intake.position = Position::new(7).unwrap();
+            intake.position = Position::new(6).unwrap();
+            let mut triage = cursor("triage", scope, at);
+            triage.position = Position::new(7).unwrap();
             let records = vec![
                 Record::Scope(scope_record(scope, at)),
                 Record::SourceCursor(intake),
+                Record::SourceCursor(triage),
             ];
             put(&memory.records, records);
             let command = Command::Status {
@@ -2324,7 +2337,7 @@ mod acceptance {
             };
             assert_eq!(
                 spool(&spooled),
-                line("intake", "3"),
+                line("intake", "4"),
                 "the cursor stands above acked"
             );
             let behind = operator::Spooled {
@@ -2345,6 +2358,19 @@ mod acceptance {
                 line("intake", "-"),
                 "no acknowledged position"
             );
+            let mut own = spooled.clone();
+            own.source = "triage".to_owned();
+            let mut list = Some(operator::Listing::default());
+            list.as_mut().unwrap().triage = Some(own);
+            let beside = operator::Beside {
+                spooled: Some(behind),
+                ..Default::default()
+            };
+            let (ports, mut out) = (memory.ports(memory.records.worker()), Vec::new());
+            let exit = operator::run_over(&command, &ports, &beside, &list, &mut out, &mut vec![]);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(exit, Exit::Ran, "{out}");
+            assert!(out.contains(&line("triage", "3")), "{out}");
             let elsewhere = operator::Spooled {
                 source: "elsewhere".to_owned(),
                 ..spooled

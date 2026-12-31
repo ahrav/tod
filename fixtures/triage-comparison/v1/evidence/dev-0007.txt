@@ -1,0 +1,25 @@
+tod-sim: case sim::i11::a_writer_that_records_no_cause_is_rejected failed at seed 3
+failure: I1.f: 2 violation(s) at snapshot 16, store time 135003 ms
+  commit_step I1.f: Versioned { record: Event(Event { id: EventId(108804844386369901916269042250), delivery_id: DeliveryId { source: SourceId("alpha"), key: DeliveryKey("t0r0") }, subjects: [SubjectId(54403532536648273321849998219)], kind: EventKind("request"), payload_hash: ContentHash([236, 144, 145, 95, 162, 106, 176, 18, 168, 154, 136, 236, 200, 180, 126, 77, 215, 108, 74, 223, 214, 171, 209, 252, 16, 227, 33, 176, 252, 161, 141, 29]), status: Pending, task: Some(TaskId(108804728207271965895509713267)), correlation_id: None, scope: ScopeId(54403007001623467622290264972), compartment: CompartmentId(ScopeId(54403007001623467622290264972)), created_at: Timestamp(45001), schema_version: SchemaVersion(2), delivered_by: Connection(ConnectionId("intake")) }), version: 2 }
+  commit_step I6.g: Wait(CorrelationId(1208925819614629174706176)) absent
+words: reorder,delay,skew
+digest: b17486c00759d9b3977d86f0722c92efb1d04492400183b4b0d48ec983d1ff3f
+the last 16 of 232 decisions, oldest first:
+  #216 kind=273 slot=0 call=30 value=2
+  #217 kind=274 slot=0 call=30 value=41
+  #218 kind=272 slot=0 call=31 value=38
+  #219 kind=273 slot=0 call=31 value=26
+  #220 kind=274 slot=0 call=31 value=27
+  #221 kind=768 slot=65535 call=56 value=8589934593
+  #222 kind=1285 slot=1 call=25 value=3
+  #223 kind=1281 slot=1 call=25 value=109
+  #224 kind=1288 slot=1 call=25 value=8589934592
+  #225 kind=769 slot=65535 call=56 value=2
+  #226 kind=272 slot=1 call=26 value=35
+  #227 kind=273 slot=1 call=26 value=8
+  #228 kind=274 slot=1 call=26 value=21
+  #229 kind=272 slot=1 call=27 value=38
+  #230 kind=273 slot=1 call=27 value=24
+  #231 kind=274 slot=1 call=27 value=3
+replay: TOD_SEED=3 cargo test -p tod-sim -- sim::i11::a_writer_that_records_no_cause_is_rejected --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 3 --case sim::i11::a_writer_that_records_no_cause_is_rejected

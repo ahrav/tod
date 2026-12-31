@@ -2,10 +2,10 @@
 
 use std::cell::OnceCell;
 use std::fmt;
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::marker::PhantomData;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -52,7 +52,25 @@ pub const OPERATOR_ARGUMENTS: [&str; 10] = [
     "--region",
 ];
 
+/// `post` appends `self.region` immediately after `INTAKE_ARGUMENTS`.
+pub const INTAKE_ARGUMENTS: [&str; 12] = [
+    "tod-front",
+    "intake",
+    "--output",
+    "json",
+    "--no-cli-pager",
+    "--cli-connect-timeout",
+    "2",
+    "--cli-read-timeout",
+    "30",
+    "--event",
+    "fileb://event",
+    "--region",
+];
+
 pub const MODEL: &str = include_str!("operator-model.json");
+
+pub const INTAKE_MODEL: &str = include_str!("intake-model.json");
 
 /// `MODEL_PATH` is relative to the client's home directory.
 pub const MODEL_PATH: &str = ".aws/models/tod-front/2026-12-19/service-2.json";
@@ -119,7 +137,7 @@ impl Fault {
 
 type Output = Result<Zeroizing<Vec<u8>>, Fault>;
 
-/// An operator child's exit status, `None` where a signal ended it, beside its output.
+/// `operate` and `post` return the child's exit code and output. The code is `None` if a signal terminates the child.
 pub type Operated = (Option<i32>, Zeroizing<Vec<u8>>);
 
 pub struct Ended {
@@ -189,7 +207,30 @@ impl Reader {
         let mut words = OPERATOR_ARGUMENTS.to_vec();
         words.extend([self.region.as_str(), "--endpoint-url", front]);
         words.extend(["--cli-input-json", request]);
-        let (_model, child, output) = self.run(&words, operated, Fault::Status, Placed::new)?;
+        let ahead = |home: &Path| Placed::new(home, MODEL);
+        let (_model, child, output) = self.run(&words, operated, Fault::Status, ahead)?;
+        let status = exited(&child.0).ok().flatten().ok_or(Fault::Status)?;
+        Ok((status.code(), output))
+    }
+
+    /// `post` starts the client at most once. It writes `word` unescaped behind `/v1/intake/` in the model's
+    /// `requestUri`, so callers must supply any `word` in a form suitable for a single URI path segment.
+    ///
+    /// # Errors
+    ///
+    /// `Fault::Home` and `Fault::Start` precede the call. On `Fault::Late`, `Fault::Long` or `Fault::Status`, the front
+    /// may already hold the event.
+    pub fn post(&self, front: &str, word: Option<&str>, event: &[u8]) -> Result<Operated, Fault> {
+        let text =
+            word.map(|word| INTAKE_MODEL.replace("/v1/intake", &format!("/v1/intake/{word}")));
+        let mut words = INTAKE_ARGUMENTS.to_vec();
+        words.extend([self.region.as_str(), "--endpoint-url", front]);
+        let ahead = |home: &Path| {
+            let model = Placed::new(home, text.as_deref().unwrap_or(INTAKE_MODEL))?;
+            let copy = Copied::new(home, event).map_err(|_| Fault::Home)?;
+            Ok((model, copy))
+        };
+        let (_placed, child, output) = self.run(&words, operated, Fault::Status, ahead)?;
         let status = exited(&child.0).ok().flatten().ok_or(Fault::Status)?;
         Ok((status.code(), output))
     }
@@ -459,12 +500,12 @@ impl Drop for Held {
 struct Placed(PathBuf);
 
 impl Placed {
-    fn new(home: &Path) -> Result<Self, Fault> {
+    fn new(home: &Path, model: &str) -> Result<Self, Fault> {
         fs::create_dir(home.join(".aws")).map_err(|_| Fault::Home)?;
         let placed = Self(home.to_path_buf());
         let file = home.join(MODEL_PATH);
         let dir = file.parent().ok_or(Fault::Home)?;
-        let written = fs::create_dir_all(dir).and_then(|()| fs::write(&file, MODEL));
+        let written = fs::create_dir_all(dir).and_then(|()| fs::write(&file, model));
         written.map(|()| placed).map_err(|_| Fault::Home)
     }
 }
@@ -476,6 +517,26 @@ impl Drop for Placed {
         for dir in file.ancestors().skip(1).take_while(|dir| *dir != self.0) {
             let _ = fs::remove_dir(dir);
         }
+    }
+}
+
+struct Copied(PathBuf);
+
+impl Copied {
+    fn new(home: &Path, event: &[u8]) -> io::Result<Self> {
+        let path = home.join("event");
+        let mut options = File::options();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(&path)?;
+        let copied = Self(path);
+        file.write_all(event)?;
+        Ok(copied)
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 

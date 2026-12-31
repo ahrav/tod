@@ -1,20 +1,57 @@
 # Runbook
 
-The procedures that an operator follows by hand on a host that runs the service of the package `tod`. One file holds
-one procedure:
+The procedures that an operator follows by hand on a host that runs the service of the package `tod`, or on a host that
+sends events to one. One file holds one procedure:
 
 - `a-start-refused-by-the-word-rows.md`: a start or `tod status` is refused because a main file and its log are not of
   one life: `rows` on the record store, or `cover`, `index` or `tail` on a file of any store. Or a line holds
-  `behind a frame that fails` or `stands past the last position`: read "Three lines end at the copy aside" there.
+  `behind a frame that fails`, `stands past the last position`, `does not stand as it was written` or
+  `find the log's first block as it was written`: read "Three lines end at the copy aside" there.
+- The same page, its step 7: the unit reads `ActiveState=failed` while `tod status` ends at status 0 with
+  `service status=healthy ... process=gone`. The process has ended, and `health.json` is its last word. Set the names there,
+  and read the unit's last lines by `journalctl -r -o cat -u <unit>`. With no refusal among those of the last process, as
+  that step tells one, start the unit by it: it has the look at the start limit. At a refusal read "The line of a refusal"
+  of its step 5.
+- The same page: the health document reads `degraded` with `log_pass_held`, or a line of the running service holds
+  `refused the pass at its log's cut length`: set the names there, and read "A held log" of its step 7.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
   prints `form_level=2` to one that prints `form_level=3`. Or a start or a word of the earlier build ends with
   `the record store's form level 3 is newer than this binary's form level 2`: set the names there and go to its point 6.
+- `a-deploy-of-a-new-build.md`: the unit serves a root by one build of `tod` and is to serve the same root by another. Or
+  the unit was changed to the new build, and the earlier one is to serve again: set the names there and go to its point 9.
+  Or a kill of the service fell into a provider call: read its point 7.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
+- `the-carry-word.md`: a directory of event files is to reach a deployment's intake, or `tod carry` ends at status 1.
+- `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
+  one with none. Or a start ends with a line that holds
+  `the root holds intake alone, and a configured service needs a fresh root` or
+  `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `: read "The refusal lines"
+  there.
+  A line that holds `TOD_PROJECTS` on a root that served configured is read by `a-configured-root-gains-projects.md`.
+- `a-configured-root-gains-projects.md`: a root that serves configured is to hold its first project or one more. Or a
+  start of it ends with a line that holds `TOD_PROJECTS`, also behind `tod serve: agent: `: read "The refusals" there.
+- `the-way-back-from-a-configured-root.md`: a deployment that serves from a configured root is to serve from the root
+  kept aside again. Or the line of a refused start ends with
+  `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`.
+- No page holds this state: `tod status` at the operator's endpoint ends with `tod status: the status read failed`,
+  and the service ends `unhealthy` with `stores` behind it, for example at a damaged spend row of an idle scope. Say no
+  further `tod status` beside the service, since each can end it again. Stop, and hand over that line with the unit's last.
+- `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or
+  the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
+- `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
+  `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
+  service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line
+  of a refused start holds `in TOD_PROJECTS differs from the stored cap, <share>`, where that share is to change or a cap
+  word was said on this root. Behind a cap word the lines
+  `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` and
+  `the shares sum to more than TOD_SPEND_CAP` lead there too, and no way back is owed. Each of the three goes ahead of the
+  entries above. The page reads the stored caps ahead of any setting.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
-sets `data`, the name that every later command uses; the steps, each with its command, its good end and what its other
+sets `data`, the name that every later command uses, or `events` in `the-carry-word.md`, which works on no root; the
+steps, each with its command, its good end and what its other
 ends mean; a cleanup, where the steps leave paths behind; and "What was measured". A place such as
 `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` names the code that a sentence was read in.
 
@@ -38,11 +75,24 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   Each row of `fuser -v` names a process that has the path open, with two exceptions. A `c` under `ACCESS` marks a
   process whose current directory is that path, such as your own shell: leave the directory, and read again. A row with
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
-  does not exist says that this log is absent, which is no fault.
-- *End* a process that a read names: the unit's main process by the stop of step 1 of
+  does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
+  prints the same line for a link with no target.
+- *End* a process that a read names. On a stopped root one read, with root's rights, goes ahead of ending any process but the
+  unit's own: `fuser -v "${data:?}"/blobs/*`. A process that it names at a compartment's file, `<id>.db` with its `-wal` and
+  `-shm`, ends by `kill -KILL <pid>` alone, whichever read sent you here: take "A holder of a compartment's file" in step 5 of
+  `a-start-refused-by-the-word-rows.md`. Each other one ends so: the unit's main process by the stop of step 1 of
   `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
-  printed.
+  printed. At a process that is neither, stop: the read changed nothing on the root. Write its process id and its command
+  line into the deployment's record and ask whose it is, since no line of these pages ends another's process.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text
   names a cure for an end, do the cure and run the same command again in place of the stop.
+- `old_work`, `pending_after_ms` and `oldest_pending_age_ms` are members of each source of the health document, the answer
+  of `GET /v1/health` (`Source`, `crates/tod/src/serve/health.rs`). The document's `status` does not follow them
+  (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints the
+  last alone, on the line that opens with `source=`, and that is the typed read. With no front named, as
+  `env -u TOD_FRONT_FOR tod status "${data:?}"` has it (check 3 of step 5 of `a-start-refused-by-the-word-rows.md`), it
+  needs a stopped root: beside a running service that form ends at status 3 with no such line. No bound stands on the
+  document's age: it can read `healthy` while it is old, so read its `host_ms` against the clock. No line of these pages
+  and no code gives a command that reads the document.

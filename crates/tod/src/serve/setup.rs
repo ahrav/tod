@@ -75,7 +75,7 @@ pub(super) fn root_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceC
     read_root_of(store, of).ok().flatten()
 }
 
-fn read_root_of(
+pub(super) fn read_root_of(
     store: &dyn RecordStore,
     of: &SourceId,
 ) -> Result<Option<(SourceCursor, Scope)>, PortError> {
@@ -98,6 +98,19 @@ fn read_root_of(
     Ok(root.then_some((cursor, scope)))
 }
 
+pub(super) fn scope_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceCursor, Scope)> {
+    let cursor = store.get(&Key::SourceCursor(of.clone())).ok()??;
+    let Record::SourceCursor(cursor) = cursor.into_record() else {
+        return None;
+    };
+    let scope = store.get(&Key::Scope(cursor.scope)).ok()??;
+    let Record::Scope(scope) = scope.into_record() else {
+        return None;
+    };
+    let own = scope.id == cursor.scope && scope.id != ScopeId::STORE && scope.is_well_formed();
+    own.then_some((cursor, scope))
+}
+
 pub(super) fn check_cursor(spool: &Path, cursor: Position, last: Position) -> Result<(), Refusal> {
     if cursor > last {
         let (stored, last) = (cursor.get(), last.get());
@@ -116,6 +129,75 @@ pub struct Opened {
     /// Keeping `lease` last holds the data directory's lock while `Opened` drops its four handles. Callers must
     /// keep `Opened` alive until all cloned handles drop.
     pub lease: Lock,
+}
+
+/// Keeping `lease` last holds the data directory's lock while `Held` drops its handles.
+pub(super) struct Held {
+    pub stores: Stores,
+    pub spool: IntakeSpool,
+    pin: File,
+    sink_identity: (u64, u64, u32),
+    lease: Lock,
+}
+
+type Repair = fn(&Path) -> Result<(), OpenError>;
+
+#[derive(Clone, Copy)]
+pub struct Handles<'a> {
+    pub records: &'a SqliteStore,
+    pub blobs: &'a FsBlobStore,
+    pub spool: &'a IntakeSpool,
+}
+
+impl Held {
+    pub(super) fn handles(&self) -> Handles<'_> {
+        Handles {
+            records: &self.stores.records,
+            blobs: &self.stores.blobs,
+            spool: &self.spool,
+        }
+    }
+
+    pub(super) fn fold(&self, data: &Path) -> Result<(), Refusal> {
+        let folded = self.stores.records.fold().map_err(stores::Error::Records);
+        folded.map_err(refused(Reason::Stores, data.display()))
+    }
+
+    pub(super) fn written(self, data: &Path, repair: Repair) -> Result<Opened, Refusal> {
+        let destination = self.sink(data, repair)?;
+        self.write(data)?;
+        Ok(self.opened(destination))
+    }
+
+    pub(super) fn sink(&self, data: &Path, repair: Repair) -> Result<FileDestination, Refusal> {
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", self.pin.as_raw_fd()));
+        let destination = repair(&pinned).and_then(|()| FileDestination::open(&pinned));
+        destination.map_err(refused_at(Reason::Sink, data, SINK))
+    }
+
+    pub(super) fn write(&self, data: &Path) -> Result<(), Refusal> {
+        self.fold(data)?;
+        let released = self.stores.blobs.release();
+        released.map_err(|error| unread_blob(data, error))?;
+        let folded = self.spool.fold();
+        folded.map_err(refused_at(Reason::Spool, data, SPOOL))
+    }
+
+    pub(super) fn opened(self, destination: FileDestination) -> Opened {
+        Opened {
+            records: Arc::new(self.stores.records),
+            blobs: Arc::new(self.stores.blobs),
+            spool: Arc::new(self.spool),
+            sink: Arc::new(destination),
+            sink_identity: self.sink_identity,
+            lease: self.lease,
+        }
+    }
+}
+
+pub(super) fn unread_blob(data: &Path, found: impl std::fmt::Display) -> Refusal {
+    let found = format!("the blob of no bytes does not read back: {found}");
+    Refusal::new(Reason::Stores, data.join(BLOBS).display(), found)
 }
 
 /// `set_up` requires a readable mask with `mask & 0o700 == 0` and a readable file size limit equal to
@@ -142,6 +224,18 @@ pub fn set_up_named(
     stops: &Stops,
     fns: HostFns,
 ) -> Result<Opened, Refusal> {
+    set_up_held(layout, store_clock, publish, ids, stops, fns)?
+        .written(layout.data(), FileDestination::repair)
+}
+
+pub(super) fn set_up_held(
+    layout: &Layout,
+    store_clock: &HostClock,
+    publish: &BTreeSet<DestinationId>,
+    ids: (&dyn Clock, &dyn Entropy),
+    stops: &Stops,
+    fns: HostFns,
+) -> Result<Held, Refusal> {
     let mask = (fns.umask)();
     if mask.is_none_or(|mask| mask & 0o700 != 0) {
         let found = mask.map_or_else(|| "unreadable".to_owned(), |mask| format!("{mask:04o}"));
@@ -426,21 +520,13 @@ fn open(
     store_clock: &HostClock,
     lease: Lock,
     fns: HostFns,
-) -> Result<Opened, Refusal> {
+) -> Result<Held, Refusal> {
     let tod = layout.tod();
     File::open(tod)
         .and_then(|dir| (fns.sync)(&dir))
         .map_err(refused(Reason::Stores, tod.display()))?;
     let (data, uid) = (layout.data(), layout.user());
-    judge_with(
-        data,
-        uid,
-        store_clock,
-        lease,
-        fns,
-        stores::open_on,
-        FileDestination::repair,
-    )
+    first_steps(data, uid, store_clock, lease, fns, stores::open_held_on)
 }
 
 /// `every_main_file` includes the spool's main file when its directory exists, after the compartment and record files.
@@ -472,16 +558,15 @@ pub fn judge(
     lease: Lock,
     fns: HostFns,
 ) -> Result<Opened, Refusal> {
-    judge_with(data, uid, store_clock, lease, fns, stores::open_on, |_| {
-        Ok(())
-    })
+    let open_stores = stores::open_held_on;
+    judge_with(data, uid, store_clock, lease, fns, open_stores, |_| Ok(()))
 }
 
 /// `judge_as_found` preserves the record store's form level.
 ///
 /// # Errors
 ///
-/// `judge_as_found` returns a `Refusal` with `Reason::Stores` when `stores::open_as_found_on` returns an error.
+/// `judge_as_found` returns a `Refusal` with `Reason::Stores` when `stores::open_held_as_found_on` returns an error.
 pub fn judge_as_found(
     data: &Path,
     uid: u32,
@@ -495,7 +580,7 @@ pub fn judge_as_found(
         store_clock,
         lease,
         fns,
-        stores::open_as_found_on,
+        stores::open_held_as_found_on,
         |_| Ok(()),
     )
 }
@@ -509,8 +594,19 @@ fn judge_with(
     lease: Lock,
     fns: HostFns,
     open_stores: fn(&Path, HostClock) -> Result<Stores, stores::Error>,
-    repair: fn(&Path) -> Result<(), OpenError>,
+    repair: Repair,
 ) -> Result<Opened, Refusal> {
+    first_steps(data, uid, store_clock, lease, fns, open_stores)?.written(data, repair)
+}
+
+pub(super) fn first_steps(
+    data: &Path,
+    uid: u32,
+    store_clock: &HostClock,
+    lease: Lock,
+    fns: HostFns,
+    open_stores: fn(&Path, HostClock) -> Result<Stores, stores::Error>,
+) -> Result<Held, Refusal> {
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
     let records_main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
     let spool_main = spool.join(tod_intake_spool::FILE_NAME);
@@ -547,7 +643,8 @@ fn judge_with(
     }
     listed(&data.join(BLOBS), uid)?;
     let mains = every_main_file(data).map_err(refused(Reason::Stores, data.display()))?;
-    fns.drop_logs(&mains).map_err(|error| match &error {
+    let advised = fns.drop_logs_advised(&mains);
+    let advised = advised.map_err(|error| match &error {
         stores::Error::Held(main)
         | stores::Error::Log(main, _)
         | stores::Error::Told(main, _)
@@ -563,13 +660,18 @@ fn judge_with(
     if let Some((main, found)) = fns.read_pairs(&mains) {
         return Err(Refusal::new(reason(main), main.display(), found));
     }
+    // Closing a descriptor drops the process's record locks on that file, so `read_named_blocks` runs before
+    // `open_stores`.
+    let named = stores::read_named_blocks(&advised, fns.read_range);
     let opened =
         open_stores(data, store_clock.clone()).map_err(refused(Reason::Stores, data.display()))?;
+    for (main, pieces) in named {
+        opened.blobs.read_behind_puts(main, pieces, fns.read_range);
+    }
     if let Some(fault) = opened.blobs.root_fault() {
         let blobs = data.join(BLOBS);
         return Err(Refusal::new(Reason::Stores, blobs.display(), fault));
     }
-    // `open_sole` empties the spool's log, so this check runs first and its refusal keeps the log's bytes.
     for source in [Source::Held.id(), Source::Triage.id()] {
         let root = read_root_of(&opened.records, &source);
         if let Some((cursor, _)) = root.map_err(refused_at(Reason::Stores, data, RECORDS))? {
@@ -578,7 +680,9 @@ fn judge_with(
             check_cursor(&spool, cursor.position, last)?;
         }
     }
-    let spool = IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
+    opened.blobs.hold();
+    let spool =
+        IntakeSpool::open_sole_held(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     let at = || refused(Reason::Sink, sink.display());
     let unknown = || {
         Refusal::new(
@@ -597,14 +701,10 @@ fn judge_with(
     if !found.is_file() || found.nlink() != 1 || found.uid() != uid || found.mode() & 0o077 != 0 {
         return Err(Refusal::new(Reason::Sink, sink.display(), state(&found)));
     }
-    let pinned = PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
-    let destination = repair(&pinned).and_then(|()| FileDestination::open(&pinned));
-    let destination = destination.map_err(refused(Reason::Sink, sink.display()))?;
-    Ok(Opened {
-        records: Arc::new(opened.records),
-        blobs: Arc::new(opened.blobs),
-        spool: Arc::new(spool),
-        sink: Arc::new(destination),
+    Ok(Held {
+        stores: opened,
+        spool,
+        pin,
         sink_identity: (found.dev(), found.ino(), uid),
         lease,
     })

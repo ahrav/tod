@@ -15,9 +15,9 @@ use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned, SupportedProtocolVersion,
 };
 use tod_listener_https::{
-    ANCHOR_BYTES, ANSWER, Action, Answer, BODY, CHAIN_BYTES, Closed, Code, Gate, HEAD, Handler,
-    HeadError, Listener, ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER,
-    Refusals, Refused, Serving, Transport, WORKERS, WorkerClock,
+    ANCHOR_BYTES, ANSWER, Action, Answer, BODY, CHAIN_BYTES, Closed, Code, Cutoff, Gate, HEAD,
+    Handler, HeadError, Listener, ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER,
+    Query, Refusals, Refused, Serving, Transport, WORKERS, WorkerClock,
 };
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1572,13 +1572,13 @@ mod gt_5_no_bypass {
             ],
             "the lines that open or build an `Admission`"
         );
-        let built = "Ok(Admission {\n            action,\n            length,\n            principal,\n        })";
+        let built = "Ok(Admission {\n            action,\n            query,\n            length,\n            principal,\n        })";
         let gate = texts.iter().find(|text| text.contains("impl Admission {"));
         let gate = gate.expect("the gate's module");
         assert_eq!(
             gate.matches(built).count(),
             1,
-            "one literal names each of the three fields and no rest"
+            "one literal names each of the four fields and no rest"
         );
         assert_eq!(
             lines(&|line| line.contains("-> Admission") || line.contains("<Admission")),
@@ -1598,7 +1598,17 @@ mod gt_5_no_bypass {
             .and_then(|text| text.split_once("impl Admission {"))
             .expect("the gate's module");
         let (methods, _) = rest.split_once("\n}\n").expect("the block's end");
-        assert_eq!(methods.matches("fn ").count(), 3, "{methods}");
+        let signatures = methods.lines().filter(|line| line.contains("fn "));
+        assert_eq!(
+            signatures.map(str::trim).collect::<Vec<_>>(),
+            [
+                "pub fn action(&self) -> Action {",
+                "pub fn query(&self) -> Query {",
+                "pub fn length(&self) -> u64 {",
+                "pub fn principal(&self) -> &str {",
+            ],
+            "the methods of an `Admission`, in order"
+        );
         assert!(!methods.contains("Self"), "{methods}");
         let by_default = (
             <Probe<tod_listener_https::Admission>>::BY_DEFAULT,
@@ -1772,7 +1782,7 @@ mod ls_1_one_bind_site {
             calls,
             [
                 "let listener = bound(args, &reader, &reads.references)?;",
-                "fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Refusal> {",
+                "fn bound(args: &Args, reader: &Reader, references: &References) -> Result<(Bound, Gated), Refusal> {",
             ],
             "the wiring's one `bound(` is its own function, which binds through `Listener::bind`"
         );
@@ -2814,6 +2824,7 @@ fn wired(keys: &Keys, bundle: &str) -> (Listener, Refusals) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
     action: Action,
+    query: Query,
     principal: String,
     length: u64,
     body: Vec<u8>,
@@ -2843,6 +2854,7 @@ fn recording() -> (Handler, Log) {
         let ended = body.read_to_end(&mut read).map(|_| ());
         kept.lock().expect("the handler's log").push(Seen {
             action: admission.action(),
+            query: admission.query(),
             principal: admission.principal().to_owned(),
             length: admission.length(),
             body: read,
@@ -3055,6 +3067,7 @@ mod gt_6_verified_connection_only {
             assert_eq!(answer, (answered(), Ok(())), "{version:?}");
         }
         let admitted = Seen {
+            query: Query::default(),
             action: Action::Health,
             principal: "arn:case:role/front".to_owned(),
             length: 0,
@@ -3852,6 +3865,7 @@ mod ls_3_declared_length_on_a_verified_connection {
                 assert_eq!(answer, (answered(), Ok(())), "{version:?} {target}");
                 let last = seen(&served.log).pop().expect("an admission");
                 let expected = Seen {
+                    query: Query::default(),
                     action,
                     principal: "arn:case:role/front".to_owned(),
                     length: action.bound(),
@@ -4801,6 +4815,7 @@ mod gt_5_admission_through_the_anchor {
         let answer = talk(address, &presenting(&keys, &TLS13, &anchor), &probe);
         assert_eq!(answer, (answered(), Ok(())));
         let admitted = Seen {
+            query: Query::default(),
             action: Action::Intake,
             principal: "arn:case:role/front".to_owned(),
             length: 15,
@@ -5152,6 +5167,7 @@ mod body_bytes_beside_the_head {
                     "{version:?} {shown}: one read behind the handshake"
                 );
                 let expected = Seen {
+                    query: Query::default(),
                     action: Action::Intake,
                     principal: "arn:case:role/front".to_owned(),
                     length: 256,
@@ -5343,5 +5359,253 @@ mod eight_and_more_overlapping_admitted_requests {
             .env(ROLE, "overlap");
         let checkpoints = ["@overlap 8 admitted and 2 queued", "@overlap answered"];
         child_case(&mut command, &checkpoints, 0);
+    }
+}
+
+mod project_intakes {
+    use super::*;
+
+    const WORDS: [Option<&str>; 3] = [Some("a-b"), None, Some("a")];
+    const PATHS: [&str; 3] = ["/v1/intake/a-b", "/v1/intake", "/v1/intake/a"];
+    const PRINCIPAL: &str = "arn:case:role/front";
+
+    fn serve_projects(keys: &Keys, bundle: &str, words: &[Option<&str>]) -> Wired {
+        let gate = Gate::for_projects(bundle, words).expect("the trust anchor");
+        let refusals = gate.refusals();
+        let listener = Listener::new(&keys.key, &keys.chain, gate).expect("the wired listener");
+        let bound = listener.bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let bound = bound.expect("a bind on loopback");
+        let (address, (handler, log)) = (bound.address(), recording());
+        Wired {
+            _serving: bound.serve(handler).expect("the workers start"),
+            address,
+            refusals,
+            log,
+        }
+    }
+
+    /// The actions that the handler sees for `targets` in order; every other target reads the one refusal.
+    fn admitted(words: &[Option<&str>], targets: &[(&str, &str)]) -> Vec<(usize, Action)> {
+        let (keys, front) = (keys(), front("case front"));
+        let served = serve_projects(&keys, &front.pem, words);
+        let config = presenting(&keys, &TLS13, &front);
+        let mut admitted = Vec::new();
+        for (at, (method, target)) in targets.iter().enumerate() {
+            let sent = principal(method, target, PRINCIPAL, b"");
+            let (answer, read) = talk(served.address, &config, &sent);
+            assert_eq!(read, Ok(()), "{method} {target}");
+            if answer == answered() {
+                let last = seen(&served.log).pop().expect("an admission");
+                admitted.push((at, last.action));
+            } else {
+                assert_eq!(answer, REFUSAL, "{method} {target}");
+            }
+        }
+        assert_eq!(
+            seen(&served.log).len(),
+            admitted.len(),
+            "the handler's count"
+        );
+        let refused = u64::try_from(targets.len() - admitted.len()).expect("a count");
+        assert_eq!(served.refusals.read().verified, refused);
+        admitted
+    }
+
+    #[test]
+    fn each_word_s_path_admits_a_post_as_its_place_and_every_near_miss_reads_the_refusal() {
+        let mut targets: Vec<_> = PATHS.map(|path| ("POST", path)).into();
+        targets.extend(
+            PAIRS[1..]
+                .iter()
+                .map(|(method, target, _)| (*method, *target)),
+        );
+        targets.extend(PATHS.map(|path| ("GET", path)));
+        targets.extend(["post", "PUT", "HEAD"].map(|method| (method, PATHS[2])));
+        let near = [
+            "/v1/intake/",
+            "/v1/intake/a/",
+            "/v1/intake/a?x=1",
+            "/v1/intake/a?",
+            "/v1/intake/a/b",
+            "/v1/intake/a-",
+            "/v1/intake/ab",
+            "/v1/intake/b",
+            "/v1/intake/A",
+            "/v1/Intake/a",
+            "/v1/intake/%61",
+            "/v1/intake%2Fa",
+            "/v1/intake//a",
+            "//v1/intake/a",
+            "/v1/intake/./a",
+            "/v1/intake/a;x=1",
+            "/v1/intake?a",
+            "/v1/a",
+        ];
+        targets.extend(near.map(|target| ("POST", target)));
+        let landed = [Action::Health, Action::Reports, Action::Operator];
+        let own = [0, 1, 2].map(Action::ProjectIntake);
+        let expected: Vec<_> = own.into_iter().chain(landed).enumerate().collect();
+        assert_eq!(admitted(&WORDS, &targets), expected);
+    }
+
+    #[test]
+    fn the_landed_path_is_refused_where_each_project_has_a_word_and_is_the_landed_action_with_none()
+    {
+        let targets = [("POST", "/v1/intake"), ("POST", "/v1/intake/a")];
+        let own = Action::ProjectIntake(0);
+        assert_eq!(admitted(&[Some("a")], &targets), [(1, own)]);
+        assert_eq!(admitted(&[None], &targets), [(0, own)]);
+        assert_eq!(admitted(&[], &targets), [(0, Action::Intake)]);
+    }
+
+    #[test]
+    fn each_project_s_path_has_the_landed_bound_and_refuses_what_the_landed_path_refuses() {
+        assert_eq!(Action::ProjectIntake(7).bound(), Action::Intake.bound());
+        let (keys, front) = (keys(), front("case front"));
+        let served = serve_projects(&keys, &front.pem, &WORDS);
+        let config = presenting(&keys, &TLS13, &front);
+        let direct = versioned(&keys, &TLS13).with_no_client_auth();
+        let length = usize::try_from(Action::Intake.bound()).expect("a length");
+        let body: Vec<u8> = (0..=u8::MAX).cycle().take(length).collect();
+        let one = format!("{PRINCIPAL_HEADER}: {PRINCIPAL}\r\n");
+        for (at, path) in PATHS.into_iter().enumerate() {
+            let whole = principal("POST", path, PRINCIPAL, &body);
+            assert_eq!(
+                talk(served.address, &config, &whole).0,
+                answered(),
+                "{path}"
+            );
+            let last = seen(&served.log).pop().expect("an admission");
+            assert_eq!(
+                (last.action, last.ended),
+                (Action::ProjectIntake(at), Ok(()))
+            );
+            assert!(last.body == body, "{path}: the body read whole");
+            let over = format!("{one}Content-Length: {}\r\n", body.len() + 1);
+            let refused = [
+                (&config, over.as_str()),
+                (&config, &one),
+                (&config, "Content-Length: 0\r\n"),
+                (&config, &format!("{one}Transfer-Encoding: chunked\r\n")),
+                (&config, &format!("{one}{one}Content-Length: 0\r\n")),
+                (
+                    &Arc::new(direct.clone()),
+                    &format!("{one}Content-Length: 0\r\n"),
+                ),
+            ];
+            for (config, lines) in refused {
+                let sent = request("POST", path, lines, b"");
+                assert_eq!(
+                    talk(served.address, config, &sent).0,
+                    REFUSAL,
+                    "{path} {lines}"
+                );
+            }
+        }
+        assert_eq!(seen(&served.log).len(), 3);
+        let read = served.refusals.read();
+        assert_eq!((read.direct, read.verified), (3, 15));
+    }
+
+    #[test]
+    fn a_query_on_another_pair_reads_the_refusal_and_no_handler_runs() {
+        let targets = [
+            ("POST", "/v1/intake?limit=1"),
+            ("POST", "/v1/intake/a?limit=1"),
+            ("POST", "/v1/intake/a?cursor=0"),
+            ("POST", "/v1/operator?limit=1"),
+            ("GET", "/v1/health?limit=1"),
+            ("POST", "/v1/reports?limit=1"),
+            ("GET", "/v1/reports/?limit=1"),
+            ("GET", "/v1/other?limit=1"),
+            ("GET", "/?limit=1"),
+        ];
+        for words in [&[][..], &WORDS] {
+            assert_eq!(admitted(words, &targets), []);
+        }
+    }
+
+    #[test]
+    fn a_word_with_a_question_mark_admits_no_target_and_the_word_ahead_of_it_admits_its_own() {
+        let targets = [("POST", "/v1/intake/a?limit=1"), ("POST", "/v1/intake/a")];
+        let (marked, own) = (Some("a?limit=1"), Action::ProjectIntake(1));
+        assert_eq!(admitted(&[marked], &targets), []);
+        assert_eq!(admitted(&[marked, Some("a")], &targets), [(1, own)]);
+    }
+
+    #[test]
+    fn a_bundle_that_anchors_no_gate_anchors_none_for_projects() {
+        let refused = Gate::for_projects("no certificate", &WORDS).err();
+        assert_eq!(refused, Some(ListenerError::Anchor));
+    }
+
+    #[test]
+    fn a_word_held_twice_is_admitted_as_the_place_of_its_first_entry() {
+        let words = [Some("a"), None, Some("a"), None, Some("b")];
+        let targets = PATHS.map(|path| ("POST", path));
+        let own = [(1, 1), (2, 0)].map(|(at, place)| (at, Action::ProjectIntake(place)));
+        assert_eq!(admitted(&words, &targets), own);
+        let last = [("POST", "/v1/intake/b")];
+        assert_eq!(admitted(&words, &last), [(0, Action::ProjectIntake(4))]);
+    }
+}
+
+mod queries_of_the_reports {
+    use super::*;
+
+    const TABLE: &str = include_str!("../../../fixtures/listener/queries.txt");
+    const PRINCIPAL: &str = "arn:case:role/front";
+
+    fn spelled(query: Query) -> Vec<String> {
+        let cursor = query.offset.map(|offset| match query.cutoff {
+            Some(Cutoff { bytes, lines }) => format!("cursor={offset}.{bytes}.{lines}"),
+            None => format!("cursor={offset}"),
+        });
+        let limit = query.limit.map(|limit| format!("limit={limit}"));
+        cursor.into_iter().chain(limit).collect()
+    }
+
+    #[test]
+    fn each_text_of_the_table_reads_its_verdict_and_an_admitted_one_stands_as_its_numbers() {
+        let (keys, front) = (keys(), front("case front"));
+        let served = serve_wired(&keys, &front.pem);
+        let config = presenting(&keys, &TLS13, &front);
+        let direct = Arc::new(versioned(&keys, &TLS13).with_no_client_auth());
+        let ask = |config: &Arc<ClientConfig>, target: &str| {
+            let sent = principal("GET", target, PRINCIPAL, b"");
+            let (answer, read) = talk(served.address, config, &sent);
+            assert_eq!(read, Ok(()), "{target}");
+            let seen = std::mem::take(&mut *served.log.lock().expect("the log"));
+            let queries: Vec<_> = seen.into_iter().map(|seen| seen.query).collect();
+            (answer, queries)
+        };
+        let refusal = || (REFUSAL.to_vec(), vec![]);
+        let plain = (answered(), vec![Query::default()]);
+        assert_eq!(ask(&config, "/v1/reports"), plain);
+        let mut counts = Refused {
+            direct: 0,
+            verified: 0,
+        };
+        for row in TABLE.lines() {
+            let (verdict, text) = row.split_once(' ').unwrap_or((row, ""));
+            let target = format!("/v1/reports?{text}");
+            let read = ask(&config, &target);
+            if verdict == "admitted" {
+                let (answer, queries) = read;
+                assert_eq!(answer, answered(), "{row}");
+                let mut pairs: Vec<_> = text.split('&').collect();
+                pairs.sort_unstable();
+                let queries: Vec<_> = queries.into_iter().map(spelled).collect();
+                assert_eq!(queries, [pairs], "{row}");
+                assert_eq!(ask(&direct, &target), refusal(), "{row}");
+                counts.direct += 1;
+            } else {
+                assert_eq!(verdict, "refused", "{row}");
+                assert_eq!(read, refusal(), "{row}");
+                counts.verified += 1;
+            }
+            assert_eq!(served.refusals.read(), counts, "{row}");
+        }
+        assert!(counts.direct > 0 && counts.verified > 0, "{counts:?}");
     }
 }

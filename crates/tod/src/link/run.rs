@@ -38,6 +38,8 @@ impl Unstarted {
 }
 
 pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
+    // Security boundary: a library caller may pass `true`, and only `test-no-unit` lets `test` skip `admitted`.
+    let test = cfg!(feature = "test-no-unit") && test;
     if !test {
         let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
         admitted(&status, &mut io::stdout(), &mut io::stdin())?;
