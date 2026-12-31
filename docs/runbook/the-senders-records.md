@@ -17,11 +17,10 @@ first command. With one of them missing go back to the caller (`README.md` lists
 - `<when>`: the caller's rule on which `absent` and `other` are sent, and from which moment. Send none outside it, and none ahead of it.
   What a caller bars is sent by no class and by no exception of this page.
 
-*The run with no record* is the caller's `tod check` ahead of this page. Take its `tod` here. Where the caller has no such run take the one
-that the root's unit starts, and say `tod check "${checked:?}"` with it once: at another end than status 0 go by the list of "The run".
-*The copy* is the one that `<checked>` is. Where `<checked>` is none, "ahead of the copy" and "when the copy was taken" mean the stop of
-its unit, "this copy" is `<checked>`, and no line of a `<lacking>` counts as `absent`. A line of `sed`, `sort`, `awk` or `wc` on a fault
-is no good end, whatever status stands behind it.
+*The run with no record* is the caller's `tod check` ahead of this page. Take its `tod` here. Where the caller has none take the one that
+the root's unit starts, and say `tod check "${checked:?}"` with it once: at another end than status 0 go by the list of "The run". *The
+copy* is the one that `<checked>` is. Where it is none, "ahead of the copy" and "when the copy was taken" mean the stop of its unit, "this
+copy" is `<checked>`, and no line of a `<lacking>` counts as `absent`. A fault that `sed`, `sort`, `awk` or `wc` prints is no good end.
 
 ## The probe
 
@@ -40,10 +39,9 @@ record with no `project` it ends by `not judged: a stored project` where the roo
 **At `a read failed: `, `no line` or a usage line that ends with `[<record>]`** the word did not read the probe, which says nothing of
 the build: correct the file or the quotes, and run it again. **At `line 1: form` or another usage line** read the command as typed, and
 the file by `jq -c . "<probe>"`. Where both are as above the `tod` is an older one, and its classes do not show that the root
-holds no project. `tod version` can print one line for both, so this probe alone tells them apart. An older `tod` goes on only where it
-ended at `form` and the deployment's record says that no start named a project, by lines that state none. Else leave `project` on
-the lines, which it refuses, and take "Where no comparison is made". **At any other end** correct the cause and run it again. At the
-same end again go to `<stop>`.
+holds no project. `tod version` can print one line for both, so this probe alone tells them apart. An older `tod` goes on only where
+it ended at `form` and the deployment's record says that no start named a project, by lines that state none. Else take "Where no
+comparison is made", with `project` left on the lines. **At any other end,** and at the same end twice behind a cure, go to `<stop>`.
 
 ## What `project` holds
 
@@ -78,8 +76,8 @@ delivery, or takes the class of another delivery of that id. So the name comes f
 memory. An `absent` delivery is sent on the path that names its project now, and one whose line holds `null` or that has
 several lines on the path that its sender posts on now.
 
-Ahead of any split, count the lines of the whole record by what `project` holds, and print each id with more than one line.
-`<projects>` and `<ids>` are new files beside `<record>`:
+On a root that holds projects count the lines of the whole record by what `project` holds, ahead of any split, and print each id with
+more than one line. `<projects>` and `<ids>` are new files beside `<record>`:
 
     jq -r 'if has("project") then .project // "null" else "no member" end' "<record>" > "<projects>"; echo "$?"
     sort "<projects>" | uniq -c
@@ -119,8 +117,8 @@ root holds the delivery by another.
 
       tod check "${checked:?}" "<lacking>" > "<told>" 2>&1; echo "$?"
 
-  - **`tod check: not judged: a project of the record` at status 1:** each line of `<lacking>` counts as `absent` where the
-    deployment's record shows that this copy was taken ahead of the start that first named the project. Else stop, and hand the
+  - **`tod check: not judged: a project of the record` at status 1:** each line of `<lacking>` counts as `absent` in `<checked>`, and in no
+    other root, where the deployment's record shows that this copy was taken ahead of the start that first named the project. Else stop, and hand the
     root to whoever owns the deployment: a project's cursor under another valid kind gives the same line. The file stands beside
     `<absent>`: take the second look for it, read the sender's marks in its own `<send>`, where a 202 is the same stop, and
     send its deliveries as those of `<absent>`, both under the rule of several lines. `<rest>` is the `<record>` of the next
@@ -217,9 +215,12 @@ record of no line:
 `<lacking>` times one more. Where `<elsewhere>` would pass 1,048,576 lines, split `<absent>` at its line ends ahead of the
 look, and take each part by itself, with an `<elsewhere>`, a `<told>` and a `<send>` of its own. At another status of
 `tod status` go to `<stop>`. `<elsewhere>` holds each line once for each other place where the root can hold it. Run the
-word on it as on a record, with a `<told>` of its own:
+word on it as on a record, with a `<told>` of its own. A hit whose work is done has no line there: its one sign is `done=<n>` on the last
+line. This prints each line of `<elsewhere>` that `<told>` does not name, with its number, as many as that `<n>`:
 
-- **A line reads any other class:** the name in the first record was wrong. Correct it from the deployment's record by the two
+    awk -F '[= ]' 'NR == FNR { if ($1 == "line") n[$2]; next } !(FNR in n) { print FNR ": " $0 }' "<told>" "<elsewhere>"
+
+- **A line reads any other class, `done` among them:** the name in the first record was wrong. Correct it from the deployment's record by the two
   lines at the end of this entry, send nothing for it, take its 202 for no stop, and run the word on the corrected record. In two cases the first
   line stands. Where the other place is another line of a delivery with several, their rule holds. Where the sender's
   records show a post of that id on both paths, the hit is the other delivery's. One wrong name prints the same lines, and the
@@ -245,9 +246,9 @@ word on it as on a record, with a `<told>` of its own:
 
   **Good end:** 0 with no line of `sed`. `<told>` is the one that the deployment's record holds for the run on this `<elsewhere>`, and
   `ids=<n>` on its last line is the count of `<elsewhere>`: an equal count alone is no proof. Write down `wc -l < "<send>"`. It is the
-  count of `<absent>` where each line of `<elsewhere>` reads `absent`, and else a lower one. At any other end read no mark in `<send>`
-  and send nothing by it: correct the path, and run the line again. On jq 1.6 its time grows with the square of the deliveries
-  (read in its source): split a long `<absent>` as above.
+  count of `<absent>` where each line of `<elsewhere>` reads `absent`, and else a lower one. At any other end send nothing by `<send>`
+  and read no mark in it: correct the path, and run the line again. By its source jq 1.6 takes a time that grows with the square of the
+  deliveries here: split a long `<absent>` as above.
 
   This adds the lines of two posts of one id on both paths, once, by their numbers in `<absent>` (`cat -n`), and counts `<send>`:
 
@@ -331,8 +332,8 @@ the pending layout steps.
 *Played* on 31 December 2026 by the release build of `0bb44927d`, once each on one host, on a made root of two projects: every command
 line of this page, over a record with `done`, `absent`, `other` and `unbound`, a wrong name, a delivery with three lines and a project
 that the root lacks, and three bad records, at `form`, `no line` and `a read failed: `. Once each on a second root of that kind: the
-probe at an absent, an empty and a malformed file; `<send>` by the right `<told>`, by that of the first run and by none; and the look at
-`other`. Earlier plays stand in "What was measured" of `a-copy-of-the-data-directory.md` (the probe by an older `tod`, and a comparison
-by a build that refuses `project`) and of `a-start-refused-by-the-word-rows.md` (`cursors=`). No record names the build of the two
-sendings under a wrong name. **Not played** in these runs: any other sending, a split record, an older `tod`, two posts of one id on
-both paths behind `added=`, the other classes and ends, a root that is no copy, and the way back to a caller.
+probe at an absent, an empty and a malformed file; `<send>` by the right `<told>`, by that of the first run and by none; the lines of
+`<elsewhere>` with none in `<told>`; and the look at `other`. Earlier plays stand in "What was measured" of two pages: the probe by an
+older `tod` and a comparison by a build that refuses `project` in `a-copy-of-the-data-directory.md`, and `cursors=` in
+`a-start-refused-by-the-word-rows.md`. No record names the build of the two sendings under a wrong name. **Not played** in these runs:
+any other sending, a split record, an older `tod`, two posts of one id behind `added=`, other classes and ends, and a root that is no copy.

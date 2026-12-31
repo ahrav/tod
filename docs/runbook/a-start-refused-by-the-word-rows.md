@@ -58,8 +58,8 @@ hides a pass that the volume lost, and the root needs the whole copy.
   keeps the root whole. Lay no older copy over it on this line alone.
 - A service that came up ends with
   `tod serve: stores: <data>/blobs: find no whole commit behind a frame that fails failed: other error, code 0`
-  (`BEHIND`, the same file; `Faults::named`, `crates/tod/src/serve/run.rs`): it met such a log in a compartment other
-  than that of the intake's root scope.
+  (`BEHIND`, the same file; `Faults::named`, `crates/tod/src/serve/run.rs`): it met such a log in a compartment other than those that a
+  start reads, that of `intake` and on a configured root that of `triage`.
 - A start, `tod status` or `tod replace-spool` ends with
   `spool: <data>/spool: the stored cursor <n> stands past the last position <m>`. The line names no source: it can stand
   for the cursor of `intake`, for that of `triage` or for that of a stored project. The act is the same for each, the copy
@@ -212,11 +212,11 @@ step 6 says where both stand.
 Behind step 1 hold off each launcher of an independent writer or reader, and start none of them again until step 7. Quit no
 such program ahead of this read, since its own quit can lose what the kill of *End* keeps (`README.md`).
 Read the holders with root's rights, since without them status 1 with no line is no proof here (`README.md`):
-`fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Take its rows by act 1 of step 6: a mount point first, then *End*, up to its good end.
-Where step 2 sent you to step 6, one at `<data>` or below it is a stop here too, since act 2 there moves no mount. On every other road
-it is none, as no step moves `<data>`: read the room by `df -h "${data%/*}"` then, on XFS, since every byte is written to it. An
+`fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Take its rows by act 1 of step 6: a mount point first, then *End*, up to its good end. An
 empty reading only describes that instant. If you cannot keep other programs
 off the root throughout recovery, stop before copying: a standalone spool writer does not take the directory lease.
+Where step 2 sent you to step 6, a mount point at `<data>` or below it is a stop here too, since act 2 there moves no mount. On every
+other road it is none: read the room by `df -h "${data%/*}"` then, on XFS, since every byte is written to it.
 
 For each copy, **open the flush session** before starting `cp`. In a second terminal set `data` to the recorded absolute
 path and run `: "${data:?}" && xfs_io -r "${data%/*}"`. This opens the destination's parent on its XFS volume. At the
@@ -346,7 +346,8 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   `another process holds the root` (`wire`, `crates/tod/src/serve/wire.rs`), whose lock stands on `<root>/var/tod`, the
   first path of each command below,
   `another process holds the lease` (`set_up_held`, `crates/tod/src/serve/setup.rs`),
-  `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`),
+  `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`), which `tod pause`, `tod resume` and
+  `tod cancel` print with no `stores: <file>: ` ahead, and beside which `tod check` can end at status 0, since it takes no such lease,
   `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`),
   `read the application id, the layout number and the base failed with code 5` (`CHECK`, the same file). The last text
   needs a spool's log that holds bytes, on a host that proves no lease.
@@ -402,12 +403,11 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
   End each process that it names, by the paragraph below. Behind status 1 with no row run the word or the start again. At the same
   line with no row there, stop (played once at each of the two lines, on a half-made copy laid by hand).
-  Nothing moves `<data>` here, so no look for a mount point goes ahead of an end.
 
   **A holder of a compartment's file,** `<data>/blobs/<id>.db` with its `-wal` and `-shm`, on a stopped root, ends by *End* of
   `README.md`, so by KILL alone, but for a service that a hand started. Good end: the read that named the process, said again, names
   none. Where it still names that id, or a new one, as where a launcher starts it again, hold the launcher off and end it once more. At
-  a third row stop (these three ends not played). Go back to the step that sent you.
+  a third row stop (these three ends not played). Nothing here moves `<data>`, so a mount point is no stop. Go back to the step that sent you.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`first_steps`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
@@ -432,7 +432,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     (`COMPARE`, `crates/tod-store-sqlite/src/lib.rs`): the header of `records/store.db-wal`.
   - `compare the log with the engine's index failed: other error, code 0` on a blob compartment, with no
     `the record store's adapter` ahead of it (`COMPARE`, `crates/tod-blob-fs/src/write.rs`): the header of that
-    compartment's log. The measurement did not record how this line opens.
+    compartment's log. It opens `tod serve: stores: <data>/blobs: the blob of no bytes does not read back: unavailable: ` (read outside).
   - `spool: <data>/spool: compare the log with the engine's index failed with code 0` (`COMPARE`,
     `crates/tod-intake-spool/src/lib.rs`): the spool's log, `spool/spool.db-wal`. The measurement names the store and not
     the fault.
@@ -440,6 +440,11 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     `code 11` (`CHECK`, the same file): the spool's main file, `spool/spool.db`.
   - `the blob store's adapter refused the store: NoMarker`, and the same with `Marker` (`enter`,
     `crates/tod-blob-fs/src/root.rs`): `blobs/LAYOUT`, gone or changed.
+- It ends with a line on a store's main file that is gone or empty: take step 6, since a whole copy alone helps (read outside on nine made
+  roots, with no main file changed). The lines: `<data>/records/store.db` or `<data>/spool/spool.db` with `: No such file or directory (os error 2)`;
+  `the store file's application id 0x0 is absent or another application's`; `the spool file's application id 0x0 differs from the spool's`;
+  and `stores: <data>/blobs: the blob of no bytes does not read back: `, which names no compartment, with `absent`, with
+  `refused: the compartment's file: ApplicationId { found: 0 }` or with `refused: the compartment's file: Unsupported { check: "refuse engine files beside no file" }`.
 - It is the line below, at this word: an older binary left the store short of a layout step, which the word refuses and a
   start runs (`validate`, `crates/tod-store-sqlite/src/lib.rs`).
 
@@ -819,10 +824,9 @@ apart, on a paused root.)
   of this build raises the store for good (`a-first-start-that-raises-the-record-store.md`). Start the unit by step 7, still paused,
   stop it by step 1, and say the same carry again: it is then written (played on a store laid at level 2). At another level, stop.
   From ticket 623 on a start that the stored cap refuses leaves level 2 where no layout step was pending, and the carry is refused by
-  this line again. Keep the pause. The start's line gives no leave to set `TOD_SPEND_CAP`: only where the deployment's record of today
-  names this unit as configured and the printed `<cap>` as its cap, set it to that. Where the record names another cap, say that one by
-  act 1, take the copy of act 2 anew, and set the name to it. Where the record says neither, and at `unread`, stop. Then start again as
-  above (read in the code, not played).
+  this line again. Keep the pause. Set `TOD_SPEND_CAP` to the printed `<cap>` only where the deployment's record of today names this unit
+  as configured, with that cap. Where it names another cap, say that one by act 1, take the copy of act 2 anew, and set the name to it.
+  Where it says neither, and at `unread`, stop. Then start again as above (read in the code, not played).
 - **No line gives a figure for a scope:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
 - **A figure was typed too high:** no word lowers a spend. The sign is a `settled_billionths` above the figure that act 3 wrote
   down. The word ends at status 0 all the same. Above its `cap_billionths` it has each later call of that scope denied, and no

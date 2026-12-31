@@ -143,8 +143,7 @@ yours. At any other answer go by "The pause" in point 2 of `a-deploy-of-a-new-bu
 word. A pause of someone else is theirs to end. A paused service takes the deliveries in, acknowledges them and begins no session
 (played). Behind the last healthy start of this page, that of step 1 and that of the whole range among them, lift your own
 pause. Where the deployment's record gives a front with its three values say `tod resume "${data:?}"` beside the service, with the
-names set as in step 1: status 3 with `no front is named for it` asks for them here too. In every other case, a record that does not
-say among them, stop the unit by step 1 of
+names set as in step 1: status 3 with `no front is named for it` asks for them here too. Else, a silent record too, stop the unit by step 1 of
 `a-start-refused-by-the-word-rows.md`, say the command above with `resume` for `pause`, and start the unit by step 7 there.
 Good end: status 0 with `paused=no`. At any other end of the resume, stop.
 
@@ -267,5 +266,4 @@ of its own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran 
   An outside operator played steps 1 and 2 at `32798ce13`, once, in units. On 31 December 2026 at `a1b2cbd183e5`, once each with no unit:
   with both lines at `range=open` and one position of `triage` spent the word replaced the spool. With two unread deliveries of `intake`
   and two of `triage` it named `intake`, and behind the pause, one start and one stop both lines read `unread=0` and the word ended well.
-  A row of `triage` laid by hand read `range=low`, and `range=ended` at no position left. The three branches at the head of step 1, its
-  write-down and the lift of the pause changed behind these plays and are not played as they stand.
+  A row of `triage` laid by hand read `range=low`, and `range=ended` at no position left. Not played: the branches of step 1, the lift.

@@ -349,7 +349,13 @@ sender read. Where two different bodies were posted under one id, the third kind
   a later body behind a 202, so at most one body of an id is sent.
 
 Before putting any body on the send list, check the standing root's `intake` key for that id, across all feeds, by the
-`tod` of the standing unit: `tod check "<root>/var/tod/data" "<record>"`. There `absent` is an absent key, and at a `tod`
+`tod` of the standing unit: `tod check "<root>/var/tod/data" "<record>"`. That root holds no project, so a line that states `project` ends
+the word at `tod check: not judged: a project of the record`, or an older `tod` at `tod check: the record: line 1: form`, and tells
+nothing of a key. Hand it such a record with the member off each line, as a new file:
+
+    jq -c 'del(.project)' "<record>" > "<record without project>"; echo "$?"
+
+Good end: status 0 (played, with the classes behind it). There `absent` is an absent key, and at a `tod`
 that takes no record, status 2 with `usage: `, nothing reads it. Only an absent key permits a send. With an
 identical stored body, hold the resend: record the existing task's outcome, or hand it over if it is not done. With a
 different stored body, or if the key or bytes cannot be verified, send nothing for that id and record it as unresolved.

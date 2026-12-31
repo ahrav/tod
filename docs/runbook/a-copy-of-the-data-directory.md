@@ -39,12 +39,11 @@ Take step 1 to its good end. Then read the holders with root's rights, and end e
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
 Good end: status 1 with no line, or status 0 with rows of mount points alone. **A mount point at `<data>` or below it** is no stop
-for the copy, which moves no directory. It is one for each start that counts on step 6 to lay this copy, such as that of a raise, of a
-gain or of a deploy, since act 2 there moves a directory and no mount: end no process then, make no such start, and hand that over. Of
-any other copy beside `<data>` write into its record that step 6 lays it over no such root. One at `<root>/var/tod` alone is no stop.
-`cp -a` copies what the mounted volume holds (one play), and writes every byte, whatever `xfs_info` prints. So the volume of the copy's
-name has to show more room than `du -sh "$data"` prints, here and at points 2 and 4: `df -h "${data%/*}"` for a copy beside `<data>`,
-and `df -h` on `<new>` for one into it. Stop where it does not.
+for the copy, which moves no directory. It is one for each start that counts on step 6 to lay this copy, as at a raise, a gain or a
+deploy, since act 2 there moves a directory and no mount: end no process then, make no such start, and hand that over. Write into the
+record of any other copy that step 6 lays it over no such root. One at `<root>/var/tod` alone is no stop. `cp -a` copies what the
+mounted volume holds (one play), and writes every byte, whatever `xfs_info` prints. So the volume of the copy's name has to show more
+room than `du -sh "$data"` prints, here and at points 2 and 4, or stop: `df -h "${data%/*}"`, and for a copy into `<new>` `df -h` on that.
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
 only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. A program that
@@ -64,7 +63,7 @@ it before then. These lines give no other way to take a copy:
   copy aside, then the stop. A word or a start of an earlier build on that root empties the spool's log all the same.
   From ticket 623 on, a start, `tod status` or `tod replace-spool` that this line or a later judgment ahead of the
   stores' writes refuses, such as one of a blob compartment's log, keeps the bytes of each main file and each nonempty
-  log where no layout step was pending at the start. An empty log can disappear and an index can change
+  log where no layout step was pending at the start. An empty log can disappear or be made anew, its mode and an index can change
   (`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). That holds for the cursor of a
   stored project too, whose line is the same. A `tod pause` can also end with the line of a compartment's log. It keeps
   that compartment's files, and by then it has copied the record store's log into its main file. The order here stays:
@@ -391,11 +390,11 @@ its name first, and read one line, the data directory of `<new>`:
 - `<back>`: "Behind the senders' records", below. `tod status` on the new root comes there, and then "Which root serves".
 - `<stop>`: "Any other end" in the list of `tod check` above. An `absent` line that a sender had marked 202 is that stop: the copy
   lacks what `<root>` had answered.
-- `<when>`: once the new unit has started healthy, and only where `<new>` serves by "Which root serves". Where `<root>` serves on,
-  send nothing by any class: `<root>` can hold what the copy lacks.
+- `<when>`: once the new unit has started healthy, and only where `<new>` serves by "Which root serves". Where `<root>` serves on, send
+  nothing to `<new>`, and no `other` anywhere. Once the unit of `<root>` has started healthy, an `absent` line with no mark goes there:
+  `<root>` can lack that body as the copy does, and it drops a repeat of an id that it holds, with no second session (played outside).
 - *`spooled`, `open` and `unbound`* wait for the start of the new unit. Ask "Which root serves" ahead of that start.
-- *`cursors=<n>`* goes by the builds that served `<root>` and each root that its data came from. At *`not judged: layout <n>`* do as
-  step 6 has it.
+- *`cursors=<n>`* goes by the builds of `<root>` and of each root that its data came from. *`not judged: layout <n>`* goes by step 6.
 
 Point 5 holds whatever `tod check` reads.
 
