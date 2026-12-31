@@ -726,9 +726,14 @@ pub const fn opens(verb: &Verb) -> bool {
             then: StepEnd::Finish,
             ..
         } => true,
-        Verb::CommitStep { destinations, .. } => destinations.len() + 2 > TRANSACTION_BOUND,
-        _ => false,
+        _ => over_bound(verb),
     }
+}
+
+#[must_use]
+pub const fn over_bound(verb: &Verb) -> bool {
+    matches!(verb, Verb::CommitStep { destinations, .. }
+        if destinations.len() + 2 > TRANSACTION_BOUND)
 }
 
 /// `least(beside)` is the minimum chain length at which a commit with `beside` entries beside the chain passes
