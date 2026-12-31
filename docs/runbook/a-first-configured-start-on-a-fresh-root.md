@@ -380,13 +380,10 @@ waits for the recorded word of whoever owns the deployment.
 
 ## 10. Reading a configured root, with no step
 
-- **A drain** is read on the row `triage` of the document of the running service, at `unread` 0 and `pending` 0. The
-  word on a stopped root is no such read, and its `spool` line is of `intake` alone: on 15 of 216 stops of one timing
-  it read drained with a bundle undone (played, three bundles a stop and sessions about 60 ms apart).
-  A root that holds projects has bundles that this row does not count, and a `spool` line for each project too: its
-  drain is the reading of act 3 of point 2 of `the-way-back-from-a-configured-root.md`, whose word prints alerts too.
-  Where no front is named, that word ends at status 3, and no command of this page reads a project's bundle beside the
-  running service: wait to the end of the longest wait, or stop the unit and read each project's lines of `tod status`.
+- **A drain** is read in one print of `tod status` with the senders stopped, beside the running service or on the stopped
+  root: act 3 of point 2 of `the-way-back-from-a-configured-root.md` names the lines, and the word prints alerts too.
+  Where no front is named, it ends at status 3 beside a running service: wait to the end of the longest wait, or stop the
+  unit and run it then. At status 0 with no line `spool source=triage` go on as "The state" of that page says.
 - **The row `intake`** reads `busy` with `pending` above 0 for good once a body of another feed is held (played, two
   rows: `intake` `busy` at `pending` 5 beside `triage` `quiet` at 0). The entry's Limits say of its `old_work`: "On a
   configured service the row `intake` of the health document reads `old_work` `true` from the time a held event is
@@ -416,10 +413,10 @@ waits for the recorded word of whoever owns the deployment.
 
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
   with `leases_held` at 1 and `passes` unchanged. `status` at the operator's endpoint answers at once and shows each
-  source's `last_good_check_age_ms` rising. A new delivery is answered 202 and waits in the spool. On a root with
-  projects the line `spool source=<label> ... project=<name>` of that `status` counts a bundle in `unread`, and the
-  document's member `projects` does not show it, since the document is of the loop's last pass. With no project a bundle
-  waits under `triage`, for which `status` prints no `unread`. While the host's clock runs evenly, one call turns no
+  source's `last_good_check_age_ms` rising. A new delivery is answered 202 and waits in the spool. That `status`
+  counts a bundle there in `unread`, on the line `spool source=triage` since issue 729's change (read in the code) or, on a
+  root with projects, `spool source=<label> ... project=<name>`. The document does not show it, since it is of the loop's
+  last pass. While the host's clock runs evenly, one call turns no
   source `stale`. The row `triage` or a project's source that reads so has another cause, such as lease renewals that the
   store refused or a forward step of the host's clock. Refused renewals do not hold back the check of `intake`, which the
   loop tries at each step. `docs/decisions/671-a-running-pass-with-a-renewal-left-due-hands-out-no-provider.md` holds

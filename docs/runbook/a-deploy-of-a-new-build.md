@@ -194,7 +194,10 @@ service that has died `tod status` reads the root itself and can end at status 0
 1. Run `tod status "${data:?}"`. Good end: status 0 with `paused=yes` and the `paused_at_ms` of point 2, the line
    `alert kind=pause subject=store`, and `store form_level=<n> layout=<n>` with the new build's `form_level` and
    `records_layout`, which the earlier one can have too. The `spool` lines read as at point 2, and an `alert kind=pending` is
-   of the pause. At another `paused_at_ms`, or at `the status read failed` (`README.md`), stop. **At a `spool` line more than at
+   of the pause. At another `paused_at_ms`, or at `the status read failed` (`README.md`), stop. One `spool` line more with
+   `source=triage` and no `project=`, at `range=open` and `append_failure_kind=-`, is of the good end and no gained project:
+   on a configured root a build prints it since issue 729's change. One such line less behind point 9 is of the good end
+   too, where the deployment's record shows the earlier build ahead of that change. **At a `spool` line more than at
    point 2,** with `project=<owner>/<name>` of an entry that nobody meant, the start gained a project. That is no ground for
    point 9 by itself: the build serves, and the way back does not take the project off. Keep the entry in the value, let no
    sender post to its path, go on with act 2, and hand the name to whoever owns the deployment, who reads point 1 of the page of
