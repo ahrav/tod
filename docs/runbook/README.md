@@ -79,12 +79,12 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
   does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
   prints the same line for a link with no target.
-- *End* a process that a read names at or below a data directory. The unit's main process ends by the stop of step 1 of
-  `a-start-refused-by-the-word-rows.md` alone. Each other one ends by `kill -KILL <pid>` alone, with the id that the read
-  printed: at every file, on a stopped root and beside a running service. Root's rights change what the read names, and not
-  the signal. Do not let the program quit, and send it no plain `kill <pid>`: its own close can take a log away with no sync
-  of the main file, and answered payloads can then be lost (decision file 677, "The limits"). KILL leaves the log, and a
-  program that only reads loses nothing by it.
+- *End* a process that a read names at or below a data directory, or at `<root>/var/tod` alone, where the lock of a start stands.
+  The unit's main process ends by the stop of step 1 of `a-start-refused-by-the-word-rows.md` alone. Each other one ends by
+  `kill -KILL <pid>` alone, with the id that the read printed: at every file, on a stopped root and beside a running service.
+  Root's rights change what the read names, and not the signal. Do not let the program quit, and send it no plain `kill <pid>`:
+  its own close can take a log away with no sync of the main file, and answered payloads can then be lost (decision file 677,
+  "The limits"). KILL leaves the log, and a program that only reads loses nothing by it.
   - *You started the program:* say that `kill -KILL <pid>`. A mount point in the read is no process: stop at one only where the step says so.
   - *Another person's program:* stop, since its owner ends it, by KILL alone too. The read changed nothing on the root.
     Write its process id and its command line into the deployment's record, ask whose it is, and hand this rule over with it.
