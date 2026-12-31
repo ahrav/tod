@@ -23,6 +23,9 @@ sends events to one. One file holds one procedure:
   the unit was changed to the new build, and the earlier one is to serve again: set the names there and go to its point 9.
   Or a kill of the service fell into a provider call: read its point 7.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
+- `the-senders-records.md`: the compare of what each sender posted with a stopped root. No procedure begins there: its callers are point
+  4 of `a-copy-of-the-data-directory.md`, step 6 of `a-start-refused-by-the-word-rows.md`, point 7 of
+  `a-first-configured-start-on-a-fresh-root.md` and point 4 of `the-way-back-from-a-configured-root.md`. Begin at yours.
 - `the-carry-word.md`: a directory of event files is to reach a deployment's intake, or `tod carry` ends at status 1.
 - `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
   one with none. Or a start ends with a line that holds
@@ -50,7 +53,8 @@ sends events to one. One file holds one procedure:
   entries above. The page reads the stored caps ahead of any setting.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
-sets `data`, the name that every later command uses, or `events` in `the-carry-word.md`, which works on no root; the
+sets `data`, the name that every later command uses (`events` in `the-carry-word.md`, which works on no root; for
+`the-senders-records.md` its caller sets `checked`); the
 steps, each with its command, its good end and what its other
 ends mean; a cleanup, where the steps leave paths behind; and "What was measured". A place such as
 `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` names the code that a sentence was read in.
@@ -77,13 +81,26 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
   does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
   prints the same line for a link with no target.
-- *End* a process that a read names. On a stopped root one read, with root's rights, goes ahead of ending any process but the
-  unit's own: `fuser -v "${data:?}"/blobs/*`. A process that it names at a compartment's file, `<id>.db` with its `-wal` and
-  `-shm`, ends by `kill -KILL <pid>` alone, whichever read sent you here: take "A holder of a compartment's file" in step 5 of
-  `a-start-refused-by-the-word-rows.md`. Each other one ends so: the unit's main process by the stop of step 1 of
-  `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
-  printed. At a process that is neither, stop: the read changed nothing on the root. Write its process id and its command
-  line into the deployment's record and ask whose it is, since no line of these pages ends another's process.
+- *End* a process that a read names at or below a data directory, or at `<root>/var/tod` alone, where the lock of a start stands.
+  The unit's main process ends by the stop of step 1 of `a-start-refused-by-the-word-rows.md` alone. Each other one, but a service that
+  a hand started, ends by `kill -KILL <pid>` alone: at every file, on a stopped root and beside a running service. Root's rights change
+  what the read names, and not the signal. Do not let the program quit, and send it no plain `kill <pid>`: its own last close can take
+  a log away with no sync of the main file, and a later loss of power or an earlier failed write of that file can then lose answered
+  payloads (decision file 677, "The limits"). KILL leaves the log and costs a reader nothing. A mount point is a stop by the step alone.
+  - *Ahead of the signal,* since an id can pass to another process: right behind the read write down the id with the line that
+    `ps -o lstart=,args= -p <pid>` prints, the start and the command line. Whoever sends the signal says that `ps` again directly ahead of
+    it. At another line, one with another start among them, or at none send nothing, and take the read again. A short time stays open between
+    the two. Where `kill` prints an error, stop. Good end: the read said again names the process no more (`ps` can still print it as `<defunct>`).
+  - *A `tod serve` that a hand started* (step 7 there), told by its command line, ends by a plain `kill <pid>` behind the same `ps`: a
+    KILL inside a provider call can charge a whole reservation, and the service's own close syncs the main file or leaves the log
+    (decision file 682). It waits for a call, up to 47 s: send nothing more in that time. On a configured root with a front take "The
+    pause" and "The sign" of point 2 of `a-deploy-of-a-new-build.md` first. With no front say no pause (not played).
+  - *Another person's program:* stop, since its owner ends it, by this rule too. The read changed nothing on the root.
+    Write its process id and the line of that `ps` into the deployment's record, ask whose it is, and hand this rule over with it.
+
+  Two programs stand outside this rule, since neither has a store's file open. The flush session of step 3 of
+  `a-start-refused-by-the-word-rows.md` ends by its `quit`. A pass of `the-carry-word.md` that you started ends by `kill <pid>`. A mark
+  *played* or *measured* of an end is of the rule at its play: a plain `kill <pid>`, but for a compartment's file on a stopped root.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text

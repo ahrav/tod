@@ -82,15 +82,18 @@ Write down the lines `alert `, `spend ` and `spool `. At `range=low` or `ended` 
 
 - **`paused=yes`:** at this page's own pause go on with the sign. At another `paused_at_ms`, or with none written down,
   someone else said it: stop, and leave its end to them. Once it has ended, take the deploy up at "The unit" above, anew.
-- **Status 3 with `no front is named for it`:** one of the three names is absent or out of its form: correct it. Where the
-  deployment has no front, say no pause, read "What a stop without the sign costs", and go to point 3.
+- **Status 3 with `no front is named for it`:** one of the three names is absent, out of its form or of another root: correct it. Where the
+  deployment has no front, say no pause, read "What a stop without the sign costs", and go to point 3. Where the record does not say, stop.
 - **Any other end,** another `append_failure_kind` among them: stop.
 
 **The room.** On each `spend` line take `settled_billionths` and `reserved_billionths` from `cap_billionths`. Good end: what is
-left holds more than two reservations of a call. "The size of a share" of the page of a gain says how one is computed, and that
+left holds what the calls that you want cost, the cut session's own among them, and two reservations of a call, the sum of
+*The new cap* in `a-scope-at-its-cap.md`. With two reservations and a little more left, the cut call passed and the source closed two
+calls later (29 outside plays). "The size of a share" of the page of a gain says how one is computed, and that
 line reads one as `reserved_billionths` while a call is in flight. At less, or where you cannot tell, one cut call can close
 that source until `tod spend cap` raises it (`a-scope-at-its-cap.md`), and a call can begin between a read and the pause: have
 the source's senders hold, wait until its `source` line reads `pending=0`, and pause then. Behind the pause they send again.
+Under an `alert kind=budget` its count falls behind a raised share alone: branch 5 of point 3 of `the-way-back-from-a-configured-root.md`.
 Where they cannot, stop. Leave this out where no line opens with `spend source=`: a build ahead of them can make calls too.
 
 **The pause.** Inside a call it cuts that session: the call in flight ends, the next one is refused, and the journal holds
@@ -180,6 +183,7 @@ printed `<share>`, with a copy of point 4 or with none, run `systemctl daemon-re
 changed nothing, and no start gains a project by this entry. Where an entry names a project that the root lacks, and at any
 other line on `TOD_PROJECTS`, a start can gain one for good: without a copy of point 4 change no entry, and take point 9. With a
 copy take no second one, and go on at `paused=yes` there only at this page's own pause. Its row on an unknown outcome holds.
+At `more than 8 entries`, with no copy too, take out the entries that the root lacks, run `systemctl daemon-reload`, and go on at act 2.
 Behind a healthy start come back to point 6. With no refusal, or no cure at hand, take point 9, but not at the first row.
 
 ## 6. Behind the start
@@ -303,7 +307,8 @@ of four rows on a root with two projects: a share one digit too high, missed or 
 build serving, an entry misspelled in both builds' value with the earlier one, and a further entry, which gained the root a
 project for good, with none. At `1f2b40f83` that row ended with the new build serving by point 6, and with the earlier one by
 point 9; a session inside a call at the pause, a share whose sender pauses, and a stop by the manager inside a call each passed
-once. The rows of point 7, the sentence behind them and the figures of point 3, with no session at work, are of plays apart.
+once. The rows of point 7, the sentence behind them and the figures of point 3, with no session at work, are of plays apart. The 29
+plays of "The room" are of a test build with a made provider and no session unit, on one host; no line here names its commit.
 
 **Not played:** what no play met of points 2 to 6, such as a `failed` unit at point 2; a word or a read through a front; points
 1, 4, 8, and a kill inside a deploy; a host restart; a real provider or agent; the system's manager; any other refused start.

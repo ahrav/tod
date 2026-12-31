@@ -73,9 +73,10 @@ No landed line says where a deployment keeps that binary: read that its `version
 - **Status 1 or 3:** read the line by "The line of a refusal" of step 5. One that holds `are not of one life` takes the
   first procedure from its start. Each row bars the start of point 5 until its act is done, but for the row of the
   pending layout steps, whose act is the start. None is pending on a store of the earlier build, since both builds print
-  `records_layout=4` (played). Behind the first procedure, and behind the end of a holder that may have written,
+  `records_layout=4` (played). Behind the first procedure, and behind the end of each holder,
   the copy of point 3 can lack what the root took in since: keep it, and begin again at point 2 with a new `at`, ahead
-  of a further word. "Every word" then counts from the new stop. Behind the end of any other holder run this word again.
+  of a further word. "Every word" then counts from the new stop. No read clears a holder: `F` under `ACCESS` of `fuser -v` marks a
+  file open for writing, a reader by `sqlite3 -readonly` has it at the log too (measured), and a file closed since shows no row.
 - **Any other end:** stop.
 
 Behind the good end, and ahead of point 5, take two more reads and write their ends down. At a bad end of either, stop
@@ -231,6 +232,7 @@ printed. The text marks what it took from this play as "second play". A row is o
   unit stays stopped.
 - **The program that the manager holds (points 5 and 7).** The manager reported the executable's path at status 0. The
   rows and the probe on a stopped unit stand on the page of a copy, as does the removal of a copy aside.
+- **The `F` of `fuser -v` (point 4):** read apart on 31 December 2026, once on one host, on a made store with a reader in a transaction.
 
 **Not played:** the lines of points 4 to 7 that changed behind `dc315488ed94`, but for those marked as played; a read of the holders with root's rights; a
 host restart; a kill, one behind the raise's commit among them; a refusal at point 4, one that holds `are not of one life`

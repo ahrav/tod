@@ -241,11 +241,16 @@ that discrepancy before a transfer. The compare passes only when every 202 is he
 classified as held or absent. A read that fails or leaves one unsettled is a stop. Record the held ids and the absent ids still
 queued at each sender: point 9 uses both lists.
 
-`tod check "${data:?}" "<record>"` makes the compare on the stopped root, one record a run. "The senders' records" of step 6
-says how a record is made and what each end means. The class `absent` is an absent id, `other` an unsettled one, and each
-other class, `open` among them, a held one. Status 0 of this word does not say that a start admits the root (point 4 of the
-copy page). At a stop, and where a sender has no record, send nothing again and take no first
-configured start (the word is played, this compare is not).
+`the-senders-records.md` makes the compare on the stopped root. It says how a record is made and what each end means. Set its
+name first, by `checked="${data:?}" && echo "$checked"`, which prints that data directory:
+
+- `<checked>`: the path that this printed. `<second>`: `<new>`, which stays as point 1 left it.
+- `<back>`: point 8, with every id settled. `<stop>`: send nothing again, and take no first configured start.
+- `<when>`: at point 9 alone, for an `absent` id that is still queued at its sender. No `other` is sent: it is a stop.
+
+The class `absent` is an absent id, `other` an unsettled one, and each
+other class, `open` among them, a held one. Status 0 of `tod check` does not say that a start admits the root (point 4 of the
+copy page). Where a sender has no record, take `<stop>` too (an outside operator played the entry from here, once on a made root).
 
 Where a root is to serve meanwhile, take step 1 on the new unit and hold it off as point 1 has it. Then start the
 standing unit by step 7, as the copy page's point 3 ends. What lifts the hold of its senders and starts them again: no
@@ -443,7 +448,8 @@ waits for the recorded word of whoever owns the deployment.
   or more behind that grant. Its `onset_ms` is the task's creation and not the time of the alert, and the line names no cause.
   Where `alert kind=unheld` names the same task, its operation lost its payload, and it came here by one grant each 30 s: take
   the act above. On a stopped root `operations_unheld=` above 0 on the line of `tod check` tells the same (read in the code).
-  Where `alert kind=budget` stands too, take `a-scope-at-its-cap.md`. Else wait: the task is claimed again behind its rest.
+  Where `alert kind=budget` stands too, take `a-scope-at-its-cap.md`. Else wait: the task is claimed again behind its rest. For 30 s behind
+  an end of the service the word prints fewer of these lines, until its last leases end: compare no count with one just behind a stop.
 - **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
   user. Before a start or a `tod resume` that lets a session run, apply point 6 to those copies and moved-aside directories.
   Leave `var/tod/client` and `var/tod/agent` in place under the service's user: the start checks their ownership
@@ -490,8 +496,9 @@ taken out starts unconfigured and needs none of it.
   prints no name that is left. What takes them out: no line. Read it in the record, and stop where it does not say. Where
   the refused unit is that of a copy, hold it off as point 1 has it: that `<new>` is not fresh, and point 1 asks for
   another. Then, where the unit of `<root>` does not run, start it by step 7 ahead of this page, and behind a copy as
-  "Which root serves" of the copy page has it. A build of a higher form level has raised the record store ahead of this
-  refusal (`open_on`, `crates/tod/src/stores.rs`, which `wire` runs ahead of `capped`), and
+  "Which root serves" of the copy page has it. This refusal leaves the record store's form level where no layout step was pending,
+  since `capped` comes ahead of the raise (`open`, `crates/tod/src/serve/wire.rs`). Where one was pending, a build of a higher form
+  level has raised it. The line does not tell the two apart, so treat the root as raised:
   `a-first-start-that-raises-the-record-store.md` says which builds then serve it. Played, two plays alike, under a unit
   with a restart policy: status 0 at `systemctl start`, the line five times in the journal, the unit `failed` 6 s on, and
   `health.json` at `unhealthy` with the reason `stores`.
@@ -593,7 +600,7 @@ a stand-in provider.
 - **An early stop:** the word read `pending=889` at status 0, and one repeat of the cure read 0 and 0.
 - **The refusals:** rows 1 to 3 and two lines of row 4, each line as quoted.
 
-**Not played:** the compare by a landed word; a session's unit, but for its state behind a clean end of the service;
+**Not played:** a transfer behind the compare by a landed word; a session's unit, but for its state behind a clean end of the service;
 a real provider, agent or sender; the default build's
 binary as the standing service; the system's manager; a read of the holders with root's rights; a boot. Of this page's
 own acts the rows of neither play name these, and the list names the main ones alone:
