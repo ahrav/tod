@@ -46,8 +46,8 @@ word list of a session's unit, which ticket 545 had tried on none. That trial is
 deployment and no placed program. The pull request of ticket 553 holds the figures.
 
 **What part 2 of the host run read, in both regions.** Lines DH-2 to DH-7 were read on a scratch root: in the first
-region on 30 December 2026 from 06:29 to 08:36 UTC, in the second on 31 December from 04:14 to 05:36. Each line passed in
-the first region. In the second each passed but DH-4, whose further reading is open there. Both regions ran one build of
+region on 30 December 2026 from 06:29 to 08:36 UTC, in the second on 31 December from 04:14 to 05:36, with a last read of
+files for DH-4 there at 10:16. Each line passed in both regions. Both regions ran one build of
 `4923b25fee94`, a commit of the default branch, with the feature `agent`. A launcher stood in the place of `main`. A made
 client beside it answered the start's three references from a made set and the two model calls from a file. In each region
 the program that makes the attempts ran in two sessions, 52 rows in each. As the control it ran 46 of these rows twice in
@@ -68,9 +68,10 @@ first one had left.
   and the open files of the service and of the stand-in under `/proc` did not open. The directories of the sessions and of
   the working places each showed one name, in the second session too. A session read the bundle in its own directory and
   could create no file there.
-- DH-4, its further reading: in the first region the service's user can read no file with a secret of the deployment
-  outside the covers. In the second a scan of each readable text file found a secret's form outside the covers in files of
-  installed packages and in the planted file, and in no other.
+- DH-4, its further reading: in both regions the read found no file outside the covers that the service's user can read and
+  that holds one of seven forms of a secret, but for files of installed packages and the planted file. The files closed to
+  other users were judged by their names too, and none was judged to hold a secret of the deployment. What this read does
+  not tell stands below, under what these readings leave open.
 - DH-5: of ten places where a session tried to create a file, its working place alone took one. That place took
   1,073,741,824 bytes and was then full. Behind both sessions the host held no queue, segment, file, session unit or core
   file of theirs. The first control's queue, segment and key outlived its unit, and each control left a core file.
@@ -104,9 +105,10 @@ manager stood in the same four namespaces. The start with another wrapper was re
 and the other rows of DH-2 and DH-4 rest on the properties of the session's unit, which the laid `tod` wrote, and on code
 behind that entry.
 
-**What these readings leave open.** In the second region part 3 of the host run and the stages chaos and stress are
-unread still, so what stands above for the scratch unit alone has not been read again there. The readings of part 2
-replace no working figure of the companion's section 2.17.
+**What these readings leave open.** In the second region part 3 of the host run is read on its scratch roots alone, and the
+stages chaos and stress are unread still. The deployment's own unit was laid there on 31 December and has not started, so
+what stands above for the scratch unit alone has not been read again there. The readings of part 2 replace no working
+figure of the companion's section 2.17.
 
 - In both regions nothing listened at the port that was tried on the host's private address, so that attempt has no
   control.
@@ -114,13 +116,11 @@ replace no working figure of the companion's section 2.17.
   there with nothing behind it. The table of the run asked for a connection, and the ticket's lead ruled the error a
   reading. A session's row on it shows that the file is hidden. That no session reaches the manager rests on the row of
   the bus socket, where the control connected.
-- The further reading of DH-4 is told by seven forms of a secret. In the first region it covers 818 files below four
-  places, 12 of them packed, and by a scan each readable text file of the host. One of the 818 has a packed file's name and
-  did not unpack. The scan read it if it holds no zero byte, and no pass read it if it holds one. A secret of another form,
-  or one laid behind the read, is not told.
-- In the second region the scan by these forms is read, at 05:36, over 41,275 readable files but for those that hold a
-  zero byte. Outside the covers 76 files stand there that are closed to other users. A judgment of each, on which the
-  sentence of DH-4 rests, has no reading yet, and neither has a read of the packed files.
+- The further reading of DH-4 is told by seven forms of a secret. In each region a scan covers each readable text file of
+  the host, and a second read covers the files below four places and unpacks the packed ones: 818 files in the first region
+  and 819 in the second, 12 of them packed in each. In each region one of these files has a packed file's name and did not
+  unpack. The scan read it if it holds no zero byte, and no pass read it if it holds one. A secret of another form, or one
+  laid behind the read, is not told.
 
 **What part 3 of the host run read in the first region.** On 30 December 2026 two scratch roots came first, from 11:35 to
 12:23 UTC. The fresh root and its unit were laid at 12:31, while the standing service ran. That service was stopped at
@@ -171,7 +171,9 @@ run came in through the front. The program is the build of part 2.
   that configuration reads DH-22 again.
 
 DH-9, DH-10, DH-14, DH-15, DH-22 and the refused bodies of DH-16 were read on the scratch roots, where the launcher and a
-made client stood again.
+made client stood again. In the second region these lines, DH-13 and the scratch root's clauses of DH-21 were read on 31
+December from 10:24 to 10:54 UTC and gave what stands above, but that behind signal 9 the session's unit was gone in 25 ms
+and the next session began after 25.4 s.
 
 **The first report on a real event.** Seed 130758 fails the simulation at `4923b25fee94` on
 `sim::i4::a_size_refusal_rests_on_one_state_of_the_chain` by its liveness bound. A search found it, and nobody planted it.
