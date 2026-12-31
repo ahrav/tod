@@ -61,7 +61,8 @@ hides a pass that the volume lost, and the root needs the whole copy.
   than that of the intake's root scope.
 - A start, `tod status` or `tod replace-spool` ends with
   `spool: <data>/spool: the stored cursor <n> stands past the last position <m>`. The line names no source: it can stand
-  for the cursor of `intake` or for that of `triage`. The act is the same for both, the copy aside and then the stop.
+  for the cursor of `intake`, for that of `triage` or for that of a stored project. The act is the same for each, the copy
+  aside and then the stop.
 
 **Two more lines end there, read in the code and not played.** Each names a log that the refusal kept:
 
@@ -112,14 +113,17 @@ word and no start of any build on this root, with the copy taken too:
   refused by the same line, and it has emptied the spool's log by then. Behind the line on the spool's log and behind the
   one on the record store's log it empties that log at its first word that opens that store, so the copy of the data
   directory comes ahead of a word of any build. `tod version` can print the same line for two builds.
-- A `tod status` at status 0 and a start that reads healthy clear neither of the first two lines: both open the
-  compartment of the intake's root scope alone.
+- A `tod status` at status 0 and a start that reads healthy clear neither of the first two lines: both read the empty blob
+  in the compartment of each registered source alone, so a first-use fault can stand in another compartment. Keep the
+  copy and stop.
 
-What the copy holds: behind the first line the compartment's log and file keep their bytes. A start, `tod status` and
-`tod replace-spool` open the spool ahead of that line, so by then the spool's log is empty. The frames of a sound log stand
-in `spool.db`, and the copy holds the spool as that word left it. `tod pause` opens no spool. Behind the line on the
-spool's log that log and `spool.db` keep their bytes, and behind the line on the record store's log that log and `store.db`
-keep theirs.
+What the copy holds: behind the first line the compartment's log and file keep their bytes. From ticket 623 on, a start,
+`tod status` and `tod replace-spool` keep the spool's log at that line too, and an index can change
+(`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). That rests on cases of
+`crates/tod/tests/service/refused_root.rs` and was not played on a host. An earlier build opens the spool ahead of that
+line, so by then the spool's log is empty. The frames of a sound log stand in `spool.db`, and the copy holds the spool as
+that word left it. `tod pause` opens no spool. Behind the line on the spool's log that log and `spool.db` keep their
+bytes, and behind the line on the record store's log that log and `store.db` keep theirs.
 
 ## Set the names
 
@@ -337,7 +341,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   the third cause below.
   `another process holds the root` (`wire`, `crates/tod/src/serve/wire.rs`), whose lock stands on `<root>/var/tod`, the
   first path of each command below,
-  `another process holds the lease` (`set_up_named`, `crates/tod/src/serve/setup.rs`),
+  `another process holds the lease` (`set_up_held`, `crates/tod/src/serve/setup.rs`),
   `no sole lease stood on <file> or its log` (`stores::Error::Held`, `crates/tod/src/stores.rs`),
   `hold the live spool failed with code 0` (`LIVE`, `crates/tod-intake-spool/src/lib.rs`),
   `read the application id, the layout number and the base failed with code 5` (`CHECK`, the same file). The last text
@@ -384,14 +388,14 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     have ended. Run the word or the start again once. At the same line again, stop. Leave a `spool.lock` that
     stands as it is: the name does not show that a program still holds the file or that a start can use it, and the remedy
     was read with the name absent alone.
-- It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
+- It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`first_steps`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
-  `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
+  `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
   `crates/tod-blob-fs/src/write.rs`), `whole commits stand in the spool's log behind a frame that fails` (`compare`,
   `crates/tod-intake-spool/src/lib.rs`), `whole commits stand in the store's log behind a frame that fails` (`inspect`,
   `crates/tod-store-sqlite/src/lib.rs`), `does not stand as it was written` (`inspect`,
-  `crates/tod-store-sqlite/src/lib.rs`; `compare`, `crates/tod-intake-spool/src/lib.rs`; `compare`,
-  `crates/tod-blob-fs/src/write.rs`) or `find the log's first block as it was written` (`compare`,
+  `crates/tod-store-sqlite/src/lib.rs`; `compare`, `crates/tod-intake-spool/src/lib.rs`; `NOT_AS_WRITTEN`,
+  `crates/tod-blob-fs/src/write.rs`) or `find the log's first block as it was written` (`FIRST_BLOCK`,
   `crates/tod-blob-fs/src/write.rs`; `Faults::named`, `crates/tod/src/serve/run.rs`): take "Three lines end at the copy
   aside" of "The state". Behind a start so refused the health file reads `unhealthy`, with the reason `spool` for the
   first and the third line and `stores` for the second and the fourth. For the lines on a log's first block the reason is
@@ -467,7 +471,7 @@ says nothing of the blob store where single files were laid (`a-copy-of-the-data
 
     copy=$(realpath -e "<the directory of that copy>") && test "$copy" != "${data:?}" && test -f "$copy/records/store.db" && test -d "$copy/blobs" && test -f "$copy/spool/spool.db" && test -f "$copy/sink.jsonl" && echo "$copy"
 
-Good end: status 0 with the path. The files and directories are those that a start asks for (`judge`,
+Good end: status 0 with the path. The files and directories are those that a start asks for (`first_steps`,
 `crates/tod/src/serve/setup.rs`). Write down when the copy was taken: the arrivals since then are the loss. At any other
 end the path is wrong or the copy lacks a part: correct the path and run the command again, or stop.
 
@@ -905,7 +909,7 @@ Then run `tod status`:
 
     env -u TOD_FRONT_FOR tod status "${data:?}"
 
-Good end: status 0. This word compares each main file with its log too (`judge_as_found` and `judge_with`,
+Good end: status 0. This word compares each main file with its log too (`first_steps`,
 `crates/tod/src/serve/setup.rs`), and a close
 by the host's `sqlite3` can write the log into the main file ahead of that look (https://www.sqlite.org/wal.html). Then
 run check 1 of step 5, to its good end.
@@ -928,7 +932,7 @@ counts as any other end. `tod status` prints no source there, so the deployment'
 `crates/tod/tests/serve.rs`), and the one start below would stand ahead of any pause (not played).
 
 Where `tod status` ends at the line of step 5 that names the pending layout steps, run check 1 of step 5 to its good end
-ahead of any start. `tod status` has compared the files with their logs ahead of that line (`judge_with`), and a start writes
+ahead of any start. `tod status` has compared the files with their logs ahead of that line (`first_steps`), and a start writes
 the pending steps into the store (`migrate`, `crates/tod-store-sqlite/src/lib.rs`). `tod check` judges no store of that
 layout ahead of that start, so the comparison with the senders above comes behind it (not played). Then take the act of that
 row: start the service once and read it as started healthy (step 7), and stop it by step 1. Record this directory as one that

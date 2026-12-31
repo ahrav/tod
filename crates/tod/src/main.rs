@@ -17,7 +17,7 @@ use tod::peer::{self, Ended, LinkProcess};
 use tod::serve::health::{self, Refusal};
 use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
-use tod::serve::setup::Opened;
+use tod::serve::setup::{Handles, Opened};
 use tod::serve::{account::Account, across, replace, spend, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
@@ -168,12 +168,15 @@ fn main() -> ExitCode {
             };
             let command = Command::Status { root: root.clone() };
             let failed = |text: String| (Exit::Failed, text);
-            let answer = match leased(&command) {
+            let now = tod_store_sqlite::system_clock();
+            let judge = |handles: Handles<'_>| {
+                act.is_some() || replace::replaceable(command.root(), handles, now)
+            };
+            let answer = match leased(&command, &judge) {
                 Ok(Leased::Served(opened)) => {
                     let done = match act {
                         Some(act) => spend::write(opened, act),
                         None => {
-                            let now = tod_store_sqlite::system_clock();
                             let exchange = tod_host_os::exchange::names;
                             replace::replace(command.root(), opened, now, exchange)
                         }
@@ -232,7 +235,7 @@ fn main() -> ExitCode {
             let (path, client) = (word.as_deref(), Client::system());
             carry::carry(&directory, path, front(), client, &mut out, &mut err)
         }
-        Ok(Line::Operator(command)) => match leased(&command) {
+        Ok(Line::Operator(command)) => match leased(&command, &|_| true) {
             Err(Unopened::Held) => held(&command, &mut out, &mut err),
             Err(Unopened::Refused(refusal)) => {
                 let word = command.word();
@@ -307,7 +310,7 @@ enum Unopened {
     Refused(Refusal),
 }
 
-fn leased(command: &Command) -> Result<Leased, Unopened> {
+fn leased(command: &Command, writes: &dyn Fn(Handles<'_>) -> bool) -> Result<Leased, Unopened> {
     let root = command.root();
     if tod::serve::setup::restoring(root).is_some() {
         return Err(Unopened::Failed(None));
@@ -329,7 +332,7 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
         return Err(Unopened::Failed(None));
     }
     if matches!(command, Command::Status { .. }) && layout::serves(root) {
-        return wire::judged(root, lease)
+        return wire::judged_where(root, lease, writes)
             .map(Leased::Served)
             .map_err(Unopened::Refused);
     }
