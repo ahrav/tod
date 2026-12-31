@@ -21,7 +21,9 @@ the `tod` of the root's own unit, each delivery that stands in the spool under `
 `Kernel::intake_health` gives the position and the pending count of one version of the cursor.
 
 - **`unread` also counts** a job's result, and an append that was answered 503 and stands.
-- **A body that sorts as held** stands under `intake`, and is in neither.
+- **A body that sorts as held** stands under `intake`, and is in neither. One of another feed than `dst` is such a body: it
+  is answered 202 and gets no task, and it shows in the `pending` of `source=intake`, which the page of the way back leaves
+  out. In one play it stood undone behind 0 on each judged line. `tod check` prints it as `unbound`.
 - **A repeat** leaves `unread` at its take-in and gets no event: the first body of its id is pending or done.
 - **An arrival that the take-in refuses for its size** stays in `unread` with each behind it, beside a `last_failure_kind`.
 - **An event of a cancelled task** stays in `pending` until a pass of the worker retires it (`retire`,
@@ -30,6 +32,10 @@ the `tod` of the root's own unit, each delivery that stands in the spool under `
   other order one that is taken in and acknowledged between could be in neither. One answered between is in neither, so a
   drain is read with the senders stopped.
 - **A damaged row** outside a source's positions or under the stored cursor refuses a stopped root; one above is in `unread`.
+
+An outside operator played commit `1294163cc325` on one host: in 158 ends of 158, on roots of no project and of two, the
+print counted each answered delivery that was not done, and it showed one inside a provider call that the health document
+did not show.
 
 ## The sentences that end
 

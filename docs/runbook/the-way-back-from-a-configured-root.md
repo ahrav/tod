@@ -119,7 +119,9 @@ of the copy and its read back (point 2). Where you cannot hold that order, never
 needs it.
 
 - *What the start does.* It ends at status 1 with the line of "The state", and it changed `spool/spool.db-shm` (played).
-  Where the log of the record store or of the spool still holds bytes it empties that log too (`validate`,
+  Since issue 623's change it keeps each log that holds bytes, but the record store's where a layout step is pending
+  (`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). Where the log of the record store
+  or of the spool still holds bytes, a build ahead of that change empties that log too (`validate`,
   `crates/tod-store-sqlite/src/lib.rs`; `empty_log`, `crates/tod-intake-spool/src/lib.rs`; read in the code). A spool's
   log in which the open tells an answered append behind a frame that fails is not emptied, and neither is a log of the
   record store in which a later commit stands behind such a frame: the start then ends at status 1, in the place of the
@@ -279,11 +281,14 @@ as in act 3 of point 2. At status 0 of act 3 take the first of these that holds,
    this pass is removed by "Cleanup" on the owner's word, ahead of that start; and this page is begun again from "The
    state" once the count reads 0.
 
+   Ahead of the resume below: where a line `alert kind=budget` names the scope of a judged source whose count is above 0, a
+   call was denied at that cap, and the count does not fall while the cap has no room for one. Raise it by `a-scope-at-its-cap.md`,
+   up to the start in its step 3, which point 2 makes here, or hand over. In a play the branch else cost a drain and a copy.
    Where both are so, run `env -u TOD_FRONT_FOR tod resume "$data"`. Good end: status 0 with `paused=no`. Set a new
    `at`, write it down, and take point 2 again from its act 2, with the senders still stopped. Where that start or point
    2 ends in a stop, hand over that the root is no longer paused. Take this branch once on the whole way back, since each
    further start can pay for a further session: at a second count above 0 leave the root paused, and stop. This order was
-   not played.
+   played by an outside operator ("What was measured").
 
 **At any other status** of a word, whatever it printed, read its line by "The line of a refusal" of step 5. Behind the
 end of a holder run the same word again. At every other line stop.
@@ -469,25 +474,27 @@ word was the release binary's. The agent was the repository's test agent, with n
 *A root that holds projects:* outside plays of 29 December 2026 at `92e8ff88e7e2`, or at the commit that the text names,
 one run a row on one host, with a made provider and a test agent. In one the wait ended at its longest: `source=triage`
 read `pending=0` and a project's line `pending=1`, so it took branch 5, and ended with nothing to send. One play of this
-page as of `4452566dbd35` met 42 compared ends. In the list below the wait and the branch are of a root with no project.
+page as of `4452566dbd35` met 42 compared ends. In the list below the wait is of a root with no project.
 
 *New with issue 729:* the drain and point 3 read one print each, point 3 makes no start, and branch 2 does not stop. The
 builder ran their commands on 30 December 2026 at `aa8a7655e9c7` and `1294163cc325`, on made roots on one host, with no
 session and a test client in the front's place: a running service at 0; a stopped root at each of the branches, branch 3
 by a planted failure and branch 5 at `unread=1`, with its resume and the drain behind it; and a unit that its restart
-policy started again in the drain. Each ended as the page of its commit says. The next list keeps branches 1 and 5.
+policy started again in the drain. Each ended as the page of its commit says. An outside operator then played the page
+of the second commit on one host, with sessions at work: in 158 ends of 158 the one print counted each answered delivery
+that was not done, and point 3 ran to each branch, branch 5 whole, in 57 typed acts. The next list keeps branch 1.
 
 *Measured* (point 1, the word of an earlier build): one outside measurement of 28 December 2026 on one host, aarch64 and
 XFS, each of the three roots once.
 
 *Read:* the lines of today's binary and the places in the code, at `1fd9b06ac0a4`.
 
-**Not played:** the one print of points 2 and 3 with sessions at work (read in the code); the stop at `unread=-`; the way
-on by the earlier page; act 2 of point 2 again at a line `service status=` (the print was read); the current process's
-journal on entry with the unit running; an occupied destination key; a start on a root whose spool's log is in the state that
+**Not played:** the stop at `unread=-`; the way on by the earlier page; act 2 of point 2 again at a line `service status=`
+(the print was read); the current process's journal on entry with the unit running; an occupied destination key; a start
+on a root whose spool's log is in the state that
 point 1 names, and act 4 behind the compare on such a root by a build ahead of issue 587's change; a start on a root
 whose record store's log is in the state that point 1 names, and act 4 behind the compare on such a root by a build
-ahead of issue 577's change; the compare by a landed word; the branch of point 3 above 0; `tod resume` on the kept root;
+ahead of issue 577's change; the compare by a landed word; `tod resume` on the kept root;
 a pause said through the running service; a pause that someone else set or that was lifted; a configured root that serves
 on behind a refused start; a drain that did not end in the longest wait; a start that the lines of the copy page ask for;
 a root with projects outside those plays; a session's unit, and so what a session can read beside `data`; a take-in that
