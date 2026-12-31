@@ -65,7 +65,7 @@ its own act of point 7 is done. A pass in between can end at status 0 with `left
 another project, and another sender then meets a 403 (the play in `the-carry-word.md`).
 
 What stops each sender and keeps it off until point 7: no line. Set a longest wait, and read the drain by act 3 of point
-2 of the way back's page. Read `paused` in the same document or print: a paused service claims no task, so at a pause
+2 of the way back's page. Read `paused` in the same print: a paused service claims no task, so at a pause
 stop, and leave its end to whoever set it. Go on with point 4 once the drain reads 0, or at the end of the wait,
 whatever it reads. A root with an undone bundle under a spent share never reads 0. A stop inside a provider call has its
 price by the unit's `KillMode` ("What a stop without the sign costs" of `a-deploy-of-a-new-build.md`),
