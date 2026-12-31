@@ -48,19 +48,25 @@ it before then. These lines give no other way to take a copy:
 - Behind a refusal that ends with `the stored cursor <n> stands past the last position <m>` an earlier build had emptied
   the spool's log, in each of 32 refusals on logs with one byte changed (measured at `c48f2880e4eb` and `7ca134c7b9d6`).
   A copy taken then holds less than one taken ahead of the first word that opens the stores. A build that judges the
-  cursor ahead of the spool's open (`judge_with`, `crates/tod/src/serve/setup.rs`) keeps the spool's files at that line,
-  for the cursor of `intake` and for that of `triage`. The line names no source, and the act is the same for both: the
-  copy aside, then the stop. A word or a start of an earlier build on that root empties the spool's log all the same. A
-  later refusal of the build that keeps them, such as one of a blob compartment's log, comes behind the spool's open: by
-  then the spool's log is empty, the frames of a sound one stand in `spool.db`, and the compartment's own log and file
-  keep their bytes.
+  cursor ahead of the spool's open (`first_steps`, `crates/tod/src/serve/setup.rs`) keeps the spool's files at that line,
+  for the cursor of `intake` and for that of `triage`. The line names no source, and the act is the same for each: the
+  copy aside, then the stop. A word or a start of an earlier build on that root empties the spool's log all the same.
+  From ticket 623 on, a start, `tod status` or `tod replace-spool` that this line or a later judgment ahead of the
+  stores' writes refuses, such as one of a blob compartment's log, keeps the bytes of each main file and each nonempty
+  log where no layout step was pending at the start. An empty log can disappear and an index can change
+  (`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). That holds for the cursor of a
+  stored project too, whose line is the same. A `tod pause` can also end with the line of a compartment's log. It keeps
+  that compartment's files, and by then it has copied the record store's log into its main file. The order here stays:
+  stop, copy, then the first word.
 
   Behind a refusal that ends with
   `spool: <data>/spool: the acknowledged position <n> stands above the stored cursor <m>` (`spooled`,
-  `crates/tod/src/serve/wire.rs`) the word had changed files of the three stores ahead of the line. That was measured
-  with the word of `c68eefe9b67e` on clones by reference of a running root whose service was configured for the agent, and
-  with that of `1336a6f62aa1` on two copies by `rsync -a`. A copy taken then does not hold the files as they stood ahead
-  of the word. At this line take no new copy, keep one that stands, and stop (step 5).
+  `crates/tod/src/serve/wire.rs`) the word of a build ahead of ticket 623 had changed files of the three stores ahead of
+  the line. That was measured with the word of `c68eefe9b67e` on clones by reference of a running root whose service was
+  configured for the agent, and with that of `1336a6f62aa1` on two copies by `rsync -a`. A copy taken then does not hold
+  the files as they stood ahead of the word. From that ticket on this line too is such a later judgment, and what the
+  paragraph above says of the main files and the logs holds for it. The act is the same behind each build: at this line
+  take no new copy, keep one that stands, and stop (step 5).
 
 ## 2. The copy
 
@@ -613,7 +619,7 @@ root (not played behind `tod check`):
 
     env -u TOD_FRONT_FOR tod status "${new:?}/var/tod/data"
 
-It compares each main file with its log as a start does, and opens the stores (`judge_as_found`,
+It compares each main file with its log as a start does, and opens the stores (`first_steps`,
 `crates/tod/src/serve/setup.rs`). A run at status 0 uses the logs, so from then on the root is no longer as laid, and the read
 back above tells nothing of it. A compartment's log of 4,096 frames or more that is not yet in its main file stays beside it,
 so the `-wal` files of the directory `blobs` travel with their main files, and none of them is removed by hand. Write its

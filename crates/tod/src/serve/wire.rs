@@ -24,6 +24,8 @@ use tod_core::{
     records::{CompartmentId, ContentHash},
 };
 #[cfg(feature = "listener-https")]
+use tod_destination_file::FileDestination;
+#[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
 #[cfg(feature = "listener-https")]
 use tod_intake_spool::IntakeSpool;
@@ -32,12 +34,12 @@ use tod_listener_https::{Bound, Gate, Listener, ListenerError};
 #[cfg(feature = "listener-https")]
 use tod_reference_reader::{Fault, Kind, Reader};
 #[cfg(feature = "listener-https")]
-use tod_store_sqlite::HostClock;
+use tod_store_sqlite::{HostClock, SqliteStore};
 
 use super::peer;
 use super::projects;
 use super::run::POSITIONS;
-use super::setup::Opened;
+use super::setup::{Handles, Opened};
 #[cfg(feature = "listener-https")]
 use super::{
     Reads, References, Stops,
@@ -160,8 +162,9 @@ pub fn wire(
     #[cfg(feature = "agent")]
     let program = reads.client.clone();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
-    let started = open(&layout, store_clock, &clock, stops, fns, &mut health).and_then(
-        |(opened, entropy, producer)| {
+    let started = open(args, &layout, store_clock, &clock, stops, fns, &mut health).and_then(
+        // When both bindings remain in scope, Rust drops `producer` before `opened`.
+        |(opened, entropy, producer, differs)| {
             let client = layout.client().display();
             layout
                 .make_client()
@@ -187,10 +190,12 @@ pub fn wire(
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
-            capped(&layout, &opened)?;
             if made.is_some() {
                 projects::compared(&*opened.records, &args.projects)
                     .map_err(|found| at_records(layout.data(), found))?;
+            }
+            if let Some(found) = differs {
+                return Err(at_records(layout.data(), found));
             }
             #[cfg(feature = "agent")]
             let made = match made {
@@ -321,29 +326,43 @@ const CHAIN: &str = "the chain reference";
 
 #[cfg(feature = "listener-https")]
 fn open(
+    args: &Args,
     layout: &Layout,
     store_clock: &HostClock,
     clock: &Arc<OsClock>,
     stops: &Stops,
     fns: HostFns,
     health: &mut HealthFile,
-) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool), Refusal> {
+) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool, Option<String>), Refusal> {
     let device = tod_host_os::RANDOM_DEVICE;
     let entropy = Arc::new(OsEntropy::system().map_err(refused(Reason::Stores, device))?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
-    let opened = setup::set_up_named(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
-    let spool = layout.data().join(SPOOL);
+    let steps = setup::set_up_held(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
+    let (data, records) = (layout.data(), &steps.stores.records);
+    let spool = data.join(SPOOL);
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
-    let scope = registered_in(layout.data(), &opened, &BTreeSet::new(), Some(health))?.scope();
-    store_admitted(&*opened.records, &*opened.blobs, scope, &[INTAKE, TRACKER])
-        .map_err(refused(Reason::Connections, layout.data().display()))?;
-    Ok((opened, entropy, producer))
+    if records.layout_pending() {
+        steps.fold(data)?;
+    }
+    let scope = registered_in(data, steps.handles(), &BTreeSet::new(), Some(health))?.scope();
+    capped(layout, records)?;
+    let compared = |_| projects::compared(records, &args.projects).err();
+    let differs = args.agent.as_ref().and_then(compared);
+    if differs.is_some() {
+        let destination = steps.sink(data, |_| Ok(()))?;
+        return Ok((steps.opened(destination), entropy, producer, differs));
+    }
+    let destination = steps.sink(data, FileDestination::repair)?;
+    steps.write(data)?;
+    store_admitted(records, &steps.stores.blobs, scope, &[INTAKE, TRACKER])
+        .map_err(refused(Reason::Connections, data.display()))?;
+    Ok((steps.opened(destination), entropy, producer, None))
 }
 
 #[cfg(feature = "listener-https")]
-fn capped(layout: &Layout, opened: &Opened) -> Result<(), Refusal> {
-    let (data, records, triage) = (layout.data(), &*opened.records, Source::Triage.id());
+fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
+    let (data, triage) = (layout.data(), Source::Triage.id());
     let row = records.get(&Key::SourceCursor(triage.clone()));
     let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
     let stored = setup::root_of(records, &triage).map(|(_, scope)| scope.budget.cap());
@@ -365,14 +384,27 @@ pub(super) fn at_records(data: &Path, found: impl std::fmt::Display) -> super::h
 }
 
 pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::health::Refusal> {
+    judged_where(data, lease, |_| true)
+}
+
+pub fn judged_where(
+    data: &Path,
+    lease: crate::stores::Lock,
+    writes: impl FnOnce(Handles<'_>) -> bool,
+) -> Result<Opened, super::health::Refusal> {
     use super::health::{Reason, refused};
     let data = crate::stores::resolve(data).map_err(refused(Reason::Stores, data.display()))?;
     let uid = crate::stores::run_user().map_err(refused(Reason::Stores, data.display()))?;
     let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
     let fns = super::host::HostFns::system();
-    let opened = super::setup::judge_as_found(&data, uid, &clock, lease, fns)?;
-    registered_in(&data, &opened, &Publish::new(), None)?;
-    Ok(opened)
+    let open_stores = crate::stores::open_held_as_found_on;
+    let steps = super::setup::first_steps(&data, uid, &clock, lease, fns, open_stores)?;
+    registered_in(&data, steps.handles(), &Publish::new(), None)?;
+    let destination = steps.sink(&data, |_| Ok(()))?;
+    if writes(steps.handles()) {
+        steps.write(&data)?;
+    }
+    Ok(steps.opened(destination))
 }
 
 type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;
@@ -380,17 +412,22 @@ type Registered = Result<CompartmentId, super::health::Reason>;
 
 pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
     let data = Path::new(super::layout::DATA);
-    registered_in(data, opened, publish, None).map_err(|refusal| refusal.reason())
+    let handles = Handles {
+        records: &opened.records,
+        blobs: &opened.blobs,
+        spool: &opened.spool,
+    };
+    registered_in(data, handles, publish, None).map_err(|refusal| refusal.reason())
 }
 
 fn registered_in(
     data: &Path,
-    opened: &Opened,
+    opened: Handles<'_>,
     publish: &Publish,
     mut health: Option<&mut super::health::HealthFile>,
 ) -> Result<CompartmentId, super::health::Refusal> {
     let refused = |found| Err(at_records(data, found));
-    let listed = projects::listed(&*opened.records).unwrap_or_default();
+    let listed = projects::listed(opened.records).unwrap_or_default();
     let paired = listed.others == projects::landed();
     if listed.stored.len() > projects::MOST {
         return refused(projects::CROWDED);
@@ -412,15 +449,14 @@ fn registered_in(
 
 fn placed(
     data: &Path,
-    opened: &Opened,
+    opened: Handles<'_>,
     source: &SourceId,
     publish: &Publish,
     paired: bool,
     health: Option<&mut super::health::HealthFile>,
 ) -> Result<CompartmentId, super::health::Refusal> {
-    use super::health::{Reason, Refusal};
     use super::setup;
-    let (cursor, scope) = setup::root_of(&*opened.records, source).ok_or_else(|| {
+    let (cursor, scope) = setup::root_of(opened.records, source).ok_or_else(|| {
         let name = source.as_str();
         let found = format!("the cursor of {name} or its scope does not read as a root scope");
         at_records(data, found)
@@ -444,9 +480,7 @@ fn placed(
         Err(error) => Some(error.to_string()),
     };
     if let Some(found) = found {
-        let found = format!("the blob of no bytes does not read back: {found}");
-        let blobs = data.join(crate::stores::BLOBS);
-        return Err(Refusal::new(Reason::Stores, blobs.display(), found));
+        return Err(setup::unread_blob(data, found));
     }
     spooled(data, opened, &cursor, health)?;
     Ok(compartment)
@@ -454,7 +488,7 @@ fn placed(
 
 fn spooled(
     data: &Path,
-    opened: &Opened,
+    opened: Handles<'_>,
     cursor: &SourceCursor,
     health: Option<&mut super::health::HealthFile>,
 ) -> Result<(), super::health::Refusal> {
@@ -489,7 +523,7 @@ pub(super) const fn covered(cursor: u64, acked: u64, last: u64, left: u64) -> bo
 }
 
 fn held(
-    opened: &Opened,
+    opened: Handles<'_>,
     source: &SourceId,
     (acked, cursor): (u64, u64),
     data: &Path,

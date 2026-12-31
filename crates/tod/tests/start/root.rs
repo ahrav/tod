@@ -31,7 +31,7 @@ fn private(name: &str) -> DestinationId {
     DestinationId::new(name).expect("a destination")
 }
 
-fn started(case: &Case, names: Names, stops: Stops, phases: Vec<Phase<'static>>) -> u8 {
+pub(super) fn started(case: &Case, names: Names, stops: Stops, phases: Vec<Phase<'static>>) -> u8 {
     let (keys, clock) = (support::keys(), StoreClock::at(START));
     let stand_in = StandIn::serving(&keys);
     let wait = configured::wait(&keys, phases);
@@ -244,20 +244,29 @@ fn child_holding_a_descriptor() {
 }
 
 #[test]
-fn a_descriptor_open_across_exec_is_named_ahead_of_a_root_of_intake_alone() {
+fn a_root_of_intake_alone_is_named_ahead_of_a_descriptor_open_across_exec() {
     let case = Case::new("start-inherited-alone");
     unconfigured(&case);
     let before = support::versioned(&opened(&case));
     let test = "root::child_holding_a_descriptor";
-    let ran = support::spawn(test, "configured", case.root(), &LINE);
-    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-    let line = String::from_utf8_lossy(&ran.stderr);
-    let named = line.starts_with("tod serve: stores: the process's descriptors: ");
-    assert!(named, "{line}");
-    let status = support::status(&case.layout());
-    assert_eq!(status, support::unhealthy("stores"));
+    let started = |case: &Case| {
+        let ran = support::spawn(test, "configured", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("stores"));
+        String::from_utf8_lossy(&ran.stderr).into_owned()
+    };
+    let records = case.layout().data().join(tod::stores::RECORDS);
+    let line = format!("tod serve: stores: {}: {FRESH}\n", records.display());
+    assert_eq!(started(&case), line);
     assert_eq!(support::versioned(&opened(&case)), before);
     refuses_a_root_of_intake_alone(&case);
+    case.finish();
+    let case = Case::new("start-inherited-configured");
+    wired(&case);
+    let line = started(&case);
+    let named = line.starts_with("tod serve: stores: the process's descriptors: ");
+    assert!(named, "{line}");
     case.finish();
 }
 
@@ -647,78 +656,26 @@ fn delivered(case: &Case, ids: &[&str]) -> Position {
 }
 
 #[test]
-fn a_triage_registration_that_stops_reading_behind_the_check_ends_an_unconfigured_start() {
-    let case = Case::new("start-scope-unread");
-    wired(&case);
-    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, unread";
-    refuses(&case, "scope unread behind the check", found);
-    case.finish();
-
-    let case = Case::new("start-cursor-unread");
-    wired(&case);
-    let role = "cursor unread behind the check";
-    let ran = support::spawn("root::child", role, case.root(), &LINE);
-    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-    let line = String::from_utf8_lossy(&ran.stderr);
-    let records = case.layout().data().join(tod::stores::RECORDS);
-    let opens = format!("tod serve: stores: {}: ", records.display());
-    assert!(line.starts_with(&opens), "{line}");
-    assert!(
-        !line.contains("TOD_SPEND_CAP"),
-        "the read's own error: {line}"
-    );
-    let out = String::from_utf8_lossy(&ran.stdout);
-    assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
-    let status = support::status(&case.layout());
-    assert_eq!(status, support::unhealthy("stores"));
-    case.finish();
-}
-
-#[test]
-fn child_of_a_triage_scope_that_fails_to_read() {
-    let Some((_, words)) = support::role() else {
-        return;
-    };
-    configured::close_inherited();
-    let dir = std::env::current_dir().expect("the child's working directory");
-    let (references, client) = support::given();
-    let wait = support::done_at_first_wait();
-    let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
-    host.on_launch = configured::child("fixed");
-    let layout = Layout::new(&dir).expect("the case root resolves");
-    let read = support::guarded_read();
-    let once = Once::new();
-    host.read_wait = Box::new(move |ended, within| {
-        once.call_once(|| {
-            let records = support::open_records(&layout, &StoreClock::at(START));
-            let scope = Key::Scope(configured::registered(&records, "triage").1.id);
-            drop(records);
-            let store = layout.data().join("records").join("store.db");
-            let store = rusqlite::Connection::open(store).expect("the case's connection");
-            let sql = "UPDATE record SET body = x'00' WHERE kind = ?1 AND key = ?2";
-            let row = rusqlite::params![scope.kind().code(), scope.to_bytes()];
-            assert_eq!(store.execute(sql, row), Ok(1), "the scope of triage");
-        });
-        read(ended, within)
-    });
-    let status = tod::serve::entry(words, &dir, host, references, &client, Names::default());
-    std::process::exit(i32::from(status));
-}
-
-#[test]
-fn a_triage_scope_that_fails_to_read_behind_the_check_answers_the_cap_s_line() {
-    let case = Case::new("start-scope-bytes");
-    wired(&case);
-    let child = "root::child_of_a_triage_scope_that_fails_to_read";
-    let ran = support::spawn(child, "a scope that fails to read", case.root(), &LINE);
-    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-    let records = case.layout().data().join(tod::stores::RECORDS);
-    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, unread";
-    let line = format!("tod serve: stores: {}: {found}\n", records.display());
-    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-    let status = support::status(&case.layout());
-    assert_eq!(status, support::unhealthy("stores"));
-    case.finish();
+fn an_unconfigured_start_compares_the_stored_cap_ahead_of_its_reads_of_the_references() {
+    for role in [
+        "scope unread behind the check",
+        "cursor unread behind the check",
+    ] {
+        let case = Case::new("start-cap-ahead");
+        wired(&case);
+        let ran = support::spawn("root::child", role, case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let line = String::from_utf8_lossy(&ran.stderr);
+        let records = case.layout().data().join(tod::stores::RECORDS);
+        let expected = format!("tod serve: stores: {}: {OTHER_CAP}\n", records.display());
+        assert_eq!(line, expected);
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("stores"));
+        both(&opened(&case));
+        case.finish();
+    }
 }
 
 #[test]
