@@ -89,7 +89,7 @@ is unusable or you cannot establish those facts, keep the copy unchanged and sto
 alone and status 0 from `tod status` do not establish that the second open will succeed.
 
 The command does not copy a root that a service holds (step 3). A tool that reads a store's main file beside the running
-service can hold its log back ("A held log" of step 7). For `rsync -a` and `tar` these lines give no command.
+service can hold its log back (for a compartment "A held log" of step 7). For `rsync -a` and `tar` these lines give no command.
 "What was measured" holds the rows of their copies, taken without the lease under a running service, each a copy that
 point 5 discards.
 
