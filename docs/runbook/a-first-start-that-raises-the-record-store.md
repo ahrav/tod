@@ -112,16 +112,17 @@ A refused start can have raised the store, by the entry:
 > behind the raise's commit, has raised the store, so the copy of the data directory is taken ahead of the first start
 > attempt.
 
-In the play a start refused at the listener left `store form_level=3`. So does a start that is refused with
-`TOD_SPEND_CAP is unset or differs from the stored triage cap`, with no other row changed (played on a root whose level was
-laid by hand). So from the first start of the new build on,
+In the play a start refused at the listener left `store form_level=3`. So does a configured start that `capped` refuses
+(`crates/tod/src/serve/wire.rs`): at `the root holds intake alone, and a configured service needs a fresh root` on a root of the
+earlier build (read in the code), and at `TOD_SPEND_CAP is unset or differs from the stored triage cap` on one with a triage root whose
+level a hand had set to 2, with no other row changed (played at `6841b20aeba6`). So from the first start of the new build on,
 treat the root as raised, whatever the start answered. A refusal need not tell whether the raise ran. The new build's
 status word tells it by `form_level` where it prints its `store` line: at status 0, and it can at status 1 too (`status`,
 `crates/tod/src/operator.rs`). What it tells changes no act here.
 
-On a store below level 3 the new build's `tod spend <data> carry` ends at status 1 with
-`the store refused the commit, and nothing was written`, until a start of that build has raised it. Its `tod spend <data> cap`
-is written there (both played as above). So say a carry behind the raise.
+On a stopped root of the earlier build the new build's `tod spend` ends at status 1 with
+`the root holds no triage root, so no spend and no cap`, ahead of the raise and behind it. On the root whose level a hand had set `cap` was
+written, and a `carry` to another figure met `the store refused the commit, and nothing was written` ahead of a raise (each played so).
 
 ## 6. The earlier build on a raised, stopped root
 
@@ -218,7 +219,7 @@ printed. The text marks what it took from this play as "second play". A row is o
 - **The program that the manager holds (points 5 and 7).** The manager reported the executable's path at status 0. The
   rows and the probe on a stopped unit stand on the page of a copy, as does the removal of a copy aside.
 
-**Not played:** the lines of points 4 to 7 that changed behind `dc315488ed94`; a read of the holders with root's rights; a
+**Not played:** the lines of points 4 to 7 that changed behind `dc315488ed94`, but for those marked as played; a read of the holders with root's rights; a
 host restart; a kill, one behind the raise's commit among them; a refusal at point 4, one that holds `are not of one life`
 among them; a pause, resume or cancel at status 0; a refused start of the new build under a unit on this page; the drain;
 the room that a kept copy by reference takes later.

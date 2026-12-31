@@ -237,9 +237,10 @@ where no other user can write the parent directory. Where this user cannot read 
 into the file that `mktemp` made.
 
 1. Read every line of the copy, and not of the old record, which another process may still write. Correct the line at
-   fault. Where you do not know its true form, take the line out by its number, with `sed -i <n>d -- "${from:?}"`: the next
-   pass posts that one file again. Good end: status 0, and `wc -l < "$from"`, run ahead of it too, prints one less. `sed` puts a new
-   file at the name, which act 2 reads. Never take
+   fault. Where you do not know its true form, take the line out by its number in the copy. Take all such lines out in one
+   command, each number once, since a removal moves each later number: `sed -i '<n>d;<m>d' -- "${from:?}"`. Print each ahead of
+   it, by the `sed -n` above on `$from`. The next pass posts those files again. Good end: status 0, and `wc -l < "$from"`, run
+   ahead of it too, prints less by the count of those lines. `sed` puts a new file at the name, which act 2 reads. Never take
    line 1 out: where it is at fault, take step 3 and no copy. Never write a digest that you did not compute, and never
    write this front's names or this path's word over those of another record.
 2. Read the copy's entry by `ls -l -- "${from:?}"`, since an editor can put another file in its place: a regular file of
@@ -377,7 +378,7 @@ deployment is of interest.
 - **A sync that fails:** the case `a_failed_sync_of_the_record_or_of_its_directory_ends_the_pass` has the system refuse the
   sync of a written line, of a standing record and of its directory, and reads the text, the calls and the record's bytes.
 - **Later on 30 December 2026, once each:** the cleanup beside a process at work in a made directory and behind its end; the
-  `sed`, up to a pass that reads the copy; and one file on two projects' paths in turn, the second report a `repeat`.
+  `sed` on one line and, a day later, on two, up to a pass that reads the copy; and one file on two projects' paths in turn, the second report a `repeat`.
 
 *Not played:* the word whole with the platform's client, whose first run is the play of the page of issue 636; a path word
 under the platform's client; a front of a deployment; whether a front hands the service a body with no content type
