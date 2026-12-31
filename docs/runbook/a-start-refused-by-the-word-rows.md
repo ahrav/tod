@@ -354,7 +354,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
       fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db" "<file>" "<file>-wal"
 
-  - **A row names a process:** it is the holder, but for the two rows that `README.md` sets apart. End it, one of a file below `<data>/blobs` by "A holder of a compartment's file" below, and run the word
+  - **A row names a process:** it is the holder, but for the two rows that `README.md` sets apart. End it, one of a compartment's file by "A holder of a compartment's file" below, and run the word
     or the start again.
   - **No row names one, a start ended with `hold the live spool failed with code 0`, and the name `spool/spool.lock` is
     absent:** that is the second cause of that line. No line of these pages and no code gives a command for that read alone:
@@ -394,10 +394,10 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   **A holder of a compartment's file** on a stopped root, at each step that names one: a program that `README.md` lets you end by
   `kill` ends here by `kill -KILL <pid>` alone. At a TERM or its own quit it can close the log away with no sync of the main
   file, and a loss of power or a failed write behind that can lose payloads (decision file 677, "The limits"). At a program of
-  another, hand over that its owner ends it by KILL alone. A host that proves a lease tells a holder of the main file or of its log
-  by `no sole lease stood` above, ahead of this line, which is for a holder that the lease does not see. Good end: the same read ends
-  at status 1 with no row. Then run the word or the start again (played once at each of the two lines, on a half-made copy laid by
-  hand). At the same line with no row there, stop.
+  another, hand over that its owner ends it by KILL alone. Where the log holds bytes, a host that proves a lease tells a holder of the
+  main file or of the log by `no sole lease stood` above, ahead of this line, which is for a holder that the lease does not see. Good
+  end: the same read ends at status 1 with no row. Then run the word or the start again (played once at each of the two lines, on a
+  half-made copy laid by hand). At the same line with no row there, stop.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
@@ -527,7 +527,7 @@ good end is status 1, and status 1 with no line at act 2.
        fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
    Go on only at its good end: status 1 with no line, or status 0 with the row of a mount point at `<root>/var/tod`
-   alone. Status 0 with a process: end it, one of a file below `<data>/blobs` by "A holder of a compartment's file" of step 5, and run the command again. A mount point at `<data>` or below it: stop, since
+   alone. Status 0 with a process: end it, one of a compartment's file by "A holder of a compartment's file" of step 5, and run the command again. A mount point at `<data>` or below it: stop, since
    act 2 moves a directory and no mount. At any other end, stop. Without root's rights status 1 with no line is no proof
    here (`README.md`); the read so ran in one play, and with root's rights it is not measured. The lease proves that no
    service holds the root, and a program without the lease, such as an engine shell left from step 4, would go on writing

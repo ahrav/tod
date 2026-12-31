@@ -79,7 +79,7 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   prints the same line for a link with no target.
 - *End* a process that a read names: the unit's main process by the stop of step 1 of
   `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
-  printed. At a file below `<data>/blobs` on a stopped root that is `kill -KILL <pid>` alone: "A holder of a compartment's file" in
+  printed. At a compartment's file, `<data>/blobs/<id>.db` with its `-wal` and `-shm`, on a stopped root that is `kill -KILL <pid>` alone: "A holder of a compartment's file" in
   step 5 of `a-start-refused-by-the-word-rows.md` says why. At a process that is neither, stop: the read changed nothing on the root. Write its process id and its command
   line into the deployment's record and ask whose it is, since no line of these pages ends another's process.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
