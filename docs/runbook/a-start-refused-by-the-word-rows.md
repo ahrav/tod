@@ -40,7 +40,7 @@ had lost its end at a loss of power
 (`docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`, "The limits"). Run no word and no
 start on this root until that index file is taken away with no process on it. The way out, read on files laid by hand and
 not played on a host: take steps 1 and 3, and keep the copy aside. With root's rights `fuser -v "<the path of that index>"`
-names each process that has the index open, the one with the lock among them: end each. Then take that one index file away,
+names each process that has the index open, the one with the lock among them: end each by "A holder of a compartment's file" of step 5. Then take that one index file away,
 and no other file, and run check 3 of step 5. At its good end go on to step 7. At any other end, stop.
 
 **Warning:** where no such line stood ahead of the line by `index`, leave the index file where it is. There a removed index
@@ -206,7 +206,7 @@ step 6 says where both stand.
 
 Stop independent writers, readers and their launchers as well as the unit, and keep them stopped until step 7.
 Read the holders with root's rights, since without them status 1 with no line is no proof here (`README.md`):
-`fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Use the good end and mount-point rules of step 6, act 1. An
+`fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Use the good end, mount-point and holder rules of step 6, act 1. An
 empty reading only describes that instant. If you cannot keep other programs
 off the root throughout recovery, stop before copying: a standalone spool writer does not take the directory lease.
 
@@ -354,7 +354,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
       fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db" "<file>" "<file>-wal"
 
-  - **A row names a process:** it is the holder, but for the two rows that `README.md` sets apart. End it, and run the word
+  - **A row names a process:** it is the holder, but for the two rows that `README.md` sets apart. End it, one of a file below `<data>/blobs` by "A holder of a compartment's file" below, and run the word
     or the start again.
   - **No row names one, a start ended with `hold the live spool failed with code 0`, and the name `spool/spool.lock` is
     absent:** that is the second cause of that line. No line of these pages and no code gives a command for that read alone:
@@ -384,16 +384,18 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     have ended. Run the word or the start again once. At the same line again, stop. Leave a `spool.lock` that
     stands as it is: the name does not show that a program still holds the file or that a start can use it, and the remedy
     was read with the name absent alone.
-- It ends with `empty the compartment's log failed: busy error, code 5` (`EMPTY`, `crates/tod-blob-fs/src/write.rs`): a killed
-  service left a copy of a compartment's log half made, and another process still holds a file of that compartment open. No
-  answered delivery is lost by it. Behind a refused start stop the unit by step 1. Then run this with root's rights:
+- It ends with `empty the compartment's log failed: busy error, code 5` (`EMPTY`, `crates/tod-blob-fs/src/write.rs`): another
+  process holds a lock or a read on a compartment at the first use of its log. The line does not tell whether a service that was
+  killed or stopped left a copy of that log half made. No answered delivery is lost by the refusal. Behind a refused start stop
+  the unit by step 1. Then run this with root's rights:
 
       fuser -v "${data:?}"/blobs/*
 
-  Each row names such a process. End it by `kill -KILL <pid>`, where `README.md` lets you end it, and not by TERM: at a TERM it
-  can close the log away with no sync of the main file, and a loss of power behind that loses payloads (decision file 677,
-  "The limits"). Good end: the same read ends at status 1 with no row. Then run the word or the start again (played once, on
-  a state laid by hand). At the same line with no row there, stop.
+  **A holder of a compartment's file** on a stopped root, at each step that names one: a program that `README.md` lets you end by
+  `kill` ends here by `kill -KILL <pid>` alone. At a TERM or its own quit it can close the log away with no sync of the main
+  file, and a loss of power or a failed write behind that can lose payloads (decision file 677, "The limits"). At a program of
+  another, hand over that its owner ends it by KILL alone. Good end: the same read ends at status 1 with no row. Then run the
+  word or the start again (played once, on a half-made copy laid by hand). At the same line with no row there, stop.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
@@ -520,7 +522,7 @@ good end is status 1, and status 1 with no line at act 2.
        fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
    Go on only at its good end: status 1 with no line, or status 0 with the row of a mount point at `<root>/var/tod`
-   alone. Status 0 with a process: end it, and run the command again. A mount point at `<data>` or below it: stop, since
+   alone. Status 0 with a process: end it, one of a file below `<data>/blobs` by "A holder of a compartment's file" of step 5, and run the command again. A mount point at `<data>` or below it: stop, since
    act 2 moves a directory and no mount. At any other end, stop. Without root's rights status 1 with no line is no proof
    here (`README.md`); the read so ran in one play, and with root's rights it is not measured. The lease proves that no
    service holds the root, and a program without the lease, such as an engine shell left from step 4, would go on writing

@@ -31,7 +31,7 @@ Beside a running service each command of this page that runs under the lease end
 ends at status 3 there, and so does `tod status` with no front named. None is a fault of the root: the unit still runs.
 
 Take step 1 to its good end. Then read the holders with root's rights and end each other program that the read names, by
-the good end and the mount-point rules of step 6, act 1:
+the good end, mount-point and holder rules of step 6, act 1:
 
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
