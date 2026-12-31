@@ -209,9 +209,10 @@ service that has died `tod status` reads the root itself and can end at status 0
 2. Run `tod resume "${data:?}"`. Good end: status 0 with `paused=no`. At any other end run `tod status "${data:?}"`: at
    `paused=yes` with the same `paused_at_ms` say the resume once more, and at `paused=yes` again stop. Once a line reads
    `paused=no`, strike this page's `paused_at_ms` out of the record, since a later pause can carry the same figure.
-3. The cut session's next call begins at once, since this resume comes a minute or more behind the sign; right at it, within 30
-   s. A minute on run `tod status "${data:?}"`, and again 10 minutes on, the most one session takes (`LIMITS`,
-   `crates/tod/src/serve/run.rs`). At `alert kind=pause` someone paused anew: stop. Judge each source line with `pending` above
+3. The cut session's bundle can be claimed again at once, since this resume comes a minute or more behind the sign, and right at
+   the sign within 30 s; under a backlog it can come last. A minute on run `tod status "${data:?}"`, and again 10 minutes on,
+   the most one session takes (`LIMITS`, `crates/tod/src/serve/run.rs`). At `alert kind=pause` someone paused anew: stop.
+   Judge each source line with `pending` above
    0 at first, but for `source=intake` beside a `source=triage`. Good end: on one a lower `pending`, or an
    `oldest_pending_age_ms` that rose by less than `at_ms` did, with no `tod cancel` said between. With no such line no session
    was seen: write so, and the deploy ends. Else go to point 9 where no alert `budget` or `restarts` stands and the lines since

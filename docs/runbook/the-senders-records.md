@@ -205,7 +205,8 @@ laid, and a compartment's log of 4,096 frames or more stays beside its main file
 main file and each log that holds bytes stands as laid, and an index can change.
 Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
 record of no line, and the look at `other` below is owed all the same. The first count of `wc` has to be the one that you wrote down,
-and the second above 0: at another correct the paths, and run all four again:
+and the second above 0 where the root is known to hold a project: at another correct the paths, and run all four again. For each other root
+0 is a good end. Where `<elsewhere>` then holds no line, run no word on it, and go on as where no second look was taken:
 
     env -u TOD_FRONT_FOR tod status "${checked:?}" > "<status>"; echo "$?"
     sed -n 's/^spend .* project=//p' "<status>" > "<held>"
