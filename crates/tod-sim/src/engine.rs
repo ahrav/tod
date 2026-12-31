@@ -289,7 +289,8 @@ struct Core {
     landed_credit: [u32; 2],
     passed_credit: [u32; 2],
     /// `rung_credit` counts the inserts into each flight's `first_reads`, up to `PASS_CREDIT`: a ladder rung's key and,
-    /// when `over_bound` holds for the flight's verb, the `Key::Operation` of the sole row in an `Asked::Row` reading.
+    /// when `over_bound` holds for the flight's verb, a `Key::Operation`. In either case, the key must identify the sole
+    /// row in an `Asked::Row` reading.
     /// `Run::fail_at_bound` adds
     /// `rung_credit` to the run's cap; the liveness phase retains its own bound.
     rung_credit: u32,
@@ -411,6 +412,7 @@ impl Core {
         self.credit[phase] = landed.saturating_add(self.passed_credit[phase]);
     }
 
+    /// `refused` includes verbs in flight. A flight with `refused_calls == None` contributes zero.
     fn refused(&self) -> u32 {
         let flights = self.flights.values().filter_map(|f| f.refused_calls);
         flights.fold(self.refused_calls, u32::saturating_add)
@@ -853,7 +855,7 @@ impl Run {
             clipped[0] = false;
             guarded[0] = None;
             let terms = match (adds_intake, liveness) {
-                (false, 0) => String::new(),
+                (false, 0) if refused == 0 => String::new(),
                 (true, 0) => {
                     format!(" {planned} planned and {intake} for the intake of its arrivals,")
                 }
@@ -867,7 +869,11 @@ impl Run {
                     } else {
                         "for the intake of its arrivals with one call of headroom"
                     };
-                    format!(" {rest} {term} and {liveness} for the passes of its workers,")
+                    let passes = match liveness {
+                        0 => String::new(),
+                        _ => format!(" and {liveness} for the passes of its workers"),
+                    };
+                    format!(" {rest} {term}{passes},")
                 }
             };
             let clause = match refused {
@@ -1804,13 +1810,14 @@ impl Engine for Run {
             return;
         }
         let reading = read();
-        // A `Reading` with a single `Key::Scope` row identifies a `get` on that scope.
+        // `Asked::Row` marks a `get`. A page can also return a single row, and its `asked` names the query.
         let credits = |key: &Key| match key {
             Key::Scope(scope) => ladders.iter().any(|rungs| rungs.contains(scope)),
-            Key::Operation(_) => over && reading.asked == crate::ports::Asked::Row,
+            Key::Operation(_) => over,
             _ => false,
         };
-        if let [(key, _)] = reading.rows.as_slice()
+        if reading.asked == crate::ports::Asked::Row
+            && let [(key, _)] = reading.rows.as_slice()
             && credits(key)
             && flight.first_reads.insert(key.clone())
         {

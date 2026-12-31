@@ -444,6 +444,7 @@ fn credit(report: Report) -> u32 {
     let cap = format!("the run reached its cap of {calls} port calls across both phases");
     assert!(detail.starts_with(&cap), "{calls} calls: {detail}");
     assert!(!detail.contains("pass credit"), "{detail}");
+    assert!(!detail.contains("the bound holds"), "{detail}");
     calls - RUN_BOUND
 }
 
@@ -648,7 +649,7 @@ fn a_run_with_a_rung_credit_ends_at_the_liveness_phase_s_own_bound() {
     let report = across_the_phases(0, 0);
     assert_eq!(report.liveness_calls, 28);
     let detail = report.failure.expect("the bound ends the run").detail;
-    let bound = "the liveness phase reached its bound of 28 port calls, where";
+    let bound = "the liveness phase reached its bound of 28 port calls, where a role step that acted with no port call counts one; the round in progress";
     assert!(detail.starts_with(bound), "{detail}");
 }
 
@@ -731,6 +732,15 @@ fn a_verb_that_a_moved_row_refuses_raises_the_liveness_phase_s_bound_by_its_call
         let fill = (run.spent() + 5..run.liveness_bound()).map(|_| Key::Event(event));
         read_rows(ctx, &ports, &fill.collect::<Vec<_>>());
         assert_eq!(send(ctx, &lease, id), denied, "5 calls under the bound");
+        let mut store = Scope::store(ctx.world().store_time());
+        store.paused_at = Some(store.created_at);
+        let put = Transaction::new().put(Record::Scope(store), Expect::Absent);
+        let host = ctx.world().host().record_store();
+        host.commit(put).expect("the host's put");
+        let (spent, task) = (run.spent(), lease.task);
+        let claim = ctx.call(Verb::Claim(task), None, |k| k.claim(task));
+        assert_eq!((claim, run.spent()), (Err(KernelError::Paused), spent + 1));
+        assert_eq!(run.liveness_bound(), 80, "a claim that a pause refuses");
         scan_to_the_cap(&ports);
         Ok(Did::Idle)
     });
@@ -741,20 +751,31 @@ fn a_verb_that_a_moved_row_refuses_raises_the_liveness_phase_s_bound_by_its_call
     assert!(detail.starts_with(text), "{detail}");
 }
 
-#[test]
-fn a_run_of_binds_that_a_pause_refuses_ends_at_the_run_s_cap() {
+fn refused_binds(most: u32) -> Report {
+    let (hooks, cell) = run_handle();
     let role = script(move |ctx| {
         if ctx.phase() == Phase::Liveness {
             let event = open_work(ctx).0;
             edit_scopes(ctx, |s| s.paused_at = s.parent.map(|_| s.created_at));
-            let binds = 0..RUN_BOUND;
-            let _ = binds.take_while(|_| bind(ctx, event).is_ok()).count();
+            let _ = (0..most).take_while(|_| bind(ctx, event).is_ok()).count();
+            scan_to_the_cap(&wrappers(&cell, ctx, SlotId(0)));
         }
         Ok(Did::Idle)
     });
     let setup = scenario(vec![vec![role]], vec![]);
-    let (report, _) = execute(setup, CASE, 0, Oracle::Off, Hooks::default());
-    assert_eq!(credit(report), 0);
+    execute(setup, CASE, 0, Oracle::Off, hooks).0
+}
+
+#[test]
+fn a_run_of_binds_that_a_pause_refuses_ends_at_the_run_s_cap() {
+    assert_eq!(credit(refused_binds(RUN_BOUND)), 0);
+}
+
+#[test]
+fn a_bound_that_a_refused_bind_alone_raises_names_the_plan_s_figure() {
+    let failure = refused_binds(1).failure.expect("the bound ends the run");
+    let text = "the liveness phase reached its bound of 32 port calls, 28 planned, where a role step that acted with no port call counts one; the bound holds 4 port calls of";
+    assert!(failure.detail.starts_with(text), "{}", failure.detail);
 }
 
 #[test]
@@ -805,29 +826,43 @@ fn the_ceiling_the_start_mark_and_a_commit_each_hold_a_term_back() {
         if ctx.phase() == Phase::Fault {
             let effects = (0..63).map(crate::plan_tasks::bulk_request).collect();
             let step = Step::new(Vec::new(), Vec::new(), effects, StepEnd::Continue);
-            for _ in run.spent()..PASS_CREDIT + 50 {
-                let (verb, key) = (crate::roles::step_verb(&step), Key::Operation(id));
+            let mut read = |key: Key| {
+                let verb = crate::roles::step_verb(&step);
                 let _ = ctx.call(verb, Some(&lease), |_| Ok(ports.record_store.get(&key)));
-            }
+            };
+            let others = [Key::Event(event), Key::Wait(super::correlation())];
+            others.into_iter().for_each(&mut read);
+            assert_eq!(run.core().rung_credit, 0, "no intent's row");
+            (run.spent()..PASS_CREDIT + 50).for_each(|_| read(Key::Operation(id)));
             assert_eq!(run.core().rung_credit, PASS_CREDIT, "a read in each step");
             return Ok(Did::Idle);
         }
-        let added = |paused: bool, commits: &[Expect]| {
-            let (sent, bound) = (Verb::Dispatch(id), run.liveness_bound());
+        let added = |verb: Verb, paused: bool, commits: &[Expect]| {
+            let bound = run.liveness_bound();
             edit_scopes(ctx, |s| s.paused_at = paused.then_some(s.created_at));
-            run.start(SlotId(0), &sent, Some(&lease));
+            run.start(SlotId(0), &verb, Some(&lease));
             edit_scopes(ctx, |s| s.paused_at = (!paused).then_some(s.created_at));
             for expect in commits {
                 let check = Transaction::new().check(Key::Event(event), *expect);
                 let _ = ports.record_store.commit(check);
             }
-            run.end(SlotId(0), &sent, None);
+            run.end(SlotId(0), &verb, None);
             run.liveness_bound() - bound
         };
         let (refused, applied) = (Expect::Absent, Expect::Version(1));
-        assert_eq!(added(false, &[refused]), 0, "a pause behind the start mark");
-        assert_eq!(added(true, &[refused]), 1, "a pause lifted behind it");
-        assert_eq!(added(true, &[refused, applied, refused]), 0, "a commit");
+        let sent = || Verb::Dispatch(id);
+        assert_eq!(added(Verb::Bind(event), false, &[refused]), 0, "a bind");
+        assert_eq!(added(sent(), false, &[refused]), 0, "a later pause");
+        assert_eq!(
+            added(sent(), true, &[refused]),
+            1,
+            "a pause lifted behind it"
+        );
+        assert_eq!(
+            added(sent(), true, &[refused, applied, refused]),
+            0,
+            "a commit"
+        );
         Ok(Did::Idle)
     });
     let setup = scenario(vec![vec![role]], vec![]);
