@@ -83,8 +83,8 @@ came of a run that began the phase with a moved row, and no line of the seed lis
 verb, 4 calls of a `bind` and 10 of a `dispatch`, keeps none of them: over the same seeds that form gives the lines of the
 built one, since the calls that the right kernel makes are enough to lift the bound past those runs. The run's cap still reads it in
 `sim::i4::a_size_refusal_rests_on_one_state_of_the_chain`: over the seed list with both terms this kernel fails one line,
-seed 4915126, at the raised cap of 1,510. Fourteen cases of `tod-sim` fail under it by their exact counts of calls, three of
-the cases below among them.
+seed 4915126, at the raised cap of 1,510. Fourteen cases of `tod-sim` fail under it, most by an exact count of calls and the
+others since a fixed seed takes another course. Three of the cases below are among them.
 
 **What the second term gives up.** All that the run's cap read of the kernel of row 5. That kernel passes each of the 1,845
 lines of the seed list with both terms, so no rule of the rig reads the cost there. Five cases of `tod-sim` fail under it, the
