@@ -192,10 +192,11 @@ command for the signed health call stands. Then read this host, with the `tod` t
     /usr/bin/aws --version
     tod carry; echo $?
 
-Good end: the lines `1` and `41` at status 0; a version; and `usage: tod carry <directory>` at status 2, which says that this
-`tod` has the word. On the sender's host `b3sum --no-names /dev/null` prints 64 digits. Read here too what the points 1
-and 2 of the page of a copy ask of a host, for act 6: root's rights for the read of the holders, `uname -r`, XFS under
-`<made root>`, and `help syncfs` in `xfs_io`. At any other end cure the host and read again: nothing is made yet.
+Good end: the lines `1` and `41` at status 0; a version; and `usage: tod carry <directory> [<path word>]` at status 2, which
+says that this `tod` has the word. On the sender's host `b3sum --no-names /dev/null` prints 64 digits. Read here too
+what the points 1 and 2 of the page of a copy ask of a host, for act 6: root's rights for the read of the holders,
+`uname -r`, XFS under `<made root>`, and `help syncfs` in `xfs_io`. At any other end cure the host and read again:
+nothing is made yet.
 
 1. Read in the deployment's record that `<made root>` was made for this play and serves nobody. It holds no `var` and
    meets the rules that point 4 of the page of a copy gives for `<new>`. Its path holds ASCII letters, digits and
@@ -282,7 +283,7 @@ other, into its `events`:
 
     stage=$(mktemp -d "${TMPDIR:-/var/tmp}/play-XXXXXX") && mkdir "$stage/events" && echo "$stage"
 
-Set `events` to `$stage/events` by the command of `the-carry-word.md`. Good end: its second and third line are the
+Set `events` to `$stage/events` by the first command of `the-carry-word.md`. Good end: its second and third line are the
 address and the region that point 4 printed. At any other value the play stops ahead of the word. Then the file:
 
     find "${events:?}" -type f -name '*.json' -exec sha256sum {} +
@@ -334,8 +335,9 @@ Then bring each region's `202` line to the sender's record as the deployment doe
 *Not played.* Read the health document again, and take the command of point 4 of "The made roots and the pause". Good
 end: `paused` is `true` and the command comes to its good end with the same `paused_at_ms`, so the pause stands.
 `sources` lists `triage` and then `intake`, and the row `triage` reads `pending` 1 and `unread` 0: the paused store took
-the event in. This is the play's first read of that. The line `source=triage` of `tod status` says the same:
-`pending=1`. A bound event reads `pending` 1 too, so this figure shows no pause, and read 2 of act 6 is the one that
+the event in. This is the play's first read of that. The print of `tod status` says the same: `pending=1` on the line
+`source=triage` and `unread=0` on the line `spool source=triage`. A bound event reads `pending` 1 too, so this figure
+shows no pause, and read 2 of act 6 is the one that
 shows no task. At `unread` 1 the store did not take the event in. At `pending` 0 beside `unread` 0 it took the event in,
 and the event no longer waits, as behind a pause that was lifted: stop the unit first, as "The state" says. At either
 the play stops here, the figures are written down, and the lane writes a request.
