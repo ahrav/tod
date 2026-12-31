@@ -450,9 +450,9 @@ a running service ended with one that holds `full error, code 13` (`failed`, `cr
 the volume first, by `df -h "${data:?}"` (this read and its two ends were not played). Where it shows no room, that is a
 full disk: cure it as above, and remove no
 copy and no moved directory of this recovery for it. Where it shows room, stop. Three more lines take the same read and its
-two ends (read in the code). `I/O error, code 1546` is a failed cut of a file, which prints so on a full volume too. Code 1034
-is a failed sync: behind `copy the compartment's log failed: ` one of the main file or the log in a copy, and behind
-`commit the payload failed: ` one of the log at a put, with no copy at work.
+two ends (read in the code). `I/O error, code 1546` is a failed `ftruncate`, which prints so on a full volume too. Code 1034
+is a failed sync: behind `copy the compartment's log failed: ` of the main file or the log during a copy, and behind
+`commit the payload failed: ` of the log at a put.
 
 ## 6. The laying of one whole copy
 
@@ -900,11 +900,11 @@ What each class says of sending the delivery again:
     delivery of the feed `dst` is never handled: the start takes a `spooled` one in as an `unbound` event and binds no task to
     it. So it is sent to a root that handles it. The word prints no source, so judge by the body that was posted. The line of
     the run with no record tells which root this is, where builds of this page's revision alone served it and the root of the
-    copy. `cursors=1` is one that is not configured for the agent. One that is reads 2, and one more for each project that the
-    deployment's record of the configuration names. A lower count there is a source whose cursor is gone. This word passes it
-    at status 0, and `tod status` prints no line for that project: hand the root to whoever owns the deployment ahead of any
-    sending. At a higher count, or where another build served either, go by that record. Where it does not say, hand each such
-    body to whoever owns the deployment ahead of any sending.
+    copy. `cursors=1` is one that is not configured for the agent. A configured one reads 2, and one more for each project that
+    the root held when the copy was taken, by the deployment's record. A lower count is a source whose cursor is gone.
+    `tod check` passes it at status 0, and `tod status` prints no line for that project: hand the root to whoever owns the
+    deployment ahead of any sending. At a higher count, or where another build served either, go by that record. Where it does
+    not say, hand each such body to whoever owns the deployment ahead of any sending.
 - `halted` and `cancelled` are settled first by whoever operates the deployment: a pause of the store, a task at the restart
   bound, or a cancel.
 
@@ -1032,12 +1032,13 @@ apart, on a paused root.)
 1. Where the record holds a `tod spend ... cap` said since the copy, say the last one again for each scope that a `spend`
    line of this root names, by step 2 of `a-scope-at-its-cap.md`, which gives their order. Start nothing ahead of it: the
    start of act 2 is refused under a root's cap that this root does not store, and it reads the shares against that cap. A
-   project that this root lacks takes no word here, which would end with `the root holds no project of that name`: that start
-   gains it with the share of its entry in `TOD_PROJECTS`. A project that `TOD_PROJECTS` no longer names takes none either.
+   project that this root lacks takes no word here: the word would end with `the root holds no project of that name`. The start
+   of act 2 gains it, with the share of its entry in `TOD_PROJECTS`. A project that `TOD_PROJECTS` no longer names takes none.
 2. Compare the names on the `spend` lines of this root with those of the root moved aside, or of the record, and with the
    unit's `TOD_PROJECTS`. A project that `TOD_PROJECTS` no longer names, as behind a gain that is laid back, takes no carry
-   by its name: write its line into the record for act 4, and count it into the root's figure as "The copy laid back" of
-   `a-configured-root-gains-projects.md` has it. Where another one is absent here, take step 7 and then step 1: that start gains
+   by its name. Count its spend into the root's figure, by act 3 of "The copy laid back" of
+   `a-configured-root-gains-projects.md`, and write its line for act 4, with the word that the root's figure holds it. Where
+   another one is absent here, take step 7 and then step 1: that start gains
    each project of `TOD_PROJECTS` that the copy lacks, and makes no call. Then set a new `at`, and take a copy of the stopped
    root by points 1 to 3 of `a-copy-of-the-data-directory.md` to status 0 of its closing word, with `paused=yes`. The start
    named there is act 4 here: the unit stays stopped until then. Take this copy where none is absent too, since the one that
@@ -1059,11 +1060,11 @@ apart, on a paused root.)
    carry holds.
 
 - **No line gives a figure for a scope:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
-- **A figure was typed too high:** no word lowers a spend. The sign is one figure, a `settled_billionths` above that of act 3
-  or above `cap_billionths` on its own line. The word ends at status 0 all the same, and no alert stands until the first call
-  that is denied. So hold each printed line against act 3 ahead of act 4. The way back is the copy of act 2, laid whole by
-  this step with a new `at`. Behind it each carry is owed again, by the figures that act 3 wrote down. The directory that
-  this laying moves aside gives none: it holds the mistyped one. It stays beside `<data>`, as the copy does.
+- **A figure was typed too high:** no word lowers a spend. The sign is a `settled_billionths` above the figure that act 3 wrote
+  down. The word ends at status 0 all the same. Above its `cap_billionths` it has each later call of that scope denied, and no
+  alert stands until the first of them. So hold each printed line against act 3 ahead of act 4. The way back is the copy of
+  act 2, laid whole by this step with a new `at`. Behind it each carry is owed again, by the figures that act 3 wrote down. The
+  directory that this laying moves aside gives none: it holds the mistyped one.
 - **The word printed no line:** it may have written all the same. `tod status` says which. On a root that a kill had left, a
   word that was killed had written with no line in 22 of 25 tries on one host.
 - **`the carry <figure> is below the stored spend <spend>; a carry only raises`:** that scope needs no carry, but only where
@@ -1146,15 +1147,15 @@ id together, in this order:
   an earlier build of issue 682, on one host). None of it was played. The wait grows with those pages and with a slower volume.
   No line and no word of the service shows that a copy was under way. The wait is no fault, so say no stop word
   for it: read both again, as above (`docs/decisions/682-a-stop-and-a-first-use-leave-a-compartment-s-long-log-in-pla.md`,
-  "The limits"). Behind a kill while a log stood at its cut ("A held log" below) the start reads `healthy`, and then copies
-  that log whole ahead of any other work. The document reads `"passes":0` until the copy ends, and each post is answered 202
-  and waits in the spool. Wait, and end the process neither by TERM nor by a kill: a TERM waits for that copy too, and a kill
-  has the next start begin it anew.
+  "The limits").
 - **`healthy`:** read both again a minute later. `healthy` with the same `pid`, and no refusal in the lines of this start:
   the service has started healthy. One reading is too few, since a start writes `healthy` ahead of its first step over the
   stores (`entry`, `crates/tod/src/serve.rs`). The minute is a choice of these lines and no measured bound, and a second
   `healthy` shows no sound store: `tod check`, on a root as laid (step 6), and check 1 of step 5 alone look for a damaged
-  page.
+  page. Behind a kill while a log stood at 448 MiB ("A held log" below) the service first copies that log whole. The document
+  reads `"passes":0` until the copy ends (72 s in one outside run), and each post is answered 202 and waits in the spool. Wait
+  for a `passes` above 0. End the process neither by TERM, which waits for that copy too, nor by a kill, behind which the next
+  start begins it anew.
 - **`unhealthy`:** the start was refused, or, with the reason `gate` while the process of its `pid` runs, the service runs
   with no trust anchor (`serve::entry`, `crates/tod/src/serve.rs`): stop at `gate`, with the unit left as it runs.
 
@@ -1173,19 +1174,6 @@ nor a line of a running service. Such a line opens with `tod serve: blobs: compa
 it, read the next older one. The last form can end the process too: it is the refusal where the manager says of that
 process `code=exited, status=1` and no later line of it stands (read in the code). Behind step 5, read the refusal as
 step 5 says; a failed check then takes steps 1 and 6.
-
-**A held log.** The unit's lines hold `refused the pass at its log's cut length` behind
-`tod serve: blobs: compartment <id>: `, or the document reads `degraded` with the reason `log_pass_held`. A process outside the
-service reads that compartment's main file, and the log beside the file stands at its cut. Each post is still answered 202 and
-waits in the spool. Leave the service as it runs, and run this with root's rights:
-
-    fuser -v "${data:?}"/blobs/*.db
-
-It names the service, which is the unit's `MainPID`, at each file, and an outside process at `<id>.db`. End the outside one by
-the rule of `README.md`. Good end: the read names the service alone, and the next line of that compartment holds
-`the service no longer reports a held pass`. Where the read names the service alone from the start, stop. Read no store's file
-of a running root yourself. That word of the document comes about 5 s behind the cut for each source with a delivery there:
-on a root with many projects read the document's `host_ms` against the clock ahead of its `status` (`README.md`).
 
 `from` names UTC, so it reads the same on a host in another zone (`systemd-analyze timestamp`, `systemd` 252; not played at
 a start), and on a host whose zone is UTC the play at `92a9c3140e05` read the same three lines of one start by it and by
@@ -1226,6 +1214,21 @@ With neither a refusal nor that line of the manager, and everywhere else, stop. 
 
 At the limit `systemctl start` ended at status 1 with two lines of its own, which these lines do not quote (played). The
 health file can keep `healthy` with the pid of a stopped process while the unit has failed.
+
+**A held log,** on a service that runs. Its lines hold `refused the pass at its log's cut length` behind
+`tod serve: blobs: compartment <id>: `, or the document reads `degraded` with the reason `log_pass_held`. A process outside the
+service reads that compartment's main file, and the log beside it stands at its cut, the length at which the service empties
+it: 256 MiB, or 448 MiB behind a first use that left a long log. Each post is still answered 202 and waits in the spool. Leave
+the service as it runs, and run this with root's rights:
+
+    fuser -v "${data:?}"/blobs/*.db
+
+It names the service, which is the unit's `MainPID`, at each file that it has opened, and an outside process at `<id>.db`. End
+the outside one by the rule of `README.md`. Good end: the read names the service alone, and the next line of that compartment
+holds `the service no longer reports a held pass`, which comes with its next commit. Where the read names the service alone
+from the start, stop. Read no store's file of a running root yourself. The document shows `log_pass_held` late: about 5 s
+behind the cut where one source has a delivery there, and up to 5 s more for each further one. So on a root with many projects
+read its `host_ms` against the clock ahead of its `status` (`README.md`).
 
 ## Cleanup after recovery
 
@@ -1308,9 +1311,9 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   come again behind the end of the hold until that compartment's next commit (`HealthFile::listing`,
   `crates/tod/src/serve/health.rs`; `turned`, `crates/tod/src/serve/run.rs`). By outside runs, each on one host: the first such
   document came 5.0 to 5.2 s behind the cut with one path fed and 10.0 to 10.1 s with two, in six lives, and 5.5, 15.5 or
-  40.5 s with eight. Behind the end of a reader at 448 MiB one sync took 11.6 s, posts waited up to 0.4 s, and an end of the
-  service waited for it (one run). Behind a kill 2 s into such a sync the first healthy document came 14.2 s behind the start,
-  `passes` stood at 0 for 72 s, and an end inside the copy waited 19.8 s (two runs). No answered post was lost.
+  40.5 s with eight. Behind a reader's end at 448 MiB one sync took 11.6 s, posts waited up to 0.4 s, and an end of the service
+  waited for it (once). Behind a kill 2 s into such a sync the first healthy document came 14.2 s behind the start, and an end
+  inside the copy waited 19.8 s (two runs). No answered post was lost.
 - **The question (step 2).** Of 18 layings of a newer main file beside an older log, every check passed in 7 of the 7 where
   the later life had not made the main file longer; in 3 of those 7 the later life only repeated old keys. Where it had
   made the file longer, the engine told 11 of 11: the statement ended at status 11 in 9, and in 2 the statement passed,
@@ -1514,12 +1517,9 @@ was the play's test program over the service's entry, with no root's rights.
 *Played on 30 December 2026* on one host, once each, on a made root of the build that these lines came with: `tod spend`
 with a carry that wrote, the same figure again and a lower one; and the look at the start limit behind six kills by signal 9
 in a unit of the user's manager (`systemd` 252), to its `reset-failed` and the start behind it. The counts and the cases
-that the text above gives as an outside play, or as played on roots laid by hand, are of plays of others. Played on that day
-at the build that holds issue 709, once each on made roots with no unit: acts 1 to 3 of the carry on a copy older than a gain
-and two raised caps, with the share said for the absent project and a start ahead of act 1 refused; a figure typed too high
-and its way back; the line `empty the compartment's log failed: busy error, code 5` with its read, its kill and the start
-behind it; the read of "A held log" beside an outside `sqlite3`, with no log at its cut; and `cursors=` on configured roots
-with no, one and two projects and on one whose project's cursor was taken out by hand.
+that the text above gives as an outside play, or as played on roots laid by hand, are of plays of others. Later on that day,
+once each with no unit: acts 1 to 3 of the carry behind a gain and two raised caps, and a start ahead of act 1; a figure typed
+too high and its way back; the line on a busy error, code 5; the read of "A held log", with no log at its cut; and `cursors=`.
 
 **Not measured:** each end of the word `tod check` that this page does not mark as played, but for its time and memory in
 step 6; the command that makes a mark

@@ -89,7 +89,7 @@ is unusable or you cannot establish those facts, keep the copy unchanged and sto
 alone and status 0 from `tod status` do not establish that the second open will succeed.
 
 The command does not copy a root that a service holds (step 3). A tool that reads a store's main file beside the running
-service can hold that store's log back: "A held log" of step 7. For `rsync -a` and `tar` these lines give no command.
+service can hold its log back ("A held log" of step 7). For `rsync -a` and `tar` these lines give no command.
 "What was measured" holds the rows of their copies, taken without the lease under a running service, each a copy that
 point 5 discards.
 
@@ -178,9 +178,9 @@ Where the shell answers this line with `data: parameter null or not set`, `tod` 
 "Set the names" of the first procedure, then the word again.
 
 - **Status 0:** write it down, and start the unit by step 7. The procedure ends there. This status judges no copy: check 1
-  of step 5, and `tod check` on the record store, alone look for a damaged page. A copy is served behind `tod check` at
-  status 0 alone (point 4). One of four copies of a live root passed `tod status`, while `tod check` ended at
-  `class=receipt`, and a start on it wrote further reports behind the missing line (an outside run). The word writes on a
+  of step 5, and `tod check` on the record store, alone look for a damaged page. So ahead of a start on a copy take
+  `tod check` as point 4 has it. Of four copies of a live root one passed `tod status` and ended `tod check` at
+  `class=receipt`, and a start on it wrote further reports behind the missing line (an outside run). `tod status` writes on a
   stopped root too:
   for each alert that it records anew a note in `records/` and the alert's text in the source's file below `blobs/`, the
   onset of old work on the source's row, the store's clock mark, and `spool/spool.db-shm` at each run. So a copy on which
@@ -309,9 +309,9 @@ owns the deployment has answered, since nothing shows that this root has a mark 
   One case has another end for `<root>`: it served with that row ahead of this copy, and its health document, not
   `health.json`, read `healthy` ahead of the stop of point 1. The service no longer needs the row then, as behind a
   `tod cancel` that `alert kind=unheld` asked for: the stored operation stays, `tod status` passes it, and this word refuses
-  the root from then on. The service serves such a root on, a start admits it, and each copy of it ends here for good. The
-  line names no id: write each cancelled task with its delivery's key into the deployment's record.
-  No word makes such a root whole: plan a new one at a quiet hour. Stop the new unit, lay the mark on `<new>` again,
+  the root from then on. A start still admits the root, and it serves. Write each task that was so cancelled, with its
+  delivery's key, into the deployment's record. No word makes such a root whole: plan a new one at a quiet hour. Now stop
+  the new unit, lay the mark on `<new>` again,
   record that path as at any other end, and take "`<root>` serves on" of "Which root serves". Where the first reading of step
   1 or the new unit's lines show that a start ran on `<new>` meanwhile, both units stay stopped as at status 3.
 
@@ -380,7 +380,8 @@ on a root with projects. So first hand the `tod` of the comparison a file outsid
 
 **Good end:** `tod check: the record: line 1: project` and status 2. The word refuses that file ahead of the root, so this
 says nothing of a delivery. At any other end, `form` and a usage line among them, the `tod` is an older one, and its classes
-do not show that the root holds no project. `tod version` can print one line for both, so this probe alone tells them apart.
+do not show that the root holds no project. `tod version` can print the same line for that `tod` and for this one, so this
+probe alone tells them apart.
 
 What `project` holds (this part was played once on made roots, with the word alone, and without the sending, a split record,
 the correction of a name and the addition of a line):
@@ -600,10 +601,10 @@ What the classes say of sending a delivery again, where `<new>` serves:
     delivery of the feed `dst` is never handled: the start takes a `spooled` one in as an `unbound` event and binds no task to
     it. So it is sent to a root that handles it. The word prints no source, so judge by the body that was posted. The line of
     the run with no record tells which root this is, where builds of this page's revision alone served `<root>`. `cursors=1`
-    is one that is not configured for the agent. One that is reads 2, and one more for each project that the deployment's
-    record of the configuration names. A lower count there is a source whose cursor is gone. This word passes it at status 0,
-    and `tod status` prints no line for that project: hand the root to whoever owns the deployment ahead of any sending. At a
-    higher count, or where another build served it, go by that record. Where it does not say, hand each such body to whoever
+    is one that is not configured for the agent. A configured one reads 2, and one more for each project that the root held
+    when the copy was taken, by the deployment's record. A lower count is a source whose cursor is gone. `tod check` passes it
+    at status 0, and `tod status` prints no line for that project: hand the root to whoever owns the deployment ahead of any
+    sending. At a higher count, or where another build served it, go by that record. Where it does not say, hand each such body to whoever
     owns the deployment ahead of any sending.
 - `halted` and `cancelled` are settled first by whoever operates the deployment.
 
@@ -801,9 +802,9 @@ root of a service with no configuration that had taken five deliveries. `tod che
 with no record and with a record of four done lines. A record of four lines ended it at status 1, with one line each of
 `unbound`, `absent` and `other`. Beside a running service it ended at status 3. The two `jq` lines on a record, the
 lines on `absent` and on the marks each ended as stated. Three bad records ended at status 2 with `form`, `no line` and
-`a read failed: entity not found`. Later on that day, once each at the build that holds issue 709: the probe by that build and
-by one ahead of the member `project`, which print one line at `tod version`; a copy whose sink lacks its last line, at
-`class=receipt` behind a `tod status` at status 0; and a root at `class=operation` that a start admitted and that wrote a report.
+`a read failed: entity not found`. Later, once each: the probe by this build and by one ahead of the member `project`, which
+print one line at `tod version`; a copy whose sink lacks its last line, at status 0 of `tod status` and at `class=receipt`; and
+a root at `class=operation` that a start admitted and that wrote a report.
 
 *Measured:* outside measurements of 27 December 2026 on one host and XFS, each at the commit that it names. Their starts
 ran the service's library entry by a test program of their own.

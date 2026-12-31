@@ -45,14 +45,15 @@ is that pause. Hold each named cap against these figures too:
   reservation, the most that one session can hold, or start from three reservations and say the word again where the
   next session is denied. A play took one reservation for the calls, and it was enough for two calls of 41. A cap of exactly
   the settled and reserved figures denies each call, since a call needs the room of one reservation above them.
-- *What a kill left* is a reserved figure with no call in flight. A call whose request was not written yet is released at
-  nothing, and one whose end was written is charged at its cost, each by the cut task's next run. A call with its request
-  written and no end is charged whole: by the first run that starts 60 s or more behind the reservation, of the cut task or,
-  once that task has ended, of another task of the scope. A run of the cut task that starts earlier leaves the figure, and can
-  finish the task beside it. Under a backlog the cut bundle can come last, so the figure can stand for minutes. A TERM that
-  reaches the service alone leaves none: the call ends and is charged at its cost ("What a stop without the sign costs" of
-  `a-deploy-of-a-new-build.md`). Where the new cap has to be low and can wait, start the unit as it was, let a task of that
-  scope run, take this step again, and say the word then.
+- *What a kill left* is a reserved figure with no call in flight. The cut task's next run releases a call whose request was not
+  written yet at nothing, and charges one whose end was written at its cost. A call with its request written and no end is
+  charged whole, by the first run of the cut task that starts 60 s or more behind the reservation. An earlier one leaves the
+  figure, and the task can end with it still there. Once that task has ended, the first run of another task of the scope 60 s
+  or more behind the reservation settles it by the same rule. Under a backlog the cut bundle can come last, so the figure can
+  stand for minutes. A TERM that reaches the service alone leaves none ("What a stop without the sign costs" of
+  `a-deploy-of-a-new-build.md`). Where the new cap has to be low and can wait, start the unit as it was. Say `tod resume` where
+  this step said the pause, since a start does not end it. Let a task of that scope run 60 s or more behind the kill. Take
+  this step again, and say the word at `reserved_billionths=0`.
 - *The sum,* for a project alone: add `cap_billionths` of each project's line, the new share in the place of its own,
   and the settled and the reserved figure of the line `source=triage`. Where the sum is above that line's
   `cap_billionths`, the root needs a new cap too, of the sum or more.
@@ -108,18 +109,17 @@ It moves no cap of a running service, lowers no spend and takes no project out. 
 holds the former cap.
 
 Each call is held against the cap of its own scope alone. So a carry onto the root's row up to its cap ends the root's own
-calls and no project's, and the root with its projects can pass the root's cap by the shares at most. A project that a slip
-carried to its share keeps its alert until that share is raised. Where the slip carried it past several shares, raise the
-root's cap first, by the sum of step 1. A project carried to the largest figure, 18446744073709551615, is beyond this word: the
-copy of the paused root is its one road ("A figure was typed too high" in step 6 of the first procedure).
+calls and no project's, and the root with its projects can pass the root's cap by the shares at most. Where a project's carry
+was typed too high and nothing ran behind it, take "A figure was typed too high" in step 6 of the first procedure. Else raise
+that share: its alert stands until then. Where the figure stands past several shares, the root's cap goes first, by the sum of
+step 1. At the largest figure, 18446744073709551615, no cap leaves room: the copy of the paused root is the one road.
 
 Each play was on one host, with sessions in units, a made provider and a made client in the
 front's place. At `59bb48cef745`, twice by this page alone: a project denied behind two cut calls came back, once
 behind a new root's cap, and the other's records stood. Twice with a call of the other project in flight: the stop with
 no pause charged it a whole reservation; behind the pause and its sign it charged none, and no session ran until
 `tod resume`. At `9670529bf389`, once by this page alone, with such a call in flight: the denied task was done, no alert
-stood, and the cut call cost 41. At the build that holds issue 709, once each with no unit: a TERM to the service inside a
-call charged 41, and a kill left 17,384 reserved, which stood 46 s behind it beside its done task and was charged whole by
-another task's run 75 s behind it; the root at its cap beside a project at work; and a project at its share, past several
-shares and at the largest figure. Read in the code alone: the two charges with a written end or no written request. Not
+stood, and the cut call cost 41. Later, once each with no unit: a TERM to the service inside a call charged 41, and a kill left
+17,384 reserved, which stood 46 s behind it beside its done task and was charged whole by another task's run 75 s behind it;
+and each sentence above on a row at its cap. The two other ends of a cut call are read in the code. Not
 played: the words since then, the way back from a wrong cap, the refused commit.

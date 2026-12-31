@@ -107,7 +107,7 @@ left: read the second list then.
 The first command takes the newest line of each path and prints `<path>: FAILED` where the file's bytes are not the
 retired ones. It needs `b3sum`, the BLAKE3 project's own program, which a base system does not hold. With none it ends at
 `b3sum: command not found`, and no list names a file that was written anew behind its `202` line: the next pass posts it, as
-it should. The second prints the
+it should. Go on with the second, which prints the
 files that were above the bound and no longer are. A file found so changed since its line. That alone is no refusal, since
 a pass that ended early may not have reached it.
 
@@ -238,8 +238,8 @@ into the file that `mktemp` made.
 
 1. Read every line of the copy, and not of the old record, which another process may still write. Correct the line at
    fault. Where you do not know its true form, take the line out by its number, with `sed -i <n>d -- "${from:?}"`: the next
-   pass posts that one file again. Good end: status 0, and `cat -- "$from"` shows one line fewer. It puts a new file at the
-   name, which act 2 reads. Never take
+   pass posts that one file again. Good end: status 0, and `wc -l < "$from"` prints one less than ahead of it. `sed` puts a new
+   file at the name, which act 2 reads. Never take
    line 1 out: where it is at fault, take step 3 and no copy. Never write a digest that you did not compute, and never
    write this front's names or this path's word over those of another record.
 2. Read the copy's entry by `ls -l -- "${from:?}"`, since an editor can put another file in its place: a regular file of
@@ -277,9 +277,8 @@ names such a path where another project had it. No file has to leave where the r
 where no project had the first path's word when the passes ran, or where the other path is the same project's new one.
 
 What another project's path took by mistake stands as that project's events, is worked and charged on its share. No act
-here takes it back. The right project's path takes the same file as an event of its own. It is worked and charged there only
-where the root holds no report of that failure, by step 1, so tell its sender which project's report to read. The `202`
-lines of the moved record name the files. Hand them to whoever decides for that project.
+here takes it back. Where the right project's path takes the same file later, tell its sender which project's report to read
+(step 1). The `202` lines of the moved record name the files. Hand them to whoever decides for that project.
 
 Then move the record:
 
@@ -341,9 +340,10 @@ bring, 2 s for the connection and 30 s for a read, and run this command again. O
 
     test ! -e /proc/<pid> && test -f /var/tmp/tod-<pid>-<number>/event && grep -q '"Intake"' /var/tmp/tod-<pid>-<number>/.aws/models/tod-front/2026-12-19/service-2.json && rm -r -- /var/tmp/tod-<pid>-<number>
 
-Good end: status 0 with no line. At status 1 it removed nothing: a process has that id, or the directory is not shown to be a
-home of `tod carry`. Keep it then, and look again once no process has the id. A record that step 3 moved away is kept as long
-as its deployment is of interest.
+Good end of the second: status 0 with no
+line. At status 1 it removed nothing: a process has that id, or the directory is not shown to be a home of `tod carry`.
+Keep it then, and look again once no process has the id. A record that step 3 moved away is kept as long as its
+deployment is of interest.
 
 ## What was measured
 
@@ -376,10 +376,8 @@ as its deployment is of interest.
   interactive shell, the second to the fourth list, "A copy in the record's place" and "Put a record in place".
 - **A sync that fails:** the case `a_failed_sync_of_the_record_or_of_its_directory_ends_the_pass` has the system refuse the
   sync of a written line, of a standing record and of its directory, and reads the text, the calls and the record's bytes.
-- **On 30 December 2026, once each on one host:** both commands of the cleanup on a made directory with a process at work in it
-  and behind its end; the `sed` on a record with a bad line, up to a pass that reads the copy, and with a number past its end,
-  where it ends at status 0 and takes nothing; and one file sent to two projects' paths in turn, whose second report was a
-  `repeat` at no charge.
+- **Later on 30 December 2026, once each:** the cleanup beside a process at work in a made directory and behind its end; the
+  `sed`, up to a pass that reads the copy; and one file on two projects' paths in turn, the second report a `repeat`.
 
 *Not played:* the word whole with the platform's client, whose first run is the play of the page of issue 636; a path word
 under the platform's client; a front of a deployment; whether a front hands the service a body with no content type

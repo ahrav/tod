@@ -12,6 +12,8 @@ sends events to one. One file holds one procedure:
   and read the unit's last lines by `journalctl -r -o cat -u <unit>`. With no refusal among those of the last process, as
   that step tells one, start the unit by it: it has the look at the start limit. At a refusal read "The line of a refusal"
   of its step 5.
+- The same page: the health document reads `degraded` with `log_pass_held`, or a line of the running service holds
+  `refused the pass at its log's cut length`: read "A held log" of its step 7.
 - `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
   `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
