@@ -36,9 +36,10 @@ end of step 6, act 1:
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
-only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. How to stop a
-program that the record alone names is that program's own, but one that holds a compartment's file ends by "A holder of a
-compartment's file" of step 5, by its id in the record. Where the record lacks that id, its files or its end, stop, and hand it over.
+only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. A program that
+the record alone names ends by *End* too, so by KILL and not by its own quit, with its id in the record. Ahead of the KILL
+`ps -o args= -p <pid>` prints the command line that the record has, and behind it nothing, at status 1. At another command
+line, and where the record lacks that id or its end, stop, and hand it over.
 
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:

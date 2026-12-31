@@ -135,7 +135,7 @@ recorded value at status 0. Behind each line but the last the root serves on by 
 
 Where point 3 read 0, stop the unit by step 1, run the word below, and start it by step 7. Else a session can be at
 work, and that stop can charge one more reservation: say `tod status "${data:?}"` beside the running service, by act 3
-of point 2 of the way back's page. With no front named, wait the longest wait again, take the stop at that price, run
+of point 2 of the way back's page. Where the deployment's record names no front, wait the longest wait again, take the stop at that price, run
 the word below, and start the unit by step 7.
 
     env -u TOD_FRONT_FOR tod status "${data:?}"

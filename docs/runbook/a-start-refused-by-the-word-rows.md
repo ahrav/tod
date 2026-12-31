@@ -401,11 +401,10 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   End each process that it names, by the paragraph below. Behind status 1 with no row run the word or the start again. At the same
   line with no row there, stop (played once at each of the two lines, on a half-made copy laid by hand).
 
-  **A holder of a compartment's file,** `<data>/blobs/<id>.db` with its `-wal` and `-shm`, on a stopped root. A program that you
-  started ends by `kill -KILL <pid>` alone, with the id that the read printed. At a program of another, stop, and hand over that
-  its owner ends it by KILL alone. A clean last close, as at its own quit or a handled TERM, can take the log away with no sync of
+  **A holder of a compartment's file,** `<data>/blobs/<id>.db` with its `-wal` and `-shm`, on a stopped root, ends by *End* of
+  `README.md`, so by KILL alone. A clean last close, as at its own quit or a handled TERM, can take the log away with no sync of
   the main file. A later loss of power, or a write of that file that had failed ahead of it, can then lose answered payloads
-  (decision file 677, "The limits"). KILL leaves the log. Good end: the same read names no process. Go back to the step that sent you.
+  (decision file 677, "The limits"). Good end: the same read names no process. Go back to the step that sent you.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`first_steps`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
@@ -1250,8 +1249,8 @@ behind a first use that left a long log. Each post is answered 202 and waits in 
 
 It names the service, which is the unit's `MainPID`, at the files that it has opened. An outside process at `<id>.db-shm` has
 the engine open there and can hold the pass. Ahead of ending it read `MainPID` once more, by the first command of step 1. At the
-same id end the outside one by *End* of `README.md`, so with a plain `kill <pid>` where you started it. At another one the service
-is gone: take step 1, end the outside one by *End* as on a stopped root, and take this step again. One at `<id>.db` alone, such as `cp` or `rsync`,
+same id end the outside one by *End* of `README.md`, so by KILL alone beside the running service too. At another one the service
+is gone: take step 1, end the outside one by *End*, and take this step again. One at `<id>.db` alone, such as `cp` or `rsync`,
 reads bytes and holds none. Good end: the read names no outside one at `<id>.db-shm`, and the next line of that compartment
 holds `the service no longer reports a held pass`, which comes with its next commit. Where it names none there from the start,
 look for that line a minute on, and stop where it is absent. Read no store's file of a running root yourself.

@@ -25,8 +25,9 @@ one entry for each, with its `pending`, `unread` and failed append. The operator
 lines, which the project's label joins: `pending` in the line that opens with `source=<label>` and names no project, and
 `unread`, `range` and the failed append in the line `spool source=<label> ... project=<name>`. `range` stands in that
 `spool` line alone, for `triage` in `spool source=triage`. If the same transaction is confirmed
-in the reader's own session, finish it there and check that posts resume and `unread` drains. Where you can name the
-engine that holds the read, ending it by TERM or by KILL gives the log back (measured). A successful drain needs
+in the reader's own session, or you can name the engine that holds the read in another way, end that engine's process by
+*End* of `README.md`. So it ends by KILL alone, and its session neither finishes the transaction nor quits. That end gives
+the log back (measured). Then check that posts resume and `unread` drains. A successful drain needs
 no replacement. With root's rights `fuser -v <data>/records/store.db` names each process with the file open, including
 the service, and not
 the one that holds the read: where you cannot name that one, stop. Without independent confirmation, stop rather than end
@@ -48,9 +49,17 @@ says how to read `<root>` and `<data>`.
 
 ## 1. Stop every program that opens the spool
 
-On a configured root that still serves take "The pause" and "The sign" of point 2 of `a-deploy-of-a-new-build.md` first, and write
-your pause's `paused_at_ms` down. With no front (status 3, `no front is named for it`) say none here: a stop inside a call can then
-charge the whole reservation, and the pause comes below the table of step 2. At each stop of this page hand over that yours stands.
+On a configured root that still serves read in the deployment's record first whether the deployment has a front.
+
+- **It has one:** take "The front's names", "The pause" and "The sign" of point 2 of `a-deploy-of-a-new-build.md`, in this order,
+  and write your pause's `paused_at_ms` down. A `range=` or an `append_failure_kind=` that brought you to this page is no bad
+  end of the first of the three. Status 3 with `no front is named for it` does not say that the deployment has no front: this
+  shell lacks one of the three names, or one is out of its form or of another root. Correct it there, and say the pause again.
+- **The record says that it has none:** say no pause here. A stop inside a call can then charge the whole reservation, and the
+  pause comes below the table of step 2.
+- **The record does not say:** stop, and leave the unit as it runs.
+
+At each stop of this page hand over that your pause stands.
 Stop the unit by step 1 of `a-start-refused-by-the-word-rows.md`, and then, by the read below and quitting none ahead of it, each other program that opens
 `<data>/spool`. The service's lease (step 3 of that file) does not bind a program that opens the spool by its path: while
 the word runs on a spool with range left, such a writer can be answered a position for a delivery that then stands unread
@@ -131,7 +140,8 @@ Good end: status 0 with `paused=yes`, and a `paused_at_ms` equal to the `at_ms` 
 yours. At any other answer go by "The pause" in point 2 of `a-deploy-of-a-new-build.md`, with `env -u TOD_FRONT_FOR` ahead of each
 word. A pause of someone else is theirs to end. A paused service takes the deliveries in, acknowledges them and begins no session
 (played). Behind the last healthy start of this page, that of step 1 and that of the whole range among them, lift your own
-pause. With a front named say `tod resume "${data:?}"` beside the service. With none stop the unit by step 1 of
+pause. Where the deployment has a front say `tod resume "${data:?}"` beside the service, with the three names set as in step 1:
+status 3 with `no front is named for it` asks for them here too. Where it has none stop the unit by step 1 of
 `a-start-refused-by-the-word-rows.md`, say the command above with `resume` for `pause`, and start the unit by step 7 there.
 Good end: status 0 with `paused=no`. At any other end of the resume, stop.
 
@@ -140,7 +150,7 @@ Three rows end the program that a read names: those of `another process holds it
 Stop on a shell error, insufficient rights or an unexplained diagnostic. `README.md` gives the exception for a confirmed
 absent log. Where the read completed with root's rights and names no process, run the word again once, and at the same
 line again stop (not played).
-These and the row of `failed with code 5` end it by *End* of `README.md`, whose read of `<data>/blobs` goes first.
+These and the row of `failed with code 5` end it by *End* of `README.md`, so by KILL alone.
 
 At any other line that left a name `spool-next-<ms>`, take step 3 once. At a second such line, and at one that left no name,
 stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`; in

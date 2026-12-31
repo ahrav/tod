@@ -77,13 +77,18 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
   does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
   prints the same line for a link with no target.
-- *End* a process that a read names. On a stopped root one read, with root's rights, goes ahead of ending any process but the
-  unit's own: `fuser -v "${data:?}"/blobs/*`. A process that it names at a compartment's file, `<id>.db` with its `-wal` and
-  `-shm`, ends by `kill -KILL <pid>` alone, whichever read sent you here: take "A holder of a compartment's file" in step 5 of
-  `a-start-refused-by-the-word-rows.md`. Each other one ends so: the unit's main process by the stop of step 1 of
-  `a-start-refused-by-the-word-rows.md`, and a program that you started by `kill <pid>`, with the id that the read
-  printed. At a process that is neither, stop: the read changed nothing on the root. Write its process id and its command
-  line into the deployment's record and ask whose it is, since no line of these pages ends another's process.
+- *End* a process that a read names at or below a data directory. The unit's main process ends by the stop of step 1 of
+  `a-start-refused-by-the-word-rows.md` alone. Each other one ends by `kill -KILL <pid>` alone, with the id that the read
+  printed: at every file, on a stopped root and beside a running service. Root's rights change what the read names, and not
+  the signal. Do not let the program quit, and send it no plain `kill <pid>`: its own close can take a log away with no sync
+  of the main file, and answered payloads can then be lost (decision file 677, "The limits"). KILL leaves the log, and a
+  program that only reads loses nothing by it.
+  - *You started the program:* say that `kill -KILL <pid>`.
+  - *Another person's program:* stop, since its owner ends it, by KILL alone too. The read changed nothing on the root.
+    Write its process id and its command line into the deployment's record, ask whose it is, and hand this rule over with it.
+
+  Two programs stand outside this rule, since neither has a store's file open. The flush session of step 3 of
+  `a-start-refused-by-the-word-rows.md` ends by its `quit`. A pass of `the-carry-word.md` that you started ends by `kill <pid>`.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text
