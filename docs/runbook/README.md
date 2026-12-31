@@ -85,7 +85,7 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   the signal. Do not let the program quit, and send it no plain `kill <pid>`: its own close can take a log away with no sync
   of the main file, and answered payloads can then be lost (decision file 677, "The limits"). KILL leaves the log, and a
   program that only reads loses nothing by it.
-  - *You started the program:* say that `kill -KILL <pid>`. A mount point in the read is no process. Act 1 of step 6 alone stops at one.
+  - *You started the program:* say that `kill -KILL <pid>`. A mount point in the read is no process: stop at one only where the step says so.
   - *Another person's program:* stop, since its owner ends it, by KILL alone too. The read changed nothing on the root.
     Write its process id and its command line into the deployment's record, ask whose it is, and hand this rule over with it.
 

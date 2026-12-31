@@ -36,8 +36,8 @@ Take step 1 to its good end. Then read the holders with root's rights, and end e
 
 Good end: status 1 with no line, or status 0 with rows of mount points alone. A row with `c` alone holds no file: leave that
 directory. **A mount point at `<data>` or below it** is no stop on this page, which moves no directory. `cp -a` copies what the
-mounted volume holds onto the volume of `<root>/var/tod` (played on a made mount at `<data>`, to status 0 of the read back). Read
-the room by `df -h "${data%/*}"` then, since every byte is written. Step 6 lays no copy over such a root: it stops at a mount point.
+mounted volume holds onto the volume of the copy's name (played on a made mount at `<data>`, to status 0 of the read back). There read
+more room by `df -h "${data%/*}"` than `du -sh "$data"` prints, since every byte is written. Step 6 lays no copy over such a root.
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
 only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. A program that
@@ -201,11 +201,11 @@ Where the shell answers this line with `data: parameter null or not set`, `tod` 
   `are not of one life` takes the first procedure from its start. In these three cases begin here again at point 1, with
   a new `at` and a record of its own, ahead of a further word:
   - behind the first procedure;
-  - behind the end of a holder that may have written;
+  - behind the end of each holder, since no read shows that it wrote nothing;
   - behind the one start that the row of the pending layout steps asks for, once its stop has reached its good end. Where
     that line prints again behind the new copy, stop.
 
-  Behind the end of any other holder run the word again: its last end counts. At every other line stop.
+  At every other line stop.
 
 The copy is the one that step 6 asks for only where its own record holds the good ends of points 1 to 3 and, as the last
 end of this word, status 0.
@@ -381,12 +381,12 @@ its name first, and read one line, the data directory of `<new>`:
 
     checked="${new:?}/var/tod/data" && echo "$checked"
 
-- `<checked>`: the path that this printed. `<second>`: `<root>`, the root that was copied.
+- `<checked>`: the path that this printed. `<second>`: `<root>`, the root that was copied. Keep each file outside all of `<new>` too.
 - `<back>`: "Behind the senders' records", below. `tod status` on the new root comes there, and then "Which root serves".
 - `<stop>`: "Any other end" in the list of `tod check` above. An `absent` line that a sender had marked 202 is that stop: the copy
   lacks what `<root>` had answered.
 - `<when>`: once the new unit has started healthy, and only where `<new>` serves by "Which root serves". Where `<root>` serves on,
-  send no `absent` and no `other`: `<root>` can hold what the copy lacks.
+  send nothing by any class: `<root>` can hold what the copy lacks.
 - *`spooled`, `open` and `unbound`* wait for the start of the new unit. Ask "Which root serves" ahead of that start.
 - *`cursors=<n>`* goes by the builds that served `<root>`. At *`not judged: layout <n>`* do as step 6 has it.
 

@@ -2,7 +2,7 @@
 
 ## The state
 
-Another page, *the caller*, sends you here by the words "The senders' records", and this page is taken from such a page alone.
+Another page, *the caller*, sends you here by this file's name, and this page is taken from such a page alone.
 It compares what each sender posted with a stopped root, by `tod check <data> <record>`, so that an answered delivery is
 neither lost nor sent twice. With no record of a sender the word passes a root that lacks a whole acknowledged
 delivery in every store alike, and a whole copy of an earlier moment too.
@@ -16,8 +16,8 @@ one of them missing go back to the caller, and run nothing here.
 - `<second>`: a second directory. Each file of this page stays outside it and outside `<checked>`.
 - `<when>`: the moment from which `absent` and `other` are sent. Send nothing ahead of it.
 
-*The run with no record* is the caller's `tod check` ahead of this page. Take the same `tod` here. *The copy* is the one that
-`<checked>` is. Where the caller compares a root that is no copy, read the stop of its unit in that place.
+*The run with no record* is the caller's `tod check` ahead of this page. Take its `tod` here or, where the caller has no such run,
+the one that the root's unit starts. *The copy* is the one that `<checked>` is. Where it is none, read "the stop of its unit" there.
 
 ## The probe
 
@@ -35,9 +35,8 @@ record with no `project` it ends by `not judged: a stored project` where the roo
 
 **At any other end,** `form` and a usage line among them, the `tod` is an older one, and its classes do not show that the root
 holds no project. `tod version` can print one line for both, so this probe alone tells them apart. Go on with an older `tod`
-only where the deployment's record says that no start named a project, by lines that state none. It refuses each line that
-states `project`, with the reason `form`: leave the member on the lines, and take "Where no comparison is made". So do where the
-names of the root's projects cannot be found.
+only where the deployment's record says that no start named a project, by lines that state none. It refuses each line that states
+`project`, with the reason `form`: leave the member on the lines, and take "Where no comparison is made".
 
 ## What `project` holds
 
@@ -56,6 +55,8 @@ lines from every part of a split record. A line of a `<lacking>` counts as `abse
 that ends as not judged gives no class. A line that reads `other` is not `absent`, and it does not show that the root holds the
 delivery: settle that delivery by the identity check. Two deliveries that share an id on two paths are no such delivery.
 Judge each by its own line, where `absent` with a 202 is the stop whatever the other line reads.
+
+## The record, the run and the classes
 
 **The record.** Make the record file from "Start a fresh record in a private directory" on. On a root that holds projects run these two in the
 place of the two extractions there, with the name in both. For `null` write `--argjson project null` in the place of
@@ -119,9 +120,9 @@ root holds the delivery by another.
   - **Counts, at status 0 or 1:** the root holds this project. Use neither file, and take another name of the record.
   - **Any other end** says nothing of the name: go by the list of "The run".
 
-The record is a file that the sender writes. It holds one line for each delivery that the sender sent ahead of the copy,
-those whose answer it never read among them. Start a fresh record in a private directory outside `<checked>` and `<second>`.
-Keep the path that this prints as `<record>`:
+The record is a file that the sender writes. It holds one line for each delivery that it sent to this root, or to the one that the
+copy was made from, ahead of the copy, those whose answer it never read among them. Start a fresh record in a private directory
+outside `<checked>` and `<second>`. Keep the path that this prints as `<record>`:
 
     record=$(mktemp "<private directory>/sender.XXXXXXXX") && printf '%s\n' "$record"
 
@@ -175,7 +176,7 @@ record's lines. The word reads the record ahead of the root, takes the root's le
 - **Status 2 with a line that opens with `usage: `:** no word ran on the root. Where the line ends with `[<record>]`, the
   shell handed over other than two values: put both in quotes, and run the command again. Any other usage line is that of a
   `tod` that takes no record.
-- **Any other end** but the two of `not judged` in "Two ends", an end by a signal among them: go to `<stop>`. What
+- **Any other end** but each `not judged` that this page names, an end by a signal among them: go to `<stop>`. What
   `<told>` holds then says no class.
 
 `<n>` is the number of the line, and `sed -n '<n>p' "<record>"` prints it. Behind status 1 with the line of the counts, this
@@ -300,8 +301,6 @@ the pending layout steps.
 
 ## What was measured
 
-*Played* on 31 December 2026 by the release build of `0bb44927d`, once each on one host, on a made root of two projects: every
-command line of this page, with the wrong name corrected and lines added. The record held `done`, `absent` with and without a
-202, `other` and `unbound`, a delivery with three lines, and a project that the root lacks. Three bad records ended as stated.
-
-**Not played:** the sending, a split record, an older `tod`, the classes that this list lacks, and the way back to a caller.
+*Played* on 31 December 2026 by the release build of `0bb44927d`, once each on one host, on a made root of two projects: every command
+line of this page, over a record with `done`, `absent`, `other` and `unbound`, a wrong name, a delivery with three lines and a project
+that the root lacks. **Not played:** the sending, a split record, an older `tod`, the other classes, and the way back to a caller.

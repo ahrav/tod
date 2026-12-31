@@ -152,7 +152,7 @@ Three rows end the program that a read names: those of `another process holds it
 Stop on a shell error, insufficient rights or an unexplained diagnostic. `README.md` gives the exception for a confirmed
 absent log. Where the read completed with root's rights and names no process, run the word again once, and at the same
 line again stop (not played).
-These and the row of `failed with code 5` end it by *End* of `README.md`, so by KILL alone.
+These and the row of `the layout number and the base failed with code 5` end it by *End* of `README.md`, so by KILL alone.
 
 At any other line that left a name `spool-next-<ms>`, take step 3 once. At a second such line, and at one that left no name,
 stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`; in

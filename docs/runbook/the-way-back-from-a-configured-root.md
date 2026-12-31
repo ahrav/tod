@@ -152,8 +152,8 @@ needs it.
   build with an agent configuration serves a root with no project that a later build served. One whose document knows no
   `reason` `operations_unheld` reads `healthy` over an operation that cannot be sent. A root behind `tod spend` starts on
   such a build of form level 3 too, and counts from the carried figure (played once, on a root with two projects; the other three
-  not played). A build ahead of `tod spend` prints no `spend` line and has no word for a cap. So read the stored cap ahead of the
-  way back by the later build's `tod status`, or from the line of a start that the cap refuses.
+  not played). A build ahead of `tod spend` has no word for a cap, and one ahead of issue 665's change prints no `spend` line. So read the
+  stored cap ahead of the way back by the later build's `tod status`, or from the line of a start that the cap refuses.
 
       tod status: the stores did not open: stores: <data>/records: the store holds another count of source cursors than one
 
@@ -302,9 +302,9 @@ sender's acknowledged ids with the keys of the configured root. `the-senders-rec
 how a record is made and what each class says. Set its name first, by `checked="${data:?}" && echo "$checked"`:
 
 - `<checked>`: the path that this printed, that of the configured root. `<second>`: `<root>`. `<back>`: "What the play compared".
-- `<stop>`: hand the compare to whoever owns the deployment, and start neither unit.
-- `<when>`: at act 6 behind the compare, for the bodies on the checked send list alone. The lists below and the check of the
-  standing root's key decide on an `absent` and an `other`, and not the class.
+- `<stop>`: hand the compare to whoever owns the deployment, and start neither unit. An `absent` line marked 202 is that stop.
+- `<when>`: at act 6 behind the compare, for the bodies on the checked send list alone. For each other `absent` and `other` the lists
+  below and the check of the standing root's key decide, and not the class.
 
 This root is paused, so `halted` stands for each task that waits for its session and each stored judgment that waits to be
 sent, and no line reads `open`. Where that page passes the comparison over, or where the word refuses or does not judge the
