@@ -51,9 +51,10 @@ sends events to one. One file holds one procedure:
   entries above. The page reads the stored caps ahead of any setting.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
-sets `data`, the name that every later command uses, or `events` in `the-carry-word.md`, which works on no root, or `checked`
-in `the-senders-records.md`, by a line of the page that sends you there; the steps, each with its command, its good end and what
-its other ends mean; a cleanup, where the steps leave paths behind; and "What was measured". A place such as
+sets `data`, the name that every later command uses (`events` in `the-carry-word.md`, which works on no root, and `checked` in
+`the-senders-records.md`); the
+steps, each with its command, its good end and what its other
+ends mean; a cleanup, where the steps leave paths behind; and "What was measured". A place such as
 `HostFns::read_pairs`, `crates/tod/src/serve/host.rs` names the code that a sentence was read in.
 
 - `<unit>` is the name of the service's unit under `systemd`, whose main process is the service itself. A unit of a
@@ -84,7 +85,7 @@ its other ends mean; a cleanup, where the steps leave paths behind; and "What wa
   the signal. Do not let the program quit, and send it no plain `kill <pid>`: its own close can take a log away with no sync
   of the main file, and answered payloads can then be lost (decision file 677, "The limits"). KILL leaves the log, and a
   program that only reads loses nothing by it.
-  - *You started the program:* say that `kill -KILL <pid>`.
+  - *You started the program:* say that `kill -KILL <pid>`. A mount point in the read is no process. Act 1 of step 6 alone stops at one.
   - *Another person's program:* stop, since its owner ends it, by KILL alone too. The read changed nothing on the root.
     Write its process id and its command line into the deployment's record, ask whose it is, and hand this rule over with it.
 

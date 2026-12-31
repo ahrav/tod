@@ -151,7 +151,9 @@ needs it.
   build was run. A kill had left those roots: on a root at rest such a word changes the spool's index alone. An earlier
   build with an agent configuration serves a root with no project that a later build served. One whose document knows no
   `reason` `operations_unheld` reads `healthy` over an operation that cannot be sent. A root behind `tod spend` starts on
-  such a build of form level 3 too, and counts from the carried figure (the last four not played).
+  such a build of form level 3 too, and counts from the carried figure (played once, on a root with two projects; the other three
+  not played). A build ahead of `tod spend` prints no `spend` line and has no word for a cap. So read the stored cap ahead of the
+  way back by the later build's `tod status`, or from the line of a start that the cap refuses.
 
       tod status: the stores did not open: stores: <data>/records: the store holds another count of source cursors than one
 

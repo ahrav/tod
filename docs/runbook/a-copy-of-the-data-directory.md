@@ -30,10 +30,14 @@ end of the room: write down what `df -h "$data"` and `du -sh "$data"` print, and
 Beside a running service each command of this page that runs under the lease ends at status 1 with no line. `tod check`
 ends at status 3 there, and so does `tod status` with no front named. None is a fault of the root: the unit still runs.
 
-Take step 1 to its good end. Then read the holders with root's rights, and end each by the mount-point rule, *End* and the good
-end of step 6, act 1:
+Take step 1 to its good end. Then read the holders with root's rights, and end each by *End*:
 
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
+
+Good end: status 1 with no line, or status 0 with rows of mount points alone. A row with `c` alone holds no file: leave that
+directory. **A mount point at `<data>` or below it** is no stop on this page, which moves no directory. `cp -a` copies what the
+mounted volume holds onto the volume of `<root>/var/tod` (played on a made mount at `<data>`, to status 0 of the read back). Read
+the room by `df -h "${data%/*}"` then, since every byte is written. Step 6 lays no copy over such a root: it stops at a mount point.
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
 only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. A program that

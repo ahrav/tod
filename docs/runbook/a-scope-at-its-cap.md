@@ -72,7 +72,7 @@ the cap read last behind `was_billionths=` and `written=yes`, or `written=no` wh
 | Status | Text behind `tod spend: ` | Act |
 |---|---|---|
 | 0 | none; the `spend` line has another scope or another cap than the one that was named | That cap stands now. Ahead of step 3 read the figures by the command of step 1, and say the word for that scope with its right cap: the named one or, for a scope that was not meant, the one that you wrote down in step 1. No cap goes below the settled and reserved figures of its scope together, and the root's none below the sum of the shares, so lower a share ahead of the root's cap. A share goes up again by the rule of the sum. Where the right cap is refused, stop. |
-| 3 | `the root is not stopped: another process holds its lease` | Take step 1 again, and say the word again. |
+| 3 | `the root is not stopped: another process holds its lease` | Read the line by "The line of a refusal" of step 5 of the first procedure, since the holder can be another process than the unit's. Then say the word again. |
 | 2 | none; the line opens with `usage: tod spend ` | Type the figure in digits alone, above 0 and with no leading zero, and the name as `<owner>/<name>`. |
 | 1 | `the root holds no project of that name` | Type the name as the `spend` line has it behind `project=`. |
 | 1 | `the cap <figure> is below the stored spend with its reserved sum, <both> (...)` | Ask the owner for a cap as step 1 has it, above `<both>`. |

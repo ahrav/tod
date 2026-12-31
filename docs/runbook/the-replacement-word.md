@@ -59,7 +59,8 @@ On a configured root that still serves read in the deployment's record first whe
   pause comes below the table of step 2.
 - **The record does not say:** stop, and leave the unit as it runs.
 
-At each stop of this page hand over that your pause stands.
+At each stop of this page hand over that your pause stands. On a configured root write the `append_failure_kind` of `triage` in the
+health document down now, since no service runs behind this step.
 Stop the unit by step 1 of `a-start-refused-by-the-word-rows.md`, and then, by the read below and quitting none ahead of it, each other program that opens
 `<data>/spool`. The service's lease (step 3 of that file) does not bind a program that opens the spool by its path: while
 the word runs on a spool with range left, such a writer can be answered a position for a delivery that then stands unread
@@ -74,7 +75,7 @@ is then no good end:
     fuser -v "$data" "${data:?}/spool" "$data/spool/spool.db" "$data/spool/spool.lock"
 
 Good end: status 1, and no process is named (*the read of the holders*, `README.md`, which gives the two commands that
-read the unit's main process without root's rights), or status 0 with the row of a mount point at `<data>` alone. Status 0
+read the unit's main process without root's rights), or status 0 with the row of a mount point at `<data>` alone: the word moves names below it. Status 0
 with a process and no mount point at `<data>/spool`: end it by *End* of `README.md`, and run the command again. At such a mount point, and at a line that a name does not
 exist, stop.
 
@@ -88,7 +89,7 @@ retires the spool and lays a new one at status 0 (played on both kinds of root).
 lines go on with step 2. At `range=-` no range was read: stop. A configured root with no line `spool source=triage`, as by a build
 ahead of issue 729's change, leaves that range unread, which is no ground for the word either. There, where
 bundles under `triage` alone are answered 503 with no byte, stop, and hand that over with the `append_failure_kind` of `triage`
-in the running service's health document. The word reads `triage` too, so on a drained root whoever owns the deployment can
+that you wrote down ahead of the stop. The word reads `triage` too, so on a drained root whoever owns the deployment can
 rule it the cure.
 
 ## 2. The word
@@ -126,6 +127,7 @@ host.
 | 1 | `the stores did not open: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy`, or the same with another file or `cover` in its places, or with `(index): ` or `(tail): ` and the longer text of that word behind `are not of one life ` | `stores::Error::Told`, `crates/tod/src/stores.rs` | Take `a-start-refused-by-the-word-rows.md` to its end. Then begin here again at step 1. |
 | 1 | `the stores did not open: stores: <data>: the record store's adapter refused the store: run the pending layout steps failed: other error, code 0` | `validate`, `crates/tod-store-sqlite/src/lib.rs` | An older binary left the store short of a layout step, which the word refuses and a start runs. No name was made. Start the unit once and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, and run the word again. At the same line again, stop. This row rests on the landed case `a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step` (`crates/tod/tests/serve.rs`) and was not played on a host. |
 | 1 | `no exchange; the replacement stands unused at spool-next-<ms>: another open handle holds the spool` | `exchanged` | Take step 1 again, and keep every other program off the spool. Run the word again: its answer is the one that step 3 reads. |
+| 1 | `the library made no replacement at spool-next-<ms>: begin the write failed with code 5` | `replaced`, `crates/tod/src/serve/replace.rs` | It made no name `spool-next-<ms>` and exchanged none: a read failed at the first judgment and passed at the second. Run the word again once. At the same line again, stop (a case of `crates/tod/tests/start/refused_root.rs`; not played). |
 
 **The pause of a configured root.** A start takes the deliveries in and begins their sessions: with no pause one start began
 five (an outside run). A stop inside a call can then charge a whole reservation. Two rows above start the unit over such deliveries:

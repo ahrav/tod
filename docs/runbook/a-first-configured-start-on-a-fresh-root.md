@@ -248,9 +248,10 @@ name first, by `checked="${data:?}" && echo "$checked"`, which prints that data 
 - `<back>`: point 8, with every id settled. `<stop>`: send nothing again, and take no first configured start.
 - `<when>`: at point 9 alone, for an `absent` id that is still queued at its sender. No `other` is sent: it is a stop.
 
-The class `absent` is an absent id, `other` an unsettled one, and each other class, `open` among them, a held one. Status 0 of
-this word does not say that a start admits the root (point 4 of the copy page). Where a sender has no record, take `<stop>`.
-The word is played, this compare is not.
+The class `absent` is an absent id, `other` an unsettled one, and each
+other class, `open` among them, a held one. Status 0 of this word does not say that a start admits the root (point 4 of the
+copy page). At a stop, and where a sender has no record, send nothing again and take no first
+configured start (the word is played, this compare is not).
 
 Where a root is to serve meanwhile, take step 1 on the new unit and hold it off as point 1 has it. Then start the
 standing unit by step 7, as the copy page's point 3 ends. What lifts the hold of its senders and starts them again: no
@@ -495,8 +496,9 @@ taken out starts unconfigured and needs none of it.
   prints no name that is left. What takes them out: no line. Read it in the record, and stop where it does not say. Where
   the refused unit is that of a copy, hold it off as point 1 has it: that `<new>` is not fresh, and point 1 asks for
   another. Then, where the unit of `<root>` does not run, start it by step 7 ahead of this page, and behind a copy as
-  "Which root serves" of the copy page has it. A build of a higher form level has raised the record store ahead of this
-  refusal (`open_on`, `crates/tod/src/stores.rs`, which `wire` runs ahead of `capped`), and
+  "Which root serves" of the copy page has it. This refusal leaves the record store's form level where no layout step was pending,
+  since `capped` comes ahead of the raise (`open`, `crates/tod/src/serve/wire.rs`). Where one was pending, a build of a higher form
+  level has raised it. The line does not tell the two apart, so treat the root as raised:
   `a-first-start-that-raises-the-record-store.md` says which builds then serve it. Played, two plays alike, under a unit
   with a restart policy: status 0 at `systemctl start`, the line five times in the journal, the unit `failed` 6 s on, and
   `health.json` at `unhealthy` with the reason `stores`.

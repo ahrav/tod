@@ -361,7 +361,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
       fuser -v "${data%/*}" "${data:?}" "$data/spool" "$data/spool/spool.lock" "$data/spool/spool.db" "<file>" "<file>-wal"
 
   - **A row names a process:** it is the holder, but for the two rows that `README.md` sets apart. End it by *End* there. Then run the word
-    or the start again.
+    or the start again. Nothing moves `<data>` here, so the row of a mount point asks for no act.
   - **No row names one, a start ended with `hold the live spool failed with code 0`, and the name `spool/spool.lock` is
     absent:** that is the second cause of that line. No line of these pages and no code gives a command for that read alone:
     look for `spool.lock` in a listing of `<data>/spool`. The listing alone decides: the name is absent where the listing
@@ -400,11 +400,13 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
 
   End each process that it names, by the paragraph below. Behind status 1 with no row run the word or the start again. At the same
   line with no row there, stop (played once at each of the two lines, on a half-made copy laid by hand).
+  Nothing moves `<data>` here, so no look for a mount point goes ahead of an end.
 
   **A holder of a compartment's file,** `<data>/blobs/<id>.db` with its `-wal` and `-shm`, on a stopped root, ends by *End* of
   `README.md`, so by KILL alone. A clean last close, as at its own quit or a handled TERM, can take the log away with no sync of
   the main file. A later loss of power, or a write of that file that had failed ahead of it, can then lose answered payloads
-  (decision file 677, "The limits"). Good end: the same read names no process. Go back to the step that sent you.
+  (decision file 677, "The limits"). Good end: the read that named the process, said again, names none. Where it still names that id, or a
+  new one, as where a launcher starts it again, hold the launcher off and end it once more. At a third row stop. Go back to the step that sent you.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`first_steps`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
@@ -815,6 +817,8 @@ apart, on a paused root.)
 - **`the store refused the commit, and nothing was written`,** where the line `store` of `tod status` reads `form_level=2`: a start
   of this build raises the store for good (`a-first-start-that-raises-the-record-store.md`). Start the unit by step 7, still paused,
   stop it by step 1, and say the same carry again: it is then written (played on a store laid at level 2). At another level, stop.
+  From ticket 623 on a start that the stored cap refuses leaves level 2, and the carry is refused by this line again: set
+  `TOD_SPEND_CAP` to the cap that the start's line names, and start again (read in the code, not played).
 - **No line gives a figure for a scope:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
 - **A figure was typed too high:** no word lowers a spend. The sign is a `settled_billionths` above the figure that act 3 wrote
   down. The word ends at status 0 all the same. Above its `cap_billionths` it has each later call of that scope denied, and no
@@ -986,7 +990,7 @@ the engine open there and can hold the pass. Ahead of ending it read `MainPID` o
 same id end the outside one by *End* of `README.md`, so by KILL alone beside the running service too. At another one the service
 is gone: take step 1, end the outside one by *End*, and take this step again. One at `<id>.db` alone, such as `cp` or `rsync`,
 reads bytes and holds none. Good end: the read names no outside one at `<id>.db-shm`, and the next line of that compartment
-holds `the service no longer reports a held pass`, which comes with its next commit. Where it names none there from the start,
+holds `the service no longer reports a held pass`, which comes with its next commit. Behind such an end, and where it names none there from the start,
 look for that line a minute on, and stop where it is absent. Read no store's file of a running root yourself.
 The document shows `log_pass_held` about 5 s behind the cut with one fed source, and up to 5 s later for each further one: on a
 root with many projects read its `host_ms` against the clock first (`README.md`). From about a minute into the hold `tod status`

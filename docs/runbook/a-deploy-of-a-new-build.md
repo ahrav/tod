@@ -87,10 +87,13 @@ Write down the lines `alert `, `spend ` and `spool `. At `range=low` or `ended` 
 - **Any other end,** another `append_failure_kind` among them: stop.
 
 **The room.** On each `spend` line take `settled_billionths` and `reserved_billionths` from `cap_billionths`. Good end: what is
-left holds more than two reservations of a call. "The size of a share" of the page of a gain says how one is computed, and that
+left holds what the calls that you want cost, the cut session's own among them, and two reservations of a call, the sum of
+*The new cap* in `a-scope-at-its-cap.md`. Two reservations and a little more outlast the cut call, and closed the source two calls
+later (29 outside plays). "The size of a share" of the page of a gain says how one is computed, and that
 line reads one as `reserved_billionths` while a call is in flight. At less, or where you cannot tell, one cut call can close
 that source until `tod spend cap` raises it (`a-scope-at-its-cap.md`), and a call can begin between a read and the pause: have
-the source's senders hold, wait until its `source` line reads `pending=0`, and pause then. Behind the pause they send again.
+the source's senders hold, wait until its `source` line reads `pending=0`, and pause then. Behind the pause they send again. Under an
+`alert kind=budget` for that source its count falls only behind a raised share: branch 5 of point 3 of the way back's page says how.
 Where they cannot, stop. Leave this out where no line opens with `spend source=`: a build ahead of them can make calls too.
 
 **The pause.** Inside a call it cuts that session: the call in flight ends, the next one is refused, and the journal holds
@@ -177,7 +180,8 @@ neither build, hand over. Where any try holds a text of the first row, take it, 
 
 **The rule.** At `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` set that entry to the
 printed `<share>`, with a copy of point 4 or with none, run `systemctl daemon-reload`, and go on at act 2. The refused start
-changed nothing, and no start gains a project by this entry. Where an entry names a project that the root lacks, and at any
+changed nothing, and no start gains a project by this entry. At `more than 8 entries` take out each entry that the root lacks, as that
+page's row has it, and not point 9. Where an entry names a project that the root lacks, and at any
 other line on `TOD_PROJECTS`, a start can gain one for good: without a copy of point 4 change no entry, and take point 9. With a
 copy take no second one, and go on at `paused=yes` there only at this page's own pause. Its row on an unknown outcome holds.
 Behind a healthy start come back to point 6. With no refusal, or no cure at hand, take point 9, but not at the first row.

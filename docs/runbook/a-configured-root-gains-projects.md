@@ -123,7 +123,7 @@ stored project with the earlier value, since a misspelled one reads as new. Chan
 | `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` | Set that entry to the printed `<share>`. |
 | `TOD_PROJECTS lacks <entries>, which the root holds` | For each printed entry: where the value names that project in other letters or another case, set the name there to the printed one. Else add the printed entry, with its word from the record. Where you cannot tell which, stop. |
 | `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Where `<spent>` is `out of range`, or `<spent>` and the stored shares reach `<cap>`, no share fits: stop this gain, or lower a stored share or raise the root's cap by `tod spend cap` (point 2). Else lower the shares of projects that the root lacks, until all sum to at most `<cap>` less `<spent>`. |
-| `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | With the unit stopped, run the word of point 6 first, since the root may have gained. One commit gains every entry of the value or none, also where the start is killed inside it (`gain_roster_locked`, `crates/tod/src/serve/projects.rs`; 30 of 30 kills in an outside play). Where the lines of a new project stand, all are held for good: take no copy. Where none stands and this gain has no copy, take point 4 first. Then start with the same value (not played). |
+| `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | With the unit stopped, run the word of point 6 first, since the root may have gained. One commit gains every entry of the value or none, also where the start is killed inside it (`gain_roster_locked`, `crates/tod/src/serve/projects.rs`; 30 of 30 kills in an outside play). Where the lines of a new project stand, all are held for good: take no copy. Where none stands and this gain has no copy, take point 4 first. Then start with the same value (played behind 48 of 48 kills). |
 
 Behind the act write the corrected value down, and take this point again. Stop at the same line and name again, at
 `the store refused the commit of the projects of TOD_PROJECTS`, and at every other line that names `TOD_PROJECTS` or a
@@ -159,9 +159,10 @@ first gain, sent again, can be a second event (SL7 of ticket 606's entry, with t
 repeat), and so can one that another project's path took, sent to this one. Each such file leaves the directory ahead of
 that move.
 
-While the service starts, a post is answered 503 or, by the front, 502. `accepted` of a project's entry in the document
+While the service starts, a post is answered 503 or, by the front, 502. (Not met in four starts and 1,680 posts: by reading, that
+span is one commit and one write of the health file.) `accepted` of a project's entry in the document
 counts answered posts and no events, and a held body counts under `intake` and under no project. The member `home` of a
-report's line names the project under which the delivery was worked (not played).
+report's line names the project under which the delivery was worked.
 
 ## The copy laid back, and the cleanup
 
@@ -213,8 +214,10 @@ record of the work since the copy: hand its path over, and remove it on a record
 - **One failure that several projects post.** One project pays the session, and each other reads a repeat that cites the
   paying project and its own. Deliveries that arrive inside one provider call are taken in together in the order of the
   source labels, and the first of them pays. So under long calls a project can pay for a failure that another posted most
-  of a minute sooner. A pause, a cancel or a kill that falls into one project's session costs that project alone (not
-  played). So a share bounds what the first sightings of a project cost, and a project at its share still gets the judgment of a
+  of a minute sooner (35.0 s, under calls of 40 s, twice). A pause, a cancel, a quiet end or a kill inside one project's session costs
+  that project the cut call, at a kill the call's reservation. Another project that posted the same failure then works it in a session
+  of its own and pays too: 41 and 82 in the place of 82. So a share bounds what the first sightings of a project cost, and a project
+  at its share still gets the judgment of a
   failure that another has paid for.
 - **A long backlog.** Post it in parts, and wait one provider call's length or more between two parts: a part is served apart from the
   one ahead only where a call ended between them. The projects are served in runs of up to 64 bundles, in the order of their source
@@ -223,8 +226,10 @@ record of the work since the copy: hand its path over, and remove it on a record
   On one host, on eight projects with a backlog and calls of 2 s, the second project's first report came 278 s in
   and the eighth's 1,914 s in. With the same backlog posted in four parts one first report came 144 s in, and that reading
   names no project.
-- **A cancelled task** (`tod cancel`) keeps what it spent on its project's share. Its bundle stands in no report, and the
-  project's `accepted` counts it all the same: name the bundle to the project by the deployment's own means (not played).
+- **A cancelled task** (`tod cancel`) keeps what it spent on its project's share, a whole reservation where a kill met its call
+  first. That sum reaches the `spend` line with the project's next run, a minute or more behind the call, and no report names it: the
+  project's reports add up to less than that line. The task's bundle stands in no report, and the
+  project's `accepted` counts it all the same: name the bundle to the project by the deployment's own means.
 - **A pause** is of the store and of no project: under it each project's bundle is answered 202, is taken in and stands
   pending under its own project, and no word pauses one project (an outside play).
 
@@ -239,4 +244,6 @@ the 40 starts, the kills, the stopped call and the pause at `ea7c52eec9b6`, `b59
 is a bound. On 30 December 2026 at `6841b20aeba6`, once each with no unit: a gain over a sum that a kill had left, the later gain that it refused, and act 3 of
 "The copy laid back". An outside operator played these at `32798ce13` too, once each, in units. Six outside runs of a test build, on a
 root of eight with no session unit, played the first three sentences of "One failure that several projects post": there
-`accepted` counts answered posts and no events. **Not played:** the table's acts but the recorded value set again; a real provider, agent or sender.
+`accepted` counts answered posts and no events. On 31 December, on one host, an outside reader read the 48 kills on the release build
+with no session, and `accepted`, `home`, one shared failure and a cancelled task on a test build with the test switch, a made provider
+and no session unit. **Not played:** the table's acts but the value set again; a real provider, agent or sender.
