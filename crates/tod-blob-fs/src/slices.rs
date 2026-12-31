@@ -203,7 +203,9 @@ impl Drop for Compartment {
             drop(self.settled(Unavailable));
         }
         let clear = || self.header().is_some_and(|index| index[132..] == [0; 4]);
-        let owed = || self.slices.is_some() || !clear() || is_long(&self.connection);
+        // `is_long` starts a statement that would clear a pending interrupt before the close checkpoint reads it.
+        let long = || !self.connection.is_interrupted() && is_long(&self.connection);
+        let owed = || self.slices.is_some() || !clear() || long();
         if self.durability == Durability::Full && owed() {
             drop(self.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
         }

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, Params, Row};
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -73,16 +75,20 @@ impl FsBlobStore {
         {
             return Err(quarantined(fault));
         }
+        let compared = state.holding.as_ref();
+        let held = compared.is_some();
+        let compared = compared.is_some_and(|compared| compared.contains(&compartment));
+        let mut passed = false;
         let read = match self.opened(&mut state, compartment) {
             Ok(Some(entry)) => {
-                let owed = self.durability == Durability::Full
-                    && !entry.used
-                    && self.compare_root().is_ok();
-                let used = if owed {
-                    self.first_use(compartment, entry, &self.sync)
-                } else {
-                    Ok(())
+                let owed = self.durability == Durability::Full && !entry.used && !compared;
+                let used = match owed.then(|| self.compare_root()) {
+                    Some(Err(fault)) if held => Err(fault.usable()),
+                    Some(Ok(())) if held => self.compare_held(compartment, entry),
+                    Some(Ok(())) => self.first_use(compartment, entry, &self.sync),
+                    Some(Err(_)) | None => Ok(()),
                 };
+                passed = owed && used.is_ok();
                 used.and_then(|()| {
                     let connection = &entry.connection;
                     let read = match sql {
@@ -99,7 +105,43 @@ impl FsBlobStore {
             Ok(None) => Ok(None),
             Err(error) => Err(Failure::from(error)),
         };
+        if let Some(compared) = state.holding.as_mut().filter(|_| passed) {
+            compared.insert(compartment);
+        }
         finish(&mut state, compartment, read)
+    }
+
+    /// During a hold under `Durability::Full`, a read calls `compare_held` when `entry.used` is false, the compartment
+    /// is absent from the hold's set, and `compare_root` succeeds.
+    pub fn hold(&self) {
+        self.lock().holding = Some(BTreeSet::new());
+    }
+
+    /// Under `Durability::Full`, `release` calls `compare_root` for each unused open entry it reaches and calls
+    /// `first_use` only if `compare_root` succeeds.
+    ///
+    /// # Errors
+    ///
+    /// If `state.fault` is set, `release` returns `quarantined(fault)`. During the scan, `release` stops at the first
+    /// error from `finish`.
+    pub fn release(&self) -> Result<(), PortError> {
+        let mut state = self.lock();
+        if let Some(fault) = state.fault {
+            return Err(quarantined(fault));
+        }
+        let open: Vec<CompartmentId> = state.open.keys().copied().collect();
+        for compartment in open {
+            let used = match state.open.get_mut(&compartment) {
+                Some(entry) if self.durability == Durability::Full && !entry.used => self
+                    .compare_root()
+                    .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))
+                    .and_then(|()| self.first_use(compartment, entry, &self.sync)),
+                _ => Ok(()),
+            };
+            finish(&mut state, compartment, used)?;
+        }
+        state.holding = None;
+        Ok(())
     }
 }
 

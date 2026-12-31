@@ -8,7 +8,9 @@ error, or at status 2 with `usage: tod carry <directory> [<path word>]`, which s
 path word outside its rule or a third word.
 
 An *event file* is a regular file at any depth below the directory whose name ends in `.json`. The word passes over a
-link. It reads no byte of a file as JSON: the deployment's intake judges the body.
+link. It reads no byte of a file as JSON: the deployment's intake judges the body. Where a body names a build, its sender
+writes it in one spelling, the commit's 40 hexadecimal digits in lower case: another spelling is another build to every
+reader of the reports (`finding`, `crates/tod-core/src/ports/failure_bundles.rs`; not played).
 
 ## Set the names
 

@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::ports::wiring::Ports;
 use tod_core::predicates::Tally;
-use tod_core::records::{Key, OperationState};
-use tod_kernel::{PassKind, WorkerPass};
+use tod_core::records::{Authority, EventId, Key, OperationId, OperationState, Scope, TaskId};
+use tod_core::verbs::{Lease, Step, StepEnd};
+use tod_kernel::{DenialKind, KernelError, PassKind, WorkerPass};
 
 use super::{
     CASE, Did, FailureId, Hooks, Oracle, Phase, Push, RecordKind, RecordStore, Report, Role,
@@ -443,6 +444,7 @@ fn credit(report: Report) -> u32 {
     let cap = format!("the run reached its cap of {calls} port calls across both phases");
     assert!(detail.starts_with(&cap), "{calls} calls: {detail}");
     assert!(!detail.contains("pass credit"), "{detail}");
+    assert!(!detail.contains("the bound holds"), "{detail}");
     calls - RUN_BOUND
 }
 
@@ -647,7 +649,7 @@ fn a_run_with_a_rung_credit_ends_at_the_liveness_phase_s_own_bound() {
     let report = across_the_phases(0, 0);
     assert_eq!(report.liveness_calls, 28);
     let detail = report.failure.expect("the bound ends the run").detail;
-    let bound = "the liveness phase reached its bound of 28 port calls, where";
+    let bound = "the liveness phase reached its bound of 28 port calls, where a role step that acted with no port call counts one; the round in progress";
     assert!(detail.starts_with(bound), "{detail}");
 }
 
@@ -656,4 +658,213 @@ fn the_credit_of_a_run_s_rungs_stops_at_the_ceiling_across_both_phases() {
     let verbs = PASS_CREDIT / 3 + 1;
     let below = RUN_BOUND + PASS_CREDIT - 1;
     assert_eq!(credit(across_the_phases(verbs, below)), PASS_CREDIT);
+}
+
+fn edit_scopes(ctx: &SlotContext, edit: impl Fn(&mut Scope)) {
+    let store = ctx.world().host().record_store();
+    for held in store.scan(RecordKind::Scope).expect("a scan") {
+        let expect = Expect::Version(held.version());
+        let mut row = held.into_record();
+        if let Record::Scope(scope) = &mut row {
+            edit(scope);
+        }
+        let put = Transaction::new().put(row, expect);
+        store.commit(put).expect("the host's put");
+    }
+}
+
+fn bind(ctx: &mut SlotContext, event: EventId) -> Result<Option<TaskId>, KernelError> {
+    ctx.call(Verb::Bind(event), None, |k| k.bind(event))
+}
+
+fn send(ctx: &mut SlotContext, lease: &Lease, id: OperationId) -> Option<KernelError> {
+    let sent = ctx.call(Verb::Dispatch(id), Some(lease), |k| k.dispatch(lease, id));
+    sent.err()
+}
+
+fn open_work(ctx: &mut SlotContext) -> (EventId, Lease, OperationId) {
+    ctx.world().push(0, arrival("k0"));
+    ctx.world().push(0, arrival("k1"));
+    let taken = ctx.call(Verb::Intake(source(0)), None, |k| k.intake(&source(0), 2));
+    let stored = taken.expect("an intake").stored;
+    let task = bind(ctx, stored[0]).expect("a bind").expect("a new task");
+    let lease = ctx.call(Verb::Claim(task), None, |k| k.claim(task));
+    let lease = lease.expect("a claim");
+    let sent = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |k| {
+        k.request_effect(&lease, send_request())
+    });
+    (stored[1], lease, sent.expect("a request"))
+}
+
+#[test]
+fn a_verb_that_a_moved_row_refuses_raises_the_liveness_phase_s_bound_by_its_calls() {
+    let (hooks, cell) = run_handle();
+    let mut opened = None;
+    let role = script(move |ctx| {
+        let run = hold(&cell, "run").upgrade().expect("a live run");
+        let faulting = ctx.phase() == Phase::Fault;
+        let (event, lease, id) = opened.get_or_insert_with(|| open_work(ctx)).clone();
+        let start = (run.spent(), run.liveness_bound());
+        let rose = || (run.spent() - start.0, run.liveness_bound() - start.1);
+        let raised = |calls| if faulting { 0 } else { calls };
+        let denied = Some(KernelError::Denied(DenialKind::Publish));
+        edit_scopes(ctx, |scope| scope.paused_at = Some(scope.created_at));
+        assert_eq!(bind(ctx, event), Ok(None));
+        assert_eq!(rose(), (4, raised(4)), "a held bind");
+        assert_eq!(send(ctx, &lease, id), denied);
+        assert_eq!(rose(), (14, raised(14)), "a denied dispatch");
+        edit_scopes(ctx, |scope| scope.paused_at = None);
+        if faulting {
+            return Ok(Did::Idle);
+        }
+        let later = lease.token.successor().expect("a later token");
+        let lost = Lease::new(lease.task, later, lease.expires_at);
+        assert_eq!(send(ctx, &lost, id), Some(KernelError::LeaseLost));
+        assert_eq!(rose(), (16, 14), "a lost lease and no moved row");
+        edit_scopes(ctx, |scope| scope.authority = Authority::empty());
+        assert!(matches!(bind(ctx, event), Ok(Some(_))));
+        assert_eq!(rose(), (22, 14), "a bind that commits");
+        ctx.marked(None, &[], || WorkerPass {
+            renewed: false,
+            did: PassKind::Started,
+        });
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        let fill = (run.spent() + 5..run.liveness_bound()).map(|_| Key::Event(event));
+        read_rows(ctx, &ports, &fill.collect::<Vec<_>>());
+        assert_eq!(send(ctx, &lease, id), denied, "5 calls under the bound");
+        let mut store = Scope::store(ctx.world().store_time());
+        store.paused_at = Some(store.created_at);
+        let put = Transaction::new().put(Record::Scope(store), Expect::Absent);
+        let host = ctx.world().host().record_store();
+        host.commit(put).expect("the host's put");
+        let (spent, task) = (run.spent(), lease.task);
+        let claim = ctx.call(Verb::Claim(task), None, |k| k.claim(task));
+        assert_eq!((claim, run.spent()), (Err(KernelError::Paused), spent + 1));
+        assert_eq!(run.liveness_bound(), 80, "a claim that a pause refuses");
+        scan_to_the_cap(&ports);
+        Ok(Did::Idle)
+    });
+    let setup = scenario(vec![vec![role]], vec![]);
+    let (report, _) = execute(setup, CASE, 0, Oracle::Off, hooks);
+    let detail = report.failure.expect("the bound ends the run").detail;
+    let text = "the liveness phase reached its bound of 80 port calls, 28 planned and 28 for the passes of its workers, where a role step that acted with no port call counts one; the bound holds 24 port calls of binds and dispatches that";
+    assert!(detail.starts_with(text), "{detail}");
+}
+
+fn refused_binds(most: u32) -> Report {
+    let (hooks, cell) = run_handle();
+    let role = script(move |ctx| {
+        if ctx.phase() == Phase::Liveness {
+            let event = open_work(ctx).0;
+            edit_scopes(ctx, |s| s.paused_at = s.parent.map(|_| s.created_at));
+            let _ = (0..most).take_while(|_| bind(ctx, event).is_ok()).count();
+            scan_to_the_cap(&wrappers(&cell, ctx, SlotId(0)));
+        }
+        Ok(Did::Idle)
+    });
+    let setup = scenario(vec![vec![role]], vec![]);
+    execute(setup, CASE, 0, Oracle::Off, hooks).0
+}
+
+#[test]
+fn a_run_of_binds_that_a_pause_refuses_ends_at_the_run_s_cap() {
+    assert_eq!(credit(refused_binds(RUN_BOUND)), 0);
+}
+
+#[test]
+fn a_bound_that_a_refused_bind_alone_raises_names_the_plan_s_figure() {
+    let failure = refused_binds(1).failure.expect("the bound ends the run");
+    let text = "the liveness phase reached its bound of 32 port calls, 28 planned, where a role step that acted with no port call counts one; the bound holds 4 port calls of";
+    assert!(failure.detail.starts_with(text), "{}", failure.detail);
+}
+
+#[test]
+fn a_step_over_the_bound_raises_the_run_s_cap_by_its_first_read_of_each_intent_s_row() {
+    const OPENED: u32 = 36;
+    for (oracle, intents, then, replans, calls, credited) in [
+        (Oracle::Off, 63, StepEnd::Continue, false, 129, 63),
+        (Oracle::On, 63, StepEnd::Continue, false, 129, 63),
+        (Oracle::Off, 63, StepEnd::Continue, true, 257, 63),
+        (Oracle::Off, 62, StepEnd::Continue, false, 188, 0),
+        (Oracle::Off, 63, StepEnd::Finish, false, 5, 1),
+    ] {
+        let (mut hooks, cell) = run_handle();
+        let seen = Arc::clone(&cell);
+        hooks.watch = Some(Box::new(move |_, _, _, _| {
+            let run = hold(&seen, "run").upgrade().expect("a live run");
+            if replans && run.spent() == OPENED + 1 + 63 {
+                let tasks = run.scan(RecordKind::Task);
+                crate::world::testing::put_again(run.world(), &tasks[0].key());
+            }
+        }));
+        let role = script(move |ctx| {
+            let run = hold(&cell, "run").upgrade().expect("a live run");
+            let (_, lease, id) = open_work(ctx);
+            assert_eq!(send(ctx, &lease, id), None);
+            let effects = (0..intents).map(crate::plan_tasks::bulk_request).collect();
+            let step = Step::new(Vec::new(), Vec::new(), effects, then);
+            let verb = crate::roles::step_verb(&step);
+            let _ = ctx.call(verb, Some(&lease), |k| k.commit_step(&lease, step));
+            let end = (run.spent(), run.liveness_bound());
+            assert_eq!(end, (OPENED + calls, 28), "{calls} calls, {oracle:?}");
+            scan_to_the_cap(&wrappers(&cell, ctx, SlotId(0)));
+            Ok(Did::Acted)
+        });
+        let (report, _) = execute(scenario(vec![vec![role]], vec![]), CASE, 0, oracle, hooks);
+        assert_eq!(credit(report), credited, "{calls} calls, {oracle:?}");
+    }
+}
+
+#[test]
+fn the_ceiling_the_start_mark_and_a_commit_each_hold_a_term_back() {
+    let (hooks, cell) = run_handle();
+    let mut opened = None;
+    let role = script(move |ctx| {
+        let (event, lease, id) = opened.get_or_insert_with(|| open_work(ctx)).clone();
+        let run = hold(&cell, "run").upgrade().expect("a live run");
+        let ports = wrappers(&cell, ctx, SlotId(0));
+        if ctx.phase() == Phase::Fault {
+            let effects = (0..63).map(crate::plan_tasks::bulk_request).collect();
+            let step = Step::new(Vec::new(), Vec::new(), effects, StepEnd::Continue);
+            let mut read = |key: Key| {
+                let verb = crate::roles::step_verb(&step);
+                let _ = ctx.call(verb, Some(&lease), |_| Ok(ports.record_store.get(&key)));
+            };
+            let others = [Key::Event(event), Key::Wait(super::correlation())];
+            others.into_iter().for_each(&mut read);
+            assert_eq!(run.core().rung_credit, 0, "no intent's row");
+            (run.spent()..PASS_CREDIT + 50).for_each(|_| read(Key::Operation(id)));
+            assert_eq!(run.core().rung_credit, PASS_CREDIT, "a read in each step");
+            return Ok(Did::Idle);
+        }
+        let added = |verb: Verb, paused: bool, commits: &[Expect]| {
+            let bound = run.liveness_bound();
+            edit_scopes(ctx, |s| s.paused_at = paused.then_some(s.created_at));
+            run.start(SlotId(0), &verb, Some(&lease));
+            edit_scopes(ctx, |s| s.paused_at = (!paused).then_some(s.created_at));
+            for expect in commits {
+                let check = Transaction::new().check(Key::Event(event), *expect);
+                let _ = ports.record_store.commit(check);
+            }
+            run.end(SlotId(0), &verb, None);
+            run.liveness_bound() - bound
+        };
+        let (refused, applied) = (Expect::Absent, Expect::Version(1));
+        let sent = || Verb::Dispatch(id);
+        assert_eq!(added(Verb::Bind(event), false, &[refused]), 0, "a bind");
+        assert_eq!(added(sent(), false, &[refused]), 0, "a later pause");
+        assert_eq!(
+            added(sent(), true, &[refused]),
+            1,
+            "a pause lifted behind it"
+        );
+        assert_eq!(
+            added(sent(), true, &[refused, applied, refused]),
+            0,
+            "a commit"
+        );
+        Ok(Did::Idle)
+    });
+    let setup = scenario(vec![vec![role]], vec![]);
+    assert_eq!(execute(setup, CASE, 0, Oracle::Off, hooks).0.failure, None);
 }

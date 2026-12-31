@@ -17,7 +17,11 @@ it. Where `unread` stands in the place of the cap, take step 1 on the unit that 
 `README.md` says how to read `<root>`, `<data>`, `<unit>`, *status* and *stop*. *The first procedure* is
 `a-start-refused-by-the-word-rows.md`, and *step N* a step of it. *The copy page* is `a-copy-of-the-data-directory.md`.
 *The document* is the answer of `GET /v1/health`. Run on each root the `tod` that its own unit starts, since the two can
-be two builds. A `tod` of a build ahead of issue 587's change does not refuse a root whose spool's log is in the state
+be two builds. Points 2 and 3 read the drain by the line `spool source=triage`. A `tod status` on `<new>` that ends at
+status 0 without it reads no drain. Where the deployment's record shows a build ahead of issue 729's change, go by
+*the earlier page* with each unit's own `tod`: `git show 57c76377594e:docs/runbook/the-way-back-from-a-configured-root.md`
+in a clone of this repository. Else stop: beside a damaged scope of `triage` the word prints none either (read in the code).
+A `tod` of a build ahead of issue 587's change does not refuse a root whose spool's log is in the state
 that point 1 names, where the spool alone holds the append: at act 4 behind the compare it empties that log, and
 `unread=0` can then read as the good end over an answered append that it left out
 (`docs/decisions/587-the-spool-s-open-refuses-a-log-with-an-answered-append-behin.md`; read in the code at
@@ -31,16 +35,18 @@ code at `b33dc966758e` and in that entry, not played).
 new unit. At anything else, stop. Step 1's last command on the standing unit prints `MainPID=0` with
 `ActiveState=inactive` or `ActiveState=failed`. At `ActiveState=activating` something starts it: hold that off, and take
 step 1 on it. At any other reading, such as `ActiveState=active`, stop, and leave that unit as it runs: nobody has read
-what it holds or who sends to it. Write down the `started_at_ms` of `<root>/var/tod/health.json`, which act 1 behind the
+what it holds or who sends to it. Beside a running service, and behind a kill, `health.json.next` stands next to
+`health.json` and is no fault. Write down the `started_at_ms` of `<root>/var/tod/health.json`, which act 1 behind the
 compare reads again. Read it as a user that can, with no hand-back of `<root>`. Where nobody can, stop.
 
 Then read the following in the deployment's record, ahead of act 1 of point 2, while the new unit still serves. Stop
-where one is not so or the record does not say: nothing is changed yet. No landed line gives a command for any of them.
+where one is not so or the record does not say: nothing is changed yet. But for the compare and the send of chosen bodies
+no landed line gives a command for any of them.
 
 - *The names.* The standing unit has none of the nine names set and no `TOD_PROJECTS`, since a start with that name and
   none of the nine is refused (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
-  The new unit has its names, with `TOD_SPEND_CAP` as at its first configured start: "a root keeps the cap of its first
-  configured start" (the entry).
+  The new unit has its names, with `TOD_SPEND_CAP` as the cap that the root stores: `cap_billionths=` on the line
+  `spend source=triage` of `tod status`.
 - *The pause.* The configured root is not paused. A paused service claims no task, so point 2 would not end. Whoever set
   the pause decides on its end.
 - *What a session can read,* in these lines *the reach read.* Point 2 starts sessions. A session's unit hides
@@ -67,16 +73,18 @@ where one is not so or the record does not say: nothing is changed yet. No lande
   `crates/tod/src/serve/setup.rs`), and its user has to reach `<root>` itself. Where the standing unit's user lacks one
   of these, the record says what hands it back. Point 4 does so, and not before. The root was left drained and with no
   pause: where the record does not say this one thing, go on, since act 4 behind the compare reads it.
+  The start sets a `var/tod/client` of its own user that this user cannot enter to mode 0700, and refuses one with any right
+  for the group or for others.
 - *The programs and the room.* The absolute path of the `tod` that each unit starts, since the copy page and act 4 behind
   the compare run it. Without root's rights, also each program that can reach the data directory of `<new>`, and what
   stops it. Once the names are set, take the three host reads of point 1 of the copy page, and see that `xfs_io` knows
   `syncfs` (step 3). On a volume that shares no blocks the room is for two copies, since point 3 can lead to a second.
   Point 2 takes these reads again behind the stop.
 - *A boot.* What keeps the standing unit off and what lifts that, and what keeps the new unit off from act 4 of point 2
-  on, with the starts of points 2 and 3 still possible.
+  on, with a start of point 2 still possible.
 - *The compare and the senders.* Who makes the compare of point 4, and how. What stops each sender, what sends chosen
   bodies alone, and what holds the others back. From act 1 of point 2 the senders stay stopped through the compare.
-  The standing unit stays stopped. The new unit serves during the drain and the paused start; it can still answer 202.
+  The standing unit stays stopped. The new unit serves during the drain; it can still answer 202.
 
 ## Set the names
 
@@ -111,7 +119,9 @@ of the copy and its read back (point 2). Where you cannot hold that order, never
 needs it.
 
 - *What the start does.* It ends at status 1 with the line of "The state", and it changed `spool/spool.db-shm` (played).
-  Where the log of the record store or of the spool still holds bytes it empties that log too (`validate`,
+  Since issue 623's change it keeps each log that holds bytes, but the record store's where a layout step is pending
+  (`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`). Where the log of the record store
+  or of the spool still holds bytes, a build ahead of that change empties that log too (`validate`,
   `crates/tod-store-sqlite/src/lib.rs`; `empty_log`, `crates/tod-intake-spool/src/lib.rs`; read in the code). A spool's
   log in which the open tells an answered append behind a frame that fails is not emptied, and neither is a log of the
   record store in which a later commit stands behind such a frame: the start then ends at status 1, in the place of the
@@ -138,14 +148,19 @@ needs it.
   `113fb88ee126`, a commit ahead of the configured service, ended at status 1 with the line below on each of three
   configured roots, and it changed six files of the spool and the record store. The word of `c68eefe9b67e`, the build
   whose service had made the roots, then ended at status 0 with the same `pending` (measured). No start of the earlier
-  build was run.
+  build was run. A kill had left those roots: on a root at rest such a word changes the spool's index alone. An earlier
+  build with an agent configuration serves a root with no project that a later build served. One whose document knows no
+  `reason` `operations_unheld` reads `healthy` over an operation that cannot be sent. A root behind `tod spend` starts on
+  such a build of form level 3 too, and counts from the carried figure (the last four not played).
 
       tod status: the stores did not open: stores: <data>/records: the store holds another count of source cursors than one
 
 **Where the line of "The state" brought you here,** take step 1 on the unit that made the start. A start by hand has no
 unit: see that its process has ended and that nothing starts it again. The start ran with names or a cap that are not as
 the record has them. No landed line sets a unit's names, so hand the line over to whoever owns the deployment, who
-decides which root is to serve. Then, once the new unit's names and its cap are as the record has them:
+decides which root is to serve. Where the record names another cap for this root than the printed `<cap>`, row 3 of "The
+refusal lines" of `a-first-configured-start-on-a-fresh-root.md` moves the stored one, on the stopped unit.
+Then, once the new unit's names and its cap are as the record has them:
 
 - *The configured root serves on* (not played): see that the standing unit is stopped, as "The state" reads it. Take the
   reach read, and stop where one of its lines is not so or the record does not say. Then take step 7 on the new unit,
@@ -166,38 +181,35 @@ again before point 4.
    two health and `MainPID` readings a minute apart. For the journal, use step 2's command with that `MainPID`:
    `journalctl -o short-iso -u <unit> _PID=<pid>`, in place of the command that needs `from`. Read this process's lines in the current
    boot: require its start line and no refusal, where a line that step 7 names as one of a running service is none. If the
-   readings do not identify one healthy process or its journal is missing or ambiguous, stop.
-3. Wait for the drain: in the document of the running service, the member of `sources` whose `source` is `triage` reads
-   `pending` 0 and `unread` 0. No landed line gives a command that reads the document: the deployment's record names
-   what does. Do not wait for `intake`: a configured service binds no task to its events, so its `pending` does not
-   fall.
+   readings do not identify one healthy process or its journal is missing or ambiguous, stop. Whether you started it or
+   it ran, write down the `started_at_ms` of `health.json`, by step 7's second command: later acts compare it.
+3. Wait for the drain. One print of the running service's word, `tod status "$data"`, tells it at status 0:
 
-   On a root that holds no project this reading stands as it is. A root *holds projects* where a line of the status
-   word, `tod status "$data"`, ends with `project=<owner>/<name>`, or where the unit's next start receives
-   `TOD_PROJECTS` by "What a start will receive" of `a-first-configured-start-on-a-fresh-root.md`. Where neither could
-   be read, take it to hold them. The row `triage` counts no bundle of a project's path, so the drain there is that row
-   at `pending` 0 and `unread` 0 in one read of the document and then, in one print of the running service's word:
+   - `pending=0` on the line that opens with `source=triage`, and on each project's, which opens with `source=p-` and 24
+     hexadecimal digits, the project's label. Do not wait for the `pending` of `source=intake`: a configured service
+     binds no task to its events, so it does not fall.
+   - `unread=0` on each line that opens with `spool source=`: that of `intake`, that of `triage`, and each project's,
+     which holds its label and ends with `project=<owner>/<name>`.
 
-   - `pending=0` on the line `source=triage` and on each project's source line, which opens with `source=p-` and 24
-     hexadecimal digits, the project's label. The `pending` of `source=intake` is left out, as above.
-   - `unread=0` on each line that opens with `spool source=`: that of `intake`, where a held body of a project's path
-     stands, and each project's, which holds its label and ends with `project=<owner>/<name>`.
-
-   A count above 0 or printed as `-`, a line that you cannot read, or a status other than 0 means not drained: read both
-   again, the document first, until the longest wait ends. Beside a running service the word reaches the operator's
+   At a line that opens with `service status=` the unit has ended, and the word read the stopped root: take act 2 again,
+   whatever the counts read. At status 0 with no line `spool source=triage` go on as "The state" says. Else a count above
+   0 or printed as `-`, a line that you cannot read, or a status other than 0 means not drained: say the word again,
+   until the longest wait ends. Beside a running service the word reaches the operator's
    endpoint only where `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION` name this root's front, by the deployment's
    record. Else it ends at status 3 with `another process holds the root, and no front is named for it`: nothing was
    read. While another process holds the record store it can end at status 1, `tod status: an alert's record failed`:
    that tells of a held store and of no stopped service (an outside play at `ea7c52eec9b6`).
 
-   The document's member `projects` is no such read: it is of the loop's last pass. In a provider call it stands one
+   The document is no such read: it is of the loop's last pass. In a provider call it stands one
    call behind, at most a call's bound, and a delivery answered meanwhile reads `unread` 0. Under a held store it stands
    up to one pass behind, about 20 s in that play, while the word's spool line tells the delivery at once.
 4. Take points 1 to 3 of the copy page, with `<new>` and the new unit in the place of its `<root>` and `<unit>`. Its
    point 1 stops the new unit by step 1: from there on keep that unit off at a boot too, as the record names it.
    - Status 0 of its closing word, with `paused=no` on the line that opens with `status at_ms=`: go on with point 3 of
      this page, in the place of the start that the copy page names there.
-   - Status 0 with `paused=yes`: someone else set a pause. Stop, and leave its end to whoever set it.
+   - Status 0 with `paused=yes`: stop. Where it is the pause of a deploy that still stands, told by the `paused_at_ms` that
+     point 2 of `a-deploy-of-a-new-build.md` wrote down, hand back to whoever runs that deploy. Else leave its end to whoever
+     set it.
    - Its lines ask for a start: the one ahead of a new copy, or step 7 of the first procedure behind a line that holds
      `are not of one life`. Either runs with no pause. Take the reach read ahead of it, for the copy of this act and for
      the copy aside of step 3 too, and stop where it does not hold or the record does not say (not played).
@@ -213,7 +225,7 @@ again before point 4.
        `crates/tod/src/serve/projects.rs`).
 
 No measured row bounds the wait of act 3: set a longest wait ahead of act 2. At its end go on with act 4, whatever the
-document reads and also where nothing reads it, with the senders still stopped (not played). Point 3 is the typed read.
+word reads and also where no front is named, with the senders still stopped (not played). Point 3 is the typed read.
 Where a bundle is left it takes the drain once more, if the record shows the copy of act 4 out of a session's reach, and
 else it ends the page with the root paused. A stop that comes too early can cost a further session of each undone bundle.
 In one outside play it cost a project's share 17,551 billionths, where the other project's bundle cost 82.
@@ -228,56 +240,37 @@ Played, two rows: a process killed with a session at work was started again by t
 
 ## 3. The typed read behind the stop
 
-One `tod status` on the stopped root does not tell that it is drained. The entry: "The `spool` line of `tod status` is
-of `intake` alone." On 15 of 216 stops of a fresh configured root the word ended at status 0 with no alert, its line
-`source=triage` held `state=quiet` and `pending=0`, and its `spool` line held `unread=0`, while one acknowledged bundle
-stood undone. On 56 of the 216, those 15 among them, it counted too few (played). Four landed words in this order are
-the read:
+One `tod status` on the stopped root tells whether it is drained. A delivery that waits in the spool is in the `unread`
+of its source's `spool` line, and one that was taken in and is not done is in the `pending` of its source line
+(`docs/decisions/729-tod-status-prints-the-spool-line-of-the-source-triage.md`). Two words in this order are the read:
 
 1. `env -u TOD_FRONT_FOR tod pause "$data"` on the stopped root. Good end: status 0 with `paused=yes`. Write down the
    `paused_at_ms` of that line. A second `tod pause` leaves it as it is, and one behind a `tod resume` sets it anew
    (`set_paused`, `crates/tod/src/operator.rs`; read in the code).
-2. Step 7 on the new unit, until it has started healthy. A paused service takes its spool in and claims no task
-   (`Stepper::step`, `crates/tod/src/serve/run.rs`). Write down the `started_at_ms` of its `health.json`. Read the
-   document from this paused start with the senders still stopped. If you cannot read `unread` 0 on its `triage` row
-   by the end of your longest wait, take step 1, leave the root paused, and stop. A missing row or count is not zero.
-   On a root that holds projects (act 3 of point 2) wait also for `unread=0` on every spool line of the status word,
-   with the same end: a start stopped ahead of its take-in leaves a project at `pending=0` with `unread=1`. Where no
-   front is named, leave out the wait for the spool lines alone: act 4 gives them.
-3. Step 1 on the new unit.
-4. `env -u TOD_FRONT_FOR tod status "$data"`, directly behind that stop. Good end: status 0, `paused=yes` with the
-   `paused_at_ms` of act 1 on the line that opens with `status at_ms=`, and `state=paused` with `pending=<n>` on the line
-   `source=triage`.
+2. Read `started_at_ms` by step 7's second command, and write it down. At another value than that of act 2 of point 2 the
+   unit was started again since, as by its restart policy: this one stands in its place. Where none reads, stop.
+3. `env -u TOD_FRONT_FOR tod status "$data"`. Good end: status 0, with `paused=yes` and the `paused_at_ms` of act 1 on the
+   line that opens with `status at_ms=`.
 
-`<n>` counted every undone bundle, 49 of 49, with no provider call (played). The line holds no id.
-
-**On a root that holds projects** judge branches 2 to 5 over the source lines of `triage` and of each project and over
-each spool line of act 4's print. Branches 2 and 3 hold where one of these source lines reads so. Behind the paused
-start of a sound root a project's line reads `paused` as `triage` does, since a paused service takes in every source of
-its worker (`Stepper::for_projects`, `crates/tod/src/serve/run.rs`; read in the code at `18bbeef614de`). Ahead of branch
-4, at a spool line with `unread=-`, no count, leave the root paused, and stop. Branch 4 needs `pending=0` on each of
-these source lines and `unread=0` on each spool line (not played), and one count above 0 is branch 5.
-
-At status 0 of act 4 take the first of these that holds, in this order (the order, and the first three, not played):
+Judge the source line of `triage`, that of each project, and every `spool` line. The source line of `intake` is left out,
+as in act 3 of point 2. At status 0 of act 3 take the first of these that holds, in this order:
 
 1. **`paused=no`, or another `paused_at_ms`:** the pause was lifted, and sessions can have run. Stop, whatever the line
    `source=triage` reads.
-2. **`state=stale`:** the state and the count of the source are in doubt, and the line of the pause is not. `stale`
-   stands ahead of `unreadable` and of `paused`, so it can hide a take-in that failed, whose deliveries `<n>` does not
-   count. A sound root reads so too, once more than 60 s have passed since the source's last check. Take acts 2 to 4
-   again, once, with the root still paused, and at a second `stale` stop. (`STALE_AFTER_MS`, the bound that the set-up
-   stores for the source, `crates/tod/src/serve/setup.rs`; `Kernel::intake_health`,
-   `crates/tod-kernel/src/intake/mod.rs`; `SourceState::of`, `crates/tod-kernel/src/operator/status.rs`; read in the
-   code.)
-3. **Any other state than `paused`,** such as `unreadable`, also behind the second pass of `stale`: the last take-in
-   failed, and `<n>` can leave deliveries out. Leave the root paused, and stop.
-4. **`pending=0`:** with the live `unread` 0 from act 2, the triage drain is complete. Go on with point 4. The root
+2. **`state=stale`** is the expected print more than 60 s behind the source's last check, and no fault of the root. Each
+   judged source line then has a line `alert kind=stale` too (`STALE_AFTER_MS`, `crates/tod/src/serve/setup.rs`). The
+   counts of that print hold: go on to branches 3 to 5.
+3. **No line `spool source=triage`:** go on as "The state" says, by point 3 of the earlier page. **A `last_failure_kind`
+   other than `-`,** at any `state`: the last take-in of that source failed. **`unread=-`** is no count. At either of the
+   two leave the root paused, and stop.
+4. **`pending=0` and `unread=0` on each judged line:** the drain is complete. Go on with point 4. The root
    stays paused until `tod resume`.
-   On a root that holds projects this branch needs 0 on every line that the paragraph on such a root names. The compare
-   of point 4 does not cover a body held from a project's path, since the bare id does not find it (`Project::held_key`,
-   `crates/tod/src/serve/projects.rs`; read in the code): hold it back, and ask whoever owns the deployment.
-5. **`pending` above 0:** the root is to run sessions again. Read two things in the deployment's record first. Where one
-   is not so or the record does not say, leave the root paused, and stop.
+   On a root that holds projects the compare
+   of point 4 covers a body held from a project's path where the record's line names that project in `project`, by "What
+   `project` holds" in "The senders' records" of point 4 of the copy page (`Project::held_key`,
+   `crates/tod/src/serve/projects.rs`; read in the code).
+5. **`pending` or `unread` above 0:** the root is to run sessions again. Read two things in the deployment's record
+   first. Where one is not so or the record does not say, leave the root paused, and stop.
    - Nobody else said a pause since the closing word of point 2, so the one that stands is this page's own.
    - The reach read holds, for the copy that point 2 took too. No landed line moves a copy. One that stands elsewhere had
      the flush and the read back of the copy page at that place, and the record names it.
@@ -288,23 +281,30 @@ At status 0 of act 4 take the first of these that holds, in this order (the orde
    this pass is removed by "Cleanup" on the owner's word, ahead of that start; and this page is begun again from "The
    state" once the count reads 0.
 
+   Ahead of the resume below: where a line `alert kind=budget` names the scope of a judged source whose count is above 0, a
+   call was denied at that cap, and the count does not fall while the cap has no room for one. Raise it by `a-scope-at-its-cap.md`,
+   up to the start in its step 3, which point 2 makes here, or hand over. In a play the branch else cost a drain and a copy.
    Where both are so, run `env -u TOD_FRONT_FOR tod resume "$data"`. Good end: status 0 with `paused=no`. Set a new
    `at`, write it down, and take point 2 again from its act 2, with the senders still stopped. Where that start or point
    2 ends in a stop, hand over that the root is no longer paused. Take this branch once on the whole way back, since each
    further start can pay for a further session: at a second count above 0 leave the root paused, and stop. This order was
-   not played.
+   played by an outside operator ("What was measured").
 
 **At any other status** of a word, whatever it printed, read its line by "The line of a refusal" of step 5. Behind the
 end of a holder run the same word again. At every other line stop.
 
 ## 4. The compare, and the stop
 
-**Stop here, send nothing again and take no first configured start.** What is owed is a compare of each sender's
-acknowledged ids with the keys of the configured root. No landed line prints a key or reads a sender's record, so this
-page gives no command for it: hand it to whoever owns the deployment. Hand over with it each other id that a sender
-posted to the configured root, and for every id its feed and the answer that the sender read. The new unit stands
-stopped with its root paused, and the standing unit stands stopped. Start neither before the compare. If act 1 behind
-the compare invalidates it, follow that act for the new unit alone. If no compare can be made, stop.
+**Make the compare here. Until it is made send nothing again, and take no first configured start.** It compares each
+sender's acknowledged ids with the keys of the configured root. `tod check "$data" "<record>"` makes it, one record a
+run on the stopped root: "The senders' records" of step 6 says how a record is made and what each class says. This root
+is paused, so `halted` stands for each task that waits for its session and each stored judgment that waits to be sent,
+and no line reads `open`. Where that part passes the comparison over, or where the word refuses or does not judge the
+root, it accounts for no id: hand the compare to whoever owns the deployment (none of these runs is played here). Hand
+over with the compare each other id that a sender posted to the configured root, and for every id its feed and the
+answer that the sender read. The new unit stands stopped with its root paused, and the standing unit stands stopped.
+Start neither before the compare. If act 1 behind the compare invalidates it, follow that act for the new unit alone. If
+no compare can be made, stop.
 
 A root that the deployment leaves is kept aside with its unit stopped, and a delivery that it handled is not sent to the
 other root, since there it is a second task: the compare is what tells such a delivery, and nothing is sent ahead of it.
@@ -313,11 +313,10 @@ other root, since there it is a second task: the compare is what tells such a de
   event and its task on each stopped root, joined by the delivery key. An id with a done task on the configured root is
   not sent. An id that the configured root has under `intake` with no task is sent, behind the check of the standing
   root's key below. The two counts that are expected at 0 at the end of the way back are the ids with a task on both
-  roots and the acknowledged ids with a task on neither. The build at `590c737b3bba` has no word that accounts for a
-  sender's record, so until that word lands the compare is the owner's own read of both record stores. The play made it
-  on copies of `records/` of both stopped roots.
+  roots and the acknowledged ids with a task on neither. The play made it by its own read, on copies of `records/` of
+  both stopped roots.
 
-What the play compared, by its own read of both roots:
+What the play compared:
 
 - *To be sent:* the body of each acknowledged id that holds no done task on the configured root. The bodies held under
   `intake` are among them.
@@ -340,8 +339,9 @@ sender read. Where two different bodies were posted under one id, the third kind
   Where the compare cannot tell it, send neither. The standing root keeps one event for an id across all feeds and drops
   a later body behind a 202, so at most one body of an id is sent.
 
-Before putting any body on the send list, check the standing root's `intake` key for that id, across all feeds. No
-landed line reads it; use the same comparison of the stopped roots. Only an absent key permits a send. With an
+Before putting any body on the send list, check the standing root's `intake` key for that id, across all feeds, by the
+`tod` of the standing unit: `tod check "<root>/var/tod/data" "<record>"`. There `absent` is an absent key, and at a `tod`
+that takes no record, status 2 with `usage: `, nothing reads it. Only an absent key permits a send. With an
 identical stored body, hold the resend: record the existing task's outcome, or hand it over if it is not done. With a
 different stored body, or if the key or bytes cannot be verified, send nothing for that id and record it as unresolved.
 A 202 on a repeat cannot replace the stored body. Apply this check to the bodies set apart too.
@@ -389,15 +389,18 @@ Behind the compare, and not before:
    over. A paused service reads healthy, answers 202 and claims no task, and whoever set the pause decides on its end.
    Undone work of this root would run at the start, outside the compare. At any other end stop (not played). The word
    judges the data directory alone (`judged`, `crates/tod/src/serve/wire.rs`): see that the hand-back reached `var`,
-   `var/tod` and `var/tod/client` too, which the start judges.
+   `var/tod` and `var/tod/client` too, which the start judges. Point 3 of the copy page says which files the word writes.
 5. Lift what keeps the standing unit off at a boot, as the record names it. Then take step 7 on the standing unit, until
    it has started healthy. Where step 7 names a cure and the same start again, do that first. Where it ends in a stop
    with the standing unit stopped, lay again what keeps that unit off at a boot, as a part of that stop, and hand over
    that act 6 has not begun. A unit that step 7 leaves running, as at the reason `gate`, stays as it runs (this end not
    played).
 6. Send only bodies on the checked send list. A body set apart needs both the deployment owner's decision to send it and
-   the same destination check. Send no body that a done task on the configured root handled, and at most one body of an id. No
-   landed line sends a body: the deployment's record names each sender. Good end: the answer 202 for each body. It says
+   the same destination check. Send no body that a done task on the configured root handled, and at most one body of an id.
+   The deployment's record names each sender, and `tod carry` sends the bodies that stand as files in a directory of their
+   own (`the-carry-word.md`; not played here). Give it a fresh record for this root and this batch: a new directory, with no
+   `.carried` beside it ahead of the first pass. Good end: the answer 202 for each body, and behind `tod carry` a `202` line
+   in that record for each one, since `left=0` alone does not say it. The answer says
    that the body is durable, and not that it ran (the endpoints' file). A body answered 400 is refused for good: hand its
    id over. At any other outcome the sender sends that body again under the same `id`, and the root drops a repeat (the
    same file).
@@ -440,6 +443,7 @@ unit with no pause needs the reach read, for `<root>` and for each copy that sta
 `agent`. The play's test program started the service's library entry in units of the user's manager with
 `Restart=on-failure`. The provider was a stand-in that calls nothing, and the agent was the repository's test agent.
 Each session ran under `TOD_SESSION_TEST_NO_UNIT` with no unit. Where one ran again, each working place had been emptied
+by the operator (`var/tod/agent/work/<task id>`),
 with the unit stopped, as a session's unit leaves it. The standing service was the same library entry with no name set.
 A row is one run where it gives no count, and no figure is a bound. Beside the rows that the text marks:
 
@@ -447,6 +451,10 @@ A row is one run where it gives no count, and no figure is a bound. Beside the r
   27 commands a play, and 158 of 158 in four plays of a copy laid back by step 6. Four acts had no line in the pages as
   they stood: the drain read on the row `triage`, the compare, the hold of a resend, and the start of the standing unit
   on the root kept aside.
+- **Ahead of issue 729's change** the word printed no line `spool source=triage`. On 15 of 216 stops of a fresh configured
+  root it ended at status 0 with `pending=0` and `unread=0` over one undone acknowledged bundle, and on 56, those 15 among
+  them, it counted too few. Point 3 was four words then, the pause, a start, a stop and the status word: `pending` counted
+  every undone bundle, 49 of 49.
 - **The word behind a stop (point 3).** The shares 15 and 56 of 216 are of one timing: three bundles a stop and sessions
   about 60 ms apart. On a root with no configuration the word's `pending` and `unread` summed to the undone ids in 120
   of 120 stops. 30 of these had an undone id, and none had one in the spool alone.
@@ -466,22 +474,31 @@ word was the release binary's. The agent was the repository's test agent, with n
 *A root that holds projects:* outside plays of 29 December 2026 at `92e8ff88e7e2`, or at the commit that the text names,
 one run a row on one host, with a made provider and a test agent. In one the wait ended at its longest: `source=triage`
 read `pending=0` and a project's line `pending=1`, so it took branch 5, and ended with nothing to send. One play of this
-page as of `4452566dbd35` met 42 compared ends. In the list below the wait and the branch are of a root with no project.
+page as of `4452566dbd35` met 42 compared ends. In the list below the wait is of a root with no project.
+
+*New with issue 729:* the drain and point 3 read one print each, point 3 makes no start, and branch 2 does not stop. The
+builder ran their commands on 30 December 2026 at `aa8a7655e9c7` and `1294163cc325`, on made roots on one host, with no
+session and a test client in the front's place: a running service at 0; a stopped root at each of the branches, branch 3
+by a planted failure and branch 5 at `unread=1`, with its resume and the drain behind it; and a unit that its restart
+policy started again in the drain. Each ended as the page of its commit says. An outside operator then played the page
+of the second commit on one host, with sessions at work: in 158 ends of 158 the one print counted each answered delivery
+that was not done, and point 3 ran to each branch, branch 5 whole, in 57 typed acts. The next list keeps branch 1.
 
 *Measured* (point 1, the word of an earlier build): one outside measurement of 28 December 2026 on one host, aarch64 and
 XFS, each of the three roots once.
 
 *Read:* the lines of today's binary and the places in the code, at `1fd9b06ac0a4`.
 
-**Not played:** the current process's journal on entry with the unit running; the stop without a live zero for
-`triage.unread`; an occupied destination key; a start on a root whose spool's log is in the state that
+**Not played:** the stop at `unread=-`; the way on by the earlier page; act 2 of point 2 again at a line `service status=`
+(the print was read); the current process's journal on entry with the unit running; an occupied destination key; a start
+on a root whose spool's log is in the state that
 point 1 names, and act 4 behind the compare on such a root by a build ahead of issue 587's change; a start on a root
 whose record store's log is in the state that point 1 names, and act 4 behind the compare on such a root by a build
-ahead of issue 577's change; the compare by a landed word; the branch of point 3 above 0; `tod resume` on the kept root;
+ahead of issue 577's change; the compare by a landed word; `tod resume` on the kept root;
 a pause said through the running service; a pause that someone else set or that was lifted; a configured root that serves
 on behind a refused start; a drain that did not end in the longest wait; a start that the lines of the copy page ask for;
-a root with projects outside those plays; a session's unit, and so what a session can read beside `data`; a read of point 3
-that ends at `stale` or `unreadable`; a root kept aside that is paused, undrained or under another user; a stop that
+a root with projects outside those plays; a session's unit, and so what a session can read beside `data`; a take-in that
+failed by itself; a root kept aside that is paused, undrained or under another user; a stop that
 changed ahead of the start of the standing unit; a guard against a boot that is laid or lifted; a body of the three
 kinds set apart; a real provider, agent or sender; the default build's binary as the standing service; the system's
 manager; a read of the holders with root's rights; a boot.

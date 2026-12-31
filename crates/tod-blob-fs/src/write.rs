@@ -13,6 +13,7 @@ use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
 use crate::file::{log_entry, sidecar};
+use crate::root::SyncDir;
 use crate::slices::{AGAIN, LONG};
 use crate::{Compartment, Durability, FsBlobStore, State};
 
@@ -111,6 +112,10 @@ impl FsBlobStore {
         let mut state = self.lock();
         if let Some(fault) = state.fault {
             return Err(quarantined(fault));
+        }
+        if state.holding.is_some() {
+            let detail = "a held store puts nothing ahead of its release";
+            return Err(PortError::new(PortErrorKind::Unavailable, detail));
         }
         let written = self.write(&mut state, compartment, rows);
         finish(&mut state, compartment, written)
@@ -255,10 +260,7 @@ impl FsBlobStore {
         })?;
         let log = log.map_err(failed)?;
         let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
-        let index = |entry: &Compartment| match entry.header() {
-            Some(index) if index[132..] != [0; 4] => Err(busy(EMPTY).usable()),
-            index => Ok(index.and_then(|index| index.first_chunk().copied())),
-        };
+        let index = Compartment::unmarked;
         let step = if held {
             let ahead = index(entry);
             if !matches!(ahead, Ok(Some(_))) {
@@ -269,7 +271,9 @@ impl FsBlobStore {
                 header.first_chunk().copied()
             };
             ahead
-                .and_then(|ahead| rewrite(&entry.connection, &log, || again(ahead), sync, failed))
+                .and_then(|ahead| {
+                    rewrite(&entry.connection, &log, || again(ahead), Some(sync), failed)
+                })
                 .and_then(|uncopied| match index(entry)? {
                     None => Err(busy(EMPTY).usable()),
                     Some(_) if uncopied < LONG => {
@@ -303,6 +307,28 @@ impl FsBlobStore {
         entry.used = true;
         Ok(())
     }
+
+    /// `compare_held` makes the comparison of `first_use` read-only and leaves the first use owed.
+    pub(crate) fn compare_held(
+        &self,
+        compartment: CompartmentId,
+        entry: &Compartment,
+    ) -> Result<(), Failure> {
+        let failed = |error| Fault::io(LOG_SYNC, &error).quarantine(PortErrorKind::Unavailable);
+        let path = self.path(compartment);
+        let log = log_entry(&sidecar(&path, "-wal"), |path| File::open(path))?.map_err(failed)?;
+        if log.read_at(&mut [0; 1], 0).map_err(failed)? == 0 {
+            return (self.sync)(&log).map_err(failed);
+        }
+        let ahead = entry.unmarked()?;
+        let again = || ahead.and_then(|_| entry.header())?.first_chunk().copied();
+        let step = rewrite(&entry.connection, &log, again, None, failed);
+        let step = step.and_then(|_| entry.unmarked()?.ok_or_else(|| busy(EMPTY).usable()));
+        if step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
+            drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
+        }
+        step.map(drop)
+    }
 }
 
 impl Compartment {
@@ -310,6 +336,13 @@ impl Compartment {
     /// the file's page size.
     pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
         pass_at(threshold, self.page)
+    }
+
+    fn unmarked(&self) -> Result<Option<[u8; 100]>, Failure> {
+        match self.header() {
+            Some(index) if index[132..] != [0; 4] => Err(busy(EMPTY).usable()),
+            index => Ok(index.and_then(|index| index.first_chunk().copied())),
+        }
     }
 
     fn hold(&mut self) {
@@ -503,7 +536,7 @@ fn rewrite(
     connection: &Connection,
     log: &File,
     index: impl FnOnce() -> Option<[u8; 100]>,
-    sync: &dyn Fn(&File) -> std::io::Result<()>,
+    back: Option<SyncDir<'_>>,
     failed: impl Fn(std::io::Error) -> Failure,
 ) -> Result<i64, Failure> {
     let engine = |error: rusqlite::Error| {
@@ -526,7 +559,10 @@ fn rewrite(
         let count = |at: usize| i64::from(u32::from_ne_bytes(index.as_chunks().0[at / 4]));
         count(16) - count(96)
     });
-    let written = compare(log, index, page, sync, &failed);
+    let written = match back {
+        Some(sync) => compare(log, index, page, sync, &failed),
+        None => prefix(log, index, page, |_, _| Ok(()), &failed).map(drop),
+    };
     let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
     written.and(rolled).map(|()| uncopied)
 }
@@ -549,6 +585,20 @@ pub(crate) fn compare<L: Log + Borrow<File>>(
     sync: &dyn Fn(&File) -> std::io::Result<()>,
     failed: impl Fn(std::io::Error) -> Failure,
 ) -> Result<(), Failure> {
+    let back = |bytes: &[u8], at| log.write_all_at(bytes, at);
+    if prefix(log, index, page, back, &failed)? {
+        sync(log.borrow()).map_err(failed)?;
+    }
+    Ok(())
+}
+
+fn prefix<L: Log + Borrow<File>>(
+    log: &L,
+    index: Option<[u8; 100]>,
+    page: u32,
+    back: impl Fn(&[u8], u64) -> std::io::Result<()>,
+    failed: impl Fn(std::io::Error) -> Failure,
+) -> Result<bool, Failure> {
     let refused = || Fault::other(COMPARE).quarantine(PortErrorKind::Unavailable);
     let index = index.ok_or_else(refused)?;
     let word =
@@ -574,7 +624,7 @@ pub(crate) fn compare<L: Log + Borrow<File>>(
         Ok(())
     };
     if admitted == 0 && length < 32 {
-        return Ok(());
+        return Ok(false);
     }
     if admitted > 0 && (copied > admitted || length < end) {
         return Err(refused());
@@ -596,12 +646,13 @@ pub(crate) fn compare<L: Log + Borrow<File>>(
         let same_salts = head[16..24] == *salts;
         let magic = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) & !1;
         if !same_salts || magic != 0x377f_0682 {
-            return Ok(());
+            return Ok(false);
         }
-        return walked(&head, checksum(head[3] & 1 == 1, (0, 0), &head[..24]));
+        let sum = checksum(head[3] & 1 == 1, (0, 0), &head[..24]);
+        return walked(&head, sum).map(|()| false);
     }
     walked(&head, frame_cksum)?;
-    log.write_all_at(&head, 0).map_err(&failed)?;
+    back(&head, 0).map_err(&failed)?;
     let big = head[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &head[..24]);
     let piece = PIECE / frame * frame;
@@ -613,12 +664,12 @@ pub(crate) fn compare<L: Log + Borrow<File>>(
         for frame in read.chunks_exact(frame) {
             sum = frame_sum(big, sum, frame);
         }
-        log.write_all_at(read, at).map_err(&failed)?;
+        back(read, at).map_err(&failed)?;
     }
     if sum != frame_cksum {
         return Err(refused());
     }
-    sync(log.borrow()).map_err(failed)
+    Ok(true)
 }
 
 enum OnMark {
@@ -857,6 +908,9 @@ fn retire(state: &mut State, compartment: CompartmentId) -> bool {
     }
     let stuck = !entry.connection.is_autocommit();
     if stuck {
+        if state.holding.is_some() {
+            entry.connection.get_interrupt_handle().interrupt();
+        }
         state.open.remove(&compartment);
     }
     stuck
