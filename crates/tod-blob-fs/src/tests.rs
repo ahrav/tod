@@ -9,6 +9,7 @@ use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 use crate::file::open_file;
 use crate::{Durability, FsBlobStore, OpenError};
 
+mod held;
 mod held_log;
 #[path = "../tests/support/scratch.rs"]
 #[allow(dead_code, reason = "each test binary uses a part of the helper")]

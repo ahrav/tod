@@ -488,6 +488,7 @@ impl Inner {
         let detail = match &self.connection {
             Some(connection) if connection.is_autocommit() => return Ok(connection),
             Some(_) => "a transaction of this handle stays open",
+            None if self.holding.is_some() => "this handle closed its connection at a failed fold",
             None => "this handle closed its connection after a rollback left its transaction open",
         };
         Err(PortError::new(PortErrorKind::Unavailable, detail))
@@ -1118,7 +1119,7 @@ impl RecordStore for SqliteStore {
         if inner.fault.is_none() {
             inner.settle();
         }
-        if inner.fault.is_some() {
+        if inner.fault.is_some() || inner.holding.is_some() {
             return Err(CommitError::Unavailable);
         }
         if !transaction.is_valid() {

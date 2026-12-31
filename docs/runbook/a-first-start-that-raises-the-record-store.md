@@ -100,8 +100,8 @@ executable. Read the deployment's record that the manager loaded the change and 
 will start. Run that program's `version`: it must print `form_level=3`. If either the record or the version does not
 match, stop. Then start the unit by the commands of step 7, and read it as started healthy there.
 
-- **Started healthy:** the start has raised the store (`open`, `crates/tod/src/serve/setup.rs`), and the procedure ends
-  here, with "Cleanup". Points 6 and 7 are for an earlier build on this root.
+- **Started healthy:** the start has raised the store (`write`, `crates/tod/src/serve/setup.rs`), and the procedure
+  ends here, with "Cleanup". Points 6 and 7 are for an earlier build on this root.
 - **Refused:** stop the unit by step 1. Read the line as point 4 reads the word's, and start again by this point behind
   the act. Take no new copy for point 7, since it would be of a root that counts as raised. The copy aside of the first
   procedure's step 3 is still taken where the line leads there.
@@ -112,10 +112,22 @@ A refused start can have raised the store, by the entry:
 > behind the raise's commit, has raised the store, so the copy of the data directory is taken ahead of the first start
 > attempt.
 
-In the play a start refused at the listener left `store form_level=3`. So does a configured start that `capped` refuses
-(`crates/tod/src/serve/wire.rs`): at `the root holds intake alone, and a configured service needs a fresh root` on a root of the
-earlier build (read in the code), and at `TOD_SPEND_CAP is unset or differs from the stored triage cap` on one with a triage root whose
-level a hand had set to 2, with no other row changed (played at `6841b20aeba6`). So from the first start of the new build on,
+`docs/decisions/623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md` narrows that sentence. From that
+ticket on, a start that the spool's open, the blob root, the sink, the registration or the stored cap refuses leaves the
+level, where no layout step was pending. So does a start that the comparison of the stored projects with `TOD_PROJECTS`
+refuses ahead of its writes, also where the line that it says is the listener's or another of the next list. A project
+that `TOD_PROJECTS` names and the root lacks is no such refusal: the start raises the store and adds it later. These have
+raised the store: any other start refused at the later log steps of the blob store and of the spool, at the connections
+writer, the client's directory, the listener, the gate, the agent's set-up or the gain of a project, and one that is
+killed behind the raise's commit. A line does not always tell the two
+apart: a later log step prints its store's own words. The record store's own later step can fail ahead of the raise's
+commit or behind it, and its line opens as the line of its open does.
+
+In the play a start refused at the listener left `store form_level=3`. The stored cap's two lines are
+`the root holds intake alone, and a configured service needs a fresh root`, on a root of the earlier build, and
+`TOD_SPEND_CAP is unset or differs from the stored triage cap` (`capped`, `crates/tod/src/serve/wire.rs`). At both the level
+stayed at 2, on roots whose level a hand had set to 2 with no other row changed (played). A build ahead of that ticket raised the
+store at both (the second played at `6841b20aeba6`). So from the first start of the new build on,
 treat the root as raised, whatever the start answered. A refusal need not tell whether the raise ran. The new build's
 status word tells it by `form_level` where it prints its `store` line: at status 0, and it can at status 1 too (`status`,
 `crates/tod/src/operator.rs`). What it tells changes no act here.
