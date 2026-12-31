@@ -3,9 +3,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use tod::serve::run::{Stepped, Woke};
+use tod::serve::stop::Stop;
 use tod_core::ports::runner::{PeerMove, RunEnd, RunPoll, Runner, ScriptedPeer, Submitted};
 use tod_core::records::{DestinationId, EffectKind};
 use tod_core::run::{RunReply, RunRequest};
@@ -140,13 +141,23 @@ fn a_last_step_that_a_busy_store_refuses_reads_healthy_with_no_lease_and_leaves_
     let (case, clock) = (Case::new("start-busy"), StoreClock::at(START));
     let keys = support::keys();
     let (client, door, log) = (Client::new(&keys), Door::new(&keys), Log::default());
+    let refused = |did: &PassKind| *did == PassKind::Ended(EndCause::Unsettled);
     let ran = catch_unwind(AssertUnwindSafe(|| {
         let (gate, layout) = (gate(&case, "gate"), case.layout());
         let role = format!("paid {}", gate.display());
-        let (seen, time, mut turn, mut lock) = (log.clone(), clock.clone(), 0, None);
+        let (seen, time, mut turn) = (log.clone(), clock.clone(), 0);
+        let (lock, (under, locked)) = (Arc::new(Mutex::new(None)), mpsc::channel());
+        let (held, inside, logged) = (Arc::clone(&lock), door.clone(), log.stops());
+        let stops = support::stops(move |stop| {
+            logged(stop);
+            if matches!(stop, Stop::Stepped(Stepped::Passed(pass)) if refused(&pass.did)) {
+                let _ = under.send(inside.health());
+                drop(held.lock().expect("the lock's place").take());
+            }
+        });
         let wait = Box::new(move |_| {
             let leased = matches!(turn, 1 | 5);
-            let doc = door.health();
+            let doc = locked.try_recv().unwrap_or_else(|_| door.health());
             let moved = |did: &PassKind| matches!(did, PassKind::Relayed(_) | PassKind::Ended(_));
             if count(&seen, moved) < [0, 3, 4, 4, 4, 7, 8][turn] {
                 assert_eq!(doc["leases_held"], 1, "a run is under way: {doc}");
@@ -170,8 +181,7 @@ fn a_last_step_that_a_busy_store_refuses_reads_healthy_with_no_lease_and_leaves_
             match turn {
                 0 => door.accept(EMPTY),
                 // `BEGIN IMMEDIATE` waits for `lock` under the busy handler that `open_file` installs with `BUSY_TIMEOUT`.
-                1 => lock = crate::projects::write_lock(&layout),
-                3 => drop(lock.take()),
+                1 => *lock.lock().expect("the lock's place") = crate::projects::write_lock(&layout),
                 _ => {}
             }
             if leased {
@@ -180,14 +190,13 @@ fn a_last_step_that_a_busy_store_refuses_reads_healthy_with_no_lease_and_leaves_
             turn += 1;
             Woke::Again
         });
-        let mut host = support::host(&clock, wait, log.stops());
+        let mut host = support::host(&clock, wait, stops);
         host.on_launch = Arc::new(move |_| peer::launch(PART, &role, 0, GRACE));
         configured::entry(case.root(), host, &client.program(), configured::names())
     }));
     client.finish();
     case.finish();
     assert_eq!(ran.unwrap_or_else(|failed| resume_unwind(failed)), 0);
-    let refused = |did: &PassKind| *did == PassKind::Ended(EndCause::Unsettled);
     assert_eq!(count(&log, refused), 1);
 }
 
