@@ -6,7 +6,7 @@ the service in both regions, in shadow mode with the private destination. It add
 `docs/properties/second-project.md` at commit `c7dbcf4e00af1dee3457b56cb93def4dae1c0af3` of the branch
 `tod/tod-1/shape-112`; a line such as SH-1 and a limit such as SL4 are its own. *The gain*, *a share* and *the triage root*
 are those of `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`. *The first project* keeps the intake path
-that stood, and *the second project* has a path word. The code was read at `f070a1816b32`.
+that stood, and *the second project* has a path word. The code was read at `6c9f1304c88f`.
 
 By the ruling of 28 December 2026 on OQ-S2 the deployment of issue 553 starts on a fresh root and leaves a configured root
 that holds the source `triage`. The first start of this ticket gains both projects on that root.
