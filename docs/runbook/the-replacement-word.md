@@ -26,7 +26,7 @@ lines, which the project's label joins: `pending` in the line that opens with `s
 `unread`, `range` and the failed append in the line `spool source=<label> ... project=<name>`. `range` stands in that
 `spool` line alone, for `triage` in `spool source=triage`. If the same transaction is confirmed
 in the reader's own session, or you can name the engine that holds the read in another way, end that engine's process by
-*End* of `README.md`. That is KILL, and its session neither finishes the transaction nor quits. That end gives
+*End* of `README.md`: its session neither finishes the transaction nor quits. That end gives
 the log back (measured). Then check that posts resume and `unread` drains. A successful drain needs
 no replacement. With root's rights `fuser -v <data>/records/store.db` names each process with the file open, including
 the service, and not

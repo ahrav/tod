@@ -88,15 +88,15 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   a log away with no sync of the main file, and a later loss of power or an earlier failed write of that file can then lose answered
   payloads (decision file 677, "The limits"). KILL leaves the log and costs a reader nothing. A mount point is a stop by the step alone.
   - *Ahead of the signal,* since an id can pass to another process: right behind the read write down the id with the line that
-    `ps -o args= -p <pid>` prints. Whoever sends the signal says that `ps` again directly ahead of it, and at another line or at none sends
-    nothing and takes the read again. A short time stays open between the two. Where `kill` prints an error, stop. Good end: the read said
-    again names the process no more (`ps` can still print it as `<defunct>`).
-  - *A `tod serve` that a hand started* (step 7 there), told by that command line, ends by a plain `kill <pid>` behind the same `ps`: a
+    `ps -o lstart=,args= -p <pid>` prints, the start and the command line. Whoever sends the signal says that `ps` again directly ahead of
+    it. At another line, one with another start among them, or at none send nothing, and take the read again. A short time stays open between
+    the two. Where `kill` prints an error, stop. Good end: the read said again names the process no more (`ps` can still print it as `<defunct>`).
+  - *A `tod serve` that a hand started* (step 7 there), told by its command line, ends by a plain `kill <pid>` behind the same `ps`: a
     KILL inside a provider call can charge a whole reservation, and the service's own close syncs the main file or leaves the log
     (decision file 682). It waits for a call, up to 47 s: send nothing more in that time. On a configured root with a front take "The
     pause" and "The sign" of point 2 of `a-deploy-of-a-new-build.md` first. With no front say no pause (not played).
   - *Another person's program:* stop, since its owner ends it, by this rule too. The read changed nothing on the root.
-    Write its process id and its command line into the deployment's record, ask whose it is, and hand this rule over with it.
+    Write its process id and the line of that `ps` into the deployment's record, ask whose it is, and hand this rule over with it.
 
   Two programs stand outside this rule, since neither has a store's file open. The flush session of step 3 of
   `a-start-refused-by-the-word-rows.md` ends by its `quit`. A pass of `the-carry-word.md` that you started ends by `kill <pid>`. A mark

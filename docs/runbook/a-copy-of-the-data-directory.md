@@ -29,7 +29,7 @@ end of the room: write down what `df -h "$data"` and `du -sh "$data"` print, and
 
 Take two reads more there, and at a bad end leave the unit as it runs. The read of the holders below names a mount point beside a running
 service too: go by the rule on one below. Without root's rights the deployment's record names each program that can reach the root,
-what holds off whatever starts it, and who reads its process id at the stop, since *End* ends it by KILL.
+what holds off whatever starts it, and who reads its process id at the stop and ends it by *End*.
 
 Beside a running service each command of this page that runs under the lease ends at status 1 with no line. `tod check`
 ends at status 3 there, and so does `tod status` with no front named. None is a fault of the root: the unit still runs.
@@ -47,7 +47,7 @@ room than `du -sh "$data"` prints, here and at points 2 and 4, or stop: `df -h "
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
 only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. A program that
-the record alone names ends by *End* too, with its id and its command line in the record. Behind the signal `ps -o args= -p <pid>`
+the record alone names ends by *End* too, with its id and the line of the `ps` of *End* in the record. Behind the signal that `ps`
 prints nothing then, at status 1. Where the record lacks that id or its end, stop, and hand it over.
 
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
@@ -254,7 +254,7 @@ Then, as the user that the service runs as:
 Good end: status 0. Any other end: stop. The last directory is the mark of step 6, act 1: while it stands, a start and
 `tod status` on this root are refused. It bars no start that was under way ahead of it, and a restart of the host ahead of
 the good end of the flush can lose it. Write into the deployment's record when you lay the mark and when you take it away:
-the rule of the next paragraph reads that record.
+the rule of the next paragraph reads that record. The mark refuses `tod check` too, by `tod check: the stores did not open`.
 
 **Where the host restarted** behind this command and ahead of step 7 (not played), take step 1 on both units, and keep
 whatever starts either of them held off. Then lay the mark again by the command that `tod check` below gives for it, and
@@ -354,7 +354,7 @@ owns the deployment has answered, since nothing shows that this root has a mark 
   both units stopped and whatever starts them held off.
 
   Two ends of the reads across the stores behind the walk come to this branch too (neither is played): a line of the word
-  with `serves=0`, and a delivery that a sender records as acknowledged ahead of the copy and that this root lacks.
+  with `serves=0`, and a delivery that a sender records as acknowledged ahead of the copy and that this root lacks, as `<stop>` below has it.
 
   Where the line is `tod check: not judged: a rollback journal`, `tod status` on a root with no mark names the same fault by
   one of three texts, by the store that the journal stands beside: the record store, a compartment or the spool (read at
@@ -388,12 +388,13 @@ its name first, and read one line, the data directory of `<new>`:
 
 - `<checked>`: the path that this printed. `<second>`: `<root>`, the root that was copied. Keep each file outside all of `<new>` too.
 - `<back>`: "Behind the senders' records", below. `tod status` on the new root comes there, and then "Which root serves".
-- `<stop>`: "Any other end" in the list of `tod check` above. An `absent` line that a sender had marked 202 is that stop: the copy
-  lacks what `<root>` had answered.
-- `<when>`: once the new unit has started healthy, and only where `<new>` serves by "Which root serves". Where `<root>` serves on, send
-  nothing to `<new>`, and no `other` anywhere. Once the unit of `<root>` has started healthy, an `absent` line with no mark goes there:
-  `<root>` can lack that body as the copy does, and it drops a repeat of an id that it holds, with no second session (played outside).
-- *`spooled`, `open` and `unbound`* wait for the start of the new unit. Ask "Which root serves" ahead of that start.
+- `<stop>`: "Any other end" in the list of `tod check` above. An `absent` line that a sender had marked 202 is that stop, unless `<root>`
+  lacks the delivery too: the copy was made from it, and `"$data"` is its data directory.
+- `<when>`: once the new unit has started healthy, and only where `<new>` serves by "Which root serves". Where `<root>` serves on, this
+  comparison sends nothing, to neither root, and no class waits. Each sender goes on against `<root>` as on any day, and `<root>` drops
+  a repeat of an id that it holds.
+- *`spooled`, `open` and `unbound`* wait for the start of the new unit, but for a body that no start finishes ("The classes" there). Ask
+  "Which root serves" ahead of that start.
 - *`cursors=<n>`* goes by the builds of `<root>` and of each root that its data came from. *`not judged: layout <n>`* goes by step 6.
 
 Point 5 holds whatever `tod check` reads.
@@ -438,7 +439,7 @@ report. That of a report whose whole line the copy holds names it on both roots,
   of that start uses the `at` that "Set the names" prints for `<new>`. Write into the deployment's record that `<new>` serves
   from this start, with the start's time in UTC, and that the unit of `<root>` stays stopped.
 - **`<root>` serves on:** the new unit stays stopped. The taking closes as point 3 says: write its record, and run its word
-  on `<data>` ahead of the start of the unit of `<root>`.
+  on `<data>` ahead of the start of the unit of `<root>`. The comparison with the senders sends nothing on this road.
 
 A start on `<new>` is step 7's, for the new unit, with the names set for `<new>`: it stands in the place of `<root>` in
 the command of "Set the names". Where the two directories stand at 0755, as a mask can leave them without `-m`,
@@ -588,7 +589,8 @@ lines on `absent` and on the marks each ended as stated. Three bad records ended
 by that build and by one ahead of the member `project`, which print one line at `tod version`; a copy whose sink lacks its last
 line, at status 0 of `tod status` and at `class=receipt`; and a root at `class=operation` that a start admitted, with its report.
 An outside operator played that copy, that root and the reading of `cursors=` too, at `32798ce13`, once each, in units. The two `jq`
-lines, the lines on `absent` and on the marks, the probe and that reading stand in `the-senders-records.md` now. *On 31 December 2026*
+lines, the lines on `absent` and on the marks, the probe and that reading stand in `the-senders-records.md` now. Outside readers walked that
+part from this page on 31 December 2026, as written, on roots of no project, of two and of eight, once in units and twice without. *On that day*
 at `0bb44927d`, once on one host by the release build: a copy of a `<data>` that was a made mount in a namespace of its own, with the
 read back and `tod check` at status 0. No laying of such a copy was played.
 

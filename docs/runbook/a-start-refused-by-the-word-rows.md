@@ -212,11 +212,12 @@ step 6 says where both stand.
 Behind step 1 hold off each launcher of an independent writer or reader, and start none of them again until step 7. Quit no
 such program ahead of this read, since its own quit can lose what the kill of *End* keeps (`README.md`).
 Read the holders with root's rights, since without them status 1 with no line is no proof here (`README.md`):
-`fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Take its rows by act 1 of step 6: a mount point first, then *End*, up to its good end. An
+`fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Good end: status 1 with no line, or status 0 with rows of mount points alone. Read
+those first. **One at `<data>` or below it** is a stop only where step 2 sent you to step 6, since act 2 there moves no mount: end no
+process then. On every other road read the room on the copy's volume by `df -h "${data%/*}"`, on XFS, since every byte is written to it, and
+go on to the rows of processes. End each by *End*, and read again to that end. A row with `c` alone holds no file: leave that directory. An
 empty reading only describes that instant. If you cannot keep other programs
 off the root throughout recovery, stop before copying: a standalone spool writer does not take the directory lease.
-Where step 2 sent you to step 6, a mount point at `<data>` or below it is a stop here too, since act 2 there moves no mount. On every
-other road it is none: read the room by `df -h "${data%/*}"` then, on XFS, since every byte is written to it.
 
 For each copy, **open the flush session** before starting `cp`. In a second terminal set `data` to the recorded absolute
 path and run `: "${data:?}" && xfs_io -r "${data%/*}"`. This opens the destination's parent on its XFS volume. At the
@@ -405,7 +406,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   line with no row there, stop (played once at each of the two lines, on a half-made copy laid by hand).
 
   **A holder of a compartment's file,** `<data>/blobs/<id>.db` with its `-wal` and `-shm`, on a stopped root, ends by *End* of
-  `README.md`, so by KILL alone, but for a service that a hand started. Good end: the read that named the process, said again, names
+  `README.md`. Good end: the read that named the process, said again, names
   none. Where it still names that id, or a new one, as where a launcher starts it again, hold the launcher off and end it once more. At
   a third row stop (these three ends not played). Nothing here moves `<data>`, so a mount point is no stop. Go back to the step that sent you.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`first_steps`,
@@ -523,7 +524,7 @@ read, stop, and leave the mark standing.** There are two exceptions: the read of
 good end is status 1, and status 1 with no line at act 2.
 
 1. The mark: `: "${data:?}" && mkdir "${data%/*}/restoring"`. While this entry stands, a start and each of `tod status`,
-   `tod pause`, `tod resume` and `tod cancel` are refused at status 1 (`setup::restoring`,
+   `tod check`, `tod pause`, `tod resume` and `tod cancel` are refused at status 1 (`setup::restoring`,
    `crates/tod/src/serve/setup.rs`; `leased`, `crates/tod/src/main.rs`), with
    these lines, the second with the word that you typed in the place of `status`:
 
@@ -664,9 +665,10 @@ name first, and read one line, the data directory of the laid root:
 
 - `<checked>`: the path that this printed. `<second>`: the copy that was laid.
 - `<back>`: "Then run `tod status`", below. Check 1 of step 5 comes behind it.
-- `<stop>`: "Any other end" in the list of `tod check` above. An `absent` line that a sender had marked 202 is that stop: the copy that
-  was laid lacks what its root had answered.
-- `<when>`: behind the good end of step 7. *`spooled`, `open` and `unbound`* wait for the start of step 7, which takes them up.
+- `<stop>`: "Any other end" in the list of `tod check` above. An `absent` line that a sender had marked 202 is that stop, unless the root
+  that the copy was made from lacks the delivery too: act 2 printed where it stands.
+- `<when>`: behind the good end of step 7. *`spooled`, `open` and `unbound`* wait for the start of step 7, which takes them up, on a
+  configured root once the pause is lifted. A body that no start finishes goes by "The classes" there.
 - *`cursors=<n>`* goes by the builds that served this root and each root that its data came from. At
   *`not judged: layout <n>`* the pending layout steps below bring the comparison behind their start.
 
@@ -995,7 +997,7 @@ behind a first use that left a long log. Each post is answered 202 and waits in 
 
 It names the service, which is the unit's `MainPID`, at the files that it has opened. An outside process at `<id>.db-shm` has
 the engine open there and can hold the pass. Ahead of ending it read `MainPID` once more, by the first command of step 1. At the
-same id end the outside one, where it is no `tod serve`, by *End* of `README.md`, so by KILL alone beside the running service too. At another one the service
+same id end the outside one, where it is no `tod serve`, by *End* of `README.md`, beside the running service too. At another one the service
 is gone: take step 1, end the outside one by *End*, and take this step again. One at `<id>.db` alone, such as `cp` or `rsync`,
 reads bytes and holds none. Good end: the read names no outside one at `<id>.db-shm`, and the next line of that compartment
 holds `the service no longer reports a held pass`, which comes with its next commit. Behind such an end, and where it names none there from the start,
@@ -1299,7 +1301,8 @@ An outside operator played those acts of the carry, that way back and `cursors=`
 *Played on 31 December 2026* at `df20e047f7a0`, once each, in units of the user's manager, with no root's rights: from a refused start
 by step 1, the read, *End* and step 7 to a healthy start, with a holder of a compartment's file, of the spool's too, and of an index
 alone; and "A held log", no log at its cut, with the service at work and gone. *End* gave a plain `kill <pid>` there for the holder
-beside the running service: KILL at "A held log" is not played. The reading of `cursors=` stands in `the-senders-records.md` now.
+beside the running service: KILL at "A held log" is not played. The reading of `cursors=` stands in `the-senders-records.md` now. Outside
+readers walked that part from step 6 on that day, as written, on roots of no project, of two and of eight, once in units and twice without.
 
 **Not measured:** each end of the word `tod check` that this page does not mark as played, but for its time and memory in
 step 6; the command that makes a mark

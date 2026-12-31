@@ -77,7 +77,7 @@ no landed line gives a command for any of them.
   for the group or for others.
 - *The programs and the room.* The absolute path of the `tod` that each unit starts, since the copy page and act 4 behind
   the compare run it. Without root's rights, also each program that can reach the data directory of `<new>`, what holds off
-  whatever starts it, and who reads its process id at the stop: point 1 of the copy page ends a running one by *End*, so by KILL, and
+  whatever starts it, and who reads its process id at the stop: point 1 of the copy page ends a running one by *End*, and
   by no quit of its own. Once the names are set, take the reads of that point ahead of a stop, and see that `xfs_io` knows
   `syncfs` (step 3). On a volume that shares no blocks the room is for two copies, since point 3 can lead to a second.
   Point 2 takes these reads again behind the stop.
@@ -349,14 +349,17 @@ sender read. Where two different bodies were posted under one id, the third kind
   a later body behind a 202, so at most one body of an id is sent.
 
 Before putting any body on the send list, check the standing root's `intake` key for that id, across all feeds, by the
-`tod` of the standing unit: `tod check "<root>/var/tod/data" "<record>"`. That root holds no project, so a line that states `project` ends
-the word at `tod check: not judged: a project of the record`, or an older `tod` at `tod check: the record: line 1: form`, and tells
-nothing of a key. Hand it such a record with the member off each line, as a new file:
+`tod` of the standing unit. That root holds no project, so the member `project` goes first: with it the word ends at
+`tod check: not judged: a project of the record` or `tod check: the record: line 1: form`, and tells nothing of a key. For each record,
+with new files as `<bare>` and `<answer>`:
 
-    jq -c 'del(.project)' "<record>" > "<record without project>"; echo "$?"
+1. `jq -c 'del(.project)' "<record>" > "<bare>"; echo "$?"; wc -l "<record>" "<bare>"`. Good end: 0, and two equal counts.
+2. `tod check "<root>/var/tod/data" "<bare>" > "<answer>" 2>&1; echo "$?"; tail -n 1 "<answer>"`. Keep `<answer>`. Good end: status 1 or 0 with
+   the counts. At any other end, such as status 2 with `usage: ` of a `tod` that takes no record, nothing reads a key: send nothing.
+3. Match each `line=<n> class=<class>` of `<answer>` with line `<n>` of `<bare>`, by `sed -n '<n>p' "<bare>"`. `class=absent` alone is an
+   absent key. A line with no such row is `done`, and at status 0 each is: that allows no send (the three played once).
 
-Good end: status 0 (played, with the classes behind it). There `absent` is an absent key, and at a `tod`
-that takes no record, status 2 with `usage: `, nothing reads it. Only an absent key permits a send. With an
+Only an absent key permits a send. With an
 identical stored body, hold the resend: record the existing task's outcome, or hand it over if it is not done. With a
 different stored body, or if the key or bytes cannot be verified, send nothing for that id and record it as unresolved.
 A 202 on a repeat cannot replace the stored body. Apply this check to the bodies set apart too.
