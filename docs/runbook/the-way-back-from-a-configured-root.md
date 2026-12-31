@@ -17,8 +17,10 @@ it. Where `unread` stands in the place of the cap, take step 1 on the unit that 
 `README.md` says how to read `<root>`, `<data>`, `<unit>`, *status* and *stop*. *The first procedure* is
 `a-start-refused-by-the-word-rows.md`, and *step N* a step of it. *The copy page* is `a-copy-of-the-data-directory.md`.
 *The document* is the answer of `GET /v1/health`. Run on each root the `tod` that its own unit starts, since the two can
-be two builds. Points 2 and 3 read the drain by the line `spool source=triage`. Where `tod status` on `<new>` ends at
-status 0 without it, its build is ahead of issue 729's change: go by *the earlier page*, this one at that build's commit.
+be two builds. Points 2 and 3 read the drain by the line `spool source=triage`. A `tod status` on `<new>` that ends at
+status 0 without it reads no drain. Where the deployment's record shows a build ahead of issue 729's change, go by
+*the earlier page* with each unit's own `tod`: `git show 57c76377594e:docs/runbook/the-way-back-from-a-configured-root.md`
+in a clone of this repository. Else stop: beside a damaged scope of `triage` the word prints none either (read in the code).
 A `tod` of a build ahead of issue 587's change does not refuse a root whose spool's log is in the state
 that point 1 names, where the spool alone holds the append: at act 4 behind the compare it empties that log, and
 `unread=0` can then read as the good end over an answered append that it left out
@@ -101,7 +103,7 @@ which unit is to serve. A boot sets no `from`: where step 7 asks for the lines o
 - *From act 1 of point 2 to the start of the standing unit (act 5 behind the compare):* take step 1 on both units. Where
   act 5 had lifted what keeps the standing unit off at a boot, lay it again as the record names it. Then stop.
 - *Behind that start:* take step 1 on the new unit alone, and read `started_at_ms` in `<new>/var/tod/health.json`, by
-  that path, since `data` names `<root>` by then. At another value than the one that you wrote down last for `<new>`, that
+  that path, since `data` names `<root>` by then. At another value than the one that you wrote down last in point 3, that
   unit was started and can have answered 202 for bodies that stand in no compare. Leave its root paused, stop each sender
   that act 6 or 7 let run, send none of those bodies, and hand over that a compare of both roots is owed again. The
   standing unit serves on. The old value shows only that no start came as far as that file, and `MainPID=0` shows nothing
@@ -187,10 +189,10 @@ again before point 4.
    - `unread=0` on each line that opens with `spool source=`: that of `intake`, that of `triage`, and each project's,
      which holds its label and ends with `project=<owner>/<name>`.
 
-   A count above 0 or printed as `-`, a line that you cannot read, or a status other than 0 means not drained: say the
-   word again, until the longest wait ends. At status 0 with no line `spool source=triage` go on by the earlier page. At
-   a line that opens with `service status=` the unit has ended, and the word read the stopped root: take act 2 again.
-   Beside a running service the word reaches the operator's
+   At a line that opens with `service status=` the unit has ended, and the word read the stopped root: take act 2 again,
+   whatever the counts read. At status 0 with no line `spool source=triage` go on as "The state" says. Else a count above
+   0 or printed as `-`, a line that you cannot read, or a status other than 0 means not drained: say the word again,
+   until the longest wait ends. Beside a running service the word reaches the operator's
    endpoint only where `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION` name this root's front, by the deployment's
    record. Else it ends at status 3 with `another process holds the root, and no front is named for it`: nothing was
    read. While another process holds the record store it can end at status 1, `tod status: an alert's record failed`:
@@ -243,8 +245,8 @@ of its source's `spool` line, and one that was taken in and is not done is in th
 1. `env -u TOD_FRONT_FOR tod pause "$data"` on the stopped root. Good end: status 0 with `paused=yes`. Write down the
    `paused_at_ms` of that line. A second `tod pause` leaves it as it is, and one behind a `tod resume` sets it anew
    (`set_paused`, `crates/tod/src/operator.rs`; read in the code).
-2. Read `started_at_ms` by step 7's second command. At the value that you wrote down go on. At another one the unit was
-   started again since, as by its restart policy: write this one down in its place. Where none reads, stop.
+2. Read `started_at_ms` by step 7's second command, and write it down. At another value than that of act 2 of point 2 the
+   unit was started again since, as by its restart policy: this one stands in its place. Where none reads, stop.
 3. `env -u TOD_FRONT_FOR tod status "$data"`. Good end: status 0, with `paused=yes` and the `paused_at_ms` of act 1 on the
    line that opens with `status at_ms=`.
 
@@ -256,9 +258,9 @@ as in act 3 of point 2. At status 0 of act 3 take the first of these that holds,
 2. **`state=stale`** is the expected print more than 60 s behind the source's last check, and no fault of the root. Each
    judged source line then has a line `alert kind=stale` too (`STALE_AFTER_MS`, `crates/tod/src/serve/setup.rs`). The
    counts of that print hold: go on to branches 3 to 5.
-3. **A `last_failure_kind` other than `-`,** at any `state`: the last take-in of that source failed. Leave the root
-   paused, and stop. So do at `unread=-`, which is no count. With no line `spool source=triage` take point 3 of the
-   earlier page.
+3. **No line `spool source=triage`:** go on as "The state" says, by point 3 of the earlier page. **A `last_failure_kind`
+   other than `-`,** at any `state`: the last take-in of that source failed. **`unread=-`** is no count. At either of the
+   two leave the root paused, and stop.
 4. **`pending=0` and `unread=0` on each judged line:** the drain is complete. Go on with point 4. The root
    stays paused until `tod resume`.
    On a root that holds projects the compare
@@ -347,7 +349,7 @@ Behind the compare, and not before:
 
 1. Read the stop again, since no time bounds it, with `data` still that of `<new>`:
    - step 1's last command prints `MainPID=0` with `ActiveState=inactive` or `ActiveState=failed` on both units;
-   - `health.json`, by step 7's second command, holds the `started_at_ms` that you wrote down last for `<new>`, and
+   - `health.json`, by step 7's second command, holds the `started_at_ms` that you wrote down last in point 3, and
      `<root>/var/tod/health.json`, by that path, the one of "The state";
    - `env -u TOD_FRONT_FOR tod status "$data"` prints `paused=yes` with the `paused_at_ms` of point 3. More than a minute
      behind the source's last check it prints `state=stale` on the source lines and a line that opens with
@@ -415,7 +417,7 @@ first read (two rows).
 The configured root stays paused by the first word of point 3, as act 1 behind the compare read it, and its unit stays
 stopped, at a boot too. No landed line gives what keeps a unit off: the deployment's record names it, as "Which root
 serves" of the copy page has it. `tod resume` lifts the pause, so do not say it on this root. Behind the last send read
-`started_at_ms` in `<new>/var/tod/health.json` once more. At another value than the one written down last for `<new>`, do
+`started_at_ms` in `<new>/var/tod/health.json` once more. At another value than the one written down last in point 3, do
 as "Where the host restarted" says for the time behind the standing unit's start (not played).
 
 Played: with the root not paused, one start by hand ran 3 of 3 bundles that had gone to the standing root and charged
@@ -470,18 +472,19 @@ read `pending=0` and a project's line `pending=1`, so it took branch 5, and ende
 page as of `4452566dbd35` met 42 compared ends. In the list below the wait and the branch are of a root with no project.
 
 *New with issue 729:* the drain and point 3 read one print each, point 3 makes no start, and branch 2 does not stop. The
-builder ran their commands on 30 December 2026 by that change's build, on made roots on one host, with no session and a test
-client in the front's place: a running service at 0; a stopped root at each of the branches, branch 3 by a planted failure
-and branch 5 at `unread=1`, with its resume and the drain behind it; and a unit that its restart policy started again in
-the drain. Each ended as the page says. The next list keeps branches 1 and 5, since no session was at work.
+builder ran their commands on 30 December 2026 at `aa8a7655e9c7` and `1294163cc325`, on made roots on one host, with no
+session and a test client in the front's place: a running service at 0; a stopped root at each of the branches, branch 3
+by a planted failure and branch 5 at `unread=1`, with its resume and the drain behind it; and a unit that its restart
+policy started again in the drain. Each ended as the page of its commit says. The next list keeps branches 1 and 5.
 
 *Measured* (point 1, the word of an earlier build): one outside measurement of 28 December 2026 on one host, aarch64 and
 XFS, each of the three roots once.
 
 *Read:* the lines of today's binary and the places in the code, at `1fd9b06ac0a4`.
 
-**Not played:** the current process's journal on entry with the unit running; an occupied destination key;
-a start on a root whose spool's log is in the state that
+**Not played:** the one print of points 2 and 3 with sessions at work (read in the code); the stop at `unread=-`; the way
+on by the earlier page; act 2 of point 2 again at a line `service status=` (the print was read); the current process's
+journal on entry with the unit running; an occupied destination key; a start on a root whose spool's log is in the state that
 point 1 names, and act 4 behind the compare on such a root by a build ahead of issue 587's change; a start on a root
 whose record store's log is in the state that point 1 names, and act 4 behind the compare on such a root by a build
 ahead of issue 577's change; the compare by a landed word; the branch of point 3 above 0; `tod resume` on the kept root;

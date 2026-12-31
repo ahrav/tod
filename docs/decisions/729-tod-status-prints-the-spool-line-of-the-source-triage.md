@@ -8,9 +8,10 @@ Ticket 729, an addition to the service of issue #209. A bundle that was answered
 
 On a root that holds the triage root's scope the word prints `spool source=triage layout=.. left=.. unread=.. range=..
 append_failure_kind=.. append_failure_age_ms=..`, with no `project=`, behind the line of `intake` and ahead of the
-projects' lines. `serve::status::projects` reads it for both roads, and `operator::Listing` holds it as `triage`. The
-failure is that source's own, `-` on a stopped root as on each `spool` line there. A root of `intake` alone prints what it
-printed, and so does each other line. The word's status, its alerts and its refusals stay.
+projects' lines. `serve::status::projects` reads it for both roads into `operator::Listing::triage`. The failure is that
+source's own, `-` on a stopped root as on each `spool` line there. A figure whose read fails prints `-`: at status 0
+`unread=-` is no count. A root of `intake` alone prints what it printed, as does each other line. The status, the alerts
+and the refusals of the word stay.
 
 ## What it counts
 
@@ -22,14 +23,13 @@ the `tod` of the root's own unit, each delivery that stands in the spool under `
 - **`unread` also counts** a job's result, and an append that was answered 503 and stands.
 - **A body that sorts as held** stands under `intake`, and is in neither.
 - **A repeat** leaves `unread` at its take-in and gets no event: the first body of its id is pending or done.
-- **An arrival that the take-in refuses for its size** stays in `unread` with each one behind it, beside a
-  `last_failure_kind` on the source line.
+- **An arrival that the take-in refuses for its size** stays in `unread` with each behind it, beside a `last_failure_kind`.
 - **An event of a cancelled task** stays in `pending` until a pass of the worker retires it (`retire`,
   `crates/tod-kernel/src/worker/inbox.rs`), and one whose payload is lost stays there until a repeat brings it.
-- **Beside a running service** the spool is read ahead of the cursors. A delivery taken in between is in `pending`, and one
-  answered between is in neither, so a drain is read with the senders stopped.
-- **A damaged row** outside a source's positions, or under the stored cursor, refuses a stopped root. One above the cursor
-  is in `unread`, and the take-in meets it.
+- **Beside a running service** the spool is read ahead of the cursors: a delivery taken in between is in `pending`. In the
+  other order one that is taken in and acknowledged between could be in neither. One answered between is in neither, so a
+  drain is read with the senders stopped.
+- **A damaged row** outside a source's positions or under the stored cursor refuses a stopped root; one above is in `unread`.
 
 ## The sentences that end
 

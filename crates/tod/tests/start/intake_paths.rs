@@ -1112,9 +1112,9 @@ fn append_failure(lines: &[String], source: &str) -> String {
 
 #[test]
 fn a_failed_append_of_a_project_shows_in_its_own_line_of_the_operator_s_status() {
-    let own = |name: &str| match name.contains('/') {
-        true => (label(name), format!(" project={name}")),
-        false => (name.to_owned(), String::new()),
+    let own = |name: &str| match name {
+        "intake" | "triage" => (name.to_owned(), String::new()),
+        _ => (label(name), format!(" project={name}")),
     };
     let none = configured::names();
     for (set, path, name, sibling, feed, other) in [
@@ -1130,9 +1130,9 @@ fn a_failed_append_of_a_project_shows_in_its_own_line_of_the_operator_s_status()
             let member = |kind: &str, age: &str| {
                 format!("append_failure_kind={kind} append_failure_age_ms={age}")
             };
-            for (name, member) in [(name, member(kind, age)), (other, member("-", "-"))] {
-                let (source, end) = own(name);
-                assert_eq!(append_failure(&lines, &source), member + &end);
+            for (row, reads) in [(name, member(kind, age)), (other, member("-", "-"))] {
+                let (source, end) = own(row);
+                assert_eq!(append_failure(&lines, &source), reads + &end);
             }
             assert_eq!(append_failure(&lines, "intake"), member("-", "-"));
             let refused = lines.iter().filter(|line| line.contains("=refused "));
@@ -1290,7 +1290,7 @@ fn the_word_status_shows_a_sound_root_with_no_stale_line_and_a_planted_stale_cur
 fn the_further_lines_of_status_stand_between_the_spool_s_landed_line_and_the_store_s_line() {
     let service = Service::new("paths-status-order");
     service.served("fixed", BOTH, vec![posts_of_both()]);
-    let (code, mut lines, _) = word_lines(&service, "status");
+    let (code, lines, _) = word_lines(&service, "status");
     assert_eq!(code, Some(0));
     let spool = |line: &String| line.starts_with("spool source=");
     let first = lines.iter().position(spool).expect("a line of the spool");
@@ -1298,7 +1298,7 @@ fn the_further_lines_of_status_stand_between_the_spool_s_landed_line_and_the_sto
         lines[first].starts_with("spool source=intake "),
         "{lines:?}"
     );
-    let own = lines.remove(first + 1);
+    let (first, own) = (first + 1, &lines[first + 1]);
     assert!(own.starts_with("spool source=triage "), "{own}");
     assert!(!own.contains(" project="), "{own}");
     let further = &lines[first + 1..first + 3];

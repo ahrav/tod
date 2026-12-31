@@ -758,17 +758,6 @@ fn replace_spool(case: &Case) -> (Option<i32>, String, String) {
     (ran.status.code(), text(ran.stdout), text(ran.stderr))
 }
 
-fn status_reads(case: &Case, unread: u64, pending: &[&str]) {
-    let mut word = Command::new(env!("CARGO_BIN_EXE_tod"));
-    word.arg("status").arg(case.layout().data());
-    let ran = support::ran_with(word, "status", "");
-    let out = String::from_utf8(ran.stdout).expect("UTF-8");
-    let spool = format!("\nspool source=triage layout=1 left=1048575 unread={unread} ");
-    assert!(ran.status.success() && out.contains(&spool), "{out}");
-    let own = &out[out.find("\nsource=triage ").expect("the source's line")..];
-    assert!(pending.iter().any(|one| own.contains(one)), "{out}");
-}
-
 #[test]
 fn the_spool_word_asks_its_drain_of_both_sources() {
     let case = Case::new("start-replace");
@@ -797,10 +786,22 @@ fn the_spool_word_asks_its_drain_of_both_sources() {
     );
     assert_eq!((code, err), (Some(1), undrained));
     assert_eq!(support::inode(&spool), inode, "the spool keeps its place");
-    status_reads(&case, 1, &[" pending=0 "]);
+    let status_reads = |unread: u64, pending: &str| {
+        let mut word = Command::new(env!("CARGO_BIN_EXE_tod"));
+        word.arg("status").arg(case.layout().data());
+        let ran = support::ran_with(word, "status", "");
+        let out = String::from_utf8(ran.stdout).expect("UTF-8");
+        let spool = format!("\nspool source=triage layout=1 left=1048575 unread={unread} ");
+        assert!(ran.status.success() && out.contains(&spool), "{out}");
+        let own = |line: &str| line.starts_with("source=triage ") && line.contains(pending);
+        assert!(out.lines().any(own), "{out}");
+    };
+    status_reads(1, " pending=0 ");
     let drained = started(&case, configured::names(), support::no_stops(), vec![]);
     assert_eq!(drained, 0, "a start takes the delivery in");
-    status_reads(&case, 0, &[" pending=0 ", " pending=1 "]);
+    let [event]: [_; 1] = support::events(&opened(&case)).try_into().expect("one row");
+    let undone = event.status == tod_core::records::EventStatus::Pending;
+    status_reads(0, &format!(" pending={} ", u8::from(undone)));
     let (code, out, err) = replace_spool(&case);
     assert!(
         code == Some(0) && out.starts_with("spool source=intake "),

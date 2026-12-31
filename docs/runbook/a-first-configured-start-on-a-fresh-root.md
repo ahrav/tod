@@ -381,7 +381,7 @@ waits for the recorded word of whoever owns the deployment.
 - **A drain** is read in one print of `tod status` with the senders stopped, beside the running service or on the stopped
   root: act 3 of point 2 of `the-way-back-from-a-configured-root.md` names the lines, and the word prints alerts too.
   Where no front is named, it ends at status 3 beside a running service: wait to the end of the longest wait, or stop the
-  unit and run it then. By a build ahead of issue 729's change, with no line `spool source=triage`, it reads no drain.
+  unit and run it then. At status 0 with no line `spool source=triage` go on as "The state" of that page says.
 - **The row `intake`** reads `busy` with `pending` above 0 for good once a body of another feed is held (played, two
   rows: `intake` `busy` at `pending` 5 beside `triage` `quiet` at 0). The entry's Limits say of its `old_work`: "On a
   configured service the row `intake` of the health document reads `old_work` `true` from the time a held event is
@@ -412,9 +412,9 @@ waits for the recorded word of whoever owns the deployment.
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
   with `leases_held` at 1 and `passes` unchanged. `status` at the operator's endpoint answers at once and shows each
   source's `last_good_check_age_ms` rising. A new delivery is answered 202 and waits in the spool. That `status`
-  counts a bundle there in `unread`, on the line `spool source=triage` or, on a root with projects,
-  `spool source=<label> ... project=<name>`. The document does not show it, since it is of the loop's last pass.
-  While the host's clock runs evenly, one call turns no
+  counts a bundle there in `unread`, on the line `spool source=triage` since issue 729's change (read in the code) or, on a
+  root with projects, `spool source=<label> ... project=<name>`. The document does not show it, since it is of the loop's
+  last pass. While the host's clock runs evenly, one call turns no
   source `stale`. The row `triage` or a project's source that reads so has another cause, such as lease renewals that the
   store refused or a forward step of the host's clock. Refused renewals do not hold back the check of `intake`, which the
   loop tries at each step. `docs/decisions/671-a-running-pass-with-a-renewal-left-due-hands-out-no-provider.md` holds

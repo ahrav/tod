@@ -245,6 +245,7 @@ fn status(
     for source in sources.iter().filter(|one| watched(&one.source)) {
         raised &= kernel.raise_alerts(&source.source).is_ok();
     }
+    // For `Status`, the caller invokes `status::read` and `status::projects` before `run_over` reads the fleet.
     let mut fleet = read()?;
     fleet.alerts.retain(|standing| match &standing.alert {
         Alert::StaleIntake { source, .. } | Alert::OldWork { source, .. } => watched(source),
