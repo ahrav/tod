@@ -394,8 +394,10 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   **A holder of a compartment's file** on a stopped root, at each step that names one: a program that `README.md` lets you end by
   `kill` ends here by `kill -KILL <pid>` alone. At a TERM or its own quit it can close the log away with no sync of the main
   file, and a loss of power or a failed write behind that can lose payloads (decision file 677, "The limits"). At a program of
-  another, hand over that its owner ends it by KILL alone. Good end: the same read ends at status 1 with no row. Then run the
-  word or the start again (played once, on a half-made copy laid by hand). At the same line with no row there, stop.
+  another, hand over that its owner ends it by KILL alone. A host that proves a lease tells a holder of the main file or of its log
+  by `no sole lease stood` above, ahead of this line, which is for a holder that the lease does not see. Good end: the same read ends
+  at status 1 with no row. Then run the word or the start again (played once at each of the two lines, on a half-made copy laid by
+  hand). At the same line with no row there, stop.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`judge_with`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`compare`,
