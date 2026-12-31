@@ -27,23 +27,29 @@ and the room, as step 3 reads them. A bad end there leaves the unit as it runs, 
 again behind the stop, since the root and the room can change. Where `xfs_info` prints `reflink=1`, step 3 names no bad
 end of the room: write down what `df -h "$data"` and `du -sh "$data"` print, and go on.
 
+Take two reads more there, and at a bad end leave the unit as it runs. The read of the holders below names a mount point beside a running
+service too: go by the rule on one below. Without root's rights the deployment's record names each program that can reach the root,
+what holds off whatever starts it, and who reads its process id at the stop, since *End* ends it by KILL.
+
 Beside a running service each command of this page that runs under the lease ends at status 1 with no line. `tod check`
 ends at status 3 there, and so does `tod status` with no front named. None is a fault of the root: the unit still runs.
 
-Take step 1 to its good end. Then read the holders with root's rights, and end each by *End*:
+Take step 1 to its good end. Then read the holders with root's rights, and end each by *End*, but for the rows that `README.md` sets apart:
 
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
-Good end: status 1 with no line, or status 0 with rows of mount points alone. A row with `c` alone holds no file: leave that
-directory. **A mount point at `<data>` or below it** is no stop on this page, which moves no directory. `cp -a` copies what the
-mounted volume holds onto the volume of the copy's name (played on a made mount at `<data>`, to status 0 of the read back). There read
-more room by `df -h "${data%/*}"` than `du -sh "$data"` prints, since every byte is written. Step 6 lays no copy over such a root.
+Good end: status 1 with no line, or status 0 with rows of mount points alone. **A mount point at `<data>` or below it** is no stop
+for the copy, which moves no directory. It is one for each start that counts on step 6 to lay this copy, such as that of a raise, of a
+gain or of a deploy, since act 2 there moves a directory and no mount: end no process then, make no such start, and hand that over. Of
+any other copy beside `<data>` write into its record that step 6 lays it over no such root. One at `<root>/var/tod` alone is no stop.
+`cp -a` copies what the mounted volume holds (one play), and writes every byte, whatever `xfs_info` prints. So the volume of the copy's
+name has to show more room than `du -sh "$data"` prints, here and at points 2 and 4: `df -h "${data%/*}"` for a copy beside `<data>`,
+and `df -h` on `<new>` for one into it. Stop where it does not.
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
 only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. A program that
-the record alone names ends by *End* too, so by KILL and not by its own quit, with its id in the record. Ahead of the KILL
-`ps -o args= -p <pid>` prints the command line that the record has, and behind it nothing, at status 1. At another command
-line, and where the record lacks that id or its end, stop, and hand it over.
+the record alone names ends by *End* too, with its id and its command line in the record. Behind the signal `ps -o args= -p <pid>`
+prints nothing then, at status 1. Where the record lacks that id or its end, stop, and hand it over.
 
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:
@@ -388,11 +394,12 @@ its name first, and read one line, the data directory of `<new>`:
 - `<when>`: once the new unit has started healthy, and only where `<new>` serves by "Which root serves". Where `<root>` serves on,
   send nothing by any class: `<root>` can hold what the copy lacks.
 - *`spooled`, `open` and `unbound`* wait for the start of the new unit. Ask "Which root serves" ahead of that start.
-- *`cursors=<n>`* goes by the builds that served `<root>`. At *`not judged: layout <n>`* do as step 6 has it.
+- *`cursors=<n>`* goes by the builds that served `<root>` and each root that its data came from. At *`not judged: layout <n>`* do as
+  step 6 has it.
 
-Point 5 holds whatever this word reads.
+Point 5 holds whatever `tod check` reads.
 
-Behind the senders' records or the record that they were not compared, whichever of the ends above led there, and at
+Behind the senders' records or the record that they were not compared, whichever end of that page led there, and at
 `not judged: layout <n>` with neither, say `tod status` on the new data directory, by the same `tod`, as step 6 does on a laid
 root (not played behind `tod check`):
 
@@ -581,7 +588,10 @@ lines on `absent` and on the marks each ended as stated. Three bad records ended
 `a read failed: entity not found`. *Later that day* at `6841b20aeba6`, once each on made roots configured for the agent: the probe
 by that build and by one ahead of the member `project`, which print one line at `tod version`; a copy whose sink lacks its last
 line, at status 0 of `tod status` and at `class=receipt`; and a root at `class=operation` that a start admitted, with its report.
-An outside operator played that copy, that root and the reading of `cursors=` too, at `32798ce13`, once each, in units.
+An outside operator played that copy, that root and the reading of `cursors=` too, at `32798ce13`, once each, in units. The two `jq`
+lines, the lines on `absent` and on the marks, the probe and that reading stand in `the-senders-records.md` now. *On 31 December 2026*
+at `0bb44927d`, once on one host by the release build: a copy of a `<data>` that was a made mount in a namespace of its own, with the
+read back and `tod check` at status 0. No laying of such a copy was played.
 
 *Measured:* outside measurements of 27 December 2026 on one host and XFS, each at the commit that it names. Their starts
 ran the service's library entry by a test program of their own.

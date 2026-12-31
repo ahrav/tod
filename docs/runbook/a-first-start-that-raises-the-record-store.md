@@ -232,6 +232,8 @@ printed. The text marks what it took from this play as "second play". A row is o
   unit stays stopped.
 - **The program that the manager holds (points 5 and 7).** The manager reported the executable's path at status 0. The
   rows and the probe on a stopped unit stand on the page of a copy, as does the removal of a copy aside.
+- **The `F` of `fuser -v` (point 4):** read apart on 31 December 2026, once on one host, on a made SQLite store with a reader inside
+  a transaction.
 
 **Not played:** the lines of points 4 to 7 that changed behind `dc315488ed94`, but for those marked as played; a read of the holders with root's rights; a
 host restart; a kill, one behind the raise's commit among them; a refusal at point 4, one that holds `are not of one life`

@@ -82,8 +82,8 @@ Write down the lines `alert `, `spend ` and `spool `. At `range=low` or `ended` 
 
 - **`paused=yes`:** at this page's own pause go on with the sign. At another `paused_at_ms`, or with none written down,
   someone else said it: stop, and leave its end to them. Once it has ended, take the deploy up at "The unit" above, anew.
-- **Status 3 with `no front is named for it`:** one of the three names is absent or out of its form: correct it. Where the
-  deployment has no front, say no pause, read "What a stop without the sign costs", and go to point 3.
+- **Status 3 with `no front is named for it`:** one of the three names is absent, out of its form or of another root: correct it. Where the
+  deployment has no front, say no pause, read "What a stop without the sign costs", and go to point 3. Where the record does not say, stop.
 - **Any other end,** another `append_failure_kind` among them: stop.
 
 **The room.** On each `spend` line take `settled_billionths` and `reserved_billionths` from `cap_billionths`. Good end: what is
@@ -307,7 +307,8 @@ of four rows on a root with two projects: a share one digit too high, missed or 
 build serving, an entry misspelled in both builds' value with the earlier one, and a further entry, which gained the root a
 project for good, with none. At `1f2b40f83` that row ended with the new build serving by point 6, and with the earlier one by
 point 9; a session inside a call at the pause, a share whose sender pauses, and a stop by the manager inside a call each passed
-once. The rows of point 7, the sentence behind them and the figures of point 3, with no session at work, are of plays apart.
+once. The rows of point 7, the sentence behind them and the figures of point 3, with no session at work, are of plays apart. The 29
+plays of "The room" are of a test build with a made provider and no session unit, on one host; no line here names its commit.
 
 **Not played:** what no play met of points 2 to 6, such as a `failed` unit at point 2; a word or a read through a front; points
 1, 4, 8, and a kill inside a deploy; a host restart; a real provider or agent; the system's manager; any other refused start.

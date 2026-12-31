@@ -26,7 +26,7 @@ lines, which the project's label joins: `pending` in the line that opens with `s
 `unread`, `range` and the failed append in the line `spool source=<label> ... project=<name>`. `range` stands in that
 `spool` line alone, for `triage` in `spool source=triage`. If the same transaction is confirmed
 in the reader's own session, or you can name the engine that holds the read in another way, end that engine's process by
-*End* of `README.md`. So it ends by KILL alone, and its session neither finishes the transaction nor quits. That end gives
+*End* of `README.md`. That is KILL, and its session neither finishes the transaction nor quits. That end gives
 the log back (measured). Then check that posts resume and `unread` drains. A successful drain needs
 no replacement. With root's rights `fuser -v <data>/records/store.db` names each process with the file open, including
 the service, and not
@@ -53,8 +53,8 @@ On a configured root that still serves read in the deployment's record first whe
 
 - **It has one:** take "The front's names", "The pause" and "The sign" of point 2 of `a-deploy-of-a-new-build.md`, in this order,
   and write your pause's `paused_at_ms` down. A `range=` or an `append_failure_kind=` that brought you to this page is no bad
-  end of the first of the three. Status 3 with `no front is named for it` does not say that the deployment has no front: this
-  shell lacks one of the three names, or one is out of its form or of another root. Correct it there, and say the pause again.
+  end of the first of the three. Status 3 with `no front is named for it` does not say that the deployment has no front: correct the
+  names by its entry there, and say the pause again.
 - **The record says that it has none:** say no pause here. A stop inside a call can then charge the whole reservation, and the
   pause comes below the table of step 2.
 - **The record does not say:** stop, and leave the unit as it runs.
@@ -127,7 +127,7 @@ host.
 | 1 | `the stores did not open: stores: <data>/records/store.db: the main file and its log are not of one life (rows); lay the whole directory of one copy`, or the same with another file or `cover` in its places, or with `(index): ` or `(tail): ` and the longer text of that word behind `are not of one life ` | `stores::Error::Told`, `crates/tod/src/stores.rs` | Take `a-start-refused-by-the-word-rows.md` to its end. Then begin here again at step 1. |
 | 1 | `the stores did not open: stores: <data>: the record store's adapter refused the store: run the pending layout steps failed: other error, code 0` | `validate`, `crates/tod-store-sqlite/src/lib.rs` | An older binary left the store short of a layout step, which the word refuses and a start runs. No name was made. Start the unit once and read it as started healthy (step 7 of `a-start-refused-by-the-word-rows.md`), stop it by step 1 of that file, and run the word again. At the same line again, stop. This row rests on the landed case `a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step` (`crates/tod/tests/serve.rs`) and was not played on a host. |
 | 1 | `no exchange; the replacement stands unused at spool-next-<ms>: another open handle holds the spool` | `exchanged` | Take step 1 again, and keep every other program off the spool. Run the word again: its answer is the one that step 3 reads. |
-| 1 | `the library made no replacement at spool-next-<ms>: begin the write failed with code 5` | `replaced`, `crates/tod/src/serve/replace.rs` | It made no name `spool-next-<ms>` and exchanged none: a read failed at the first judgment and passed at the second. Run the word again once. At the same line again, stop (a case of `crates/tod/tests/start/refused_root.rs`; not played). |
+| 1 | `the library made no replacement at spool-next-<ms>: begin the write failed with code 5` | `replaced`, `crates/tod/src/serve/replace.rs` | It made no name `spool-next-<ms>` and exchanged none: a read failed at the first judgment and passed at the second. Run the word again once. At the same line again, stop (the case `a_word_whose_first_judgment_refused_exchanges_no_spool_whose_log_stands` of `crates/tod/tests/start/refused_root.rs`; not played on a host). |
 
 **The pause of a configured root.** A start takes the deliveries in and begins their sessions: with no pause one start began
 five (an outside run). A stop inside a call can then charge a whole reservation. Two rows above start the unit over such deliveries:
@@ -142,8 +142,9 @@ Good end: status 0 with `paused=yes`, and a `paused_at_ms` equal to the `at_ms` 
 yours. At any other answer go by "The pause" in point 2 of `a-deploy-of-a-new-build.md`, with `env -u TOD_FRONT_FOR` ahead of each
 word. A pause of someone else is theirs to end. A paused service takes the deliveries in, acknowledges them and begins no session
 (played). Behind the last healthy start of this page, that of step 1 and that of the whole range among them, lift your own
-pause. Where the deployment has a front say `tod resume "${data:?}"` beside the service, with the three names set as in step 1:
-status 3 with `no front is named for it` asks for them here too. Where it has none stop the unit by step 1 of
+pause. Where the deployment's record gives a front with its three values say `tod resume "${data:?}"` beside the service, with the
+names set as in step 1: status 3 with `no front is named for it` asks for them here too. In every other case, a record that does not
+say among them, stop the unit by step 1 of
 `a-start-refused-by-the-word-rows.md`, say the command above with `resume` for `pause`, and start the unit by step 7 there.
 Good end: status 0 with `paused=no`. At any other end of the resume, stop.
 
@@ -152,7 +153,7 @@ Three rows end the program that a read names: those of `another process holds it
 Stop on a shell error, insufficient rights or an unexplained diagnostic. `README.md` gives the exception for a confirmed
 absent log. Where the read completed with root's rights and names no process, run the word again once, and at the same
 line again stop (not played).
-These and the row of `the layout number and the base failed with code 5` end it by *End* of `README.md`, so by KILL alone.
+These and the row of `the layout number and the base failed with code 5` end it by *End* of `README.md`.
 
 At any other line that left a name `spool-next-<ms>`, take step 3 once. At a second such line, and at one that left no name,
 stop, and read the line in `docs/decisions/491-tod-replace-spool-replaces-a-drained-spool-on-a-stopped-root.md`; in
@@ -266,4 +267,5 @@ of its own, whose sha256 opens `b5f71619`; a bullet names it where its rows ran 
   An outside operator played steps 1 and 2 at `32798ce13`, once, in units. On 31 December 2026 at `a1b2cbd183e5`, once each with no unit:
   with both lines at `range=open` and one position of `triage` spent the word replaced the spool. With two unread deliveries of `intake`
   and two of `triage` it named `intake`, and behind the pause, one start and one stop both lines read `unread=0` and the word ended well.
-  A row of `triage` laid by hand read `range=low`, and `range=ended` at no position left.
+  A row of `triage` laid by hand read `range=low`, and `range=ended` at no position left. The three branches at the head of step 1, its
+  write-down and the lift of the pause changed behind these plays and are not played as they stand.

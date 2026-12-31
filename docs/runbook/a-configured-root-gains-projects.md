@@ -245,5 +245,6 @@ is a bound. On 30 December 2026 at `6841b20aeba6`, once each with no unit: a gai
 "The copy laid back". An outside operator played these at `32798ce13` too, once each, in units. Six outside runs of a test build, on a
 root of eight with no session unit, played the first three sentences of "One failure that several projects post": there
 `accepted` counts answered posts and no events. On 31 December, on one host, an outside reader read the 48 kills on the release build
-with no session, and `accepted`, `home`, one shared failure and a cancelled task on a test build with the test switch, a made provider
-and no session unit. **Not played:** the table's acts but the value set again; a real provider, agent or sender.
+with no session, and `accepted`, `home`, one shared failure with a cancel, a pause, a quiet end and a kill inside its session, and a
+cancelled task on a test build with the test switch, a made provider and no session unit. The four starts under 1,680 posts are an
+outside reading too. No line here names the commits. **Not played:** the table's acts but the value set again; a real provider, agent or sender.

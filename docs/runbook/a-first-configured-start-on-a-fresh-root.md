@@ -249,9 +249,8 @@ name first, by `checked="${data:?}" && echo "$checked"`, which prints that data 
 - `<when>`: at point 9 alone, for an `absent` id that is still queued at its sender. No `other` is sent: it is a stop.
 
 The class `absent` is an absent id, `other` an unsettled one, and each
-other class, `open` among them, a held one. Status 0 of this word does not say that a start admits the root (point 4 of the
-copy page). At a stop, and where a sender has no record, send nothing again and take no first
-configured start (the word is played, this compare is not).
+other class, `open` among them, a held one. Status 0 of `tod check` does not say that a start admits the root (point 4 of the
+copy page). Where a sender has no record, take `<stop>` too (`tod check` is played, this compare is not).
 
 Where a root is to serve meanwhile, take step 1 on the new unit and hold it off as point 1 has it. Then start the
 standing unit by step 7, as the copy page's point 3 ends. What lifts the hold of its senders and starts them again: no

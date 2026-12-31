@@ -76,8 +76,9 @@ no landed line gives a command for any of them.
   The start sets a `var/tod/client` of its own user that this user cannot enter to mode 0700, and refuses one with any right
   for the group or for others.
 - *The programs and the room.* The absolute path of the `tod` that each unit starts, since the copy page and act 4 behind
-  the compare run it. Without root's rights, also each program that can reach the data directory of `<new>`, and what
-  stops it. Once the names are set, take the three host reads of point 1 of the copy page, and see that `xfs_io` knows
+  the compare run it. Without root's rights, also each program that can reach the data directory of `<new>`, what holds off
+  whatever starts it, and who reads its process id at the stop: point 1 of the copy page ends a running one by *End*, so by KILL, and
+  by no quit of its own. Once the names are set, take the reads of that point ahead of a stop, and see that `xfs_io` knows
   `syncfs` (step 3). On a volume that shares no blocks the room is for two copies, since point 3 can lead to a second.
   Point 2 takes these reads again behind the stop.
 - *A boot.* What keeps the standing unit off and what lifts that, and what keeps the new unit off from act 4 of point 2
@@ -307,8 +308,8 @@ how a record is made and what each class says. Set its name first, by `checked="
   below and the check of the standing root's key decide, and not the class.
 
 This root is paused, so `halted` stands for each task that waits for its session and each stored judgment that waits to be
-sent, and no line reads `open`. Where that page passes the comparison over, or where the word refuses or does not judge the
-root, it accounts for no id: hand the compare to whoever owns the deployment (none of these runs is played here). Hand
+sent, and no line reads `open`. Where that page passes the comparison over, or where `tod check` refuses or does not judge the
+root, it accounts for no id: take `<stop>` (none of these runs is played here). Hand
 over with the compare each other id that a sender posted to the configured root, and for every id its feed and the
 answer that the sender read. The new unit stands stopped with its root paused, and the standing unit stands stopped.
 Start neither before the compare. If act 1 behind the compare invalidates it, follow that act for the new unit alone. If
@@ -493,7 +494,8 @@ of the second commit on one host, with sessions at work: in 158 ends of 158 the 
 that was not done, and point 3 ran to each branch, branch 5 whole, in 57 typed acts. The next list keeps branch 1.
 
 *Measured* (point 1, the word of an earlier build): one outside measurement of 28 December 2026 on one host, aarch64 and
-XFS, each of the three roots once.
+XFS, each of the three roots once. *The root behind `tod spend`* (point 1): one outside play on a test build with a made provider and
+no session unit; no line here names the commit of either build.
 
 *Read:* the lines of today's binary and the places in the code, at `1fd9b06ac0a4`.
 
