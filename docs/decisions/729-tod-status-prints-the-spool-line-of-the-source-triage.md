@@ -25,10 +25,11 @@ the `tod` of the root's own unit, each delivery that stands in the spool under `
 - **An arrival that the take-in refuses for its size** stays in `unread` with each one behind it, beside a
   `last_failure_kind` on the source line.
 - **An event of a cancelled task** stays in `pending` until a pass of the worker retires it (`retire`,
-  `crates/tod-kernel/src/worker/inbox.rs`), and one whose payload is lost stays there.
+  `crates/tod-kernel/src/worker/inbox.rs`), and one whose payload is lost stays there until a repeat brings it.
 - **Beside a running service** the spool is read ahead of the cursors. A delivery taken in between is in `pending`, and one
   answered between is in neither, so a drain is read with the senders stopped.
-- **A damaged row of a source in the spool** refuses a stopped root, at `the source's stored deliveries are damaged`.
+- **A damaged row** outside a source's positions, or under the stored cursor, refuses a stopped root. One above the cursor
+  is in `unread`, and the take-in meets it.
 
 ## The sentences that end
 
@@ -39,16 +40,21 @@ Each is quoted whole, and each landed file keeps its bytes.
 - The same file: "The `spool` line of `tod status` is of `intake` alone." and "What stands unread under `triage` is read from
   `unread` in the health document of a running service." The sentence behind them stays: "A stored cursor can cover a
   delivery before the spool acknowledges it, so `unread: 0` does not establish that replacement can proceed."
-- `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`: "Both hold for `triage` and `intake`." The second of
-  its two does not. "One further `spool` line for each stored project stands between those two." So does that of `triage`.
+- `606-one-intake-path-a-project-behind-the-gate-and-the-path-alone.md`: "Both hold for `triage` and `intake`." The last
+  half of its second does not. "One further `spool` line for each stored project stands between those two." So does that of
+  `triage`.
 - `628-the-way-back-from-a-configured-root-stops-at-a-compare.md`: "**Four landed words are the typed read of a stopped
-  configured root (point 3):** the pause, the start, the stop and `tod status`." Two are, the pause and `tod status`.
-- The same file: "**The paused start must show `unread` 0 for `triage` (point 3).**" No start is made there: the print of the
-  stopped root holds both counts. "A sound root reads so too, more than 60 s behind its last check (`STALE_AFTER_MS`, the
+  configured root (point 3):** the pause, the start, the stop and `tod status`." Two are, the pause and `tod status`. With
+  it end "The good end is `paused=yes` with `state=paused`.", "**The typed read is judged in one order (point 3):** a pause
+  that was lifted, `state=stale`, any other state than `paused`, and only then the count.", "**The paused start must show
+  `unread` 0 for `triage` (point 3).** If the operator cannot verify zero before the wait ends, the operator stops the unit
+  and leaves the root paused." and "A sound root reads so too, more than 60 s behind its last check (`STALE_AFTER_MS`, the
   bound that the set-up stores for the source, `crates/tod/src/serve/setup.rs`), so the operator takes the start, the stop
-  and the word once more." Now the operator reads on: at `state=stale` too a failed take-in shows in `last_failure_kind`.
-- The same file: "The page waits on `pending` and `unread` of `triage` in that document and replaces no spool." It waits on
-  one print of the word.
+  and the word once more." The print holds both counts, `state=stale` ends nothing, and a failed take-in shows in
+  `last_failure_kind` at that state too.
+- The same file: "No row bounds the wait, and the typed read of point 3 counts the stored events that are left." It counts
+  the unread deliveries too. "The page waits on `pending` and `unread` of `triage` in that document and replaces no spool."
+  It waits on one print of the word.
 - `678-a-root-that-holds-projects-is-read-as-drained-on-every-proje.md`: "The word prints no spool line for `triage`, so its
   row in one document, read ahead of the print, holds `pending` 0 and `unread` 0." The print alone is read, and "A root with
   no project keeps each landed reading, end and command." ends with it.
