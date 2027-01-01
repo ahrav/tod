@@ -1107,6 +1107,10 @@ fn a_spend_body_tagged_2_is_malformed() {
     for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
         assert_eq!(decode(kind, bytes), Err(FormError::Malformed));
     }
+    let mut bytes = vec![2; super::MAX_BODY_LEN];
+    assert_eq!(decode(kind, &bytes), Err(FormError::Malformed));
+    bytes.push(2);
+    assert_eq!(decode(kind, &bytes), Err(FormError::TooLarge));
 }
 
 #[test]
