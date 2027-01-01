@@ -223,7 +223,7 @@ fn damaged(layout: &Layout) -> Option<rusqlite::Connection> {
     None
 }
 
-fn write_lock(layout: &Layout) -> Option<rusqlite::Connection> {
+pub fn write_lock(layout: &Layout) -> Option<rusqlite::Connection> {
     let store = store(layout);
     let held = store.execute_batch("BEGIN IMMEDIATE");
     held.expect("the store's write lock");
