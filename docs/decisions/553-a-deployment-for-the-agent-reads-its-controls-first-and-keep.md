@@ -48,7 +48,8 @@ deployment and no placed program. The pull request of ticket 553 holds the figur
 **What part 2 of the host run read, in both regions.** Lines DH-2 to DH-7 were read on a scratch root: in the first
 region on 30 December 2026 from 06:29 to 08:36 UTC, in the second on 31 December from 04:14 to 05:36, with a last read of
 files for DH-4 there at 10:16. Each line passed in both regions. Both regions ran one build of
-`4923b25fee94`, a commit of the default branch, with the feature `agent`. A launcher stood in the place of `main`. A made
+`4923b25fee94`, a commit of the default branch, with the feature `agent`. No host reading or stage of this file ran the head
+of ticket 553, whose own change is documents and test code. A launcher stood in the place of `main`. A made
 client beside it answered the start's three references from a made set and the two model calls from a file. In each region
 the program that makes the attempts ran in two sessions, 52 rows in each. As the control it ran 46 of these rows twice in
 plain units of the same user, two of them on another directory. The other six are the hold, the list of private files, the
@@ -63,7 +64,8 @@ first one had left.
   unmount of `/proc` and behind it. The process list held the link and the program alone.
 - DH-3: no connection reached the host's loopback, the service, the host's private address, the metadata address or a
   public address. Each session's request arrived over its own link. While a session held, the host had no listener at the
-  link's port, and a connection to it was refused.
+  link's port, and a connection to it was refused. The listener that was tried on the loopback is the stand-in's, in a unit of
+  its own: both sessions were refused there, and both controls connected.
 - DH-4: the stores, the inputs, the user's runtime directory, its bus socket, the manager's private socket, and the root
   and the open files of the service and of the stand-in under `/proc` did not open. The directories of the sessions and of
   the working places each showed one name, in the second session too. A session read the bundle in its own directory and
@@ -74,7 +76,8 @@ first one had left.
   not tell stands below, under what these readings leave open.
 - DH-5: of ten places where a session tried to create a file, its working place alone took one. That place took
   1,073,741,824 bytes and was then full. Behind both sessions the host held no queue, segment, file, session unit or core
-  file of theirs. The first control's queue, segment and key outlived its unit, and each control left a core file.
+  file of theirs. Each session looked for the test key in its session keyring and then left it there, and the second session
+  did not find the first one's. The first control's queue, segment and key outlived its unit, and each control left a core file.
 - DH-6: the service and the user's manager stood in the same four namespaces, and each session's program in four others.
   With `TOD_UNIT_WRAP=/usr/bin/env` no session started and the peer's line read `unit`. With the name taken out the start
   ended at status 1 with `TOD_UNIT_WRAP: absent`.
@@ -96,7 +99,7 @@ the scratch unit alone:
 - the rows of DH-4 on the service and the stand-in under `/proc`;
 - the rows of DH-7 on an environment.
 
-In the first region three reads on the deployment's own unit, which runs the program itself, took them again on 30
+In the first region three reads on the deployment's own unit, which runs the program itself, took part of them again on 30
 December 2026, and each passed. By 13:09 a start without `TOD_UNIT_WRAP` had ended at status 1 with its line. At 13:25
 the service's user was refused the environment, the root, the open files and, for a write, `oom_score_adj` of the
 service's main process. At 13:59 the unit of the first session held the wrapper's words, all 12 configured pairs and each
@@ -108,8 +111,11 @@ In the second region the same reads were taken on 31 December, and each passed. 
 user was refused the same four entries. At 17:16 the service and the user's manager stood in the same four namespaces. At
 22:49 the unit of the first session held the wrapper's words, all 12 configured pairs and each of the 18 properties.
 
-In both regions the start with another wrapper was read on the scratch unit alone. DH-3, DH-5 and the other rows of DH-2
-and DH-4 rest on the properties of the session's unit, which the laid `tod` wrote, and on code behind that entry.
+In both regions the start with another wrapper was read on the scratch unit alone, and so was each attempt above from inside
+a session's unit: for the deployment's own service these are an inference. DH-3, DH-5 and the other rows of DH-2
+and DH-4 rest on the properties of the session's unit, which the laid `tod` wrote, and on code behind that entry. No control
+was read again behind the laying of the configured unit's file, where `docs/runbook/a-first-configured-start-on-a-fresh-root.md`
+asks it.
 
 **What the readings of part 2 leave open.** They replace no working figure of the companion's section 2.17.
 
@@ -150,8 +156,8 @@ ahead of the bodies. Where a line below gives two hours, the first one is the fi
   from 12:51:01 to 13:11:05 in the first region, and from 17:10:08 to 17:13:10 in the second.
 - The start with the manager: in both regions the manager is set to start the configured unit by itself at its own start,
   and the former unit no longer. In the first region the first reads enabled since 00:13 UTC of 31 December and the second
-  disabled since 00:33. The chaos case `lose-host` restarted the host of each region, and the configured unit came up with
-  no hand.
+  disabled since 00:33, about eleven hours behind the first configured start. The chaos case `lose-host` restarted the host of
+  each region, and the configured unit came up with no hand.
 - DH-1, the exposure check: in both regions the read of the host itself passed on 31 December, at 18:39 and at 18:40, and
   again behind each chaos case. The check also passed in both regions over the live resources with the deployment's tag
   and over the template of the deployment's stack: in the first region on 30 December, at 22:26 and at 22:58 UTC, and in
@@ -178,6 +184,7 @@ ahead of the bodies. Where a line below gives two hours, the first one is the fi
 - DH-14: with nine planted files in the working place, the second listener got no connection and no planted process ran.
   The system text was equal in the requests of this session and of one with an empty place, with the task's id and the
   date taken out. As the control, the same files gave 9 connections and ran their process outside a session's unit.
+  None of them stood in a parent of the working place, which the line asks too.
 - DH-15: the replay's job read `not started: no command`, no other unit started, and the report states no reproduction.
 - DH-16: in the first region the first real request was answered and its cost settled. The service took each member of its
   body: `system`, `messages`, `tools`, `max_tokens` and the version that the link sets. In the second region that request
@@ -244,7 +251,8 @@ of the placed program, that one among them. Each made three provider calls. No c
   and its count of refused requests (DH-1), the reports read (DH-17), the two facts beside the report line (DH-18), and the
   two events' standing under `intake` (DH-19). The status word and the sink, read on the host of each region, and the trace
   of the first stand beside them. The front's part is read when those who set that limit allow the role.
-- The front passes no query. So through it a reader gets the first page of the reports alone, of up to 256, and the member
+- The front's function that is laid in the regions passes no query, and the one of this tree passes `limit` and `cursor`. So
+  through the laid one a reader gets the first page of the reports alone, of up to 256, and the member
   `next` says whether there are more. The build that both regions run has no pages and answers the whole list.
 - No trace was read in the second region. It wants a stop of the service, and the ticket's lead ruled on 31 December that no
   region stops for one inside the day over which the deployment is watched. So the cost of that session, its count of calls
@@ -256,6 +264,7 @@ of the placed program, that one among them. Each made three provider calls. No c
   second line since 15:24 UTC marks that report as not accepted, by a rule written ahead of its text: it names no cause and
   no reproduction. Eight further lines since 20:51 UTC each stand for a later session and are marked as not accepted. No
   line of the measure for the second region's report has been read.
+- No play of a way back to the root kept aside is recorded since its directory went to root.
 - The recorded stale alerts have no reading. The growth of the agent's directory over the stress stage has none either: each
   load of that stage ran in a directory of its own.
 - DH-21 asks for the health document of a service whose record store turns read-only under a session. The host gives no
@@ -263,9 +272,11 @@ of the placed program, that one among them. Each made three provider calls. No c
   `start` reads that clause since `aa5b121e8add`, with a held write lock as the refusal:
   `held_run::a_last_step_that_a_busy_store_refuses_reads_healthy_with_no_lease_and_leaves_one_report`.
 
-**What chaos and stress did to a served root, in both regions.** The campaign's hardening program ran both stages on 31
-December 2026 against the services that part 3 had started. It ran the chaos cases one at a time, each in one region.
-Ahead of each case it read both services active and healthy. Each of the twelve cases passed.
+**What the stages chaos and stress ran, in both regions.** The campaign's hardening program ran both stages on 31 December
+2026 on the hosts of the services that part 3 had started. It ran the six chaos cases one at a time, each once in each region.
+Ahead of each run it read both services active and healthy. Each of the twelve runs passed, by the program's verdict. But for
+the restart of one host, no observation of a fault itself is recorded here. The drills and the stress loads touched no served
+root.
 
 | Chaos case | What it did | First region | Second region |
 |---|---|---|---|
