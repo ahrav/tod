@@ -205,7 +205,8 @@ laid, and a compartment's log of 4,096 frames or more stays beside its main file
 main file and each log that holds bytes stands as laid, and an index can change.
 Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
 record of no line, and the look at `other` below is owed all the same. The first count of `wc` has to be the one that you wrote down,
-and the second above 0 where the root is known to hold a project: at another correct the paths, and run all four again:
+and the second above 0 where the root is known to hold a project: at another, or where `sed` read no `<status>` or another one, correct
+the paths, and run all four again:
 
     env -u TOD_FRONT_FOR tod status "${checked:?}" > "<status>"; echo "$?"
     sed -n 's/^spend .* project=//p' "<status>" > "<held>"
@@ -213,10 +214,11 @@ and the second above 0 where the root is known to hold a project: at another cor
     wc -l "<absent>" "<held>" "<elsewhere>"
 
 **Good end:** both statuses are 0, and the count of `<elsewhere>` is that of `<absent>` times that of `<held>`, or for a
-`<lacking>` times one more. On a root that the deployment's record does not show to hold a project, a second count of 0 is good
-too, where `sed` printed no error and read the `<status>` that the first command had just written for `<checked>`: at status 0 that
-command prints each project whose cursor the root holds. Where `<elsewhere>` then holds no line, run no word on it, and go on as where
-no second look was taken. Where `<elsewhere>` would pass 1,048,576 lines, split `<absent>` at its line ends ahead of the
+`<lacking>` times one more. On a root not known to hold a project, also where the deployment's record does not say, a second count of 0
+is good too, where `sed` printed no error and read the `<status>` that the first command had just written for `<checked>`: at status 0
+that command prints each project whose cursor the root holds. Where `<elsewhere>` then holds no line, run no word on it, and go on as
+where no second look was taken. On a root known to hold a project, go to `<stop>` where the second count is 0 again with the paths
+right. Where `<elsewhere>` would pass 1,048,576 lines, split `<absent>` at its line ends ahead of the
 look, and take each part by itself, with an `<elsewhere>`, a `<told>` and a `<send>` of its own. At another status of
 `tod status` go to `<stop>`. `<elsewhere>` holds each line once for each other place where the root can hold it. Run the
 word on it as on a record, with a `<told>` of its own. A hit whose work is done has no line there: its one sign is `done=<n>` on the last
@@ -269,7 +271,8 @@ line. This prints each line of `<elsewhere>` that `<told>` does not name, with i
 delivery of that id. Take it behind the runs of all records and ahead of any new id, one by the identity check too. With no such line
 pass it over. Write the lines into `<other>` by the two commands for `<absent>`, with `other` in the place of `absent`. Then take the
 second look's commands from `tod status` on, with a new name for each file and with `<other>` in the place of `<absent>`, also where no
-line read `absent`, and run the word on that `<elsewhere>`. Good end: as there.
+line read `absent`. Good end: as there. Where that `<elsewhere>` then holds a line, run the word on it. Where it holds none, run no
+word, and go by the first entry here:
 
 - **Each line there reads `absent`:** the name stands, and the body takes its new id as `other` has it.
 - **One reads `other` too:** settle the delivery by the identity check, with no new id ahead of it.
@@ -353,4 +356,7 @@ outside readers from the page of a copy and the first procedure, as written: on 
 twice without. *Played outside* once each, on made roots: a split record, an older `tod` at the probe, and the entry from the page of a
 first start. Earlier plays stand in "What was measured" of two pages: a comparison by a build that refuses `project` in
 `a-copy-of-the-data-directory.md`, and `cursors=` in `a-start-refused-by-the-word-rows.md`. No record names the build of the two sendings
-under a wrong name. **Not played** here: any other sending, two posts of one id behind `added=`, and other classes and ends.
+under a wrong name. *Played* on 1 January 2027 by a release build of `6c9f1304c`, on two made roots of one host: the four commands of the
+second look over one `absent` line with `null`, at counts of 1, 0 and 0 on the root of no project and of 1, 2 and 2 on that of two; and
+on the first root over a `<lacking>` of one line, at 1, 0 and 1, and over a made `<other>` of one line with `null`, at 1, 0 and 0. **Not
+played** here: any other sending, two posts of one id behind `added=`, and other classes and ends.

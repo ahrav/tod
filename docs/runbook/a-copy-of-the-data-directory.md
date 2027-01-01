@@ -48,7 +48,8 @@ room than `du -sh "$data"` prints, here and at points 2 and 4, or stop: `df -h "
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
 only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. A program that
 the record alone names ends by *End* too, with its id and the line of the `ps` of *End* in the record. Behind the signal that `ps`
-prints nothing then, at status 1, or the process as `<defunct>`. Where the record lacks that id or its end, stop, and hand it over.
+prints nothing then, at status 1, or the process as `<defunct>` where `ps -o nlwp= -p <pid>` prints 1: above 1 a thread of it still runs
+and can write (played once). Where the record lacks that id or its end, stop, and hand it over.
 
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:

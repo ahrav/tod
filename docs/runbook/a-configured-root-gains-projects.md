@@ -217,17 +217,18 @@ record of the work since the copy: hand its path over, and remove it on a record
   source labels, and the first of them pays. So under long calls a project can pay for a failure that another posted most
   of a minute sooner (35.0 s, under calls of 40 s, twice). A pause, a cancel, a quiet end or a kill inside one project's session costs
   that project each call that the session had made, the cut one among them, at a kill or a quiet end up to the cut call's whole
-  reservation. Another project that posted the same failure then works it in a session of its own and pays too: 41 and 82 in the
-  place of 82. Behind a pause, a quiet end or a kill those charges stay, and a later session of the cut bundle is charged for its own
-  calls, unless a confirmed report on the failure stands by then (`held`, `crates/tod/src/triage/course.rs`; read in the code). A
-  cancelled bundle is worked no more. So a share bounds what the first sightings of a project cost, and a project at its share still
-  gets the judgment of a failure that another has paid for.
+  reservation. Another project that posted the same failure can then work it in a session of its own and pay too: 41 and 82 in the
+  place of 82. Behind a pause, a quiet end or a kill those charges stay, and a later session works the cut bundle from its first call
+  and is charged for its own calls. Neither bundle gets a session where the root holds a report on the failure by then, confirmed or
+  not (`held`, `crates/tod/src/triage/course.rs`; read in the code). A cancelled bundle is worked no more. So a share bounds what the
+  first sightings of a project cost, and a project at its share still gets the judgment of a failure that another has paid for.
 - **A long backlog.** Post it in parts, and wait one provider call's length or more between two parts: a part is served apart from the
   one ahead only where a call ended between them. The projects are served in runs of up to 64 bundles, in the order of their source
   labels, and the bundles of one take-in of one project in no promised order (twelve bundles, two orders, played outside). A project
   that posts behind a busy one can wait behind every bundle of that one that is bound to a task by then, and each take-in binds up to
   64 more of each source (`take`, `crates/tod-kernel/src/worker/inbox.rs`; read in the code). Every project is served.
-  The busy one's line `source=<label>` counts by `pending` what is taken in, and from 60 s on the waiting one has its own `alert kind=pending`.
+  The busy one's line `source=<label>` counts by `pending` what is taken in and not done, and from 60 s on the waiting one has its
+  own `alert kind=pending`.
   On one host, on eight projects with a backlog and calls of 2 s, the second project's first report came 278 s in
   and the eighth's 1,914 s in. With the same backlog posted in four parts one first report came 144 s in, and that reading
   names no project.
