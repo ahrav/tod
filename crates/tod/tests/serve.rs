@@ -17145,6 +17145,13 @@ mod the_status_judges_a_root_as_a_start_does {
                         "ahead of the account's reason: {line}"
                     );
                     root.lay("", &sound);
+                    let alone = root.task(6, TaskState::Done, 0);
+                    undecoded(RecordKind::Task, &format!("= X'{alone}'"));
+                    let record = [id("nothing"), id("named")].join("\n");
+                    assert_eq!(said(&root.case, &root.data).0, Some(0), "no work waits");
+                    let body = refusal("not judged: a stored body");
+                    assert_eq!(root.told(record), body, "an undecoded task alone");
+                    root.lay("", &sound);
                     undecoded(RecordKind::Scope, &format!("<> {store}"));
                     root.accounts(&[(id("named"), "done"), (id("unread"), "spooled")]);
                     root.case.finish();

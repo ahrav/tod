@@ -54,6 +54,7 @@ own bytes are the only evidence of what broke.
 - A task set aside stays in the claimable index, and each walk passes over it.
 - The cancel of a parent ends at a child that does not decode, as before. No shipped code makes a child task.
 - `tod check` with a sender's record refuses such a root, as before: with `class=task`, or as `not judged: a stored body`.
+- `tod check` now decodes each task's body in its one walk, and holds the id of each task that a pending event is bound to.
 - A body that breaks between a run's read of its lease and its fenced commit is damage of the guard, and ends the service.
 - `Kernel::next_work`, which no part of the service calls, still ends at such a row.
 - A worker notes at most 4,096 ids at a time, so `count` and the lines stop there.

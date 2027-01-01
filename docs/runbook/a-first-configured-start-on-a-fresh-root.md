@@ -451,8 +451,8 @@ waits for the recorded word of whoever owns the deployment.
   Where the deployment's record shows that a later build served this root, cancel nothing and hand over the line: the body can
   be that build's. Else take a whole copy of the root first (the copy page), since the row is the only evidence of what broke.
   Then say `tod cancel` of that id through the front, or with the service stopped. Good end: status 0 with the line
-  `task id=<id> state=undecoded`. The member leaves the document at the loop's next read of its alerts, 30 s on or more, with
-  one more line of the service, and `tod check` then passes with `pending_undecoded=0`. The cancel ends the task's open
+  `task id=<id> state=undecoded`. The member leaves the document at the loop's next read of its alerts, about 35 s on at the
+  most where no call runs, with one more line of the service, and `tod check` then passes with `pending_undecoded=0`. The cancel ends the task's open
   waits and its events, and the row keeps its bytes. A job that the task had submitted runs on, a hold of its spend stays
   reserved, and an operation may have been sent: nothing tells these from the row. What names the delivery of a task: no line
   (read in the code and held by a case; not played).
