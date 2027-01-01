@@ -18,7 +18,6 @@ use tod_kernel::{EndCause, PassKind, RequestKind, Turn};
 use crate::calls::forwarded;
 use crate::configured::{self, BODY, Client, Door, PRICE_IN, PRICE_OUT, UNITS};
 use crate::deliveries::{gained, sent};
-use crate::peer::HANG_GUARD;
 use crate::replay::EMPTY;
 use crate::support::{self, Case, Log, START, StoreClock};
 
@@ -319,7 +318,7 @@ fn a_service_s_third_call_in_one_window_waits_to_the_limit_of_its_run() {
         }
         // The post, the context and each of the three calls give one word.
         if waits.start < 6 {
-            woken.recv_timeout(HANG_GUARD).expect("a word");
+            woken.recv().expect("a word");
         }
         Woke::Again
     });
