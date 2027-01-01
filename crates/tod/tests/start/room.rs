@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, mpsc};
 
+use tod::operator;
 use tod::serve::agent::{self, WINDOW_MS};
 use tod::serve::layout::SINK;
 use tod::serve::run::{LIMITS, Stepped, Stepper, Woke};
@@ -287,6 +288,20 @@ fn a_call_at_the_end_of_its_wait_and_one_that_the_provider_refuses_each_count() 
         assert_eq!(world.tasks()[0].grants_since_step, 1, "{name}");
         world.finish(0);
     }
+}
+
+/// The runbook reads `leases_held` 0 within 60 s behind a pause.
+#[test]
+fn a_pause_ends_the_wait_of_a_call() {
+    let mut world = World::new("start-wait-pause", UNITS, &[&[LEN; 2]]);
+    sent(&world.wired.producer, &[("triage", "a")]);
+    world.until(&PassKind::Quiet);
+    let opened = &world.wired.opened;
+    let ports = operator::ports(opened.records.clone(), opened.blobs.clone());
+    operator::pause(&ports).expect("the pause commits");
+    world.until(&GONE);
+    assert!(world.refused(3, RunRefusal::Denied));
+    world.finish(0);
 }
 
 #[test]

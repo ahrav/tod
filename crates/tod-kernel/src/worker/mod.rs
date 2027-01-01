@@ -307,7 +307,8 @@ impl Worker {
     }
 
     /// While `look` answers `ModelFault::Overloaded`, `claim` claims nothing, and `run` leaves a run's provider call
-    /// pending until the store's clock reads `wait_ms` or more past the pass that first left it.
+    /// pending until the store's clock reads `wait_ms` or more past the pass that first left it, or the store is
+    /// paused.
     #[must_use]
     pub fn with_room(mut self, look: Look, wait_ms: u64) -> Self {
         self.room = Some((look, wait_ms));
@@ -327,7 +328,9 @@ impl Worker {
         let since = since.unwrap_or(now);
         let waited = now.as_millis().saturating_sub(since.as_millis());
         let wait_ms = self.room.as_ref().map_or(0, |room| room.1);
-        let waits = fault == Some(ModelFault::Overloaded) && waited < wait_ms;
+        let waits = fault == Some(ModelFault::Overloaded)
+            && waited < wait_ms
+            && self.kernel.unpaused_store() != Err(KernelError::Paused);
         *calls = (relayed || !waits, waits.then_some(since));
         waits
     }

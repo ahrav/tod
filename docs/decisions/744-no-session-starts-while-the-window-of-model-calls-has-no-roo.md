@@ -3,12 +3,11 @@ Area: Service
 
 Ticket 744. The model access adapter admits a number of units a region in each window of 105,000 ms
 (`544-a-region-s-budget-admits-a-call-before-its-child-starts.md`). The service asked that account at the call alone, so
-a session could start while the window was full, lose its first call and end with its grant counted.
+a session could start in a full window, lose its first call and end with its grant counted.
 
 **One account, asked twice.** `Budget::look` judges a call under the lock of the starts, by one clock and one sum of
 units, and `Budget::admit` records the start behind it. `ModelCli::room` makes the look alone: it spends no correlation
-id and records nothing. It answers `Ok`, `Overloaded` where no region has room now, or `Invalid` above a region's whole
-budget.
+id and records nothing. It answers `Ok`, `Overloaded` with no room now, or `Invalid` above a region's whole budget.
 
 **The worker asks.** `Worker::with_room` takes the look and the longest wait of a call. `Made` hands the look on, and
 `Stepper::for_projects` gives it to the worker with `WINDOW_MS`.
@@ -16,7 +15,7 @@ budget.
 - *Ahead of a claim.* Under `Overloaded`, `claim` returns ahead of its first read. The pass goes on with its take-in.
 - *At a provider call of a running session.* Under `Overloaded` the request stays pending and the pass reads `Quiet`.
   Each later pass renews the lease where that is due, takes in and asks again. A call that reads `Invalid` is relayed at
-  once.
+  once. So is a waiting call once the store is paused: two runbook pages give a pause 60 s to bring `leases_held` to 0.
 
 **What a first call weighs.** The look ahead of a claim takes the longest first body that this worker has polled, and 0
 bytes ahead of the first one, which leaves the framing and the output limit. A first body above a region's whole budget
@@ -26,7 +25,7 @@ waits by the rule above. Where it reads too high, a start waits for more room th
 **How long a call waits.** A call is relayed once the store's clock reads 105,000 ms past the pass that first left it.
 The loop passes at least every 5,000 ms, a call ends by 45,000 ms and its reap by 2,000 ms, so an answer comes up to
 about 157,000 ms behind its request. The configuration of the placed program sets both of its timeouts to 1,200,000 ms
-(ticket 553, line DH-13, on a worker). That is a reading of a setting. A play of the program's own wait is not made yet.
+(ticket 553, line DH-13, on a worker). That is a reading of a setting, and no play of the wait is made yet.
 
 **What still counts.** A call that finds no room at the end of its wait, a refusal of the provider and a session that
 ends at the run's limit of 600,000 ms each end as before, and the grant counts toward the eighth. The run's limit and
@@ -43,7 +42,7 @@ calls bring their report.
 - `docs/runbook/a-first-configured-start-on-a-fresh-root.md`, point 10: "The journal holds the line below for a task
   every 30 s for up to eight grants, then none for about 5 minutes." and "In the one row played, with the working places
   (`var/tod/agent/work/`, the directories' file) kept empty, that was no stuck service: 65 of 65 tasks were done by 547
-  s, none lost and none charged twice." A wait for units prints no line now, and the page says what the line tells.
+  s, none lost and none charged twice." A wait for units prints no line now.
 - The same page, point 9: "A set sent again met about 32 calls a region in one window of 105 s (`WINDOW_MS`,
   `crates/tod/src/serve/agent.rs`), at `TOD_REGION_UNITS` of 100,000 with two regions, and the sessions past them ended
   with no result (played, one row: one host, one setting and one size of a call; no bound)." Those now wait.
