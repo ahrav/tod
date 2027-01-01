@@ -245,6 +245,35 @@ fn a_failed_read_of_a_payload_is_no_loss_at_the_look_and_ends_the_pass_at_the_cl
     assert_eq!(stage.grants(task), 2);
 }
 
+/// `prepare` ends ahead of `begin_run` for an event whose payload is missing, also where the load of its row fails,
+/// where `raise` fails and where its note stands.
+#[test]
+fn a_start_over_a_lost_payload_ends_ahead_of_its_run_s_entry_whatever_the_state_of_the_note() {
+    let mut stage = Stage::new();
+    let task = stage.task();
+    let event = stage.event(task, b"gone", None);
+    stage.lose(b"gone");
+    let (row, unread) = (Key::Event(event), PortErrorKind::Unavailable);
+    stage.store.fail_get_of(row, unread);
+    assert_eq!(stage.passes(), not_started(), "an unread event");
+    stage.lease_ends();
+    assert_eq!(stage.worker.pass().did, PassKind::Claimed);
+    let made = stage.store.commit_attempts().len();
+    let refused = tod_core::ports::record_store::CommitError::Unavailable;
+    stage.store.refuse_attempt_after(made, refused);
+    assert_eq!(stage.passes(), not_started()[1..], "an unwritten note");
+    assert!(!stage.is_noted(task, event));
+    stage.lease_ends();
+    assert_eq!(stage.passes(), not_started());
+    assert!(stage.is_noted(task, event));
+    let (mut row, _) = stage.rig.task(task);
+    row.grants_since_step = 0;
+    stage.rig.put(Record::Task(row));
+    stage.lease_ends();
+    assert_eq!(stage.passes(), not_started(), "a standing note");
+    assert_eq!(stage.rig.trace_entries(), [], "no entry of a run");
+}
+
 #[test]
 fn a_lost_completion_of_a_timed_out_wait_raises_no_note_and_stops_no_session() {
     let mut stage = Stage::new();
