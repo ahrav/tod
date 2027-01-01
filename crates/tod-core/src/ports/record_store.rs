@@ -10108,7 +10108,9 @@ mod tests {
         }
 
         fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-            self.inner.get(key)
+            self.failure
+                .clone()
+                .map_or_else(|| self.inner.get(key), Err)
         }
 
         fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -10165,7 +10167,12 @@ mod tests {
             after: Option<&(Timestamp, Key)>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
-            self.inner.records_due(index, through, after, limit)
+            if let Some(failure) = &self.failure {
+                return Err(failure.clone());
+            }
+            let mut page = self.inner.records_due(index, through, after, limit)?;
+            page.extend(self.planted.clone().map(|record| Versioned::new(record, 1)));
+            Ok(page)
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
@@ -11238,6 +11245,34 @@ mod tests {
             let rule = "the default body fails a page that holds a row outside the entry";
             assert_eq!(kind, Err(PortErrorKind::OutcomeUnknown), "{rule}");
         }
+    }
+
+    #[test]
+    fn the_default_task_reads_hand_on_a_failure_and_refuse_a_row_outside_the_index() {
+        let (store, at) = (InMemoryRecordStore::new(), Timestamp::from_millis(1_000));
+        let mut mint = Mint::new(at, 1);
+        let page = |store: &dyn RecordStore, index| {
+            let all = Timestamp::from_millis(u64::MAX);
+            store.due_tasks(index, all, None, PageLimit::MAX)
+        };
+        let waits = page(&store, DueIndex::OpenWaitDeadline).map_err(|error| error.kind());
+        assert_eq!(waits, Err(PortErrorKind::Refused), "an empty store");
+        let (task, mut waiting) = (mint.task(), mint.task());
+        put_new(&store, &Record::Task(task.clone()));
+        let over = |planted, failure| Defaulted {
+            inner: &store,
+            planted,
+            failure,
+        };
+        let failure = PortError::new(PortErrorKind::Unavailable, "a read fails");
+        let failing = over(None, Some(failure.clone()));
+        assert_eq!(failing.task_row(task.id), Err(failure.clone()));
+        let claimable = DueIndex::ClaimableFrom;
+        assert_eq!(page(&failing, claimable), Err(failure));
+        waiting.state = TaskState::Waiting;
+        let outside = over(Some(Record::Task(waiting)), None);
+        let outside = page(&outside, claimable).map_err(|error| error.kind());
+        assert_eq!(outside, Err(PortErrorKind::OutcomeUnknown));
     }
 
     #[test]
