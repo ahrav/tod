@@ -3103,7 +3103,9 @@ mod figures_of_a_pass {
         let age = setup::STALE_AFTER_MS + 1;
         clock.advance(age);
         let read = |document: &serde_json::Value, state: &str, append: Option<&str>| {
-            let source = still_healthy(document);
+            let source = append.map_or_else(|| still_healthy(document), |_| intake(document));
+            let refused = append.map(|_| "source_refuses_posts");
+            assert_eq!(document["reason"].as_str(), refused);
             assert_eq!(source["state"], state);
             assert_eq!(source["append_failure_kind"], serde_json::json!(append));
             assert_eq!(source["oldest_pending_age_ms"], age);

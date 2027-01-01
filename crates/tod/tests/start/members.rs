@@ -155,27 +155,28 @@ fn a_failed_append_of_a_project_shows_in_its_own_entry_of_the_document() {
             members.map(|name| entry[name].clone())
         };
         let sources = health["sources"].as_array().expect("the sources").iter();
-        sources
-            .chain(projects(&health))
-            .map(row)
-            .collect::<Vec<_>>()
+        let rows = Vec::from_iter(sources.chain(projects(&health)).map(row));
+        (health["status"].clone(), health["reason"].clone(), rows)
     };
     let sound = || [Value::from("quiet"), Value::Null, Value::Null];
     let phases: Vec<Phase<'static>> = vec![
         Box::new(move |door| {
-            let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
-            let planted = support::spool_file(&layout).execute(
-                "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
-                rusqlite::params![label(BETA).as_bytes(), ceiling],
-            );
-            planted.expect("a source at its ceiling");
+            let lock = support::spool_file(&layout);
+            lock.execute_batch("BEGIN IMMEDIATE").expect("the lock");
             let answer = door.post(SECOND, envelope("dst", "a", "null").as_bytes());
             assert_eq!(answer, support::UNAVAILABLE);
         }),
         Box::new(move |_| stepped.advance(7)),
         Box::new(move |door| {
-            let failed = ["unreadable".into(), "refused".into(), 7.into()];
-            assert_eq!(shown(door), [sound(), sound(), sound(), failed]);
+            let failed = ["unreadable".into(), "unavailable".into(), 7.into()];
+            let rows = vec![sound(), sound(), sound(), failed];
+            let word = ("degraded".into(), "source_refuses_posts".into(), rows);
+            assert_eq!(shown(door), word);
+            accept(door, SECOND, &envelope("dst", "a", "null"));
+        }),
+        Box::new(move |door| {
+            let word = ("healthy".into(), Value::Null, vec![sound(); 4]);
+            assert_eq!(shown(door), word);
         }),
     ];
     service.served("fixed", BOTH, phases);

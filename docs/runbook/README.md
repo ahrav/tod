@@ -14,8 +14,9 @@ sends events to one. One file holds one procedure:
   of its step 5.
 - The same page: the health document reads `degraded` with `log_pass_held`, or a line of the running service holds
   `refused the pass at its log's cut length`: set the names there, and read "A held log" of its step 7.
-- `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte,
-  `tod replace-spool` ends at status 1 or 3, or it leaves a name `spool-next-<ms>`.
+- `the-replacement-word.md`: `tod status` reads `range=low` or `range=ended`, posts are answered 503 with no byte, the
+  health document, not `health.json`, reads `degraded` with `source_refuses_posts`, `tod replace-spool` ends at status 1
+  or 3, or it leaves a name `spool-next-<ms>`.
 - `a-first-start-that-raises-the-record-store.md`: the unit's program is to change from a build whose `tod version`
   prints `form_level=2` to one that prints `form_level=3`. Or a start or a word of the earlier build ends with
   `the record store's form level 3 is newer than this binary's form level 2`: set the names there and go to its point 6.

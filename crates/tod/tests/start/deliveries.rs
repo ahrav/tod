@@ -424,26 +424,36 @@ fn an_old_event_raises_an_alert_under_triage_alone_from_the_loop_and_from_the_st
     case.finish();
 }
 
+/// Finding 309: the first document behind a post answered 503 reads `degraded` with `source_refuses_posts`.
 #[test]
 fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
     let (case, clock) = (Case::new("start-append-held"), StoreClock::at(START));
-    let layout = case.layout();
+    let (layout, (sent, ahead)) = (case.layout(), std::sync::mpsc::channel());
     let phases: Vec<Phase<'static>> = vec![
         Box::new(move |door| {
             let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
             let planted = support::spool_file(&layout).execute(
                 "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
-                rusqlite::params![b"intake", ceiling],
+                rusqlite::params![b"intake", ceiling - 1],
             );
-            planted.expect("a source at its ceiling");
+            planted.expect("a source with one position left");
+            posted(door, &[("mail", "last", "null")]);
+        }),
+        Box::new(move |door| {
+            sent.send(door.health()).expect("the document ahead");
             let answer = door.post(
                 "/v1/intake",
                 br#"{"v":1,"feed":"mail","id":"a","body":null}"#,
             );
             assert_eq!(answer, support::UNAVAILABLE);
         }),
-        Box::new(|door| {
+        Box::new(move |door| {
             let health = door.health();
+            let ahead = ahead.recv().expect("a document");
+            assert_eq!(ahead["status"], "healthy");
+            assert_eq!(health["passes"], ahead["passes"].as_u64().unwrap() + 1);
+            let word = [&health["status"], &health["reason"]];
+            assert_eq!(word, ["degraded", "source_refuses_posts"]);
             let kinds = [0, 1].map(|at| health["sources"][at]["append_failure_kind"].clone());
             assert_eq!(kinds, [serde_json::Value::Null, "refused".into()]);
         }),

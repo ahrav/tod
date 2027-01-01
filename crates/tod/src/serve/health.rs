@@ -124,8 +124,8 @@ pub struct HealthFile {
     region: Region,
     stops: Stops,
     last: Option<Status>,
-    /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded` with reason
-    /// `UNHELD`.
+    /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded`, with reason
+    /// `UNHELD` when neither `source_refuses_posts` nor `log_pass_held` holds.
     pub(super) unheld: bool,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
@@ -485,18 +485,19 @@ impl HealthDocument {
 }
 
 impl HealthFile {
-    /// `document` derives `status` and `reason` solely from `last`, `unheld`, and `written`.
+    /// `document` derives `status` and `reason` from `last`, `unheld`, `written` and the `append_failure_kind` of
+    /// `figures`.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         self.listing(&[(route::Source::Held, *figures)], &[], &[]).0
     }
 
-    /// `listing` returns the document and the held compartments that its status covers. When `last` is
-    /// `Status::Healthy`, `pass_held` has an entry and a listed source or project has `unread` above 0, the document
-    /// reads `degraded` with the reason `log_pass_held`, and the slice is `pass_held`. In every other case the slice is
-    /// empty: the document reads `degraded` with the reason `UNHELD` when `last` is `Status::Healthy` and `unheld` is
-    /// true, and otherwise reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
-    /// `written`.
+    /// When `last` is `Status::Healthy`, the document reads `degraded` with the first reason that holds:
+    /// `source_refuses_posts` when a listed source or project has an `append_failure_kind`, `log_pass_held` when
+    /// `pass_held` has an entry and a listed source or project has `unread` above 0, `UNHELD` when `unheld` is true. In
+    /// every other case it reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
+    /// `written`. `listing` also returns `pass_held` when `last` is `Status::Healthy` and the condition of
+    /// `log_pass_held` holds, whichever reason the document shows, and an empty slice otherwise.
     pub(super) fn listing<'a>(
         &self,
         sources: &[(route::Source, Figures)],
@@ -512,14 +513,15 @@ impl HealthFile {
         };
         let listed = sources.iter().map(|(_, figures)| figures);
         let mut listed = listed.chain(projects.iter().map(|(_, _, figures)| figures));
-        let degraded = status == Status::Healthy
-            && !pass_held.is_empty()
-            && listed.any(|figures| figures.unread > Some(0));
-        let (word, reason, covered) = if degraded {
-            ("degraded", Some("log_pass_held"), pass_held)
-        } else {
-            (word, reason.as_deref(), &pass_held[..0])
+        let healthy = status == Status::Healthy;
+        let refuses = healthy && listed.clone().any(|one| one.append_failure_kind.is_some());
+        let held = healthy && !pass_held.is_empty() && listed.any(|one| one.unread > Some(0));
+        let (word, reason) = match (refuses, held) {
+            (true, _) => ("degraded", Some("source_refuses_posts")),
+            (false, true) => ("degraded", Some("log_pass_held")),
+            (false, false) => (word, reason.as_deref()),
         };
+        let covered = if held { pass_held } else { &pass_held[..0] };
         let host_ms = self.clock.now().as_millis();
         let document = Document {
             v: 1,
@@ -728,7 +730,9 @@ mod tests {
         ] {
             let (document, told) = file.listing(&[(route::Source::Held, figures)], &[], &held);
             let text = String::from_utf8(document.bytes().to_vec()).expect("a text");
-            let opening = r#"{"v":1,"status":"degraded","reason":"log_pass_held","#;
+            let refused = figures.append_failure_kind.map(|_| "source_refuses_posts");
+            let reason = refused.unwrap_or("log_pass_held");
+            let opening = &format!(r#"{{"v":1,"status":"degraded","reason":"{reason}","#);
             assert!(text.starts_with(opening), "{text}");
             assert_eq!(told, held, "{figures:?}");
         }
@@ -833,6 +837,13 @@ mod tests {
             let unheld = String::from_utf8(file.document(&figures).0).unwrap();
             assert_eq!(unheld.contains(degraded), last == Some(Status::Healthy));
             assert_eq!(unheld, sound.replace(healthy, degraded), "{last:?}");
+            let mut figures = figures;
+            figures.append_failure_kind = Some("full");
+            let refused = String::from_utf8(file.document(&figures).0).unwrap();
+            let word = degraded.replace("operations_unheld", "source_refuses_posts");
+            let sound = sound.replace(healthy, &word);
+            let sound = sound.replace(r#"kind":null"#, r#"kind":"full""#);
+            assert_eq!(refused, sound, "{last:?}");
         }
         let line = file.line(Status::Healthy, None, 1);
         assert!(line.contains(healthy), "the file's word: {line}");

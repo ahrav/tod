@@ -328,9 +328,8 @@ impl Board {
         }
     }
 
-    /// `post` samples the figures at publication time and uses the board's status for the health document.
-    /// `post` returns `stepper.pass_held` when `listing` selects `degraded` with reason `log_pass_held`, and an empty
-    /// slice otherwise.
+    /// `post` samples the figures at publication time, and `listing` takes the document's status from `health`.
+    /// `post` returns the held compartments that `listing` returns beside the document.
     pub fn post<'a>(&self, stepper: &'a Stepper, health: &HealthFile) -> &'a [CompartmentId] {
         let mut listed = stepper.listed(&self.spool, (self.refused)());
         for (source, figures) in &mut listed {
