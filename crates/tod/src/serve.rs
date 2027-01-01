@@ -359,14 +359,16 @@ fn served(
     if let Some(jobs) = &jobs {
         (ports.sandbox, ports.compute) = (jobs.clone(), jobs.clone());
     }
+    let mut room = None;
     let policy = wired.agent.map(|made| {
         (ports.model_access, runner) = (made.model_access, made.runner);
         (made.on_ready)(host.wake.clone());
+        room = Some(made.room);
         made.policy
     });
     let sources = args.projects.iter().map(projects::Project::source);
-    let mut stepper = match Stepper::for_projects(ports.clone(), runner, policy, sources.collect())
-    {
+    let sources = sources.collect();
+    let mut stepper = match Stepper::for_projects(ports.clone(), runner, policy, room, sources) {
         Ok(stepper) => stepper,
         Err(error) => {
             let records = wired.layout.data().join(crate::stores::RECORDS);

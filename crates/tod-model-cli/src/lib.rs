@@ -142,11 +142,26 @@ impl ModelCli {
         if !regions.all(|region| child::fits_region(region)) {
             return Err(unsent("a given region is outside its form"));
         }
-        let units = len
-            .checked_add(self.values.framing)
-            .and_then(|input| input.checked_add(u64::from(max_output)))
-            .ok_or_else(|| unsent("the call is above a region's whole budget"))?;
+        let units = self.units(len, max_output)?;
         self.budget.admit(&self.values, units)
+    }
+
+    fn units(&self, len: u64, max_output: u32) -> Result<u64, ModelError> {
+        len.checked_add(self.values.framing)
+            .and_then(|input| input.checked_add(u64::from(max_output)))
+            .ok_or_else(|| unsent("the call is above a region's whole budget"))
+    }
+
+    /// `room` answers as the budget would answer a `forward` of `body_len` bytes at the same clock reading, and
+    /// records no call.
+    ///
+    /// # Errors
+    ///
+    /// `ModelFault::Overloaded` where each region lacks the units now, and `ModelFault::Invalid` where the units
+    /// exceed `Values::budget` or `Values::regions` is empty.
+    pub fn room(&self, body_len: u64, max_output: u32) -> Result<(), ModelError> {
+        let units = self.units(body_len, max_output)?;
+        self.budget.room(&self.values, units)
     }
 
     fn exchange<C: DeserializeOwned>(

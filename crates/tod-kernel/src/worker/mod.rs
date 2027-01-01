@@ -5,6 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
+use tod_core::ports::model_access::{ModelError, ModelFault};
 use tod_core::ports::record_store::{DueIndex, PageLimit};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
@@ -89,7 +90,8 @@ pub enum PassKind {
     /// The runner accepted the run.
     Started,
     /// The phase stays as it was. A running pass whose `renewal_due` is still true after its renewal check also
-    /// returns `Quiet` when it leaves a polled `RunRequest::ProviderCall` or `RunRequest::ModelCall` unanswered.
+    /// returns `Quiet` when it leaves a polled `RunRequest::ProviderCall` or `RunRequest::ModelCall` unanswered, and so
+    /// does a running pass that leaves a polled `RunRequest::ProviderCall` unanswered because `Worker::waits` is true.
     Quiet,
     Relayed(Turn),
     /// The run or the wake ended, and the next pass seeks.
@@ -169,13 +171,20 @@ enum Phase {
         lease: Lease,
         retry: Option<(CorrelationId, relay::Rule, u8)>,
     },
+    /// `calls` holds whether `run` has relayed a provider call of the run, and the reading of the pass that first
+    /// left the outstanding provider call pending for room.
     Running {
         lease: Lease,
         run: CorrelationId,
         deadline: Timestamp,
         rule: relay::Rule,
+        calls: (bool, Option<Timestamp>),
     },
 }
+
+/// The argument is the length of a provider call's body. `ModelFault::Overloaded` says that the call has no room now,
+/// and `ModelFault::Invalid` that no wait gives it room.
+pub type Look = Box<dyn Fn(u64) -> Result<(), ModelError> + Send>;
 
 pub struct Worker {
     kernel: Kernel,
@@ -207,6 +216,9 @@ pub struct Worker {
     lost: Vec<Key>,
     limits: RunLimits,
     policy: Option<Arc<relay::Policy>>,
+    room: Option<(Look, u64)>,
+    /// The greatest length of a run's first provider call that `room` did not answer with `ModelFault::Invalid`.
+    first_call: Cell<u64>,
     phase: Phase,
     held: Cell<Option<(CorrelationId, TaskId)>>,
 }
@@ -266,6 +278,8 @@ impl Worker {
             lost: Vec::new(),
             limits,
             policy: None,
+            room: None,
+            first_call: Cell::new(0),
             phase: Phase::Seeking,
             held: Cell::new(None),
         })
@@ -290,6 +304,32 @@ impl Worker {
             wait_budget,
         }));
         self
+    }
+
+    /// While `look` answers `ModelFault::Overloaded`, `claim` claims nothing, and `run` leaves a run's provider call
+    /// pending until the store's clock reads `wait_ms` or more past the pass that first left it.
+    #[must_use]
+    pub fn with_room(mut self, look: Look, wait_ms: u64) -> Self {
+        self.room = Some((look, wait_ms));
+        self
+    }
+
+    fn look(&self, len: u64) -> Option<ModelFault> {
+        let (look, _) = self.room.as_ref()?;
+        look(len).err().map(|error| error.fault())
+    }
+
+    fn waits(&self, now: Timestamp, len: u64, calls: &mut (bool, Option<Timestamp>)) -> bool {
+        let (fault, (relayed, since)) = (self.look(len), *calls);
+        if !relayed && fault != Some(ModelFault::Invalid) {
+            self.first_call.set(self.first_call.get().max(len));
+        }
+        let since = since.unwrap_or(now);
+        let waited = now.as_millis().saturating_sub(since.as_millis());
+        let wait_ms = self.room.as_ref().map_or(0, |room| room.1);
+        let waits = fault == Some(ModelFault::Overloaded) && waited < wait_ms;
+        *calls = (relayed || !waits, waits.then_some(since));
+        waits
     }
 
     /// If `self.kernel.now()` fails, the worker returns a quiet pass and preserves its phase. A running pass uses
@@ -350,17 +390,18 @@ impl Worker {
                 run,
                 deadline,
                 ref mut rule,
+                ref mut calls,
             } => {
                 let did = if take_in_due(now, self.taken_at, lease) {
                     self.taken_at = now;
                     self.take_in();
                     match self.kernel.now() {
                         Ok(later) if later >= deadline => Err(EndCause::Deadline),
-                        Ok(_) => self.run(now, lease, run, rule),
+                        Ok(_) => self.run(now, lease, run, rule, calls),
                         Err(_) => Ok(PassKind::Quiet),
                     }
                 } else {
-                    self.run(now, lease, run, rule)
+                    self.run(now, lease, run, rule, calls)
                 };
                 if did == Err(EndCause::Parked) {
                     self.keep(lease.task);
@@ -421,6 +462,9 @@ impl Worker {
     }
 
     fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
+        if self.look(self.first_call.get()) == Some(ModelFault::Overloaded) {
+            return None;
+        }
         let page = self.limits.page;
         // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
         let mut after = self.claim_after.take();
@@ -548,6 +592,7 @@ impl Worker {
                     run,
                     deadline: Timestamp::from_millis(deadline),
                     rule,
+                    calls: (false, None),
                 };
                 Ok((running, PassKind::Started))
             }
@@ -589,13 +634,15 @@ impl Worker {
     }
 
     /// If `renewal_due(now, lease)` is true and `seq` is at most `self.limits.turns`, `run` leaves a
-    /// `RunRequest::ProviderCall` or a `RunRequest::ModelCall` pending and returns `Ok(PassKind::Quiet)`.
+    /// `RunRequest::ProviderCall` or a `RunRequest::ModelCall` pending and returns `Ok(PassKind::Quiet)`. It does the
+    /// same with a `RunRequest::ProviderCall` for which `waits` returns true.
     fn run(
         &self,
         now: Timestamp,
         lease: &Lease,
         run: CorrelationId,
         rule: &mut relay::Rule,
+        calls: &mut (bool, Option<Timestamp>),
     ) -> Result<PassKind, EndCause> {
         let (seq, request) = match self
             .runner
@@ -615,6 +662,11 @@ impl Worker {
             request,
             RunRequest::ProviderCall(_) | RunRequest::ModelCall(_)
         ) && renewal_due(now, lease)
+        {
+            return Ok(PassKind::Quiet);
+        }
+        if let RunRequest::ProviderCall(body) = &request
+            && self.waits(now, body.len() as u64, calls)
         {
             return Ok(PassKind::Quiet);
         }

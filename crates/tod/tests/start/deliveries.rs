@@ -453,9 +453,9 @@ fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
     case.finish();
 }
 
-type Sent = (&'static str, &'static str);
+pub type Sent = (&'static str, &'static str);
 
-fn sent(spool: &IntakeSpool, rows: &[Sent]) {
+pub fn sent(spool: &IntakeSpool, rows: &[Sent]) {
     for (source, id) in rows {
         let source = SourceId::new(source).expect("a source");
         let appended = spool.append(&source, &support::arrival(id));
@@ -474,9 +474,9 @@ fn notes_at_waits(
     notes_with(name, &[], ahead, then, late)
 }
 
-fn gained(records: &dyn RecordStore, project: &str) {
+pub fn gained(records: &dyn RecordStore, project: &str, draw: u128) {
     let (mut cursor, mut scope) = configured::registered(records, "triage");
-    let id = ScopeId::mint(Timestamp::from_millis(START), 1).expect("an id");
+    let id = ScopeId::mint(Timestamp::from_millis(START), draw).expect("an id");
     (scope.parent, scope.id, scope.scope) = (Some(scope.id), id, id);
     scope.name = ScopeName::new(project).expect("a scope's name");
     cursor.source = SourceId::new(project).expect("a source");
@@ -499,7 +499,7 @@ fn notes_with(
     let wired = configured::wired(&case, configured::names(), configured::child("fixed"));
     let mut wired = wired.expect("the configured root wires");
     for project in projects {
-        gained(&*wired.opened.records, project);
+        gained(&*wired.opened.records, project, 1);
     }
     sent(&wired.producer, ahead);
     let settled = wired.health.write(Status::Healthy);
@@ -512,7 +512,7 @@ fn notes_with(
     let listed = projects
         .iter()
         .map(|one| SourceId::new(one).expect("a source"));
-    let stepper = Stepper::for_projects(ports, runner, policy, listed.collect());
+    let stepper = Stepper::for_projects(ports, runner, policy, None, listed.collect());
     let stepper = stepper.expect("a stepper");
     let faults = Faults::of(&wired.opened, &wired.producer);
     let board = support::board(&stepper, &wired.health, &wired.opened.spool);

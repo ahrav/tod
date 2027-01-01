@@ -5,6 +5,7 @@ use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::runner::Runner;
 use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion};
 use tod_core::verbs::{LEASE_TERM_MS, ProviderPolicy};
+use tod_kernel::Look;
 
 use super::run::Wake;
 #[cfg(feature = "agent")]
@@ -54,6 +55,7 @@ pub struct Agent {
 pub struct Made {
     pub runner: Arc<dyn Runner>,
     pub policy: ProviderPolicy,
+    pub room: Look,
     pub model_access: Arc<dyn ModelAccess>,
     pub on_ready: Box<dyn FnOnce(Wake) + Send>,
     pub jobs: Option<Arc<UnitDirectory>>,
@@ -180,10 +182,13 @@ mod configured {
                 attempts: Attempts::default(),
             });
             let version = version(GOAL, MAX_OUTPUT);
+            let model = Arc::new(ModelCli::new(self.values.clone(), client, clock));
+            let looked = Arc::clone(&model);
             Ok(Made {
                 runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
-                model_access: Arc::new(ModelCli::new(self.values.clone(), client, clock)),
+                room: Box::new(move |len| looked.room(len, MAX_OUTPUT)),
+                model_access: model,
                 on_ready: Box::new(move |wake| hooked.on_ready(move || wake())),
                 jobs: None,
             })

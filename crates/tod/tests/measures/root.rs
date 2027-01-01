@@ -159,7 +159,7 @@ impl Root {
             64,
         );
         let listed = listed.iter().map(|name| source(name)).collect();
-        let stepper = Stepper::for_projects(ports, runner, Some(policy), listed);
+        let stepper = Stepper::for_projects(ports, runner, Some(policy), None, listed);
         let mut stepper = stepper.expect("a stepper");
         stepper.list_projects().expect("the stored projects list");
         let line = args::parse(LINE.map(Into::into)).expect("the service's line");

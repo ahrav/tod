@@ -12,7 +12,7 @@ use tod_core::records::{CompartmentId, Key, Position, Scope, SourceId, Timestamp
 use tod_core::verbs::ProviderPolicy;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
-    Kernel, KernelError, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
+    Kernel, KernelError, Look, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
 };
 use tod_store_sqlite::SqliteStore;
 
@@ -97,7 +97,7 @@ impl Stepper {
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
     ) -> Result<Self, KernelError> {
-        Self::for_projects(ports, runner, policy, Vec::new())
+        Self::for_projects(ports, runner, policy, None, Vec::new())
     }
 
     /// The worker lists `Source::Held` when `policy` is `None` and `projects` is empty. Otherwise it lists
@@ -106,6 +106,7 @@ impl Stepper {
         ports: Ports,
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
+        room: Option<Look>,
         mut projects: Vec<SourceId>,
     ) -> Result<Self, KernelError> {
         projects.sort_unstable();
@@ -116,6 +117,9 @@ impl Stepper {
         let mut worker = Worker::new(ports.clone(), runner, worker_sources.clone(), LIMITS)?;
         if let Some(policy) = policy {
             worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
+        }
+        if let Some(room) = room {
+            worker = worker.with_room(room, super::agent::WINDOW_MS);
         }
         Ok(Self {
             worker,

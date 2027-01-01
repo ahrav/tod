@@ -352,3 +352,27 @@ fn a_call_whose_second_pass_fails_keeps_its_quotes_units_until_the_window_has_pa
     clock.advance(1);
     assert_eq!(forwarded(&adapter, 6), Ok(()));
 }
+
+#[test]
+fn ten_looks_record_no_call_and_answer_as_the_budget_would() {
+    let client = Scripted::new();
+    let (adapter, clock) = limited(&REGIONS, 100, Box::new(client.clone()));
+    let look = |len: usize| {
+        adapter
+            .room(len as u64, LIMIT)
+            .map_err(|error| error.fault())
+    };
+    let looks = |len| [(); 10].map(|()| look(len));
+    assert_eq!(looks(LEN), [Ok(()); 10]);
+    assert_eq!(forwarded(&adapter, 1), Ok(()));
+    assert_eq!(looks(LEN), [Ok(()); 10], "one region is free");
+    assert_eq!(forwarded(&adapter, 2), Ok(()), "the looks took no room");
+    assert_eq!(looks(LEN), [Err(ModelFault::Overloaded); 10]);
+    assert_eq!(looks(LEN + 1), [Err(ModelFault::Invalid); 10]);
+    assert_eq!(refused(sized(&adapter, 3, LEN + 1)).0, ModelFault::Invalid);
+    clock.advance(WINDOW - 1);
+    assert_eq!(look(LEN), Err(ModelFault::Overloaded));
+    clock.advance(1);
+    assert_eq!(look(LEN), Ok(()));
+    assert_eq!(client.sent().len(), 2);
+}

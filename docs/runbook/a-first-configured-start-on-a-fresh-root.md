@@ -400,13 +400,15 @@ waits for the recorded word of whoever owns the deployment.
 - **What the service starts:** "each grant of a task of the source `triage` starts one `tod peer`, whose course hosts
   at most one session" (the launch's file). The entry's "So a configured service starts no session and makes no
   provider call." held until that launch landed. A session can start now, and its provider calls are charged.
-- **While tasks wait for a region's units,** `triage` reads `pending` above 0 with the document's `leases_held` at 0,
-  and the health file reads `healthy`. The journal holds the line below for a task every 30 s for up to eight grants,
-  then none for about 5 minutes. In the one row played, with the working places (`var/tod/agent/work/`, the directories'
-  file) kept empty, that was no stuck service: 65 of 65 tasks were done by 547 s, none lost and none charged twice. The
-  rest is 300 s behind the eighth and the ninth grant, and twice as long each time from there on, up to 9,600 s (`rest_ms`,
-  `crates/tod-core/src/verbs.rs`). The line alone does not tell this wait
-  from a fault of the provider, which prints it too (`Cause::word`, `crates/tod/src/peer/mod.rs`).
+- **While tasks wait for a region's units,** no session starts and no line is printed: `triage` reads `pending` above 0
+  with the document's `leases_held` at 0, and the health file reads `healthy`. A session whose next call finds no room
+  waits with `leases_held` at 1. The window has room again within 105 s while the host's clock runs evenly (read in the code
+  and by cases on a made clock, not played on a root).
+  `docs/decisions/744-no-session-starts-while-the-window-of-model-calls-has-no-roo.md` holds the rule and its limits. So
+  the line below tells of a fault of the provider or of its client, or of a call with no room at the end of its wait
+  (`Cause::word`, `crates/tod/src/peer/mod.rs`). It can come for a task every 30 s for up to eight grants, then none for
+  about 5 minutes: the rest is 300 s behind the eighth and the ninth grant, and twice as long each time from there on, up to
+  9,600 s (`rest_ms`, `crates/tod-core/src/verbs.rs`).
 
       tod peer: task <id> ended with no result: call-recover
 
