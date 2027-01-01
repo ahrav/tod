@@ -205,7 +205,7 @@ laid, and a compartment's log of 4,096 frames or more stays beside its main file
 main file and each log that holds bytes stands as laid, and an index can change.
 Take it for `<absent>` and for each `<lacking>`. Where `<absent>` holds no line there is none for it, since the word refuses a
 record of no line, and the look at `other` below is owed all the same. The first count of `wc` has to be the one that you wrote down,
-and the second above 0: at another correct the paths, and run all four again:
+and the second above 0 where the root is known to hold a project: at another correct the paths, and run all four again:
 
     env -u TOD_FRONT_FOR tod status "${checked:?}" > "<status>"; echo "$?"
     sed -n 's/^spend .* project=//p' "<status>" > "<held>"
@@ -213,7 +213,9 @@ and the second above 0: at another correct the paths, and run all four again:
     wc -l "<absent>" "<held>" "<elsewhere>"
 
 **Good end:** both statuses are 0, and the count of `<elsewhere>` is that of `<absent>` times that of `<held>`, or for a
-`<lacking>` times one more. Where `<elsewhere>` would pass 1,048,576 lines, split `<absent>` at its line ends ahead of the
+`<lacking>` times one more. On a root not known to hold a project a second count of 0 is good too, where `sed` printed no error.
+Where `<elsewhere>` then holds no line, run no word on it, and go on as where no second look was taken.
+Where `<elsewhere>` would pass 1,048,576 lines, split `<absent>` at its line ends ahead of the
 look, and take each part by itself, with an `<elsewhere>`, a `<told>` and a `<send>` of its own. At another status of
 `tod status` go to `<stop>`. `<elsewhere>` holds each line once for each other place where the root can hold it. Run the
 word on it as on a record, with a `<told>` of its own. A hit whose work is done has no line there: its one sign is `done=<n>` on the last
