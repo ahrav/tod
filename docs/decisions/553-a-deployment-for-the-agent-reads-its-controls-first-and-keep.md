@@ -153,9 +153,11 @@ ahead of the bodies. Where a line below gives two hours, the first one is the fi
   disabled since 00:33. The chaos case `lose-host` restarted the host of each region, and the configured unit came up with
   no hand.
 - DH-1, the exposure check: in both regions the read of the host itself passed on 31 December, at 18:39 and at 18:40, and
-  again behind each chaos case. In the first region the check had also passed on 30 December, at 22:26 UTC over the live
-  resources with the deployment's tag and at 22:58 over the template of the deployment's stack. A stack without that tag
-  would not be seen by these reads. For the second region no print of those two reads stands.
+  again behind each chaos case. The check also passed in both regions over the live resources with the deployment's tag
+  and over the template of the deployment's stack: in the first region on 30 December, at 22:26 and at 22:58 UTC, and in
+  the second on 1 January 2027, both at 01:03. The first region's two reads were made once more at 01:04 of that day,
+  behind the change of the front that was rolled back, and passed; its template has the sum that it had on 30 December. A
+  stack without that tag would not be seen by these reads.
 - DH-1: in each region two readings a minute apart named one process, healthy and in shadow mode. It ran the build, with
   the words of the standing unit. Behind a stop at 13:12 and at 17:14 the status word listed `intake` and `triage`. At
   13:24 and at 17:15 an anonymous and a forged request to each of the four endpoints read 403. These eight requests were

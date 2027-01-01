@@ -11,7 +11,8 @@ That file asks for the measurement from a scripted session, ahead of the first d
 starts the placed program, so the specification of issue 533 moved the reading to ticket 553's deployment.
 
 **What was read.** One session of the placed program on the first region's deployment, on 30 December 2026. It made three
-requests, and the figures come from the bodies that its trace holds. They rest on that one session.
+requests, and the figures come from the bodies that its trace holds. They rest on that one session; fifteen sessions, this
+one among them, were read later, and the last section gives their calls and the lengths of their bodies.
 
 | Request | Its body | The prefix that it shares with the body before |
 |---|---|---|
@@ -50,9 +51,14 @@ for a year, at the 11,454 ms that this one took, would save about 19 GB. That is
 for more parts to put and read back ahead of each send. The saving also rests on one session. No rule removes a blob, so
 what is stored stays, and the figure is read again.
 
-**What would turn it.** Either of these, read in the stress stage of ticket 553 or in the second region:
+**What would turn it.** Either of these, read in the trace of a deployed region, at the next copy of its stores:
 
 - a median above ten requests a session;
 - request bodies as the largest share of a store's growth.
+
+The stress stage of ticket 553 is no source for them, since each of its loads ran in a directory of its own and its prints
+hold no figure of a load. The first condition has one reading: the first region's trace, as read at 20:36 UTC on
+30 December 2026, holds fifteen sessions of three requests each, so none is near ten. Their 45 request bodies have a
+median length of 5,414 bytes, and the longest has 7,216. The second condition has no reading.
 
 A new form is then a ticket of its own, with a decision file that replaces this one.
