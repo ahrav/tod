@@ -241,8 +241,8 @@ or of its project once that bundle is done or cancelled. With no further bundle 
 Once charged it stands inside `settled_billionths`, and no line warns of it until a call finds no room: `alert kind=budget`,
 whose `onset_ms` is the scope's creation and not that call. The room stays spent until `tod spend cap` raises it, by
 `a-scope-at-its-cap.md`. The table is of a kill; the lease of a session cut by the unit's stop is over within
-30 s of the call's begin. Two things can delay the bundle past these times: under a backlog other claimable work can go first, and a
-task with eight grants or more and no step committed is claimed behind its rest (`Worker::claim`,
+30 s of the call's begin. The bundle can run later than these times: under a backlog other claimable work can go first, and a task
+with eight grants or more behind its last step is claimed behind its rest (`Worker::claim`,
 `crates/tod-kernel/src/worker/mod.rs`; `resting`, `crates/tod-kernel/src/leases/mod.rs`; read in the code).
 
 ## 8. What a reader of the reports does
