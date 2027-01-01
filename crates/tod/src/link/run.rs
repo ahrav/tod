@@ -1,14 +1,20 @@
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, ChildStdin, Command, Stdio};
+use std::process::{self, Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use super::{DOCUMENT_MAX, TurnEnd, acp, http, names, read_answer, write_end, write_names};
+use tod_host_os::nowait;
+
+use super::{
+    DOCUMENT_MAX, ProgramEnd, TurnEnd, WORDS_MAX, acp, http, names, read_answer, write_end,
+    write_failed, write_names,
+};
 use crate::cli::Link;
 use crate::operator::Exit;
 use crate::serve::setup::SINK_FLAGS;
@@ -52,11 +58,18 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
     let mut program = started(&link, port).map_err(|_| Unstarted::Program)?;
     let mut input = program.stdin.take().expect("a piped input");
     let lines = program.stdout.take().expect("a piped output");
+    let errors = program.stderr.take().expect("a piped error stream");
     let session = Arc::new(Session {
         output: Mutex::new(File::from(output)),
         program: Mutex::new(Some(program)),
+        errors: Errors {
+            stream: OwnedFd::from(errors).into(),
+            kept: Mutex::default(),
+        },
         place: link.place,
     });
+    let following = Arc::clone(&session);
+    let follows = thread::Builder::new().spawn(move || following.errors.follow());
     let (serving, reading) = (Arc::clone(&session), Arc::clone(&session));
     let limit = link.limit;
     let serves = thread::Builder::new().spawn(move || {
@@ -66,7 +79,7 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
         serving.end_by_turn(TurnEnd::Failed, None);
     });
     let mut lines = BufReader::new(lines);
-    let end = serves.map_or(TurnEnd::Failed, |_| {
+    let end = follows.and(serves).map_or(TurnEnd::Failed, |_| {
         acp::turn(&mut lines, &mut input, &session.place, &prompt)
     });
     session.end_by_turn(end, Some(input))
@@ -99,49 +112,101 @@ fn started(link: &Link, port: u16) -> io::Result<Child> {
         .current_dir(&link.place)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
+}
+
+const PIECE: usize = 4_096;
+/// The greatest size that Linux by default lets a process with no privilege give a pipe.
+const PIPE_MAX: usize = 1 << 20;
+
+/// The program's error stream and the last `WORDS_MAX` bytes read from it.
+struct Errors {
+    stream: File,
+    kept: Mutex<Vec<u8>>,
+}
+
+impl Errors {
+    fn kept(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `follow` waits for the stream with `kept` unlocked, so `rest` never waits for a program that writes nothing.
+    fn follow(&self) {
+        while nowait::readable(self.stream.as_fd(), true) && self.take(&mut self.kept()) {}
+    }
+
+    fn take(&self, kept: &mut Vec<u8>) -> bool {
+        let mut piece = [0; PIECE];
+        let Ok(length @ 1..) = (&self.stream).read(&mut piece) else {
+            return false;
+        };
+        kept.extend_from_slice(&piece[..length]);
+        kept.drain(..kept.len().saturating_sub(WORDS_MAX));
+        true
+    }
+
+    /// `rest` takes what the pipe holds behind the program's end and stops at `PIPE_MAX` bytes, since a process that the
+    /// program left behind can write on.
+    fn rest(&self) -> MutexGuard<'_, Vec<u8>> {
+        let mut kept = self.kept();
+        let mut held = || nowait::readable(self.stream.as_fd(), false) && self.take(&mut kept);
+        let _emptied = (0..PIPE_MAX / PIECE).all(|_| held());
+        kept
+    }
+}
+
+/// `before` says that the program had ended ahead of the link's kill. Without it signal 9 reads as that kill.
+fn ended(status: ExitStatus, before: bool) -> ProgramEnd {
+    const KILL: i32 = 9;
+    match (status.code(), status.signal().unwrap_or_default()) {
+        (Some(code), _) => ProgramEnd::Exit(code),
+        (None, KILL) if !before => ProgramEnd::Running,
+        (None, signal) => ProgramEnd::Signal(signal),
+    }
 }
 
 /// `output` bypasses Rust's stdout buffer.
 struct Session {
     output: Mutex<File>,
     program: Mutex<Option<Child>>,
+    errors: Errors,
     place: PathBuf,
 }
 
 impl Session {
     fn end_by_turn(&self, end: TurnEnd, input: Option<ChildStdin>) -> ! {
-        // The guard lives until `process::exit`, so the end frame is the last frame.
+        // The guard lives until `process::exit`, so this frame is the last frame.
         let output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         drop(input);
         let mut held = self.program.lock().unwrap_or_else(PoisonError::into_inner);
+        let looked = held.as_mut().map(Child::try_wait);
+        let before = matches!(looked, Some(Ok(Some(_))));
         // A refused kill permits a blocking wait only when the status probe has already reaped the child.
-        let ended = held
+        let reached = held
             .take_if(|program| program.kill().is_ok() || matches!(program.try_wait(), Ok(Some(_))));
-        // `end_from_outside` takes this lock while `wait` or `write_end` can block.
+        // `end_from_outside` takes this lock while `wait` or `publish` can block.
         drop(held);
-        let end = match ended {
-            Some(mut program) => program.wait().map_or(TurnEnd::Failed, |_| end),
-            None => TurnEnd::Failed,
+        let waited = reached.and_then(|mut program| program.wait().ok());
+        let mut frame = Vec::new();
+        let framed = match (waited, end) {
+            (None, _) => write_end(&mut frame, TurnEnd::Failed, &[]),
+            (Some(status), TurnEnd::Failed) => {
+                write_failed(&mut frame, ended(status, before), &self.errors.rest())
+            }
+            (Some(_), end) => {
+                let document = result(&self.place).unwrap_or_default();
+                write_end(&mut frame, end, &document)
+            }
         };
-        let document = match end {
-            TurnEnd::Failed => None,
-            _ => result(&self.place),
-        };
-        self.publish(
-            output,
-            end,
-            document.as_deref().unwrap_or_default(),
-            |status| process::exit(status as i32),
-        )
+        framed.expect("a frame inside its bound");
+        self.publish(output, &frame, |status| process::exit(status as i32))
     }
 
     fn publish<T>(
         &self,
         mut output: MutexGuard<'_, File>,
-        end: TurnEnd,
-        document: &[u8],
+        frame: &[u8],
         exit: impl FnOnce(Exit) -> T,
     ) -> T {
         let status = |written: io::Result<()>| written.map_or(Exit::Failed, |()| Exit::Ran);
@@ -149,16 +214,14 @@ impl Session {
             return exit(Exit::Failed);
         };
         if !metadata.file_type().is_fifo() {
-            return exit(status(write_end(&mut *output, end, document)));
+            return exit(status(output.write_all(frame)));
         }
-        let Ok(last) = super::frame::write_end_prefix(&mut *output, end, document) else {
-            return exit(Exit::Failed);
-        };
-        if tod_host_os::nowait::wait_writable(output.as_fd()).is_err() {
+        let (prefix, last) = frame.split_at(frame.len().saturating_sub(1));
+        if output.write_all(prefix).is_err() || nowait::wait_writable(output.as_fd()).is_err() {
             return exit(Exit::Failed);
         }
         let _terminal = self.program.lock().unwrap_or_else(PoisonError::into_inner);
-        let written = output.write_all(&[last]);
+        let written = output.write_all(last);
         exit(status(written))
     }
 

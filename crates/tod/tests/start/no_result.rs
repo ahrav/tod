@@ -68,6 +68,18 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
         ((call(b"body"), vec![]), "host"),
         ((of_kind_9, vec![]), "frame"),
         ((vec![2, 1, 0, 0, 0, 6], vec![]), "frame"),
+        (
+            (vec![5, 5, 0, 0, 0, 0, 3, 0, 0, 0], vec![]),
+            "failed program=exit-3",
+        ),
+        (
+            (vec![5, 5, 0, 0, 0, 1, 9, 0, 0, 0], vec![]),
+            "failed program=signal-9",
+        ),
+        (
+            (vec![5, 5, 0, 0, 0, 2, 0, 0, 0, 0], vec![]),
+            "failed program=running",
+        ),
         ((vec![], vec![]), "link"),
         ((call(b"body")[..3].to_vec(), vec![]), "link"),
         ((call(b"body")[..7].to_vec(), vec![]), "link"),

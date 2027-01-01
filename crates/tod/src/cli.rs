@@ -70,6 +70,8 @@ pub struct UnitSettings {
 pub struct Inputs {
     pub file: PathBuf,
     pub task: TaskId,
+    /// The file that takes the last bytes of a failed session's error stream.
+    pub errors: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +131,7 @@ pub const CARRY_USAGE: &str = "usage: tod carry <directory> [<path word>]";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
-pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]... -- <absolute program path> [<word>]...";
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id> [--errors <file named by the same id>]] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -197,8 +199,8 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
 
 fn inputs_of(file: &OsString) -> Option<Inputs> {
     let task = Path::new(file).file_name()?.to_str()?.parse().ok()?;
-    let file = file.into();
-    Some(Inputs { file, task })
+    let (file, errors) = (file.into(), None);
+    Some(Inputs { file, task, errors })
 }
 
 fn peer(args: &[OsString]) -> Option<Line> {
@@ -212,6 +214,12 @@ fn peer(args: &[OsString]) -> Option<Line> {
             Some("--cover") if cover.is_none() => cover = Some(value.into()),
             Some("--show") => show.push(value.into()),
             Some("--inputs") if inputs.is_none() => inputs = Some(inputs_of(value)?),
+            Some("--errors") => {
+                let (own, held) = (inputs_of(value)?, inputs.as_mut()?);
+                if own.task != held.task || held.errors.replace(own.file).is_some() {
+                    return None;
+                }
+            }
             _ => break,
         }
         rest = behind;
@@ -721,10 +729,30 @@ mod tests {
         for (own, unit) in [(&good[..], Some(settings)), (&good[..2], None)] {
             let link = args(&["s", "w", "--", "/bin/p"]);
             let file = PathBuf::from(&file);
-            let read = Line::PeerForTriage(link, unit, Inputs { file, task });
-            assert_eq!(line(words(own)), Ok(read), "{own:?}");
+            for errors in [None, Some(format!("/e/{task}"))] {
+                let own = [
+                    own,
+                    &errors
+                        .iter()
+                        .flat_map(|file| ["--errors", file])
+                        .collect::<Vec<_>>(),
+                ]
+                .concat();
+                let (file, errors) = (file.clone(), errors.as_ref().map(PathBuf::from));
+                let inputs = Inputs { file, task, errors };
+                let read = Line::PeerForTriage(link.clone(), unit.clone(), inputs);
+                assert_eq!(line(words(&own)), Ok(read), "{own:?}");
+            }
         }
+        let other = format!(
+            "/e/{}",
+            TaskId::mint(Timestamp::from_millis(1), 0xabd).unwrap()
+        );
         let mut refused = vec![
+            vec!["--errors", &*file],
+            [&good[..2], &["--errors", &other]].concat(),
+            [&good[..2], &["--errors", "/e/none"]].concat(),
+            [&good[..2], &["--errors", &file, "--errors", &file]].concat(),
             [&unit[..], &["--inputs", "/i/none"]].concat(),
             [&good[..], &good[..2]].concat(),
             vec!["--inputs", "/i/none"],
@@ -742,7 +770,7 @@ mod tests {
         }
         assert_eq!(
             PEER_USAGE,
-            "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]... -- <absolute program path> [<word>]..."
+            "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id> [--errors <file named by the same id>]] [<name>=<value>]... -- <absolute program path> [<word>]..."
         );
     }
 

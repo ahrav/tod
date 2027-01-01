@@ -935,7 +935,7 @@ fn a_triage_course_reads_the_report_ahead_of_its_session_and_judges_behind_the_s
     };
     let mut course = Triage::new(to.clone(), Some(inputs));
     let ended = guarded("the peer's loop", move || {
-        tod::peer::run_course(host, Some(link), &mut course)
+        tod::peer::run_course(host, Some(link), &mut course).0
     });
     let found = log.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
     assert_eq!((ended, found), (Ended::Stepped, expected));
@@ -993,7 +993,7 @@ fn a_session_of_33_calls_is_cut_behind_answer_32_and_plain_relays_every_call() {
             log: log.clone(),
         };
         let (ended, behind) = guarded("the peer's loop", move || {
-            (run_course(host, Some(link), &mut course), course.behind)
+            (run_course(host, Some(link), &mut course).0, course.behind)
         });
         assert_eq!(ended, expected, "{} answers", answers.len());
         let log = log.0.lock().unwrap_or_else(PoisonError::into_inner);

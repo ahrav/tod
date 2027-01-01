@@ -10,6 +10,10 @@ fn a_peer_that_receives_the_complete_end_cannot_claim_the_exit_or_append_a_call(
     let session = Arc::new(Session {
         output: Mutex::new(File::from(OwnedFd::from(pipe))),
         program: Mutex::new(None),
+        errors: Errors {
+            stream: File::open("/dev/null").unwrap(),
+            kept: Mutex::default(),
+        },
         place: PathBuf::new(),
     });
     let publishing = session.output.lock().unwrap();
@@ -39,7 +43,7 @@ fn a_peer_that_receives_the_complete_end_cannot_claim_the_exit_or_append_a_call(
         rest
     });
     queued.recv_timeout(Duration::from_secs(10)).unwrap();
-    session.publish(publishing, TurnEnd::EndTurn, b"{}", |status| {
+    session.publish(publishing, b"\x02\x03\x00\x00\x00\x01{}", |status| {
         assert_eq!(status, Exit::Ran);
         exiting.send(()).unwrap();
         let (outside_blocked, appended) = attempted.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -51,6 +55,18 @@ fn a_peer_that_receives_the_complete_end_cannot_claim_the_exit_or_append_a_call(
     });
     drop(session);
     assert!(reader.join().unwrap().is_empty());
+}
+
+#[test]
+fn signal_9_reads_as_the_links_kill_unless_the_program_had_ended_ahead_of_it() {
+    for (raw, before, expected) in [
+        (9, true, ProgramEnd::Signal(9)),
+        (9, false, ProgramEnd::Running),
+        (15, false, ProgramEnd::Signal(15)),
+        (3 << 8, false, ProgramEnd::Exit(3)),
+    ] {
+        assert_eq!(ended(ExitStatus::from_raw(raw), before), expected);
+    }
 }
 
 #[test]

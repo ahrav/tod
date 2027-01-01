@@ -198,6 +198,21 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
     let environment = Some("XDG_RUNTIME_DIR=/run/user/4242\0".to_owned());
     assert_eq!(scripted.wrote("environment"), environment);
     assert_eq!(scripted.wrote("errors"), Some("/dev/null\n".to_owned()));
+    // `expected` names the cover and no path below `errors`, so the unit of a launch that passes one shows nothing of it.
+    let (inputs, errors) = (["inputs", "errors"])
+        .map(|part| format!("/srv/tod/agent/{part}/{NAME}"))
+        .into();
+    assert!(Path::new(&errors).starts_with("/srv/tod/agent"));
+    let own = [
+        "peer", &session, place, "--inputs", &inputs, "--errors", &errors,
+    ];
+    let line = cli::line(words(&[&own[..], &SETTINGS, &command[6..]].concat()));
+    let Ok(Line::PeerForTriage(own, Some(unit), _)) = line else {
+        panic!("the words of a launch: {line:?}");
+    };
+    let launched = SessionUnit::new(kill::image(), own, unit);
+    scripted.start(launched).expect("the client runs");
+    assert_eq!(scripted.wrote("words"), Some(expected));
     scripted.finish();
 }
 

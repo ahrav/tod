@@ -297,7 +297,7 @@ fn a_course_hears_one_failed_turn_for_a_session_refused_at_its_names_and_none_fo
         };
         let mut course = Heard(log.clone(), Vec::new());
         let host = Host(log.clone(), [context()].into());
-        let ended = run_course(host, Some(unit), &mut course);
+        let (ended, _) = run_course(host, Some(unit), &mut course);
         assert_eq!(course.1, heard, "{own:?} {reads} {rest:?}");
         assert_eq!(ended, unfinished(Cause::Unit), "{own:?} {reads} {rest:?}");
         assert_eq!(ended.line(), Some(line.clone()));
@@ -362,7 +362,7 @@ fn a_cap_counts_the_calls_behind_the_names_alone_and_cuts_no_session_ahead_of_th
         let answer = RunReply::Model(b"answer".to_vec());
         let replies = [context(), answer.clone(), answer.clone(), answer];
         let mut course = Capped(cap, Vec::new());
-        let found = run_course(Host(log.clone(), replies.into()), Some(unit), &mut course);
+        let (found, _) = run_course(Host(log.clone(), replies.into()), Some(unit), &mut course);
         let heard = [Event::Context(woken.clone()), event];
         assert_eq!(course.1, heard, "a cap of {cap}, {own:?}, {link:?}");
         assert_eq!(found, end, "a cap of {cap}, {own:?}, {link:?}");

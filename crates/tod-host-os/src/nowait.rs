@@ -26,16 +26,30 @@ pub fn send(_: BorrowedFd<'_>, _: &[u8]) -> io::Result<usize> {
 /// Waits for write readiness or a terminal event. The caller's write reports the outcome.
 #[cfg(unix)]
 pub fn wait_writable(fd: BorrowedFd<'_>) -> io::Result<()> {
+    poll(fd, libc::POLLOUT, -1).map(drop)
+}
+
+/// Returns whether the next read of `fd` returns at once. With `wait`, `readable` blocks until that holds or `poll`
+/// fails.
+#[cfg(unix)]
+#[must_use]
+pub fn readable(fd: BorrowedFd<'_>, wait: bool) -> bool {
+    poll(fd, libc::POLLIN, if wait { -1 } else { 0 }).unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn poll(fd: BorrowedFd<'_>, events: libc::c_short, timeout: libc::c_int) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
     let mut event = libc::pollfd {
         fd: fd.as_raw_fd(),
-        events: libc::POLLOUT,
+        events,
         revents: 0,
     };
     loop {
         // SAFETY: `event` is one writable pollfd and `fd` keeps its descriptor open throughout the call.
-        if unsafe { libc::poll(&mut event, 1, -1) } > 0 {
-            return Ok(());
+        let found = unsafe { libc::poll(&mut event, 1, timeout) };
+        if found >= 0 {
+            return Ok(found > 0);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -58,6 +72,18 @@ mod tests {
     use std::os::fd::AsFd;
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
+
+    #[test]
+    fn a_pipe_is_readable_with_a_byte_or_at_its_end_and_an_empty_one_is_not() {
+        let (mut output, mut input) = std::io::pipe().unwrap();
+        assert!(!super::readable(output.as_fd(), false));
+        input.write_all(b"x").unwrap();
+        assert!(super::readable(output.as_fd(), true));
+        output.read_exact(&mut [0]).unwrap();
+        assert!(!super::readable(output.as_fd(), false));
+        drop(input);
+        assert!(super::readable(output.as_fd(), false));
+    }
 
     #[test]
     fn a_send_answers_its_count_and_would_block_on_a_full_socket() {

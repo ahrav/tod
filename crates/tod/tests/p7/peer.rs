@@ -184,7 +184,7 @@ impl Looped {
         let (running, over) = channel();
         let thread = thread::spawn(move || {
             let _running: Sender<()> = running;
-            run_course(host, script, &mut course)
+            run_course(host, script, &mut course).0
         });
         Self {
             task,
