@@ -406,7 +406,7 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   line with no row there, stop (played once at each of the two lines, on a half-made copy laid by hand).
 
   **A holder of a compartment's file,** `<data>/blobs/<id>.db` with its `-wal` and `-shm`, on a stopped root, ends by *End* of
-  `README.md`. Good end: that of *End*, its count of the threads with it, and the read that named the process, said again, names
+  `README.md`. Good end: that of *End*, and the read that named the process, said again, names
   none. Where it still names that id, or a new one, as where a launcher starts it again, hold the launcher off and end it once more. At
   a third row stop (these three ends not played). Nothing here moves `<data>`, so a mount point is no stop. Go back to the step that sent you.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`first_steps`,
