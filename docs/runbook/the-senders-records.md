@@ -213,8 +213,9 @@ and the second above 0 where the root is known to hold a project: at another cor
     wc -l "<absent>" "<held>" "<elsewhere>"
 
 **Good end:** both statuses are 0, and the count of `<elsewhere>` is that of `<absent>` times that of `<held>`, or for a
-`<lacking>` times one more. On a root not known to hold a project a second count of 0 is good too, where `sed` printed no error.
-Where `<elsewhere>` then holds no line, run no word on it, and go on as where no second look was taken.
+`<lacking>` times one more. On a root that the deployment's record does not show to hold a project, a second count of 0 is good
+too, where `sed` printed no error and read the `<status>` that the first command had just written for `<checked>`: at status 0 that
+command prints each stored project. Where `<elsewhere>` then holds no line, run no word on it, and go on as where no second look was taken.
 Where `<elsewhere>` would pass 1,048,576 lines, split `<absent>` at its line ends ahead of the
 look, and take each part by itself, with an `<elsewhere>`, a `<told>` and a `<send>` of its own. At another status of
 `tod status` go to `<stop>`. `<elsewhere>` holds each line once for each other place where the root can hold it. Run the

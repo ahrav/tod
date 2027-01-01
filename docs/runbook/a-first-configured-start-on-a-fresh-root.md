@@ -525,7 +525,7 @@ taken out starts unconfigured and needs none of it.
     the sum of the shares, at status 1. At any other end read `cap_billionths=` by `tod status`, and stop where it is not
     the figure. A line `alert kind=budget` of the root leaves behind the word, and a bundle that was denied can be claimed
     again once its task's lease is over, up to 30 s later, or behind its rest where `alert kind=restarts` names it (point 10).
-    Under a backlog it comes behind each task that could be claimed ahead of it (read in the code). With no project's
+    Under a backlog other claimable work can go first and delay it (read in the code). With no project's
     name the word moves the root's cap alone: `a-scope-at-its-cap.md` has a project's share.
 
   Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure by the stored `<cap>` was not played.

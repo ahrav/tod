@@ -210,8 +210,8 @@ service that has died `tod status` reads the root itself and can end at status 0
    `paused=yes` with the same `paused_at_ms` say the resume once more, and at `paused=yes` again stop. Once a line reads
    `paused=no`, strike this page's `paused_at_ms` out of the record, since a later pause can carry the same figure.
 3. The cut session's bundle can be claimed again at once, since this resume comes a minute or more behind the sign; right at it,
-   within 30 s. Under a backlog it can come last (point 7). A minute on run `tod status "${data:?}"`, and again 10 minutes on,
-   the most one session takes (`LIMITS`,
+   within 30 s. Under a backlog it can come last, and its task can rest (point 7). A minute on run
+   `tod status "${data:?}"`, and again 10 minutes on, the most one session takes (`LIMITS`,
    `crates/tod/src/serve/run.rs`). At `alert kind=pause` someone paused anew: stop. Judge each source line with `pending` above
    0 at first, but for `source=intake` beside a `source=triage`. Good end: on one a lower `pending`, or an
    `oldest_pending_age_ms` that rose by less than `at_ms` did, with no `tod cancel` said between. With no such line no session
@@ -236,14 +236,14 @@ start does goes by the time since that call *began*, which no line tells (each r
 | from 30 s to under 60 s | at once | stays on the `spend` line |
 | from 60 s on | at once | is charged whole by that run |
 
-Under a backlog the bundle comes behind each task that could be claimed ahead of it (`claimable_from`,
-`crates/tod-core/src/ports/record_store.rs`; read in the code).
 A reservation that stays is charged by the first run that begins 60 s or more behind the call's begin and is of the same bundle,
 or of its project once that bundle is done or cancelled. With no further bundle there it stays on its line for good: no fault.
 Once charged it stands inside `settled_billionths`, and no line warns of it until a call finds no room: `alert kind=budget`,
 whose `onset_ms` is the scope's creation and not that call. The room stays spent until `tod spend cap` raises it, by
-`a-scope-at-its-cap.md`. The table is of a kill; the bundle of a session cut by the unit's stop
-can be claimed again within 30 s of the call's begin.
+`a-scope-at-its-cap.md`. The table is of a kill; the lease of a session cut by the unit's stop is over within
+30 s of the call's begin. Two things can delay the bundle past these times: under a backlog other claimable work can go first, and a
+task with eight grants or more and no step committed is claimed behind its rest (`Worker::claim`,
+`crates/tod-kernel/src/worker/mod.rs`; `resting`, `crates/tod-kernel/src/leases/mod.rs`; read in the code).
 
 ## 8. What a reader of the reports does
 
