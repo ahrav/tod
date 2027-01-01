@@ -48,8 +48,9 @@ room than `du -sh "$data"` prints, here and at points 2 and 4, or stop: `df -h "
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
 only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. A program that
 the record alone names ends by *End* too, with its id and the line of the `ps` of *End* in the record. Behind the signal that `ps`
-prints nothing then, at status 1, or the process as `<defunct>` where `ps -o nlwp= -p <pid>` prints 1: above 1 a thread of it still runs
-and can write (played once). Where the record lacks that id or its end, stop, and hand it over.
+prints nothing then, at status 1, or the process as `<defunct>` where `ps -o nlwp= -p <pid>` prints 1 (played on 1 January 2027). Above 1
+a thread of it still runs and can write, and with no count it ended between the two: say both again. Where the record lacks that id or
+its end, stop, and hand it over.
 
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:
@@ -523,7 +524,9 @@ copy's command there and both read backs, with no guard on a name. *Run in the r
 on scratch directories of one host (aarch64, XFS), using the commands recorded in `dc315488ed94`: the command that makes
 a new root with its mark and the one that takes the mark away, each at status 0. Over a `var` that stands or is a link
 the first ended at status 1 and made nothing. No
-start and no word ran there.
+start and no word ran there. *Played on 1 January 2027,* once on one host (aarch64): a process whose first thread had ended read
+`<defunct>` at a count of 2 while its second thread wrote to a file, and at a count of 1 once that thread had ended too and its parent had
+not read the end. Behind the parent's own end both reads printed nothing, at status 1.
 
 *The second play:* on 27 December 2026 a session that built neither this page nor the page of the raise played both at
 `dc315488ed94`, by release builds of that commit (form level 3) and of `42252c27a131` (level 2). Each act was a script

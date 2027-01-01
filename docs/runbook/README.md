@@ -91,7 +91,7 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
     `ps -o lstart=,args= -p <pid>` prints, the start and the command line. Whoever sends the signal says that `ps` again directly ahead of
     it. At another line, one with another start among them, or at none send nothing, and take the read again. A short time stays open between
     the two. Where `kill` prints an error, stop. Good end: the read said again names the process no more (`ps` can still print it as
-    `<defunct>`, with `ps -o nlwp= -p <pid>` at 1: above 1 a thread of it still runs).
+    `<defunct>`, with `ps -o nlwp= -p <pid>` at 1: above 1 a thread of it still runs, so say both again, and stop where it stays above 1).
   - *A `tod serve` that a hand started* (step 7 there), told by its command line, ends by a plain `kill <pid>` behind the same `ps`: a
     KILL inside a provider call can charge a whole reservation, and the service's own close syncs the main file or leaves the log
     (decision file 682). It waits for a call, up to 47 s: send nothing more in that time. On a configured root with a front take "The
