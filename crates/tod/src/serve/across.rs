@@ -1,6 +1,8 @@
 //! `docs/decisions/620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md` defines the scope of `check`
 //! across a stopped root, and
 //! `docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md` defines its fourth read.
+//! `docs/decisions/746-a-stored-task-that-does-not-decode-is-passed-by-named-and-se.md` defines the lines and the members of
+//! its undecoded tasks.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -10,12 +12,12 @@ use std::path::{Path, PathBuf};
 
 use tod_core::ports::record_store::{Record, RecordKind as Kind};
 use tod_core::records::{
-    CompartmentId, ContentHash, EventStatus, FormError, OperationState, PayloadRef, Position,
+    CompartmentId, ContentHash, EventStatus, FormError, Key, OperationState, PayloadRef, Position,
     Receipt, SourceId, TaskId,
 };
 use tod_store_sqlite::TreeKind::{self, Index, Rowid, WithoutRowid};
 use tod_store_sqlite::Value::{self, Blob, Integer, Null};
-use tod_store_sqlite::{BODY_COLUMN, KIND_COLUMN, NotJudged, read_cells};
+use tod_store_sqlite::{BODY_COLUMN, KEY_COLUMN, KIND_COLUMN, NotJudged, read_cells};
 
 use super::layout::{SINK, SPOOL};
 use super::projects::landed;
@@ -76,6 +78,16 @@ pub(super) fn record_of(kind: Kind, values: &[Value<'_>]) -> Result<Record, Form
     tod_core::records::decode(kind, body)
 }
 
+fn task_of(values: &[Value<'_>]) -> Option<TaskId> {
+    let Some(Blob(key)) = values.get(KEY_COLUMN) else {
+        return None;
+    };
+    match Key::from_bytes(Kind::Task, key) {
+        Ok(Key::Task(task)) => Some(task),
+        _ => None,
+    }
+}
+
 fn owed(stored: &mut Payloads, own: CompartmentId, hash: ContentHash) -> &mut (u64, u64) {
     let hashes = stored.entry(own).or_default();
     hashes.entry(*hash.as_bytes()).or_default()
@@ -89,12 +101,14 @@ pub struct Stored {
     others: Payloads,
     cursors: Vec<(SourceId, Position)>,
     receipts: Vec<Option<Line>>,
+    undecoded_tasks: Vec<TaskId>,
+    pending_tasks: HashSet<TaskId>,
 }
 
 impl Stored {
     pub fn row(&mut self, values: &[Value<'_>]) {
-        use Kind::{Event, Operation, SourceCursor, TraceEntry};
-        let read = [Event, SourceCursor, Operation, TraceEntry];
+        use Kind::{Event, Operation, SourceCursor, Task, TraceEntry};
+        let read = [Event, SourceCursor, Operation, TraceEntry, Task];
         let Some(kind) = kind_of(values, &read) else {
             return;
         };
@@ -102,7 +116,10 @@ impl Stored {
             Ok(Record::Event(event)) => {
                 let owed = owed(&mut self.payloads, event.compartment, event.payload_hash);
                 owed.0 += 1;
-                owed.1 += u64::from(event.status == EventStatus::Pending);
+                if event.status == EventStatus::Pending {
+                    owed.1 += 1;
+                    self.pending_tasks.extend(event.task);
+                }
             }
             Ok(Record::SourceCursor(cursor)) => self.cursors.push((cursor.source, cursor.position)),
             Ok(Record::Operation(operation)) => {
@@ -121,8 +138,12 @@ impl Stored {
                     *traces += 1;
                 }
             }
+            Ok(Record::Task(_)) => {}
             _ if kind == TraceEntry => self.undecoded_entry = true,
-            _ => self.undecoded = true,
+            _ => match task_of(values).filter(|_| kind == Task) {
+                Some(task) => self.undecoded_tasks.push(task),
+                None => self.undecoded = true,
+            },
         }
     }
 }
@@ -148,6 +169,8 @@ pub struct Found {
     shared: Vec<TaskId>,
     first_apart: String,
     others: Option<(u64, u64)>,
+    /// Each task whose body does not decode, with `true` where a pending event is bound to it.
+    undecoded: Vec<(TaskId, bool)>,
 }
 
 impl fmt::Display for Found {
@@ -162,14 +185,34 @@ impl fmt::Display for Found {
              lines={lines} part={part} receipt={receipt} lineless={lineless} shared={shared}"
         )?;
         self.others.map_or(Ok(()), |(operations, traces)| {
-            write!(f, " operations_unheld={operations} traces_unheld={traces}")
+            let (tasks, pending) = (self.undecoded.len(), self.waiting().count());
+            write!(
+                f,
+                " operations_unheld={operations} traces_unheld={traces} tasks_undecoded={tasks} \
+                 pending_undecoded={pending}"
+            )
         })
     }
 }
 
 impl Found {
+    fn waiting(&self) -> impl Iterator<Item = TaskId> {
+        let waiting = self.undecoded.iter().filter(|(_, pending)| *pending);
+        waiting.map(|(task, _)| *task)
+    }
+
+    #[must_use]
+    pub fn rows(&self) -> String {
+        let row = |(task, pending): &(TaskId, bool)| {
+            let pending = if *pending { "yes" } else { "no" };
+            format!("check task={task} undecoded pending={pending}\n")
+        };
+        self.undecoded.iter().map(row).collect()
+    }
+
     #[must_use]
     pub fn refusal(&self) -> Option<String> {
+        let waiting: Vec<_> = self.waiting().take(2).collect();
         let (class, tasks): (_, &[TaskId]) = match self {
             Self { unheld: 1.., .. } => ("payload", &[]),
             Self { apart: 1.., .. } => ("position", &[]),
@@ -178,6 +221,7 @@ impl Found {
             _ => match self.others? {
                 (1.., _) => ("operation", &[]),
                 (_, 1..) => ("trace", &[]),
+                _ if !waiting.is_empty() => ("task", &waiting),
                 _ => return None,
             },
         };
@@ -209,6 +253,8 @@ pub fn read(data: &Path, all: &[PathBuf], stored: Stored, open: Open<'_>) -> Res
     first.try_for_each(known)?;
     let mut found = Found::default();
     (found.serves, found.cursors) = (serves, stored.cursors.len());
+    let pends = |task| (task, stored.pending_tasks.contains(&task));
+    found.undecoded = stored.undecoded_tasks.into_iter().map(pends).collect();
     let sources = stored.cursors.iter().map(|(source, _)| source);
     let further = sources.filter(|source| !landed().contains(source));
     found.projects = further.cloned().collect();

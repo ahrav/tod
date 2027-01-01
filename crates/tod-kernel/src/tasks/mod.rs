@@ -25,7 +25,7 @@ pub(crate) enum Reach<'a> {
 }
 
 /// One row of a read that asks for the first match alone.
-const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
+pub(crate) const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
 
 /// `plan_effect` requires four version increments within `max_version`: one for the payload put and three for
 /// the send.
@@ -751,7 +751,7 @@ impl Kernel {
                 continue;
             }
             if self.attempt(|| self.cancel_node(node, root))? {
-                while self.attempt(|| self.cancel_open_waits(node))? {}
+                while self.attempt(|| self.cancel_open_waits(Transaction::new(), node))? {}
             }
             let children = self
                 .holding_as(&IndexEntry::ChildOf(node), |(child, _): (Task, u64)| {
@@ -780,20 +780,25 @@ impl Kernel {
         Ok(Plan::Commit(put, true))
     }
 
-    /// Plans the cancel of up to `TRANSACTION_BOUND` open waits of `task`, with `true` while one is planned.
-    fn cancel_open_waits(&self, task: TaskId) -> Result<Plan<bool>, KernelError> {
+    /// Adds to `transaction` the cancel of as many open waits of `task` as fit in `TRANSACTION_BOUND`, with `true`
+    /// while one is planned.
+    pub(crate) fn cancel_open_waits(
+        &self,
+        mut transaction: Transaction,
+        task: TaskId,
+    ) -> Result<Plan<bool>, KernelError> {
+        let room = PageLimit::new(TRANSACTION_BOUND - transaction.len());
         let open = self
             .ports
             .record_store
-            .open_waits_of_task(task, None, PageLimit::MAX)
+            .open_waits_of_task(task, None, room.ok_or(KernelError::TooLarge)?)
             .map_err(unavailable)?;
-        let mut transaction = Transaction::new();
         for row in open {
             let (mut wait, version) = unpack::<Wait>(row)?;
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
             transaction = transaction.put(Record::Wait(wait), Expect::Version(version));
         }
-        if transaction.is_empty() {
+        if transaction.puts().is_empty() {
             return Ok(Plan::Done(false));
         }
         Ok(Plan::Commit(transaction, true))

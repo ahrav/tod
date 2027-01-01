@@ -137,6 +137,35 @@ pub trait RecordStore: Send + Sync {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError>;
 
+    /// `task_row` returns the stored row of `task`, or `None` if `task` has no row. The provided method reads through
+    /// [`RecordStore::get`]. An adapter that decodes stored bodies returns [`TaskRow::Undecoded`] for a row whose body
+    /// `decode` refuses.
+    fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {
+        Ok(self.get(&Key::Task(task))?.map(TaskRow::Sound))
+    }
+
+    /// `due_tasks` pairs each row of a [`RecordStore::records_due`] page with its time under `index`, in the order of that
+    /// page. It returns the error of [`DueIndex::holds_tasks`] ahead of any read. An adapter that decodes stored bodies
+    /// lists a row whose body `decode` refuses as [`TaskRow::Undecoded`].
+    fn due_tasks(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<(Timestamp, TaskRow)>, PortError> {
+        index.holds_tasks()?;
+        let rows = self.records_due(index, through, after, limit)?;
+        let timed = |row: Versioned| match index.time_of(row.record()) {
+            Some(at) => Ok((at, TaskRow::Sound(row))),
+            None => Err(PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                "a row of a due page lies outside the page's index",
+            )),
+        };
+        rows.into_iter().map(timed).collect()
+    }
+
     /// `commit` judges the transaction and applies its puts in one atomic step against every other commit, so each
     /// guard and put expectation still holds when the puts land. An available store returns
     /// [`CommitError::Invalid`] when [`Transaction::is_valid`] returns `false` or when a put's record holds a
@@ -278,6 +307,43 @@ impl Versioned {
     #[must_use]
     pub fn into_record(self) -> Record {
         self.record
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "nearly every row is sound, and a box would allocate once for each task read"
+)]
+pub enum TaskRow {
+    Sound(Versioned),
+    /// A stored row whose body `decode` refuses, by the key and the version that stand beside the body.
+    Undecoded {
+        id: TaskId,
+        version: u64,
+    },
+}
+
+impl TaskRow {
+    #[must_use]
+    pub fn key(&self) -> Key {
+        match self {
+            Self::Sound(row) => row.record().key(),
+            Self::Undecoded { id, .. } => Key::Task(*id),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// `sound` returns `PortErrorKind::Refused` for [`TaskRow::Undecoded`].
+    pub fn sound(self) -> Result<Versioned, PortError> {
+        match self {
+            Self::Sound(row) => Ok(row),
+            Self::Undecoded { .. } => Err(PortError::new(
+                PortErrorKind::Refused,
+                "the task's stored body does not decode",
+            )),
+        }
     }
 }
 
@@ -608,6 +674,19 @@ impl DueIndex {
         match self {
             Self::ClaimableFrom | Self::AtRestartBound => RecordKind::Task,
             Self::OpenWaitDeadline => RecordKind::Wait,
+        }
+    }
+
+    /// # Errors
+    ///
+    /// `holds_tasks` returns `PortErrorKind::Refused` for [`DueIndex::OpenWaitDeadline`].
+    pub fn holds_tasks(self) -> Result<(), PortError> {
+        match self {
+            Self::ClaimableFrom | Self::AtRestartBound => Ok(()),
+            Self::OpenWaitDeadline => Err(PortError::new(
+                PortErrorKind::Refused,
+                "the index holds waits",
+            )),
         }
     }
 
@@ -6586,6 +6665,36 @@ fn unstored_key(mint: &mut Mint, index: DueIndex) -> Key {
     }
 }
 
+fn due_tasks_hold_the_pairs_of_records_due(
+    store: &dyn RecordStore,
+    index: DueIndex,
+    through: Timestamp,
+    after: Option<&(Timestamp, Key)>,
+) {
+    let page = store.due_tasks(index, through, after, PageLimit::MAX);
+    if index.kind() != RecordKind::Task {
+        let kind = page.map_err(|error| error.kind());
+        assert_eq!(
+            kind,
+            Err(PortErrorKind::Refused),
+            "due_tasks refuses {index:?}"
+        );
+        return;
+    }
+    let rows = store.records_due(index, through, after, PageLimit::MAX);
+    let timed = |row| (due_pair(index, &row).0, TaskRow::Sound(row));
+    let rows: Vec<_> = rows
+        .expect("a due read answers")
+        .into_iter()
+        .map(timed)
+        .collect();
+    assert_eq!(
+        page,
+        Ok(rows),
+        "due_tasks holds the pairs of records_due over {index:?}"
+    );
+}
+
 fn due_cursors_are_exclusive(
     store: &dyn RecordStore,
     mint: &mut Mint,
@@ -6595,6 +6704,7 @@ fn due_cursors_are_exclusive(
 ) {
     let through = Timestamp::from_millis(u64::MAX);
     let page_after = |after: &(Timestamp, Key)| {
+        due_tasks_hold_the_pairs_of_records_due(store, index, through, Some(after));
         store
             .records_due(index, through, Some(after), PageLimit::MAX)
             .expect("a due read answers")
@@ -6617,9 +6727,17 @@ fn due_cursors_are_exclusive(
             "{rule}"
         );
     }
+    due_tasks_hold_the_pairs_of_records_due(store, index, through, None);
     let gap = (Timestamp::from_millis(DUE_AT), unstored_key(mint, index));
     let rule = format!("{name}: the cursor pair was never stored");
     assert_eq!(get(store, &gap.1), None, "{rule}");
+    for key in matches.iter().map(Record::key).chain([gap.1.clone()]) {
+        if let Key::Task(task) = key {
+            let row = store.task_row(task).expect("a task's row answers");
+            let rule = format!("{name}: task_row answers the row of get");
+            assert_eq!(row, get(store, &key).map(TaskRow::Sound), "{rule}");
+        }
+    }
     let rule = format!("{name}: a page after a pair that was never stored starts at the next pair");
     assert_eq!(page_after(&gap), first_page(&gap), "{rule}");
     let (earlier, later) = cursors_of_other_kinds();

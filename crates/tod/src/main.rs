@@ -217,7 +217,7 @@ fn main() -> ExitCode {
             let written = check(&root, record.as_deref()).and_then(|checked| {
                 let (text, failure) = match checked {
                     Checked::Whole(line) => (format!("{line}\n"), None),
-                    Checked::Unfinished { rows, counts } => (rows, Some(counts)),
+                    Checked::Refused { rows, line } => (rows, Some(line)),
                 };
                 let put = out.write_all(text.as_bytes()).and_then(|()| out.flush());
                 put.map_err(|_| (Exit::Failed, "standard output failed".to_owned()))?;
@@ -376,10 +376,10 @@ const fn class_name(class: TreeFault) -> &'static str {
 
 enum Checked {
     Whole(String),
-    /// At least one line of the sender's record is outside `done`.
-    Unfinished {
+    /// `rows` goes to standard output and `line` to standard error.
+    Refused {
         rows: String,
-        counts: String,
+        line: String,
     },
 }
 
@@ -511,11 +511,12 @@ fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> 
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
         let across = across.expect("the reads ran behind a whole walk");
         let across = across.map_err(|reason| unjudged(&reason))?;
-        if let Some(refusal) = refusal {
-            return Err(failed(refusal));
+        let tasks = across.rows();
+        if let Some(line) = refusal {
+            return Ok(Checked::Refused { rows: tasks, line });
         }
         let whole = format!(
-            "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
+            "{tasks}check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
         );
         let Some(accounted) = accounted else {
             return Ok(Checked::Whole(whole));
@@ -524,7 +525,7 @@ fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> 
         let (rows, counts) = (accounted.rows, accounted.counts);
         return Ok(match accounted.all_done {
             true => Checked::Whole(format!("{whole} {counts}")),
-            false => Checked::Unfinished { rows, counts },
+            false => Checked::Refused { rows, line: counts },
         });
     };
     let tree = match first.tree() {

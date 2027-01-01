@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
-use tod_core::records::{CompartmentId, SourceId};
+use tod_core::records::{CompartmentId, SourceId, TaskId};
 
 use super::Stops;
 use super::args::Region;
@@ -17,6 +17,7 @@ use super::layout::{DATA, HEALTH, Layout, TOD};
 use super::stop::Stop;
 use crate::operator::{LastWord, Process};
 use crate::render::UNHELD;
+use crate::stores::RECORDS;
 use crate::triage::route;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,9 +125,11 @@ pub struct HealthFile {
     region: Region,
     stops: Stops,
     last: Option<Status>,
-    /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded` with reason
-    /// `UNHELD`.
+    /// When `unheld` is true, `undecoded` is empty and `last` is `Some(Status::Healthy)`, the health document reports
+    /// `degraded` with reason `UNHELD`.
     pub(super) unheld: bool,
+    /// The tasks that the loop's last `Worker::undecoded` returned.
+    pub(super) undecoded: Vec<TaskId>,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
     tried: Option<u8>,
@@ -144,6 +147,7 @@ impl HealthFile {
             stops,
             last: None,
             unheld: false,
+            undecoded: Vec::new(),
             kept: None,
             staged: None,
             tried: None,
@@ -428,6 +432,15 @@ struct Document<'a> {
     gate: Gate,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     projects: Vec<Project<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undecoded: Option<Undecoded>,
+}
+
+#[derive(serde::Serialize)]
+struct Undecoded {
+    store: &'static str,
+    count: usize,
+    tasks: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -485,7 +498,7 @@ impl HealthDocument {
 }
 
 impl HealthFile {
-    /// `document` derives `status` and `reason` solely from `last`, `unheld`, and `written`.
+    /// `document` derives `status` and `reason` solely from `last`, `undecoded`, `unheld`, and `written`.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         self.listing(&[(route::Source::Held, *figures)], &[], &[]).0
@@ -494,8 +507,9 @@ impl HealthFile {
     /// `listing` returns the document and the held compartments that its status covers. When `last` is
     /// `Status::Healthy`, `pass_held` has an entry and a listed source or project has `unread` above 0, the document
     /// reads `degraded` with the reason `log_pass_held`, and the slice is `pass_held`. In every other case the slice is
-    /// empty: the document reads `degraded` with the reason `UNHELD` when `last` is `Status::Healthy` and `unheld` is
-    /// true, and otherwise reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
+    /// empty: when `last` is `Status::Healthy`, the document reads `degraded` with the reason `task_undecoded` if
+    /// `undecoded` has an entry, and with the reason `UNHELD` if `undecoded` is empty and `unheld` is
+    /// true. It otherwise reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
     /// `written`.
     pub(super) fn listing<'a>(
         &self,
@@ -505,10 +519,12 @@ impl HealthFile {
     ) -> (HealthDocument, &'a [CompartmentId]) {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
-        let (word, reason) = if self.unheld && status == Status::Healthy {
-            ("degraded", Some(UNHELD.to_owned()))
-        } else {
-            (status.word(), reason(status, self.written))
+        let (word, reason) = match status {
+            Status::Healthy if !self.undecoded.is_empty() => {
+                ("degraded", Some("task_undecoded".to_owned()))
+            }
+            Status::Healthy if self.unheld => ("degraded", Some(UNHELD.to_owned())),
+            _ => (status.word(), reason(status, self.written)),
         };
         let listed = sources.iter().map(|(_, figures)| figures);
         let mut listed = listed.chain(projects.iter().map(|(_, _, figures)| figures));
@@ -548,6 +564,16 @@ impl HealthFile {
                 name,
                 source: Source::of(source.as_str(), figures),
             })),
+            undecoded: (!self.undecoded.is_empty()).then(|| Undecoded {
+                store: RECORDS,
+                count: self.undecoded.len(),
+                tasks: self
+                    .undecoded
+                    .iter()
+                    .take(2)
+                    .map(TaskId::to_string)
+                    .collect(),
+            }),
         };
         let bytes = serde_json::to_vec(&document).expect("the document's members encode");
         (HealthDocument(bytes), covered)
@@ -635,7 +661,7 @@ mod tests {
     use std::sync::Arc;
 
     use tod_core::ports::clock::InMemoryClock;
-    use tod_core::records::{CompartmentId, ScopeId, SourceId, Timestamp};
+    use tod_core::records::{CompartmentId, ScopeId, SourceId, TaskId, Timestamp};
 
     use super::{Figures, HealthFile, Reason, Status, judge};
     use crate::operator::Process;
@@ -792,6 +818,68 @@ mod tests {
                 let degraded = (format!("{opening}{rest}"), &held[..]);
                 assert_eq!((text, covered), degraded, "{counts:?}");
             }
+        }
+    }
+
+    #[test]
+    fn an_undecoded_task_is_told_behind_a_held_pass_and_ahead_of_an_unheld_operation() {
+        let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
+        let args = args::parse(words.map(Into::into)).expect("the words of a start");
+        let layout = Layout::new(Path::new("/")).expect("a layout");
+        let at = Timestamp::from_millis(1);
+        let clock = Arc::new(InMemoryClock::new(at));
+        let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
+        let figures = Figures {
+            at_ms: Some(1),
+            paused: Some(false),
+            leases_held: 0,
+            state: "busy",
+            accepted: Some(1),
+            pending: Some(1),
+            oldest_pending_age_ms: None,
+            append_failure_kind: None,
+            append_failure_age_ms: None,
+            unread: Some(1),
+            pending_after_ms: Some(5),
+            old_work: Some(false),
+            refused_direct: 0,
+            refused_verified: 0,
+            passes: 1,
+        };
+        let passes = [CompartmentId::of(ScopeId::mint(at, 1).expect("an id"))];
+        let tasks = [1, 2, 3].map(|draw| TaskId::mint(at, draw).expect("an id"));
+        file.unheld = true;
+        for (status, count, held, told) in [
+            (
+                Status::Healthy,
+                3,
+                &passes[..],
+                ["degraded", "log_pass_held"],
+            ),
+            (Status::Healthy, 1, &[], ["degraded", "task_undecoded"]),
+            (Status::Healthy, 0, &[], ["degraded", "operations_unheld"]),
+            (
+                Status::Unhealthy(Reason::Gate),
+                2,
+                &passes,
+                ["unhealthy", "gate"],
+            ),
+        ] {
+            (file.last, file.undecoded) = (Some(status), tasks[..count].to_vec());
+            let listed = [(route::Source::Held, figures)];
+            let (document, _) = file.listing(&listed, &[], held);
+            let document: serde_json::Value =
+                serde_json::from_slice(document.bytes()).expect("a document");
+            assert_eq!([&document["status"], &document["reason"]], told);
+            let first: Vec<_> = tasks[..count]
+                .iter()
+                .take(2)
+                .map(TaskId::to_string)
+                .collect();
+            let member = (count > 0)
+                .then(|| serde_json::json!({ "store": "records", "count": count, "tasks": first }));
+            assert_eq!(document.get("undecoded"), member.as_ref(), "{told:?}");
+            assert_eq!(document["v"], 1);
         }
     }
 

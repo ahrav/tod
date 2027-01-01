@@ -46,6 +46,8 @@ mod facts;
 mod pages;
 #[path = "endpoints/repair.rs"]
 mod repair;
+#[path = "endpoints/undecoded.rs"]
+mod undecoded;
 
 const CHILD: &str = "child";
 

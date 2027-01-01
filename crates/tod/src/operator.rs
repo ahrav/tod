@@ -17,7 +17,7 @@ use tod_core::ports::record_store::{
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{Alert, Key, Scope, ScopeId, SourceId, TaskId, Timestamp, WorkerId};
-use tod_kernel::{Kernel, KernelError};
+use tod_kernel::{CancelOutcome, Kernel, KernelError};
 
 use crate::cli::Command;
 use crate::render;
@@ -369,16 +369,17 @@ fn set_paused(ports: &Ports, paused: bool) -> Result<Header, Failure> {
 fn cancel(ports: &Ports, task: TaskId) -> Result<String, Failure> {
     let refused = |reason: &str| Failure(format!("{task}: {reason}").into());
     let absent = "no task stands at the id";
-    kernel(ports)
-        .cancel_task(task)
-        .map_err(|error| match error {
-            KernelError::NotFound(Key::Task(id)) if id == task => refused(absent),
-            KernelError::IllegalTransition => refused("the task is done"),
-            KernelError::Unavailable | KernelError::Contended => {
-                refused("the cancel stopped and may stand in part")
-            }
-            _ => refused("the cancel failed"),
-        })?;
+    let outcome = kernel(ports).cancel(task).map_err(|error| match error {
+        KernelError::NotFound(Key::Task(id)) if id == task => refused(absent),
+        KernelError::IllegalTransition => refused("the task is done"),
+        KernelError::Unavailable | KernelError::Contended => {
+            refused("the cancel stopped and may stand in part")
+        }
+        _ => refused("the cancel failed"),
+    })?;
+    if outcome == CancelOutcome::SetAside {
+        return Ok(render::set_aside(task));
+    }
     let row = ports
         .record_store
         .get(&Key::Task(task))

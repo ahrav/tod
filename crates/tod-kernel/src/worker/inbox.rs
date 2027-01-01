@@ -2,10 +2,10 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use tod_core::ports::record_store::{
-    DueIndex, Expect, PageLimit, PendingEvent, Record, Transaction, Versioned,
+    DueIndex, Expect, PageLimit, PendingEvent, Record, TaskRow, Transaction, Versioned,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, Task, TaskId, TaskState,
+    CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, TaskId, TaskState,
     Timestamp, Wait,
 };
 use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
@@ -450,6 +450,28 @@ fn rows_due(
     }
 }
 
+impl Kernel {
+    /// `due_tasks` judges every row of the page by `in_contract` ahead of the first note, and returns `Unavailable` for a
+    /// page that fails it.
+    pub(crate) fn due_tasks(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        page: PageLimit,
+    ) -> Result<Vec<(Timestamp, TaskRow)>, KernelError> {
+        let store = &self.ports.record_store;
+        let rows = store.due_tasks(index, through, after, page);
+        let rows = rows.map_err(crate::unavailable)?;
+        let due = |(at, row): &(Timestamp, TaskRow)| (*at <= through).then(|| (*at, row.key()));
+        if !in_contract(&rows, after, page, due) {
+            return Err(Unavailable);
+        }
+        self.note_undecoded(rows.iter().map(|(_, row)| row));
+        Ok(rows)
+    }
+}
+
 /// For a row that carries the wait's `correlation_id`, `deferrals_for` yields the row exactly when `completes` returns
 /// `Ok` for an event with the row's `compartment` and `task`.
 fn deferrals_for<'a>(
@@ -535,7 +557,7 @@ fn retire(
 ) -> Result<Retire, KernelError> {
     kernel.attempt(|| {
         let key = Key::Task(task);
-        let Some((owner, task_version)) = kernel.load::<Task>(&key)? else {
+        let Some((owner, task_version)) = kernel.load_decoded(task)? else {
             return Ok(Plan::Done(Retire::Left));
         };
         let ran_out = owner.state == TaskState::Running

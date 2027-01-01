@@ -8,7 +8,7 @@ use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{CompartmentId, Key, Position, Scope, SourceId, Timestamp};
+use tod_core::records::{CompartmentId, Key, Position, Scope, SourceId, TaskId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
@@ -518,10 +518,12 @@ pub fn run(
             if let Ok(standing) = stepper.reader.unheld_alerts() {
                 health.unheld = !standing.is_empty();
             }
+            let undecoded = stepper.worker.undecoded();
+            tell(&mut health.undecoded, &undecoded, passed_by);
             called = Some(now);
         }
         stepper.pass_held = faults.blobs.pass_held();
-        tell(&mut told, board.post(&stepper, health));
+        tell(&mut told, board.post(&stepper, health), held_pass);
         stops(Stop::Stepped(&stepped));
         if faults.any() {
             return ended(&stepper, health, board);
@@ -551,25 +553,42 @@ pub fn run(
     }
 }
 
-/// `told` stores a copy of the previous `now` so `turned` can identify compartments that entered or left the covered
-/// slice.
-fn tell(told: &mut Vec<CompartmentId>, now: &[CompartmentId]) {
+/// `told` stores a copy of the previous `now` so `turned` can identify the items that entered or left `now`. `turned`
+/// passes `true` to `line` for an item that entered and `false` for one that left.
+fn tell<T: Clone + PartialEq>(told: &mut Vec<T>, now: &[T], line: fn(&T, bool) -> String) {
     #[cfg(all(feature = "host-os", feature = "listener-https"))]
-    for line in turned(told, now) {
+    for line in turned(told, now, line) {
         super::said(line);
     }
+    #[cfg(not(all(feature = "host-os", feature = "listener-https")))]
+    let _ = line;
     *told = now.to_vec();
 }
 
 #[cfg(any(test, all(feature = "host-os", feature = "listener-https")))]
-fn turned(told: &[CompartmentId], now: &[CompartmentId]) -> Vec<String> {
-    let begun = "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands";
-    let ended = "the service no longer reports a held pass";
-    let line = |at: &CompartmentId, text| format!("{BLOBS}: compartment {}: {text}", at.scope());
+fn turned<T: PartialEq>(told: &[T], now: &[T], line: fn(&T, bool) -> String) -> Vec<String> {
     let begins = now.iter().filter(|at| !told.contains(at));
     let ends = told.iter().filter(|at| !now.contains(at));
-    let begins = begins.map(|at| line(at, begun));
-    begins.chain(ends.map(|at| line(at, ended))).collect()
+    let begins = begins.map(|at| line(at, true));
+    begins.chain(ends.map(|at| line(at, false))).collect()
+}
+
+fn held_pass(at: &CompartmentId, begun: bool) -> String {
+    let text = if begun {
+        "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands"
+    } else {
+        "the service no longer reports a held pass"
+    };
+    format!("{BLOBS}: compartment {}: {text}", at.scope())
+}
+
+fn passed_by(task: &TaskId, begun: bool) -> String {
+    let text = if begun {
+        " does not decode and is passed by: its event waits until the task is cancelled"
+    } else {
+        ": the service no longer reports it as undecoded"
+    };
+    format!("{RECORDS}: task {task}{text}")
 }
 
 #[cfg(feature = "agent")]
@@ -659,7 +678,7 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, moved, turned, wait_on, waking};
+    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, held_pass, moved, turned, wait_on, waking};
     use std::sync::mpsc;
     use std::time::Duration;
     use tod_core::records::{CompartmentId, Position, ScopeId, Timestamp};
@@ -752,7 +771,7 @@ mod tests {
         };
         let mut told = Vec::new();
         let mut pass = |now: &[CompartmentId]| {
-            let lines = turned(&told, now);
+            let lines = turned(&told, now, held_pass);
             told = now.to_vec();
             lines
         };

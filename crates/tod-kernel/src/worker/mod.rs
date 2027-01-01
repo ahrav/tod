@@ -17,7 +17,8 @@ use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy, ProviderPolicy};
 
 use crate::intake::Taking;
 use crate::leases::resting;
-use crate::{Kernel, KernelError, Plan, unpack};
+use crate::undecoded::decoded;
+use crate::{Kernel, KernelError, Plan};
 use inbox::Ahead;
 
 mod inbox;
@@ -160,6 +161,9 @@ pub struct TakeIn {
     pub settled: usize,
     pub lost: Vec<Key>,
 }
+
+/// The decoded tasks of one claimable page, and the cursor of the page behind a full one.
+type Listed = (Vec<Task>, Option<(Timestamp, Key)>);
 
 enum Phase {
     Seeking,
@@ -421,7 +425,6 @@ impl Worker {
     }
 
     fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
-        let page = self.limits.page;
         // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
         let mut after = self.claim_after.take();
         if let Some(ended) = self.claim_kept(now) {
@@ -435,11 +438,11 @@ impl Worker {
         }
         let (mut called_pages, mut passed_pages) = (0, 0);
         while called_pages < SEEK_PAGES && passed_pages < READ_ON_PAGES {
-            let Ok(listed) = self.claimable_page(after.as_ref()) else {
+            let Ok((listed, next)) = self.claimable_page(after.as_ref()) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
             let (mut all_bound, mut called) = (true, false);
-            for (row, _) in &listed {
+            for row in &listed {
                 let (task, token) = (row.id, row.fencing_token);
                 if let Some((refused, walk)) = self.resting_set.get_mut(&task)
                     && *refused == token
@@ -464,8 +467,7 @@ impl Worker {
             }
             called_pages += usize::from(called);
             passed_pages += usize::from(!called);
-            let last = listed.last().filter(|_| listed.len() == page.get());
-            after = last.map(|(row, at)| (*at, Key::Task(row.id)));
+            after = next;
             if after.is_none() || !all_bound {
                 break;
             }
@@ -477,7 +479,7 @@ impl Worker {
     fn claim_kept(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
         let mut at = 0;
         while let Some(&task) = self.kept.get(at) {
-            let Ok(row) = self.kernel.load::<Task>(&Key::Task(task)) else {
+            let Ok(row) = self.kernel.load_decoded(task) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
             let held = row.map(|(row, _)| row).filter(|row| {
@@ -505,18 +507,25 @@ impl Worker {
     }
 
     /// When `claim` keeps a cursor, it uses the listed `ClaimableFrom` time even if the last task's lease has since been renewed.
-    fn claimable_page(
-        &self,
-        after: Option<&(Timestamp, Key)>,
-    ) -> Result<Vec<(Task, Timestamp)>, KernelError> {
-        let index = DueIndex::ClaimableFrom;
-        let rows = inbox::due_page(&self.kernel, index, after, self.limits.page)?;
-        let listed = rows.into_iter().map(|row| {
-            let at = index.time_of(row.record());
-            let (task, _) = unpack::<Task>(row)?;
-            Ok((task, at.ok_or(KernelError::Unavailable)?))
-        });
-        listed.collect()
+    /// `claimable_page` leaves out each task whose body does not decode, and takes the next cursor from the last row listed,
+    /// whether that row decodes or not.
+    fn claimable_page(&self, after: Option<&(Timestamp, Key)>) -> Result<Listed, KernelError> {
+        let (kernel, page) = (&self.kernel, self.limits.page);
+        let rows = kernel.due_tasks(DueIndex::ClaimableFrom, kernel.now()?, after, page)?;
+        let last = rows.last().filter(|_| rows.len() == page.get());
+        let next = last.map(|(at, row)| (*at, row.key()));
+        let mut listed = Vec::with_capacity(rows.len());
+        for (_, row) in rows {
+            listed.extend(decoded(row)?.map(|(task, _)| task));
+        }
+        Ok((listed, next))
+    }
+
+    /// `undecoded` looks again at each task whose stored body this worker's kernel met undecoded, and returns those that
+    /// an open wait or a pending event names.
+    #[must_use]
+    pub fn undecoded(&self) -> Vec<TaskId> {
+        self.kernel.held_undecoded()
     }
 
     fn wake(
