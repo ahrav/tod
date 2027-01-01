@@ -252,7 +252,8 @@ fn status(
         Alert::Pause { .. }
         | Alert::Budget { .. }
         | Alert::RestartBound { .. }
-        | Alert::OperationUnheld { .. } => true,
+        | Alert::OperationUnheld { .. }
+        | Alert::EventUnheld { .. } => true,
     });
     let host = beside.host.as_ref().map(|host| host());
     let mut lines = render::fleet(&fleet, host);

@@ -1,7 +1,8 @@
 use super::{Alert, AlertKind};
 use crate::records::{
-    AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, FencingToken, GoalVersion, Key,
-    NoteId, OperationId, SchemaVersion, Scope, ScopeId, ScopeState, SourceId, TaskId, Timestamp,
+    AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, EventId, FencingToken,
+    GoalVersion, Key, NoteId, OperationId, SchemaVersion, Scope, ScopeId, ScopeState, SourceId,
+    TaskId, Timestamp,
 };
 
 const ONSET: u64 = 1_700_000_060_000;
@@ -359,4 +360,33 @@ fn an_unheld_operation_s_frame_is_the_written_bytes() {
     frame.extend_from_slice(&[0xa5; 32]);
     let bytes = id(&unheld(0x5a, ONSET, 0xa5)).to_bytes();
     assert_eq!(bytes[6..], draw_of(&frame));
+}
+
+#[test]
+fn an_unheld_event_s_alert_has_its_kind_s_text_and_an_id_of_its_own() {
+    let unheld_event = |task: u8, onset: u64, event: u8| Alert::EventUnheld {
+        task: TaskId::from_bytes([task; 16]),
+        onset: at(onset),
+        event: EventId::from_bytes([event; 16]),
+    };
+    let (alert, operation) = (unheld_event(0x5a, ONSET, 0xa5), unheld(0x5a, ONSET, 0xa5));
+    let facts = |alert: &Alert| (alert.kind(), alert.text(), alert.subject(), alert.onset());
+    assert_eq!(facts(&alert), facts(&operation));
+    assert_eq!(hex(id(&alert)), "018bcfe65260a116f60e60360d0915d2");
+    let others = [
+        operation,
+        unheld_event(0x5b, ONSET, 0xa5),
+        unheld_event(0x5a, ONSET, 0xa6),
+    ];
+    for other in others {
+        assert_ne!(id(&other), id(&alert), "{other:?}");
+    }
+    assert_eq!(unheld_event(0x5a, LAST_MILLI + 1, 0xa5).id(), None);
+    let mut frame = vec![0x01];
+    frame.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0x06]);
+    frame.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0, 0x03]);
+    frame.extend_from_slice(&[0x5a; 16]);
+    frame.extend_from_slice(&[16, 0, 0, 0, 0, 0, 0, 0]);
+    frame.extend_from_slice(&[0xa5; 16]);
+    assert_eq!(id(&alert).to_bytes()[6..], draw_of(&frame));
 }

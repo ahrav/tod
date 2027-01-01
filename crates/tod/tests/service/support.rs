@@ -69,14 +69,18 @@ pub const SPIN: usize = 64;
 
 /// A wait and stop points with a guard on spinning: each wait resets a count of steps, and a step past `SPIN`
 /// panics.
-pub fn guarded(mut wait: Wait, stops: Stops) -> (Wait, Stops) {
+pub fn guarded(wait: Wait, stops: Stops) -> (Wait, Stops) {
+    guarded_within(SPIN, wait, stops)
+}
+
+pub fn guarded_within(spin: usize, mut wait: Wait, stops: Stops) -> (Wait, Stops) {
     let steps = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&steps);
     let guarded: Stops = Arc::new(move |stop: Stop<'_>| {
         if let Stop::Stepped(_) = stop {
             let count = counted.fetch_add(1, Ordering::SeqCst) + 1;
             assert!(
-                count <= SPIN as u64,
+                count <= spin as u64,
                 "the loop took {count} steps with no wait"
             );
         }

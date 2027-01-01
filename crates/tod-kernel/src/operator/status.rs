@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 
 use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction};
 use tod_core::records::{
-    Alert, AlertKind, Key, Note, Operation, OperationState, Scope, ScopeId, SourceCursor, SourceId,
-    Task, TaskId, TaskState, Timestamp,
+    Alert, AlertKind, CompartmentId, Event, EventId, EventStatus, Key, Note, Operation,
+    OperationState, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp,
 };
-use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
+use tod_core::verbs::{HealthState, IntakeHealth, Lease, RESTART_BOUND};
 
 use super::conditions;
 use crate::leases::restart_alert;
@@ -113,6 +113,16 @@ const fn unheld_alert(operation: &Operation) -> Alert {
         onset: operation.created_at,
         operation: operation.id,
     }
+}
+
+fn unheld_event_alert(event: &Event, task: TaskId) -> Option<Alert> {
+    let needed = (event.status, event.task, event.correlation_id)
+        == (EventStatus::Pending, Some(task), None);
+    needed.then_some(Alert::EventUnheld {
+        task,
+        onset: event.created_at,
+        event: event.id,
+    })
 }
 
 impl Kernel {
@@ -237,7 +247,7 @@ impl Kernel {
         if task.is_none_or(|(task, _)| task.state == TaskState::Cancelled) {
             return Ok(Vec::new());
         }
-        self.select_indexed(&IndexEntry::OperationTask(id), |row| {
+        let mut standing = self.select_indexed(&IndexEntry::OperationTask(id), |row| {
             let (operation, _) = unpack::<Operation>(row)?;
             if operation.task != id {
                 return Err(KernelError::Unavailable);
@@ -252,21 +262,80 @@ impl Kernel {
             let Some(note) = note else { return Ok(None) };
             let note = self.load::<Note>(&Key::Note(note))?;
             Ok(note.map(|_| StandingAlert::new(alert, true)))
+        })?;
+        standing.extend(self.unheld_events(id)?);
+        Ok(standing)
+    }
+
+    /// `unheld_events` returns the alert of each pending event of `task` whose note stands and whose payload is missing.
+    /// It reads the payload of an event only where its note stands.
+    pub(crate) fn unheld_events(&self, task: TaskId) -> Result<Vec<StandingAlert>, KernelError> {
+        self.select_indexed(&IndexEntry::PendingEventTask(task), |row| {
+            let (event, _) = unpack::<Event>(row)?;
+            let Some(alert) = unheld_event_alert(&event, task) else {
+                return Ok(None);
+            };
+            let noted = match alert.id() {
+                Some(id) => self.load::<Note>(&Key::Note(id))?.is_some(),
+                None => false,
+            };
+            let lost = noted && !self.holds_payload(&event)?;
+            Ok(lost.then(|| StandingAlert::new(alert, true)))
         })
+    }
+
+    fn holds_payload(&self, event: &Event) -> Result<bool, KernelError> {
+        match self.payload_stands(event) {
+            Ok(()) => Ok(true),
+            Err(KernelError::PayloadMissing) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `payloads_stand` raises the alert of each event in `events` that `unheld_event_alert` selects and whose payload
+    /// is missing, and then returns `PayloadMissing`. An error from `load` or `holds_payload` ends the call at that
+    /// event. `payloads_stand` drops an error from `raise`.
+    pub(crate) fn payloads_stand(
+        &self,
+        lease: &Lease,
+        events: &[EventId],
+    ) -> Result<(), KernelError> {
+        let mut answer = Ok(());
+        for &id in events {
+            let Some((event, _)) = self.load::<Event>(&Key::Event(id))? else {
+                continue;
+            };
+            if let Some(alert) = unheld_event_alert(&event, lease.task)
+                && !self.holds_payload(&event)?
+            {
+                let _ = self.raise(&alert, event.scope, event.compartment);
+                answer = Err(KernelError::PayloadMissing);
+            }
+        }
+        answer
     }
 
     pub(crate) fn raise_unheld(&self, operation: &Operation) -> Result<(), KernelError> {
         let alert = unheld_alert(operation);
+        self.raise(&alert, operation.scope, operation.compartment)
+    }
+
+    fn raise(
+        &self,
+        alert: &Alert,
+        scope: ScopeId,
+        compartment: CompartmentId,
+    ) -> Result<(), KernelError> {
         let id = alert.id().ok_or(KernelError::OutOfRange)?;
         if self.load::<Note>(&Key::Note(id))?.is_some() {
             return Ok(());
         }
         let note = alert
-            .note(operation.scope, operation.compartment, self.now()?)
+            .note(scope, compartment, self.now()?)
             .ok_or(KernelError::OutOfRange)?;
         self.ports
             .blob_store
-            .put(operation.compartment, alert.text().as_bytes())
+            .put(compartment, alert.text().as_bytes())
             .map_err(unavailable)?;
         let put = Transaction::new().put(Record::Note(note), Expect::Absent);
         self.ports.record_store.commit(put).map_err(commit_error)

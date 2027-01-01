@@ -1,8 +1,8 @@
 //! Each onset of a watched condition is one `Note`, whose id derives from the facts that fix the onset.
 
 use super::{
-    CompartmentId, ContentHash, FencingToken, Key, Note, NoteId, OperationId, ScopeId, SourceId,
-    TaskId, Timestamp,
+    CompartmentId, ContentHash, EventId, FencingToken, Key, Note, NoteId, OperationId, ScopeId,
+    SourceId, TaskId, Timestamp,
 };
 
 /// The version of the encoding that an alert id's draw hashes. A change of the encoding takes a new version.
@@ -21,7 +21,8 @@ pub enum AlertKind {
     Budget,
     /// `claim` refuses a task at or above `RESTART_BOUND` grants since its last committed step.
     RestartBound,
-    /// `dispatch` answered `PayloadMissing` for an operation.
+    /// `dispatch` answered `PayloadMissing` for an operation, or `payloads_stand` found a pending event's payload
+    /// missing.
     OperationUnheld,
 }
 
@@ -58,7 +59,7 @@ impl AlertKind {
 /// scope's record, 0 where the record is absent. For a budget alert, `version` is the store version of the scope
 /// row that the refusing plan read. A restart alert is about a task, and `token` is the fencing token of the
 /// task's last grant, so each stand of a task at the bound has its own alert. An unheld alert is about the task of
-/// `operation`, and `onset` is that operation's `created_at`.
+/// `operation` or of `event`, and `onset` is that record's `created_at`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Alert {
     StaleIntake {
@@ -89,6 +90,11 @@ pub enum Alert {
         onset: Timestamp,
         operation: OperationId,
     },
+    EventUnheld {
+        task: TaskId,
+        onset: Timestamp,
+        event: EventId,
+    },
 }
 
 impl Alert {
@@ -100,7 +106,7 @@ impl Alert {
             Self::Pause { .. } => AlertKind::Pause,
             Self::Budget { .. } => AlertKind::Budget,
             Self::RestartBound { .. } => AlertKind::RestartBound,
-            Self::OperationUnheld { .. } => AlertKind::OperationUnheld,
+            Self::OperationUnheld { .. } | Self::EventUnheld { .. } => AlertKind::OperationUnheld,
         }
     }
 
@@ -112,14 +118,14 @@ impl Alert {
                 Key::SourceCursor(source.clone())
             }
             Self::Pause { scope, .. } | Self::Budget { scope, .. } => Key::Scope(*scope),
-            Self::RestartBound { task, .. } | Self::OperationUnheld { task, .. } => {
-                Key::Task(*task)
-            }
+            Self::RestartBound { task, .. }
+            | Self::OperationUnheld { task, .. }
+            | Self::EventUnheld { task, .. } => Key::Task(*task),
         }
     }
 
-    /// The scope's creation time for a budget alert, the task's creation time for a restart alert, the operation's
-    /// creation time for an unheld alert, or the start of the condition for other kinds.
+    /// The scope's creation time for a budget alert, the task's creation time for a restart alert, the creation time
+    /// of the operation or the event for an unheld alert, or the start of the condition for other kinds.
     #[must_use]
     pub const fn onset(&self) -> Timestamp {
         match self {
@@ -128,7 +134,8 @@ impl Alert {
             | Self::Pause { onset, .. }
             | Self::Budget { onset, .. }
             | Self::RestartBound { onset, .. }
-            | Self::OperationUnheld { onset, .. } => *onset,
+            | Self::OperationUnheld { onset, .. }
+            | Self::EventUnheld { onset, .. } => *onset,
         }
     }
 
@@ -143,7 +150,7 @@ impl Alert {
     /// as its length in 8 little-endian bytes and its bytes: the kind's code; the subject's record kind code
     /// followed by its key bytes; and for a pause the expected store version, for a budget alert the observed
     /// store version, for a restart alert the fencing token, in 8 little-endian bytes; and for an unheld alert the
-    /// bytes of the operation id. The onset
+    /// bytes of the operation id or of the event id. The onset
     /// stands in the id's time and stays out of the digest, so every evaluation of one episode gives one id.
     #[must_use]
     pub fn id(&self) -> Option<NoteId> {
@@ -163,6 +170,7 @@ impl Alert {
             Self::Budget { version, .. } => field(&version.to_le_bytes()),
             Self::RestartBound { token, .. } => field(&token.get().to_le_bytes()),
             Self::OperationUnheld { operation, .. } => field(operation.as_bytes()),
+            Self::EventUnheld { event, .. } => field(&event.to_bytes()),
             Self::StaleIntake { .. } | Self::OldWork { .. } => {}
         }
         let digest = hasher.finalize();
@@ -174,7 +182,7 @@ impl Alert {
     /// The alert's note in `scope` and `compartment`, the subject's, at the store's time `at`: the derived id,
     /// the hash of the kind's text as `body`, the subject's key as its one source and no subject id. `None`
     /// where the id is `None`. The caller puts the text into that compartment's blob store before the commit.
-    /// An unheld alert's note uses the operation's `scope` and `compartment`.
+    /// An unheld alert's note uses the `scope` and `compartment` of the operation or the event.
     #[must_use]
     pub fn note(&self, scope: ScopeId, compartment: CompartmentId, at: Timestamp) -> Option<Note> {
         let body = ContentHash::of(self.text().as_bytes());

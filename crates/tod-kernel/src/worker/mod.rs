@@ -448,6 +448,13 @@ impl Worker {
                     *walk = self.claim_walk;
                     continue;
                 }
+                if row.grants_since_step > 0 {
+                    match self.kernel.unheld_events(task) {
+                        Ok(lost) if lost.is_empty() => {}
+                        Ok(_) => continue,
+                        Err(_) => return Some((Phase::Seeking, PassKind::Idle)),
+                    }
+                }
                 called = true;
                 match self.kernel.claim(task) {
                     Ok(lease) => {
@@ -564,7 +571,9 @@ impl Worker {
     /// worker's policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
+        let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
+        self.kernel.payloads_stand(lease, &wake.pending_events)?;
+        let owner = wake.task;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
