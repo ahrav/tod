@@ -406,9 +406,10 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   line with no row there, stop (played once at each of the two lines, on a half-made copy laid by hand).
 
   **A holder of a compartment's file,** `<data>/blobs/<id>.db` with its `-wal` and `-shm`, on a stopped root, ends by *End* of
-  `README.md`. Good end: that of *End*, and the read that named the process, said again, names
-  none. Where it still names that id, or a new one, as where a launcher starts it again, hold the launcher off and end it once more. At
-  a third row stop (these three ends not played). Nothing here moves `<data>`, so a mount point is no stop. Go back to the step that sent you.
+  `README.md`. Good end: first that of *End* for each process that the read named, and then that read, said again, has no fault and
+  names none. Where it names one, as where a launcher starts it again, hold the launcher off, end that one too, and read once more. At a
+  process in this third read stop (these three ends played on files laid by hand). Nothing here moves `<data>`, so a mount point is no
+  stop. Go back to the step that sent you.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`first_steps`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,

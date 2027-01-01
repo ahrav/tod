@@ -89,8 +89,8 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   payloads (decision file 677, "The limits"). KILL leaves the log and costs a reader nothing. A mount point is a stop by the step alone.
   - *Ahead of the signal,* since an id can pass to another process: right behind the read write down the id with the line that
     `ps -o lstart=,args= -p <pid>` prints, the start and the command line. Whoever sends the signal says that `ps` again directly ahead of
-    it. At another line, one with another start among them, or at none send nothing, and take the read again. A short time stays open between
-    the two. Where `kill` prints an error, stop.
+    it. At another line, one with another start among them, or at none send nothing, and take the read again: an id that it names no more has
+    ended only at the good end of the last point. A short time stays open between that `ps` and the signal. Where `kill` prints an error, stop.
   - *A `tod serve` that a hand started* (step 7 there), told by its command line, ends by a plain `kill <pid>` behind the same `ps`: a
     KILL inside a provider call can charge a whole reservation, and the service's own close syncs the main file or leaves the log
     (decision file 682). It waits for a call, up to 47 s: send nothing more in that time. On a configured root with a front take "The
@@ -98,11 +98,12 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   - *Another person's program:* stop, since its owner ends it, by this rule too. The read changed nothing on the root.
     Write its process id and the line of that `ps` into the deployment's record, ask whose it is, and hand this rule over with it.
   - *Behind the signal,* the KILL or the plain `kill <pid>`, say two reads in this order: the read again, and `ps -o s=,nlwp= -p <pid>`,
-    the state of the process and the count of its threads. Good end: the read names the process no more, and that `ps` prints nothing, at
-    status 1, or `Z` and a count of 1, an ended process whose parent has not read its end. At `Z` and a count above 1 its first thread has
-    ended, and another one still runs and can write, and the read can pass it by (played ahead of a KILL, with root's rights and without
-    them). At any other print than the good end say both again in this order, with no new signal, and stop where the good end is not met
-    then either, for a `tod serve` only behind the 47 s above.
+    the state of the process and the count of its threads. Good end: the read has no fault and names the process no more, and that `ps`
+    prints `Z` and a count of 1, an ended process whose parent has not read its end, or nothing, at status 1, where `kill -0 <pid>`, which
+    sends no signal, then prints `No such process`: a `ps` that cannot read a live process prints nothing too. At `Z` and a count above 1
+    its first thread has ended, another one may still write, and the read can pass it by (played ahead of a KILL, with root's rights and
+    without them). At any other print than the good end say all of it again in this order, with no new signal, for a `tod serve` once 47 s
+    have passed since its signal. Stop where the good end is not met then either.
 
   Two programs stand outside this rule, since neither has a store's file open. The flush session of step 3 of
   `a-start-refused-by-the-word-rows.md` ends by its `quit`. A pass of `the-carry-word.md` that you started ends by `kill <pid>`. A mark
