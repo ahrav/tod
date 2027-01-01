@@ -6045,7 +6045,12 @@ mod acceptance {
                     "other bytes: {other}"
                 );
                 assert_eq!(hand.answered(2), RunReply::Refused(RunRefusal::Invalid));
-                assert_eq!(hand.puts.gets()[reads..], [hash], "other bytes: {other}");
+                // `commit_own_step` makes the first read, and `payloads_stand` the second.
+                assert_eq!(
+                    hand.puts.gets()[reads..],
+                    [hash, hash],
+                    "the step and then the look behind it, other bytes: {other}"
+                );
                 assert_eq!(
                     world.rig.row(&Key::Event(event)),
                     row,
@@ -7382,7 +7387,12 @@ mod acceptance {
                      read of the jobs; a revocation inside the command's read ends the repeat \
                      quietly, and the wake reads the jobs again"
                 );
-                assert_eq!(fresh.puts.gets(), [], "no pass reads the command whole");
+                let payload = [ContentHash::of(b"stored")];
+                assert_eq!(
+                    fresh.puts.gets(),
+                    payload,
+                    "the event's payload alone is read whole"
+                );
                 assert_eq!(world.submitted().len(), 1, "no repeat after revocation");
                 assert_eq!(world.rig.wait(stored.job).state, WaitState::Open);
             }
@@ -10072,7 +10082,12 @@ mod acceptance {
                 );
                 world.at(world.expiry(task) + 1);
             }
-            assert_eq!(fresh.puts.gets(), [], "the waking pass reads no blob whole");
+            let payload = ContentHash::of(b"stored");
+            assert_eq!(
+                fresh.puts.gets(),
+                [payload; 2],
+                "each waking pass reads the event's payload whole and no other blob"
+            );
             assert!(probed.sent().is_empty(), "no submit of the command");
             assert_eq!(world.submitted().len(), 1, "no submit");
             assert_eq!(world.rig.wait(job).state, WaitState::Open, "no cancel");
@@ -10203,9 +10218,11 @@ mod acceptance {
                      of the repeat lets the wake read them again"
                 );
                 assert!(
-                    fresh.puts.withins().is_empty() && fresh.puts.gets().is_empty(),
+                    fresh.puts.withins().is_empty(),
                     "{leg}: no read of the command"
                 );
+                let payload = [ContentHash::of(b"stored")];
+                assert_eq!(fresh.puts.gets(), payload, "{leg}: the event's payload");
                 assert!(probed.sent().is_empty(), "{leg}: no submit");
                 assert_eq!(world.submitted().len(), 1, "{leg}");
                 assert_eq!(world.rig.wait(job).state, WaitState::Open, "{leg}");
