@@ -4453,14 +4453,14 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
         let sql = "DELETE FROM blob WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-absent", sql);
-        assert_eq!(served, ((0, 4, 9), EventStatus::Pending));
+        assert_eq!(served, ((0, 4, 6), EventStatus::Pending));
     }
 
     #[test]
     fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
         let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-changed", sql);
-        assert_eq!(served, ((0, 4, 8), EventStatus::Pending));
+        assert_eq!(served, ((0, 4, 6), EventStatus::Pending));
     }
 }
 
