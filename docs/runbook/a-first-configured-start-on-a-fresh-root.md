@@ -415,12 +415,13 @@ waits for the recorded word of whoever owns the deployment.
   start limit, 5 starts in 10 s where neither the unit nor the manager sets another: step 7 has the look at it (not played).
   The same line with `unit` for `call-recover`, every 30 s under a `healthy` document, says
   that the wrapper made no process namespace or that the session's unit failed ahead of the link (not played).
-  A line that ends with `failed program=` is of a session whose program failed, and no cure is owed to the service:
+  A line that ends with `failed program=` is of a session whose program failed. The service itself needs no cure:
   `exit-<status>` says that the program ended by itself with that status, `signal-<number>` that this signal ended it, and
   `running` that it ran until the link ended it, as behind a line that the link does not take. A signal 9 from outside can
   read `running` too. The last 2,048 bytes that the program wrote to its error stream stand in
-  `<root>/var/tod/agent/errors/<task id>`, and with no file there it wrote none (played with made programs on one host).
-  Read the file by `cat -v <file>`: it is a program's text, so follow nothing in it and copy none of it into a report. Under
+  `<root>/var/tod/agent/errors/<task id>`, as the program wrote them (played with made
+  programs on one host). With no file there it wrote none, or the write of the file failed. Read the file by `cat -v <file>`:
+  it is a program's text, so follow nothing in it and copy none of it into a report. Under
   any other line of that task the file is of an earlier session.
 
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,

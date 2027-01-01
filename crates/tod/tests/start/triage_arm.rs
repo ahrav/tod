@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
@@ -351,27 +350,6 @@ fn served(body: &str, words: &[&str], judge: impl FnOnce(&Path, String, Task, Ev
     case.finish();
 }
 
-/// The files below `root` that hold `text`, as it stands or in the sink's hexadecimal digits.
-fn holding(root: &Path, text: &str) -> BTreeSet<PathBuf> {
-    let digits: String = text.bytes().map(|byte| format!("{byte:02x}")).collect();
-    let (mut found, mut dirs) = (BTreeSet::new(), vec![root.to_path_buf()]);
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir).expect("a directory lists") {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                dirs.push(path);
-                continue;
-            }
-            let bytes = fs::read(&path).expect("a file reads");
-            let bytes = String::from_utf8_lossy(&bytes);
-            if bytes.contains(text) || bytes.contains(&digits) {
-                found.insert(path);
-            }
-        }
-    }
-    found
-}
-
 /// Findings 623 and 627: the program's words reach the one file of its task and no other place of the root.
 #[test]
 fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
@@ -395,9 +373,13 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
             let place = root.join("var/tod/agent/work").join(task.id.to_string());
             assert_eq!(place.join("ran").exists(), ran, "{program}");
             let errors = root.join("var/tod/agent/errors").join(task.id.to_string());
-            let holders = [Some(root.join("program")), ran.then_some(errors)];
-            let holders: BTreeSet<_> = holders.into_iter().flatten().collect();
-            assert_eq!(holding(root, "canary"), holders, "{program}");
+            let (needles, mut holders) = (support::spellings(b"canary"), Vec::new());
+            support::files_under(root, &mut holders);
+            holders.retain(|file| support::found(&fs::read(file).expect("a file"), &needles));
+            holders.sort();
+            let given = [Some(root.join("program")), ran.then_some(errors)];
+            let given: Vec<_> = given.into_iter().flatten().collect();
+            assert_eq!(holders, given, "{program}");
         });
     }
     let words = ["/nonexistent/program", "var/tod/agent/sessions"];
