@@ -639,7 +639,7 @@ fn a_failed_turn_ends_the_program_and_hands_no_document() {
     ];
     let linked = Linked::new("link-failed", &acts);
     let fifo = guarded("the program's start", &linked.fifo);
-    assert_eq!(linked.failed(), ProgramEnd::Running);
+    assert_eq!(linked.failed(), ProgramEnd::Killed);
     closed(&linked.frames);
     Linked::gone(fifo);
     assert_eq!(linked.child.ended().status.code(), Some(0));
@@ -687,7 +687,7 @@ fn a_pairs_name_and_the_programs_path_keep_a_literal_port() {
     // `cp` closes its output ahead of its exit, so the link can find it running.
     let ended = linked.failed();
     assert!(
-        matches!(ended, ProgramEnd::Exit(0) | ProgramEnd::Running),
+        matches!(ended, ProgramEnd::Exit(0) | ProgramEnd::Killed),
         "{ended:?}"
     );
     closed(&linked.frames);
@@ -935,7 +935,7 @@ fn a_body_cut_short_of_its_stated_length_ends_the_link_as_a_failed_turn() {
     let linked = Linked::new("link-cut", &[Act::Cut, Act::Hang]);
     let fifo = guarded("the program's start", &linked.fifo);
     let fifo = marked(fifo);
-    assert_eq!(linked.failed(), ProgramEnd::Running);
+    assert_eq!(linked.failed(), ProgramEnd::Killed);
     closed(&linked.frames);
     Linked::gone(fifo);
     assert_eq!(linked.child.ended().status.code(), Some(0));

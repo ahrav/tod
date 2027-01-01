@@ -60,7 +60,7 @@ fn the_line_of_a_failed_session_says_how_its_program_ended() {
             "read -r ask; (until grep -q '^State:.Z' /proc/$$/status; do :; done) & kill -9 $$";
         failing.runs(killed, none, "failed program=signal-9");
         let stays = "echo a line of plain text; exec sleep 600";
-        failing.runs(stays, none, "failed program=running");
+        failing.runs(stays, none, "failed program=killed");
         failing.0.finish();
     });
 }

@@ -44,7 +44,7 @@ sends events to one. One file holds one procedure:
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or
   the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
 - The same point 10: a line of the service ends with `no result: failed program=exit-<status>`, `program=signal-<number>` or
-  `program=running`. A session's program failed, and the point names the file that holds its last words.
+  `program=killed`. A session's program failed, and the point names the file that holds its last words.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line

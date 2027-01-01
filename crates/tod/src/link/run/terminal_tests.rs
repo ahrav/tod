@@ -61,7 +61,7 @@ fn a_peer_that_receives_the_complete_end_cannot_claim_the_exit_or_append_a_call(
 fn signal_9_reads_as_the_links_kill_unless_the_program_had_ended_ahead_of_it() {
     for (raw, before, expected) in [
         (9, true, ProgramEnd::Signal(9)),
-        (9, false, ProgramEnd::Running),
+        (9, false, ProgramEnd::Killed),
         (15, false, ProgramEnd::Signal(15)),
         (3 << 8, false, ProgramEnd::Exit(3)),
     ] {

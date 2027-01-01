@@ -156,12 +156,12 @@ impl Errors {
     }
 }
 
-/// `before` says that the program had ended ahead of the link's kill. Without it signal 9 reads as that kill.
+/// `before` says that the program had ended ahead of the link's kill. Without it signal 9 can be that kill.
 fn ended(status: ExitStatus, before: bool) -> ProgramEnd {
     const KILL: i32 = 9;
     match (status.code(), status.signal().unwrap_or_default()) {
         (Some(code), _) => ProgramEnd::Exit(code),
-        (None, KILL) if !before => ProgramEnd::Running,
+        (None, KILL) if !before => ProgramEnd::Killed,
         (None, signal) => ProgramEnd::Signal(signal),
     }
 }

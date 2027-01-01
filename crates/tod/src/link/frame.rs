@@ -65,7 +65,7 @@ pub fn write_failed(output: &mut impl Write, ended: ProgramEnd, words: &[u8]) ->
     let (kind, number) = match ended {
         ProgramEnd::Exit(status) => (0, status),
         ProgramEnd::Signal(signal) => (1, signal),
-        ProgramEnd::Running => (2, 0),
+        ProgramEnd::Killed => (2, 0),
     };
     let body = [&[kind][..], &number.to_le_bytes(), words].concat();
     write(output, FAILED, &body)
@@ -111,7 +111,7 @@ fn failed(body: &[u8]) -> Result<LinkFrame, FrameFault> {
     let ended = match (kind, i32::from_le_bytes(*number)) {
         (0, status) => ProgramEnd::Exit(status),
         (1, signal) => ProgramEnd::Signal(signal),
-        (2, 0) => ProgramEnd::Running,
+        (2, 0) => ProgramEnd::Killed,
         _ => return Err(FrameFault::End),
     };
     let words = words.to_vec();
@@ -236,7 +236,7 @@ mod tests {
         for (body, ended) in [
             ([0, 3, 0, 0, 0], ProgramEnd::Exit(3)),
             ([1, 9, 0, 0, 0], ProgramEnd::Signal(9)),
-            ([2, 0, 0, 0, 0], ProgramEnd::Running),
+            ([2, 0, 0, 0, 0], ProgramEnd::Killed),
         ] {
             let mut frame = Vec::new();
             write_failed(&mut frame, ended, b"\xff").expect("a failed frame");
@@ -246,7 +246,7 @@ mod tests {
             assert_eq!(read_link(&mut &*frame), Ok(expected));
         }
         let mut most = Vec::new();
-        write_failed(&mut most, ProgramEnd::Running, &[7; WORDS_MAX]).expect("a failed frame");
+        write_failed(&mut most, ProgramEnd::Killed, &[7; WORDS_MAX]).expect("a failed frame");
         assert!(read_link(&mut &*most).is_ok(), "words at the bound");
         for body in [[3, 0, 0, 0, 0], [2, 1, 0, 0, 0]] {
             let frame = [&header(FAILED, 5)[..], &body].concat();

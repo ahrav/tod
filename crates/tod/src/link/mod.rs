@@ -38,10 +38,10 @@ pub enum TurnEnd {
     Cancelled = 5,
 }
 
-/// How the program of a failed turn ended: with an exit status, by a signal, or by the link's kill while it ran.
+/// How the program of a failed turn ended. `Killed` is signal 9 where the link had seen no end ahead of its own kill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramEnd {
     Exit(i32),
     Signal(i32),
-    Running,
+    Killed,
 }

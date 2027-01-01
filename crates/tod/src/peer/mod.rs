@@ -61,7 +61,7 @@ impl Ended {
                     Cause::Program(ProgramEnd::Signal(signal)) => {
                         format!(" program=signal-{signal}")
                     }
-                    Cause::Program(ProgramEnd::Running) => " program=running".to_owned(),
+                    Cause::Program(ProgramEnd::Killed) => " program=killed".to_owned(),
                     _ => String::new(),
                 };
                 let word = cause.word();

@@ -78,7 +78,7 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
         ),
         (
             (vec![5, 5, 0, 0, 0, 2, 0, 0, 0, 0], vec![]),
-            "failed program=running",
+            "failed program=killed",
         ),
         ((vec![], vec![]), "link"),
         ((call(b"body")[..3].to_vec(), vec![]), "link"),

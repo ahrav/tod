@@ -3,8 +3,7 @@ Area: Service
 
 Ticket 745, an addition to the service of issue #209. A program that ends at its start, one that a signal ends, one that
 writes a line the link does not take and one that answers wrongly gave one line, and their error stream went to the null
-device. Now the line names the end, and the last 2,048 bytes of the stream stand in a file that no session of the root
-reads.
+device. Now the line names the end, and the last 2,048 bytes of the stream stand in a file that no session reads.
 
 ## The frame
 
@@ -15,7 +14,7 @@ hold it open. One row joins the table of `512-the-link-and-its-parent-speak-thre
 
 | Direction | Kind byte | Kind | Body | Length in bytes |
 |---|---|---|---|---|
-| link to parent | 5 | a failed turn | one byte (0 a status, 1 a signal, 2 running), four bytes of the number, the words | 5 to 2,053 |
+| link to parent | 5 | a failed turn | one byte (0 a status, 1 a signal, 2 killed), four bytes of the number, the words | 5 to 2,053 |
 
 It is the last frame, in the place of an end frame, where the turn ended `Failed`. Where the system refuses the link its
 kill or its wait, the link knows no end, and the landed end frame `failed` stands with no words. The peer reads the
@@ -27,11 +26,12 @@ The course hears `TurnEnd::Failed` with no document, as before.
 | The line ends with | How the program ended |
 |---|---|
 | `failed program=exit-<status>` | it ended by itself with that status |
-| `failed program=signal-<number>` | that signal ended it |
-| `failed program=running` | it ran until the link ended it |
+| `failed program=signal-<number>` | that signal ended it, and for signal 9 the link's look had seen the end |
+| `failed program=killed` | signal 9 ended it, and the look had seen no end: the link ended it, or something else did in that moment |
 
 `Session::end_by_turn` looks with `try_wait`, then kills and waits. A status of a program that was ending stands, since a
-kill behind it changes nothing. Signal 9 behind a look that found the program running reads as the link's own kill.
+kill behind it changes nothing. The link's own kill is signal 9 too. The ticket's word for the third was `running`. The
+lead ruled `killed`, since under `running` the line would claim what nobody saw.
 
 The peer, outside the unit, writes the words as they are to `<root>/var/tod/agent/errors/<task>`, a new file of mode 0600
 in the place of the task's older one. With no words it removes the older one. A start makes `errors` at mode 0700 beside
@@ -46,9 +46,9 @@ They enter no line, document, alert, report or prompt, and no file below `sessio
   copy of a root carries the files.
 - A task has one file at most, and no rule ends a file by its age. Each other end, a session with its step among them,
   leaves an older file where it is. So a file belongs to the last line of its task that holds `program=`.
-- A signal 9 from outside reads `running` where the program's end is not complete at the look: one that comes between the
-  look and the kill, and one just ahead of the look. On one loaded host 37 of 400 programs that ended themselves by it did.
-- A program that closes its output, lives on and would have ended by itself reads `running` where the kill meets it.
+- A signal 9 from outside, such as a kill by the unit's memory limit, reads `killed` where the program's end is not
+  complete at the look. On one loaded host 37 of 400 programs that ended themselves by it did, and on the idle one none of 800.
+- A program that closes its output, lives on and would have ended by itself reads `killed` where the kill meets it.
 - A process that the program left behind meets a closed pipe at its next write once the link has ended.
 
 ## The sentences that end

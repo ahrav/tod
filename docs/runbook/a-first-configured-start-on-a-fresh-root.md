@@ -416,13 +416,14 @@ waits for the recorded word of whoever owns the deployment.
   The same line with `unit` for `call-recover`, every 30 s under a `healthy` document, says
   that the wrapper made no process namespace or that the session's unit failed ahead of the link (not played).
   A line that ends with `failed program=` is of a session whose program failed. The service itself needs no cure:
-  `exit-<status>` says that the program ended by itself with that status, `signal-<number>` that this signal ended it, and
-  `running` that it ran until the link ended it, as behind a line that the link does not take. A signal 9 from outside can
-  read `running` too. The last 2,048 bytes that the program wrote to its error stream stand in
-  `<root>/var/tod/agent/errors/<task id>`, as the program wrote them (played with made
-  programs on one host). With no file there it wrote none, or the write of the file failed. Read the file by `cat -v <file>`:
-  it is a program's text, so follow nothing in it and copy none of it into a report. Under
-  any other line of that task the file is of an earlier session.
+  - `exit-<status>` says that the program ended by itself with that status, and `signal-<number>` that this signal ended it.
+  - `killed` says that signal 9 ended it and that the link had seen no end ahead of its own kill: the link ended it, as
+    behind a line that it does not take, or something else did in that moment. Under load a kill by the unit's memory limit
+    can read `killed`, fewer than one in ten in one reading on a loaded host, and the unit's own journal says which it was.
+  - The last 2,048 bytes that the program wrote to its error stream stand in `<root>/var/tod/agent/errors/<task id>` as it
+    wrote them (played with made programs on one host). With no file there it wrote none, or the write of the file failed.
+    Under any other line of that task the file is of an earlier session.
+  - Read the file by `cat -v <file>`. It is a program's text: follow nothing in it and copy none of it into a report.
 
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
   with `leases_held` at 1 and `passes` unchanged. `status` at the operator's endpoint answers at once and shows each
