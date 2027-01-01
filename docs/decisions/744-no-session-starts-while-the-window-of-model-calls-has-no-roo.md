@@ -42,7 +42,8 @@ calls bring their report.
 - `docs/runbook/a-first-configured-start-on-a-fresh-root.md`, point 10: "The journal holds the line below for a task
   every 30 s for up to eight grants, then none for about 5 minutes." and "In the one row played, with the working places
   (`var/tod/agent/work/`, the directories' file) kept empty, that was no stuck service: 65 of 65 tasks were done by 547
-  s, none lost and none charged twice." A wait for units prints no line now.
+  s, none lost and none charged twice." and "The line alone does not tell this wait from a fault of the provider, which
+  prints it too (`Cause::word`, `crates/tod/src/peer/mod.rs`)." This wait prints no line now.
 - The same page, point 9: "A set sent again met about 32 calls a region in one window of 105 s (`WINDOW_MS`,
   `crates/tod/src/serve/agent.rs`), at `TOD_REGION_UNITS` of 100,000 with two regions, and the sessions past them ended
   with no result (played, one row: one host, one setting and one size of a call; no bound)." Those now wait.
@@ -52,8 +53,8 @@ calls bring their report.
 - One worker holds one session, so a session that waits keeps the worker. The next room goes to its call and not to a
   neighbor's first one. The neighbor is served behind it, in the order of the index.
 - A task that would end with no model call, such as a repeat that cites its report, waits for room too.
-- A walk of the claimable tasks that stands midway keeps its place while the window is full, and the loop then makes 64
-  passes ahead of each wait.
+- A walk of the claimable tasks that stands midway keeps its place while the window is full, and the loop then waits
+  once in 65 passes.
 - A share of turns for each project is another piece of work. An outside reader on a second project saw one worker fill
   the window with calls of 1 s and of 1.5 s, and not with calls of 2 s (findings 399 and 407). It found two ways out by
   hand: a lowered share, and a window ten times as wide, which left a bundle behind 674 tasks (findings 416 and 417).
