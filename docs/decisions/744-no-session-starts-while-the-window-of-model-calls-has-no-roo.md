@@ -14,8 +14,7 @@ id and records nothing. It answers `Ok`, `Overloaded` with no room now, or `Inva
 
 - *Ahead of a claim.* Under `Overloaded`, `claim` returns ahead of its first read. The pass goes on with its take-in.
 - *At a provider call of a running session.* Under `Overloaded` the request stays pending and the pass reads `Quiet`.
-  Each later pass renews the lease where that is due, takes in and asks again. A call that reads `Invalid` is relayed at
-  once. So is a waiting call once the store is paused: two runbook pages give a pause 60 s to bring `leases_held` to 0.
+  Each later pass renews a due lease, takes in and asks again. A call that reads `Invalid` is relayed at once.
 
 **What a first call weighs.** The look ahead of a claim takes the longest first body that this worker has polled, and 0
 bytes ahead of the first one, which leaves the framing and the output limit. A first body above a region's whole budget
@@ -27,18 +26,20 @@ The loop passes at least every 5,000 ms, a call ends by 45,000 ms and its reap b
 about 157,000 ms behind its request. The configuration of the placed program sets both of its timeouts to 1,200,000 ms
 (ticket 553, line DH-13, on a worker). That is a reading of a setting, and no play of the wait is made yet.
 
-**What still counts.** A call that finds no room at the end of its wait, a refusal of the provider and a session that
-ends at the run's limit of 600,000 ms each end as before, and the grant counts toward the eighth. The run's limit and
-the unit's own go on while a call waits.
+**A pause ends the wait of a call.** Once the store is paused, the next pass relays the waiting call and the pause
+refuses it. The runbook pages `a-deploy-of-a-new-build.md` and `a-scope-at-its-cap.md` give a pause 60 s to bring
+`leases_held` to 0, and have the operator stop where it does not.
 
-**Why a wait and no count taken back.** A session that needs more calls than one window gives would be cut, start anew,
-pay again and be cut again, with no count that ends it. The count is the one bound on that cost. With the wait the paid
-calls bring their report.
+**What still counts.** A call with no room at the end of its wait, a refusal of the provider and a session at the run's
+limit of 600,000 ms each end as before, and the grant counts. That limit and the unit's own go on while a call waits.
+
+**Why a wait and no count taken back.** A session that needs more calls than one window gives would be cut, pay again
+and be cut again, and the count is the one bound on that cost. With a wait its paid calls bring their report.
 
 **The landed sentences that end.**
 
 - `671-a-running-pass-with-a-renewal-left-due-hands-out-no-provider.md`: "Once the renewal stands, that pass takes in by
-  the rule of #276 and relays the call." It relays a provider call that has room or has waited one window.
+  the rule of #276 and relays the call." It relays a provider call by the rules above.
 - `docs/runbook/a-first-configured-start-on-a-fresh-root.md`, point 10: "The journal holds the line below for a task
   every 30 s for up to eight grants, then none for about 5 minutes." and "In the one row played, with the working places
   (`var/tod/agent/work/`, the directories' file) kept empty, that was no stuck service: 65 of 65 tasks were done by 547
@@ -53,8 +54,7 @@ calls bring their report.
 - One worker holds one session, so a session that waits keeps the worker. The next room goes to its call and not to a
   neighbor's first one. The neighbor is served behind it, in the order of the index.
 - A task that would end with no model call, such as a repeat that cites its report, waits for room too.
-- A walk of the claimable tasks that stands midway keeps its place while the window is full, and the loop then waits
-  once in 65 passes.
+- A walk of the claimable tasks that stands midway keeps its place, and the loop waits once in 65 passes meanwhile.
 - A share of turns for each project is another piece of work. An outside reader on a second project saw one worker fill
   the window with calls of 1 s and of 1.5 s, and not with calls of 2 s (findings 399 and 407). It found two ways out by
   hand: a lowered share, and a window ten times as wide, which left a bundle behind 674 tasks (findings 416 and 417).
