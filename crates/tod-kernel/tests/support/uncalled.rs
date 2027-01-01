@@ -13,7 +13,7 @@ use tod_core::ports::intake::{Batch, Intake};
 use tod_core::ports::model_access::{ModelAccess, ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, IndexEntry, PageLimit, PendingEvent, PendingSummary, RecordKind,
-    RecordStore, Transaction, Versioned,
+    RecordStore, TaskRow, Transaction, Versioned,
 };
 use tod_core::ports::sandbox::{
     JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submitted,
@@ -119,6 +119,10 @@ fail_on_use!(GetOnly, RecordStore {
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
         self.inner.get(key)
     }
+
+    fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {
+        self.inner.task_row(task)
+    }
 }
     fn max_version() -> u64;
     fn now() -> Result<Timestamp, PortError>;
@@ -133,5 +137,7 @@ fail_on_use!(GetOnly, RecordStore {
     fn pending_of(&SourceId, Option<EventId>, PageLimit) -> Result<Vec<PendingEvent>, PortError>;
     fn records_due(DueIndex, Timestamp, Option<&(Timestamp, Key)>, PageLimit)
         -> Result<Vec<Versioned>, PortError>;
+    fn due_tasks(DueIndex, Timestamp, Option<&(Timestamp, Key)>, PageLimit)
+        -> Result<Vec<(Timestamp, TaskRow)>, PortError>;
     fn commit(Transaction) -> Result<(), CommitError>;
 );

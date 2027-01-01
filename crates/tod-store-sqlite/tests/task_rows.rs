@@ -139,7 +139,7 @@ fn a_bad_cell_is_damage_on_both_reads_also_beside_a_body_that_does_not_decode() 
                 true => page(&store).is_err(),
             };
             let fault = store.fault().map(|fault| (fault.phase(), fault.class()));
-            let damage = Some((Phase::Read, ErrorClass::Corrupt)).filter(|_| damaged);
+            let damage = damaged.then_some((Phase::Read, ErrorClass::Corrupt));
             assert_eq!(
                 (failed, fault),
                 (damaged, damage),

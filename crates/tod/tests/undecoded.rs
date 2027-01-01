@@ -291,6 +291,10 @@ impl Root {
     }
 
     fn event(&self, n: u64, task: TaskId) -> EventId {
+        self.arrives(n, Some(task), None)
+    }
+
+    fn arrives(&self, n: u64, task: Option<TaskId>, wait: Option<CorrelationId>) -> EventId {
         let scope = home_scope();
         let (key, kind) = (format!("d-{n}"), EventKind::new("feed.mail"));
         let key = DeliveryKey::new(&key).expect("a key");
@@ -304,19 +308,19 @@ impl Root {
             home,
             at(BEGAN + n),
         );
-        event.task = Some(task);
+        (event.task, event.correlation_id) = (task, wait);
         self.put(Record::Event(event));
         event_id(n)
     }
 
-    fn wait(&self, n: u64, task: TaskId) -> Key {
+    fn wait(&self, n: u64, task: TaskId) -> CorrelationId {
         let scope = home_scope();
         let id = CorrelationId::mint(at(BEGAN + n), u128::from(n)).expect("a wait's id");
         let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
         let (due, home) = (at(NOW + 900_000), scope.compartment);
         let wait = Wait::new(id, task, trigger, due, rule, scope.id, home, at(BEGAN + n));
         self.put(Record::Wait(wait));
-        Key::Wait(id)
+        id
     }
 
     fn engine(&self) -> Connection {
@@ -347,12 +351,15 @@ impl Root {
     }
 
     fn ports(&self) -> Ports {
+        let held = InMemoryPorts::new(0).ports();
+        let empty = held.blob_store.put(home_scope().compartment, b"");
+        empty.expect("the payload of each event");
         Ports {
             record_store: Arc::new(Watched {
                 inner: Arc::clone(&self.store),
                 watch: Arc::clone(&self.watch),
             }),
-            ..InMemoryPorts::new(0).ports()
+            ..held
         }
     }
 
@@ -606,11 +613,11 @@ fn a_cancel_sets_the_task_aside_in_groups_and_a_second_one_changes_no_row() {
         let aside = Ok(CancelOutcome::SetAside);
         assert_eq!(kernel.cancel(task), aside, "{form:?}");
         let record = |key| root.store.get(&key).expect("a read").expect("a row");
-        let wait = |key: &Key| match record(key.clone()).into_record() {
+        let wait = |id: &CorrelationId| match record(Key::Wait(*id)).into_record() {
             Record::Wait(wait) => wait.state,
             other => panic!("{other:?}"),
         };
-        assert!(waits.iter().all(|key| wait(key) == WaitState::Cancelled));
+        assert!(waits.iter().all(|id| wait(id) == WaitState::Cancelled));
         for event in events {
             let Record::Event(event) = record(Key::Event(event)).into_record() else {
                 panic!("an event under its key");
@@ -710,4 +717,29 @@ fn a_failed_read_idles_the_pass_and_names_and_lets_go_of_no_task() {
         root.sound();
         root.finish();
     }
+}
+
+#[test]
+fn a_parked_task_that_does_not_decode_is_named_at_its_completion_until_it_is_set_aside() {
+    let root = Root::new("undecoded-parked");
+    let parked = id(1);
+    root.put(Record::Task(Task {
+        state: TaskState::Waiting,
+        ..Root::made(1)
+    }));
+    let wait = root.wait(1, parked);
+    root.arrives(1, None, Some(wait));
+    root.breaks(parked, Broken::Short);
+    let mut worker = root.worker(FULL);
+    assert_eq!(
+        (worker.take_in().settled, worker.undecoded()),
+        (0, vec![parked])
+    );
+    let aside = root.kernel().cancel(parked);
+    assert_eq!(aside, Ok(CancelOutcome::SetAside));
+    root.arrives(2, None, Some(wait));
+    worker.take_in();
+    assert_eq!((root.pending(parked), worker.undecoded()), (0, vec![]));
+    root.sound();
+    root.finish();
 }
