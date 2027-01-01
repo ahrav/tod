@@ -376,3 +376,15 @@ fn ten_looks_record_no_call_and_answer_as_the_budget_would() {
     assert_eq!(look(LEN), Ok(()));
     assert_eq!(client.sent().len(), 2);
 }
+
+/// A look finds the room of either region and adds no two regions' room together.
+#[test]
+fn a_look_judges_each_region_alone() {
+    let (adapter, clock) = limited(&REGIONS, 150, Box::new(Scripted::new()));
+    assert_eq!(forwarded(&adapter, 1), Ok(()));
+    clock.advance(1);
+    assert_eq!(forwarded(&adapter, 2), Ok(()));
+    assert_eq!(refused(adapter.room(LEN as u64, LIMIT)), full());
+    clock.advance(WINDOW - 1);
+    assert_eq!(adapter.room(LEN as u64, LIMIT), Ok(()));
+}

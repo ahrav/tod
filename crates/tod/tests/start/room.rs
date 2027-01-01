@@ -228,6 +228,24 @@ fn a_second_call_waits_for_room_under_a_renewed_lease_and_is_charged_once() {
     world.finish(1);
 }
 
+/// Each call waits a window of its own while deliveries are taken in, and a start weighs the longest first call.
+#[test]
+fn each_call_waits_a_window_of_its_own_and_a_shorter_first_call_lowers_no_weight() {
+    let runs: [&[usize]; 2] = [&[LEN + 9], &[LEN, LEN + 18, LEN + 18]];
+    let mut world = World::new("start-own-wait", 2 * UNITS + 18, &runs);
+    sent(&world.wired.producer, &[("triage", "a"), (ALPHA, "b")]);
+    world.until(&PassKind::Quiet);
+    sent(&world.wired.producer, &[(BETA, "c")]);
+    world.holds(0..WINDOW_MS, &PassKind::Quiet);
+    assert_eq!(world.tasks().len(), 3, "the take-in goes on");
+    assert_eq!(world.at(WINDOW_MS), CALLED);
+    world.holds(WINDOW_MS..2 * WINDOW_MS, &PassKind::Quiet);
+    assert_eq!(world.at(2 * WINDOW_MS), CALLED);
+    world.until(&FINISHED);
+    assert_eq!(world.did(), PassKind::Idle);
+    world.finish(2);
+}
+
 #[test]
 fn a_first_call_larger_than_any_before_it_waits_and_is_made() {
     let runs: [&[usize]; 2] = [&[LEN, LEN + 60], &[LEN + 50]];
