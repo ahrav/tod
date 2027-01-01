@@ -5585,8 +5585,8 @@ fn source_holds_its_rules(
     let rule =
         "Source: a cursor committed past the last key between two pages is in the continuation";
     assert!(pending.is_none(), "{rule}");
-    let at = expected.partition_point(|row| row.record().key() < past.record().key());
-    expected.insert(at, past);
+    expected.push(past);
+    expected.sort_by_key(|row| row.record().key());
     assert_eq!(walked, expected, "{rule}");
     let rule =
         "Source: after a new cursor lands, the stopped handle pages it as the live handle does";

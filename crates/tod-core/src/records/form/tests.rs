@@ -3048,6 +3048,14 @@ fn an_unmatched_body_takes_its_own_bytes_and_no_others() {
 }
 
 #[test]
+fn a_bounded_size_gives_back_the_encoded_length() {
+    use super::BoundedSize;
+
+    let size = postcard::serialize_with_flavor(&(7_u8, "abcd"), BoundedSize::default());
+    assert_eq!(size.map(|size| size.0), Ok(6));
+}
+
+#[test]
 fn destinations_apart_in_their_last_byte_alone_are_canonical_in_one_order() {
     let stem = "d".repeat(DestinationId::MAX_LEN - 1);
     let [first, second] = ["a", "b"].map(|end| text(DestinationId::new, &(stem.clone() + end)));

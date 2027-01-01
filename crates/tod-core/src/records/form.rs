@@ -300,8 +300,9 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
 ///
 /// For a
 /// body at the kind's level, the record is the one value whose `encode` gives `bytes`. For an `Event` or
-/// `TraceEntry` with a tag below `kind.level()`, `decode` returns a record with `schema_version` set to
-/// `kind.level()`. The refusals, in the order `decode` makes
+/// `TraceEntry` with a nonzero tag below `kind.level()`, or a `Spend` with the tag 1, `decode` returns a record
+/// with `schema_version` set to `kind.level()`; a `Spend` with a tag between 1 and `kind.level()` and at most
+/// `MAX_BODY_LEN` bytes is `Malformed`. The refusals, in the order `decode` makes
 /// them: `Truncated` for bytes that end inside the tag, and `Malformed` for a tag varint longer than a `u64`;
 /// `ZeroTag` for a tag of 0; for a tag above `kind.level()`, `NotCanonical` where the tag carries a
 /// needless byte and `NewerThanReader` otherwise; `TooLarge` for more than `MAX_BODY_LEN` bytes; `Truncated` for
