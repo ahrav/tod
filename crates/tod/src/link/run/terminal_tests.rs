@@ -70,6 +70,18 @@ fn signal_9_reads_as_the_links_kill_unless_the_program_had_ended_ahead_of_it() {
 }
 
 #[test]
+fn the_words_still_in_the_pipe_are_taken_while_another_process_holds_the_stream_open() {
+    let (output, mut held) = io::pipe().unwrap();
+    let bytes: Vec<u8> = (0..=250).cycle().take(5_000).collect();
+    held.write_all(&bytes).unwrap();
+    let errors = Errors {
+        stream: File::from(OwnedFd::from(output)),
+        kept: Mutex::default(),
+    };
+    assert_eq!(*errors.rest(), bytes[bytes.len() - WORDS_MAX..]);
+}
+
+#[test]
 fn a_document_that_reads_as_no_byte_behind_its_observed_length_is_no_document() {
     assert_eq!(read_document(io::empty(), 1), None);
 }

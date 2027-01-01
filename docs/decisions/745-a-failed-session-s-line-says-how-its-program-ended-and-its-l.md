@@ -3,7 +3,8 @@ Area: Service
 
 Ticket 745, an addition to the service of issue #209. A program that ends at its start, one that a signal ends, one that
 writes a line the link does not take and one that answers wrongly gave one line, and their error stream went to the null
-device. Now the line names the end, and the last 2,048 bytes of the stream stand in a file that no session of the root reads.
+device. Now the line names the end, and the last 2,048 bytes of the stream stand in a file that no session of the root
+reads.
 
 ## The frame
 

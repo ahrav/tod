@@ -85,7 +85,8 @@ fn closing_input_immediately_after_the_end_preserves_status_zero() {
     target_arch = "x86",
     target_arch = "x86_64"
 ))]
-fn refuse_status_probe(link: &mut Command) {
+/// The link's status probe answers `errno`, and 0 reads as a program that still runs.
+fn answer_status_probe(link: &mut Command, errno: u32) {
     #[repr(C)]
     struct Step(u16, u8, u8, u32);
     #[repr(C)]
@@ -95,13 +96,13 @@ fn refuse_status_probe(link: &mut Command) {
     }
     const THIRD_ARGUMENT: u32 = 32;
     const NO_HANG: u32 = 1;
-    let install = || {
+    let install = move || {
         let steps = [
             Step(0x20, 0, 0, 0),
             Step(0x15, 0, 3, WAIT4),
             Step(0x20, 0, 0, THIRD_ARGUMENT),
             Step(0x15, 0, 1, NO_HANG),
-            Step(0x06, 0, 0, 0x0005_0001),
+            Step(0x06, 0, 0, 0x0005_0000 | errno),
             Step(0x06, 0, 0, 0x7fff_0000),
         ];
         let filter = Filter(6, steps.as_ptr());
@@ -134,7 +135,7 @@ fn a_refused_kill_behind_a_refused_status_probe_awaits_no_program_that_still_run
     ];
     let mut link = session(&case, &acts);
     refuse_kill(&mut link, KILL.unwrap());
-    refuse_status_probe(&mut link);
+    answer_status_probe(&mut link, 1);
     let linked = Linked::of(case, link);
     let fifo = guarded("the program's start", &linked.fifo);
     released(&linked.case);
@@ -143,6 +144,27 @@ fn a_refused_kill_behind_a_refused_status_probe_awaits_no_program_that_still_run
     closed(&linked.frames);
     assert_eq!(linked.child.ended().status.code(), Some(0));
     assert_document(&linked.case);
+    linked.case.finish();
+}
+
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "x86_64"
+))]
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_status_that_the_wait_alone_reads_says_how_the_program_ended() {
+    let case = Case::new("link-status-of-the-wait");
+    let mut link = word(&case);
+    link.args(["/bin/sh", "-c", "exit 3"]);
+    answer_status_probe(&mut link, 0);
+    let linked = Linked::of(case, link);
+    assert_eq!(linked.failed(), ProgramEnd::Exit(3));
+    closed(&linked.frames);
+    assert_eq!(linked.child.ended().status.code(), Some(0));
     linked.case.finish();
 }
 
