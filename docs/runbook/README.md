@@ -90,7 +90,12 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   - *Ahead of the signal,* since an id can pass to another process: right behind the read write down the id with the line that
     `ps -o lstart=,args= -p <pid>` prints, the start and the command line. Whoever sends the signal says that `ps` again directly ahead of
     it. At another line, one with another start among them, or at none send nothing, and take the read again. A short time stays open between
-    the two. Where `kill` prints an error, stop. Good end: the read said again names the process no more (`ps` can still print it as `<defunct>`).
+    the two. Where `kill` prints an error, stop.
+  - *Behind the signal* say three reads in this order: the read again, that `ps`, and `ps -o nlwp= -p <pid>`, the count of the threads. Good
+    end: the read names the process no more, and that `ps` prints nothing, at status 1, or a line with another start, since the id has passed
+    on, or `<defunct>` at a count of 1. At `<defunct>` and a count above 1 a thread of it still runs and can write, and the read can pass it
+    by (played without root's rights). There, and where the read names it no more but the two `ps` print anything else, say both `ps` again,
+    and stop where it stays so, for a `tod serve` only behind the 47 s below.
   - *A `tod serve` that a hand started* (step 7 there), told by its command line, ends by a plain `kill <pid>` behind the same `ps`: a
     KILL inside a provider call can charge a whole reservation, and the service's own close syncs the main file or leaves the log
     (decision file 682). It waits for a call, up to 47 s: send nothing more in that time. On a configured root with a front take "The
