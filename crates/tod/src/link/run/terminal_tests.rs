@@ -81,6 +81,17 @@ fn the_words_still_in_the_pipe_are_taken_while_another_process_holds_the_stream_
     assert_eq!(*errors.rest(), bytes[bytes.len() - WORDS_MAX..]);
 }
 
+/// `rest` stops at `PIPE_MAX` bytes and leaves the others, so a process left behind that writes on holds no link.
+#[test]
+fn the_read_behind_the_programs_end_stops_at_its_bound() {
+    let errors = Errors {
+        stream: File::open(std::env::current_exe().unwrap()).unwrap(),
+        kept: Mutex::default(),
+    };
+    drop(errors.rest());
+    assert!(errors.take(&mut errors.kept()), "bytes behind the bound");
+}
+
 #[test]
 fn a_document_that_reads_as_no_byte_behind_its_observed_length_is_no_document() {
     assert_eq!(read_document(io::empty(), 1), None);

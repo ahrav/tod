@@ -126,6 +126,18 @@ fn a_full_pipe_stops_no_program_and_a_process_left_behind_holds_no_link() {
     });
 }
 
+/// A link that stands at the file's name is replaced and never followed.
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_link_at_the_file_s_name_is_never_followed() {
+    let mut failing = Failing::new("words-link", &[]);
+    let other = failing.beside("other");
+    std::os::unix::fs::symlink(&other, errors(&failing.0)).expect("a link");
+    failing.runs("echo last >&2; exit 3", &other, "failed program=exit-3");
+    assert!(!other.exists(), "the words stand behind the link");
+    failing.0.finish();
+}
+
 /// The image of the peer's link is a script that writes the frames of `<image>.frames`.
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
