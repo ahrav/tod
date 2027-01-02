@@ -1649,7 +1649,7 @@ fn the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_
 
 /// The search targets the timeout that seed 3043 exercises in `sim/seeds.txt`.
 #[test]
-fn a_due_wait_beside_an_unread_answer_behind_a_failed_read_stays_open_at_a_searched_seed() {
+fn no_pass_times_out_a_due_wait_beside_its_unread_answer_at_a_searched_seed() {
     use tod_core::records::WaitState;
     const SEARCH_BOUND: u64 = 8_192;
     let premise = "a pass whose source read failed lists a due wait beside its unread answer";
@@ -1688,6 +1688,11 @@ fn a_due_wait_beside_an_unread_answer_behind_a_failed_read_stays_open_at_a_searc
     let (report, met) = played(seed, Oracle::On);
     assert!(met, "seed {seed}: {premise}");
     passed(&report);
+    let mut listed = crate::scenarios::waits::cases().into_iter();
+    let listed = listed.find(|case| case.name == I6_WORKER);
+    let listed = (listed.expect("the listed case").run)(seed, Oracle::On);
+    let digests = [&report, &listed].map(Report::digest);
+    assert_eq!(digests[0], digests[1], "seed {seed}: the listed run");
 }
 
 #[test]
