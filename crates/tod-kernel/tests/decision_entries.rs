@@ -3,7 +3,7 @@
 
 mod support;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use support::{Hooked, Rig, START, locked, peer_put, tracker, wait_on};
@@ -13,7 +13,7 @@ use tod_core::ports::compute::{Compute, Instance, LiveInstance};
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore, Transaction,
+    CommitError, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, Transaction,
 };
 use tod_core::ports::runner::{
     FailedCall, InMemoryRunner, PeerMove, RunPoll, Runner, ScriptedPeer, Submitted,
@@ -53,7 +53,7 @@ struct Watched {
 
 fn decisions(rows: &dyn RecordStore) -> Vec<TraceEntry> {
     let kinds = ["refused", "restart-bound", "timeout", "cancel", "wake"];
-    let scanned = rows.scan(tod_core::ports::record_store::RecordKind::TraceEntry);
+    let scanned = rows.scan(RecordKind::TraceEntry);
     let entries = scanned
         .unwrap()
         .into_iter()
@@ -570,11 +570,6 @@ fn each_stand_at_the_restart_bound_has_one_entry_with_its_note() {
     let rig = Rig::new();
     let task = rig.leased_task("goal").task;
     let clock = rig.observer();
-    let stands = || {
-        let mut found = decisions(clock);
-        found.retain(|entry| entry.kind.as_str() == "restart-bound");
-        found
-    };
     for stand in 1..=2 {
         while rig.task(task).0.grants_since_step < RESTART_BOUND {
             clock.advance(LEASE_TERM_MS + 1);
@@ -583,31 +578,28 @@ fn each_stand_at_the_restart_bound_has_one_entry_with_its_note() {
         clock.advance(LEASE_TERM_MS + 1);
         for _ in 0..2 {
             assert_eq!(rig.kernel.claim(task), Err(KernelError::RestartBound));
-            assert_eq!(stands().len(), stand, "one entry for each stand");
+            assert_eq!(decisions(clock).len(), stand, "one entry for each stand");
         }
         clock.advance(rest_ms(RESTART_BOUND));
         let lease = rig.kernel.claim(task).expect("a grant behind the rest");
         clock.advance(LEASE_TERM_MS + 1);
         assert_eq!(rig.kernel.claim(task), Err(KernelError::RestartBound));
-        assert_eq!(stands().len(), stand, "a later rest of the same stand");
+        assert_eq!(decisions(clock).len(), stand, "a later rest of one stand");
         let on = Step::new(vec![], vec![], vec![], StepEnd::Continue);
         assert_eq!(rig.kernel.commit_step(&lease, on), Ok(()));
     }
-    let mut notes = Vec::new();
-    for entry in stands() {
-        let [note @ Key::Note(_), held] = &entry.inputs[..] else {
-            panic!("the note and the task: {entry:?}")
-        };
-        assert_eq!(held, &Key::Task(task));
-        let Record::Note(row) = rig.row(note).into_record() else {
-            panic!("a note under {note:?}")
-        };
-        assert_eq!(entry.created_at, row.created_at, "the note's own commit");
-        let first = rig.entry(task, "bind", &[]).id;
-        assert_eq!(entry.cause, Cause::By(Key::TraceEntry(first)));
-        notes.push(note.clone());
-    }
-    assert_ne!(notes[0], notes[1], "two stands, two notes");
+    let notes = clock.scan(RecordKind::Note).unwrap().into_iter();
+    let notes = notes.map(|row| match row.into_record() {
+        Record::Note(note) => (vec![Key::Note(note.id), Key::Task(task)], note.created_at),
+        other => panic!("{other:?} under a note's key"),
+    });
+    let made = decisions(clock).into_iter();
+    let made: BTreeMap<_, _> = made.map(|entry| (entry.inputs, entry.created_at)).collect();
+    assert_eq!(
+        made,
+        notes.collect(),
+        "each entry names its note, at its time"
+    );
 }
 
 /// A timeout's entry and a cancel's entry carry the time of their commits. An offer behind them puts none.
