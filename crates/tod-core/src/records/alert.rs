@@ -149,7 +149,7 @@ impl Alert {
     /// as its length in 8 little-endian bytes and its bytes: the kind's code; the subject's record kind code
     /// followed by its key bytes; and for a pause the expected store version, for a budget alert the observed
     /// store version, for a restart alert the fencing token, in 8 little-endian bytes; and for an unheld alert the
-    /// bytes of the operation id or of the event id. The onset
+    /// bytes of the operation id or of the event id. An event's onset past 2^48 - 1 ms is held to it. The onset
     /// stands in the id's time and stays out of the digest, so every evaluation of one episode gives one id.
     #[must_use]
     pub fn id(&self) -> Option<NoteId> {
@@ -175,7 +175,11 @@ impl Alert {
         let digest = hasher.finalize();
         let mut head = [0; 16];
         head.copy_from_slice(&digest.as_bytes()[..16]);
-        NoteId::mint(self.onset(), u128::from_be_bytes(head))
+        let onset = match self {
+            Self::EventUnheld { onset, .. } => Timestamp::from_millis((1 << 48) - 1).min(*onset),
+            _ => self.onset(),
+        };
+        NoteId::mint(onset, u128::from_be_bytes(head))
     }
 
     /// The alert's note in `scope` and `compartment`, the subject's, at the store's time `at`: the derived id,

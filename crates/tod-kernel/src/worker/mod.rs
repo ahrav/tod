@@ -454,9 +454,9 @@ impl Worker {
                     continue;
                 }
                 if row.grants_since_step > 0 {
-                    match self.kernel.unheld_events(task, None) {
-                        Ok(lost) if lost.is_empty() => {}
-                        Ok(_) => continue,
+                    match self.kernel.is_passed_by(row) {
+                        Ok(false) => {}
+                        Ok(true) => continue,
                         Err(_) => {
                             self.claim_after = Some((*at, Key::Task(task)));
                             self.claim_unread = true;
@@ -585,7 +585,11 @@ impl Worker {
         self.kernel.reconcile_task(lease.task)?;
         let owner = {
             let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
-            self.kernel.payloads_stand(lease, &wake.pending_events)?;
+            if let Err(error) = self.kernel.payloads_stand(lease, &wake.pending_events) {
+                let run_id = self.kernel.mint(RunId::mint)?;
+                let _ = self.kernel.clear_dead_holds(lease, run_id);
+                return Err(error);
+            }
             wake.task
         };
         let run = self.kernel.mint(CorrelationId::mint)?;

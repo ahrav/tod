@@ -144,14 +144,14 @@ impl Kernel {
     ///
     /// # Errors
     ///
-    /// The first error of any source or of the walk ends the read, but a noted event whose payload fails to read keeps
-    /// its alert. `Unavailable` for a failed port read, a stored
+    /// The first error of any source or of the walk ends the read. `Unavailable` for a failed port read, a stored
     /// record that does not decode or is of another kind than its key names, a store scope row out of the shape
     /// that [`Kernel::store_scope_row`] names, a page exceeding its limit or containing a pair of index time and
     /// key less than or equal to the preceding pair, a row of the walk whose `DueIndex::AtRestartBound` time is
     /// missing or later than `at`, or a health state outside the set `SourceState::of` recognizes;
     /// `Contended` where `intake_health` exhausts its retries; `NotFound` where a listed cursor reads absent
     /// at `intake_health`'s read. A stored intake failure is part of `health`, never an error.
+    /// A noted event whose payload fails to read keeps its alert and ends no read.
     pub fn status(&self) -> Result<FleetStatus, KernelError> {
         let at = self.now()?;
         let store = self.load_store_scope()?;
@@ -293,26 +293,36 @@ impl Kernel {
         }
     }
 
-    /// Answers `PayloadMissing` where `unheld_event_alert` selects one of `events` whose payload is missing, behind one
-    /// `raise` for each `TRANSACTION_BOUND` of them. An error of `load` or `holds_payload` ends the call ahead of any note.
+    /// Whether a noted event of `task` lacks its payload and no operation or call hold of it waits for a start to settle it.
+    pub(crate) fn is_passed_by(&self, task: &Task) -> Result<bool, KernelError> {
+        Ok(!self.unheld_events(task.id, None)?.is_empty()
+            && self.open_operations(task.id)?.is_empty()
+            && !self.has_call_hold(task)?)
+    }
+
+    /// Raises the alert of each missing payload of `events`, and answers the first failed read ahead of a loss.
     pub(crate) fn payloads_stand(
         &self,
         lease: &Lease,
         events: &[EventId],
     ) -> Result<(), KernelError> {
         let mut lost = Vec::new();
-        for &id in BTreeSet::from_iter(events) {
-            if let Some((event, _)) = self.load::<Event>(&Key::Event(id))?
-                && let Some(alert) = unheld_event_alert(&event, lease.task)
+        let look = |id: &EventId| {
+            let row = self.load::<Event>(&Key::Event(*id))?;
+            let (event, _) = row.ok_or(KernelError::Unavailable)?;
+            if let Some(alert) = unheld_event_alert(&event, lease.task)
                 && !self.holds_payload(&event)?
             {
                 lost.push((alert, event.scope, event.compartment));
             }
-        }
+            Ok(())
+        };
+        let ids = BTreeSet::from_iter(events).into_iter();
+        let read = ids.map(look).reduce(Result::and).unwrap_or(Ok(()));
         let mut parts = lost.chunks(tod_core::ports::record_store::TRANSACTION_BOUND);
         let _ = parts.try_for_each(|part| self.raise(part));
         let stand = lost.is_empty().then_some(());
-        stand.ok_or(KernelError::PayloadMissing)
+        read.and(stand.ok_or(KernelError::PayloadMissing))
     }
 
     pub(crate) fn raise_unheld(&self, operation: &Operation) -> Result<(), KernelError> {

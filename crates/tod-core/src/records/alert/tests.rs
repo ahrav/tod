@@ -374,6 +374,12 @@ fn an_unheld_event_s_alert_has_its_kind_s_text_and_an_id_of_its_own() {
     let facts = |alert: &Alert| (alert.kind(), alert.text(), alert.subject(), alert.onset());
     assert_eq!(facts(&alert), facts(&operation));
     assert_eq!(hex(id(&alert)), "018bcfe6526090f7d77b9c15eb906cc3");
+    let late = Alert::EventUnheld {
+        task: TaskId::from_bytes([0x5a; 16]),
+        onset: at(1 << 48),
+        event: EventId::from_bytes(own),
+    };
+    assert_eq!(hex(id(&late)), "ffffffffffff90f7d77b9c15eb906cc3");
     let others = [
         operation,
         unheld_event(0x5b, own),

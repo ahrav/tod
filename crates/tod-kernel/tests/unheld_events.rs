@@ -3,14 +3,17 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::destination::Destination;
 use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::records::{
-    Alert, CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
-    EventId, EventKind, EventStatus, Key, ScopeId, Serves, Task, TaskId, TaskState, Timestamp,
-    Trigger, Wait, WaitState, WorkerId,
+    Alert, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+    DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, Hold, Key, Operation,
+    OperationId, OperationState, RunId, ScopeId, Serves, Spend, Task, TaskId, TaskState, Timestamp,
+    TraceEntry, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::RunRequest;
+use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND, StepEnd};
 use tod_kernel::{
     EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, StandingAlert, Turn, Worker,
@@ -285,8 +288,8 @@ fn a_failed_read_of_a_payload_is_no_loss_at_the_look_and_ends_the_pass_at_the_cl
     assert_eq!(stage.passes(), finished(), "and comes round to it");
 }
 
-/// `prepare` ends ahead of `begin_run` for an event whose payload is missing, also where the load of its row fails,
-/// where `raise` fails and where its note stands. A failed commit leaves no note of two losses, and the next one both.
+/// `prepare` ends ahead of `begin_run` for an event whose payload is missing, also where `raise` fails and where its note
+/// stands. A failed commit leaves no note of two losses, and the next one both.
 #[test]
 fn a_start_over_a_lost_payload_ends_ahead_of_its_run_s_entry_whatever_the_state_of_the_note() {
     let mut stage = Stage::new();
@@ -298,10 +301,6 @@ fn a_start_over_a_lost_payload_ends_ahead_of_its_run_s_entry_whatever_the_state_
     let scope = ScopeId::mint(stage.rig.at(), 99).unwrap();
     apart.scope = scope;
     stage.rig.put(Record::Event(apart));
-    let (row, unread) = (Key::Event(event), PortErrorKind::Unavailable);
-    stage.store.fail_get_of(row, unread);
-    assert_eq!(stage.passes(), not_started(), "an unread event");
-    stage.lease_ends();
     assert_eq!(stage.worker.pass().did, PassKind::Claimed);
     let made = stage.store.commit_attempts().len();
     let refused = tod_core::ports::record_store::CommitError::Unavailable;
@@ -355,31 +354,124 @@ fn a_lost_completion_of_a_timed_out_wait_raises_no_note_and_stops_no_session() {
     assert_eq!(stage.rig.event_status(sound), EventStatus::Handled);
 }
 
+#[test]
+fn a_loss_beside_an_event_that_fails_to_read_has_its_note_in_either_order() {
+    for (lost, fault) in [(0, 0), (1, 0), (1, 1), (1, 2), (2, 2)] {
+        let mut stage = Stage::new();
+        let task = stage.task();
+        let body = |nth| if nth == lost { b"gone" } else { b"held" };
+        let events = [0, 1].map(|nth| stage.event(task, body(nth), None));
+        let other = Key::Event(events[usize::from(lost == 0)]);
+        let unread = (stage.home, ContentHash::of(b"held"));
+        stage.lose(&GONE[..1]);
+        match fault {
+            0 => drop(locked(&stage.blobs.unread).insert(unread)),
+            1 => stage.store.fail_get_of(other, PortErrorKind::Unavailable),
+            _ => stage.store.answer_absent(Some(other)),
+        }
+        let case = format!("the loss at {lost}, the fault {fault}");
+        assert_eq!(stage.passes(), not_started(), "{case}");
+        let noted = events.map(|event| stage.is_noted(task, event));
+        assert_eq!(noted, [lost == 0, lost == 1], "{case}");
+        stage.lease_ends();
+        let passed = [&[PassKind::Idle][..], &not_started()][usize::from(lost == 2)].to_vec();
+        assert_eq!(stage.passes(), passed, "{case}");
+        assert_eq!(stage.runner.runs(), [], "{case}");
+    }
+}
+
+/// A start settles the hold of a call that was never sent at once, and one of a call with no end at `CALL_BOUND_MS`.
+#[test]
+fn a_noted_task_that_left_a_hold_or_an_open_effect_is_passed_by_once_a_start_has_settled_it() {
+    let mut stage = Stage::new();
+    let (task, scope, home) = (stage.task(), stage.rig.scope, stage.home);
+    stage.event(task, b"gone", None);
+    stage.each_run(vec![ASKS]);
+    let begun = stage.passes();
+    assert_eq!(begun[3], PassKind::Ended(EndCause::PeerGone));
+    let (begun, at) = (stage.rig.trace_entries().remove(0), stage.rig.at());
+    let (run, label) = (begun.run, TraceLabel::Request);
+    let (id, kind) = (run_entry_id(run, label, 1), label.kind());
+    stage
+        .rig
+        .put(Record::TraceEntry(TraceEntry { id, kind, ..begun }));
+    let (mut spend, other) = (Spend::new(scope, home, at), RunId::mint(at, 7).unwrap());
+    spend.holds.extend(
+        [(run, 1, 1), (run, 2, 10), (other, 1, 1)].map(|(run, position, cost)| Hold {
+            correlation: stage.rig.correlation(),
+            amount: Cost::from_billionths(cost),
+            reserved_at: stage.rig.observer().now().unwrap(),
+            call: Some((run, position)),
+        }),
+    );
+    stage.rig.put(Record::Spend(spend));
+    let Record::Scope(mut capped) = stage.rig.row(&Key::Scope(scope)).into_record() else {
+        panic!("the rig's scope");
+    };
+    capped.budget = Budget::capped_at(Cost::from_billionths(15));
+    stage.rig.put(Record::Scope(capped));
+    stage.lose(&GONE[..1]);
+    let is_admitted = |stage: &Stage| {
+        let (beside, id) = (stage.task(), stage.rig.correlation());
+        let lease = stage.kernel.claim(beside).unwrap();
+        let call = stage
+            .kernel
+            .reserve_spend(&lease, id, Cost::from_billionths(10));
+        stage.kernel.cancel_task(beside).unwrap();
+        call.is_ok()
+    };
+    assert!(!is_admitted(&stage), "a sound task's call");
+    for hold in ["the hold of 1 is young", "and now at its bound"] {
+        stage.lease_ends();
+        assert_eq!(stage.passes(), not_started(), "{hold}");
+    }
+    assert!(is_admitted(&stage), "the same call");
+
+    let (kind, body) = (EffectKind::new("comment").unwrap(), b"sent");
+    let id = OperationId::derive(home, task, Serves::Goal, &kind, &tracker());
+    let hash = ContentHash::of(body);
+    let mut operation = Operation::new(id, task, hash, tracker(), scope, home, at);
+    operation.state = OperationState::Unknown;
+    stage.rig.put(Record::Operation(operation.clone()));
+    stage.rig.destination.deliver(&operation, body).unwrap();
+    stage.lease_ends();
+    assert_eq!(stage.passes(), not_started(), "the effect is looked up");
+    assert_eq!(stage.rig.operation(id).state, OperationState::Confirmed);
+    stage.lease_ends();
+    assert_eq!(stage.passes(), [PassKind::Idle], "nothing is left");
+    let mut entries = stage.rig.trace_entries();
+    entries.retain(|entry| entry.kind == TraceLabel::Checkpoint.kind());
+    assert_eq!((entries.len(), stage.runner.runs().len()), (1, 1));
+}
+
 /// The case holds the finding 507.
 #[test]
 fn a_payload_that_goes_behind_the_look_is_noted_by_the_refused_step() {
     let mut stage = Stage::new();
     let task = stage.task();
-    let bodies = [&b"gone"[..], b"held", b"also gone", b"also gone"];
+    let bodies = [&b"held"[..], b"gone", b"also gone", b"also gone"];
     let events = bodies.map(|body| stage.event(task, body, None));
-    let handled = [0, 1, 2, 0].map(|nth| events[nth]).to_vec();
+    let handled = [1, 0, 2, 1].map(|nth| events[nth]).to_vec();
     let step = tod_core::verbs::Step::new(handled, vec![], vec![], StepEnd::Finish);
     stage.each_run(vec![ASKS, Step::Ask(RunRequest::CommitStep(step))]);
     let context = |stage: &mut Stage| [(); 3].map(|()| stage.worker.pass().did);
     assert_eq!(context(&mut stage)[..], finished()[..3]);
     stage.lose(&GONE);
+    let unread = (stage.home, ContentHash::of(b"held"));
+    locked(&stage.blobs.unread).insert(unread);
     let missing = Some(KernelError::PayloadMissing);
     let refused = relayed(RequestKind::CommitStep, missing);
     let gone = PassKind::Ended(EndCause::PeerGone);
     assert_eq!(stage.passes(), [refused.clone(), gone, PassKind::Idle]);
     let noted = events.map(|event| stage.is_noted(task, event));
-    assert_eq!(noted, [true, false, true, false], "each that it lists");
+    assert_eq!(noted, [false, true, true, false], "each that it lists");
     for _ in 0..2 {
         stage.lease_ends();
         assert_eq!(stage.passes(), [PassKind::Idle]);
     }
     assert_eq!((stage.grants(task), stage.runner.runs().len()), (1, 1));
 
+    locked(&stage.blobs.unread).clear();
     for body in GONE {
         stage.blobs.put(stage.home, body).unwrap();
     }

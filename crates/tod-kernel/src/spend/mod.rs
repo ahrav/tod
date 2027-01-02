@@ -249,7 +249,7 @@ impl Kernel {
         }
     }
 
-    /// `run` is the run that starts under `lease`. A failed read or commit ends the pass, and each hold settled ahead
+    /// `run` is the run that starts under `lease`, or no run's id. A failed read or commit ends the pass, and each hold settled ahead
     /// of it stays settled. A hold for which `dead_charge` returns `NotFound(Key::Task(_))` or `WrongTask` stays
     /// reserved, and the pass goes on to the next hold. For the dead-hold settlement rules, see
     /// `docs/decisions/528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`.
@@ -307,6 +307,18 @@ impl Kernel {
             let put = row.put(Record::TraceEntry(entry), Expect::Absent);
             Ok(Plan::Commit(put, ()))
         })
+    }
+
+    /// Whether the spend row of the task's scope reserves an amount for a call of one of the task's runs.
+    pub(crate) fn has_call_hold(&self, task: &Task) -> Result<bool, KernelError> {
+        let row = self.load::<Spend>(&Key::Spend(task.scope))?;
+        let (holds, mut own) = (row.map_or_else(Vec::new, |(row, _)| row.holds), false);
+        for (run, _) in holds.iter().filter_map(|hold| hold.call) {
+            let checkpoint = Key::TraceEntry(run_entry_id(run, TraceLabel::Checkpoint, 0));
+            let checkpoint = self.load::<TraceEntry>(&checkpoint)?;
+            own |= checkpoint.is_some_and(|(entry, _)| entry.task == task.id);
+        }
+        Ok(own)
     }
 
     /// `None` leaves the hold reserved. `Judged::Charged` holds the amount to settle.
