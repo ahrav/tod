@@ -10,7 +10,6 @@ use std::time::Duration;
 use serde::Deserialize;
 use tod_reference_reader::{Ended, Fault, Reader, Wait};
 
-use crate::cli::Command;
 use crate::operator::Exit;
 use crate::{load, stores};
 
@@ -23,6 +22,11 @@ pub const DEADLINE: Duration = Duration::from_secs(40);
 pub const UNNAMED: &str = "another process holds the root, and no front is named for it";
 
 pub const UNSENT: &str = "another process holds the root, and the client sent nothing to its front";
+
+pub const SHOW: [&str; 2] = [
+    "no front is named for the root",
+    "the client sent nothing to the root's front",
+];
 
 pub const REFUSAL: &str = "the front or the service answered with a refusal or an error; the command was sent once, and tod status shows what stands";
 
@@ -82,38 +86,35 @@ struct Answer {
     err: Vec<String>,
 }
 
-/// `held` runs `command` on a root that another process holds. With no front named it prints `UNNAMED` at
+/// `held` sends `request` to the front that `values` name for `root`. With no front named it prints `unnamed` at
 /// `Exit::Held`. When `named` returns a front, `held` uses a per-call home under `client.scratch` and attempts at
 /// most one client invocation.
 pub fn held(
-    command: &Command,
+    (word, root, request): (&str, &Path, &str),
     values: [Option<OsString>; 3],
     client: Client,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Exit {
-    let word = command.word();
-    let Some(front) = named(command.root(), values) else {
-        let _ = writeln!(err, "tod {word}: {UNNAMED}");
+    let landed = [UNNAMED, UNSENT];
+    let [unnamed, unsent] = if word == "show" { SHOW } else { landed };
+    let Some(front) = named(root, values) else {
+        let _ = writeln!(err, "tod {word}: {unnamed}");
         return Exit::Held;
     };
-    let request = match command {
-        Command::Cancel { task, .. } => format!(r#"{{"v":1,"command":"cancel","task":"{task}"}}"#),
-        _ => format!(r#"{{"v":1,"command":"{word}"}}"#),
-    };
     let mut ended = None;
-    if let (Ok(scratch), Ok(root)) = (client.scratch.canonicalize(), command.root().canonicalize())
+    if let (Ok(scratch), Ok(root)) = (client.scratch.canonicalize(), root.canonicalize())
         && !scratch.starts_with(root)
     {
         let _ = load::within(&client.scratch, |home| {
             let (home, region) = (home.to_path_buf(), front.region);
             let reader = Reader::new(client.program, region, home, client.deadline, client.wait);
-            ended = Some(reader.operate(&front.address, &request));
+            ended = Some(reader.operate(&front.address, request));
             Ok::<(), io::Error>(())
         });
     }
     let (exit, line) = match ended {
-        None | Some(Err(Fault::Start | Fault::Home)) => (Exit::Held, UNSENT),
+        None | Some(Err(Fault::Start | Fault::Home)) => (Exit::Held, unsent),
         Some(Ok((Some(0), output))) => match answer(&output) {
             Some(answer) => return printed(word, &answer, out, err),
             None => (Exit::Failed, UNREAD),

@@ -73,6 +73,8 @@ pub struct Host {
     pub on_launch: agent::OnLaunch,
     pub fns: HostFns,
     #[cfg(feature = "listener-https")]
+    pub invocation: Option<String>,
+    #[cfg(feature = "listener-https")]
     pub read_deadline: std::time::Duration,
     #[cfg(feature = "listener-https")]
     pub read_wait: tod_reference_reader::Wait,
@@ -91,6 +93,7 @@ impl Host {
             stops: Arc::new(|_| {}),
             on_launch: Arc::new(|launch| launch),
             fns: HostFns::system(),
+            invocation: None,
             read_deadline: READ_DEADLINE,
             read_wait: Box::new(tod_reference_reader::Ended::within),
         })
@@ -405,6 +408,7 @@ fn served(
         shown: board.shown.clone(),
         ports,
         root: root.to_path_buf(),
+        invocation: host.invocation,
         sink: Sink::new(&wired.layout, &wired.opened),
         settled: settled_flag.clone(),
     };
@@ -477,11 +481,11 @@ fn served(
 /// changes of `forbid` nor the signal handlers of `Host::system` when it returns.
 /// `Host::system` registers the stop signals only after `configured` accepts `agent`.
 ///
-/// `values` holds `TOD_TLS_KEY`, `TOD_TLS_CERT`, and `TOD_FRONT_CERT`, in that order. `None` denotes an unset
-/// reference. `start` replaces each invalid UTF-8 sequence of a value with U+FFFD.
+/// `values` holds `TOD_TLS_KEY`, `TOD_TLS_CERT`, `TOD_FRONT_CERT`, and `INVOCATION_ID`, in that order. `None` denotes an
+/// unset value. `start` replaces each invalid UTF-8 sequence of a value with U+FFFD.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
-pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3], agent: Names) -> u8 {
+pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 4], agent: Names) -> u8 {
     start_under(tod_host_os::dumps::forbid, words, root, values, agent)
 }
 
@@ -490,7 +494,7 @@ fn start_under(
     forbid: fn() -> std::io::Result<()>,
     words: Vec<OsString>,
     root: &Path,
-    values: [Option<OsString>; 3],
+    values: [Option<OsString>; 4],
     agent: Names,
 ) -> u8 {
     let Ok(args) = args::parse(words) else {
@@ -508,8 +512,9 @@ fn start_under(
         Err(error) => return said(rooted("the stop signals", error)),
     };
     let named = |value: Option<OsString>| value.map(|value| value.to_string_lossy().into_owned());
-    let [key, chain, anchor] = values.map(named);
+    let [key, chain, anchor, invocation] = values.map(named);
     let references = References { key, chain, anchor };
+    let host = Host { invocation, ..host };
     let client = Path::new(CLIENT_PROGRAM);
     served(args, root, host, references, client, configured)
 }

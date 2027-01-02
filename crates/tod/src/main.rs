@@ -129,6 +129,7 @@ fn main() -> ExitCode {
                 std::env::var_os("TOD_TLS_KEY"),
                 std::env::var_os("TOD_TLS_CERT"),
                 std::env::var_os("TOD_FRONT_CERT"),
+                std::env::var_os("INVOCATION_ID"),
             ];
             let agent = [
                 std::env::var_os("TOD_AGENT"),
@@ -235,8 +236,13 @@ fn main() -> ExitCode {
             let (path, client) = (word.as_deref(), Client::system());
             carry::carry(&directory, path, front(), client, &mut out, &mut err)
         }
+        Ok(Line::Show(root, request)) => held(("show", &root, &request), &mut out, &mut err),
         Ok(Line::Operator(command)) => match leased(&command, &|_| true) {
-            Err(Unopened::Held) => held(&command, &mut out, &mut err),
+            Err(Unopened::Held) => {
+                let request = command.request();
+                let asked = (command.word(), command.root(), request.as_str());
+                held(asked, &mut out, &mut err)
+            }
             Err(Unopened::Refused(refusal)) => {
                 let word = command.word();
                 let _ = writeln!(err, "tod {word}: the stores did not open: {refusal}");
@@ -546,10 +552,10 @@ fn front() -> [Option<OsString>; 2] {
     ]
 }
 
-fn held(command: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
+fn held(asked: (&str, &Path, &str), out: &mut dyn Write, err: &mut dyn Write) -> Exit {
     let [front, region] = front();
     let values = [std::env::var_os("TOD_FRONT_FOR"), front, region];
-    forward::held(command, values, Client::system(), out, err)
+    forward::held(asked, values, Client::system(), out, err)
 }
 
 fn cause(error: &dyn std::error::Error) -> String {

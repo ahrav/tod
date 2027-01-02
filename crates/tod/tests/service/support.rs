@@ -960,6 +960,7 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         stops,
         on_launch: Arc::new(|launch| launch),
         fns: fns(),
+        invocation: None,
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: guarded_read(),
     }

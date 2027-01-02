@@ -35,7 +35,7 @@ fn child() {
         let woke = (host.wait)(Duration::ZERO);
         assert_eq!(woke, Woke::Again, "a period with no wake ends the wait");
         let before = core();
-        let status = tod::serve::start(words, &dir, [None, None, None], Default::default());
+        let status = tod::serve::start(words, &dir, Default::default(), Default::default());
         println!("@core {before} then {}", core());
         std::process::exit(i32::from(status));
     }

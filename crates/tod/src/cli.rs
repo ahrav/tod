@@ -2,7 +2,8 @@ use std::ffi::OsString;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
-use tod_core::records::{TaskId, Timestamp};
+use tod_core::ports::record_store::RecordKind;
+use tod_core::records::{DeliveryId, DeliveryKey, Key, SourceId, TaskId, Timestamp};
 
 use crate::drill::{DESTINATION, Drill};
 use crate::load::Load;
@@ -19,6 +20,8 @@ pub enum Line {
     Spend(PathBuf, SpendAct),
     Check(PathBuf, Option<PathBuf>),
     Carry(PathBuf, Option<String>),
+    /// The root, and the request that the word sends to the root's front.
+    Show(PathBuf, String),
     Link(Link),
     Peer(Vec<OsString>),
     PeerWithUnit(Vec<OsString>, UnitSettings),
@@ -100,6 +103,21 @@ impl Command {
             Self::Cancel { .. } => "cancel",
         }
     }
+
+    #[must_use]
+    pub fn request(&self) -> String {
+        match self {
+            Self::Cancel { task, .. } => format!(r#"{{"v":1,"command":"cancel","task":"{task}"}}"#),
+            _ => format!(r#"{{"v":1,"command":"{}"}}"#, self.word()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Show {
+    Unit,
+    Row(Key),
+    Post(DeliveryId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +144,8 @@ pub const SPEND_USAGE: &str = "usage: tod spend <root> carry <billionths as deci
 pub const CHECK_USAGE: &str = "usage: tod check <root> [<record>]";
 
 pub const CARRY_USAGE: &str = "usage: tod carry <directory> [<path word>]";
+
+pub const SHOW_USAGE: &str = "usage: tod show <root> | tod show <root> operation <64 hex> | tod show <root> wait <32 hex> | tod show <root> post <source> <key>";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
@@ -261,6 +281,40 @@ fn spend(args: &[OsString]) -> Option<Line> {
     (figure.to_string() == text).then(|| Line::Spend(root.into(), act))
 }
 
+pub(crate) fn operation(text: &str) -> Option<Key> {
+    let (high, low) = text.split_at_checked(32)?;
+    let half = |text: &str| Some(text.parse::<TaskId>().ok()?.to_bytes());
+    Key::from_bytes(RecordKind::Operation, &[half(high)?, half(low)?].concat()).ok()
+}
+
+pub(crate) fn show(words: &[&str]) -> Option<Show> {
+    Some(match *words {
+        [] => Show::Unit,
+        ["operation", id] => Show::Row(operation(id)?),
+        ["wait", id] => Show::Row(Key::Wait(id.parse().ok()?)),
+        ["post", source, key] => {
+            let source = SourceId::new(source).ok()?;
+            Show::Post(DeliveryId::new(source, DeliveryKey::new(key).ok()?))
+        }
+        _ => return None,
+    })
+}
+
+fn show_line(args: &[OsString]) -> Option<Line> {
+    let (root, words) = args.split_first()?;
+    let words: Vec<&str> = words
+        .iter()
+        .map(|word| word.to_str())
+        .collect::<Option<_>>()?;
+    show(&words)?;
+    let names = ["kind", "source", "id"].into_iter();
+    let names = names.filter(|name| *name != "source" || words.len() == 3);
+    let member = |(name, word)| format!(r#","{name}":{}"#, serde_json::Value::from(word));
+    let members: String = names.zip(words.iter().copied()).map(member).collect();
+    let request = format!(r#"{{"v":1,"command":"show"{members}}}"#);
+    Some(Line::Show(root.into(), request))
+}
+
 /// `line` expects the arguments after the program name.
 ///
 /// # Errors
@@ -270,6 +324,7 @@ fn spend(args: &[OsString]) -> Option<Line> {
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
 /// Malformed `spend` commands select `SPEND_USAGE`.
 /// Malformed `check` commands select `CHECK_USAGE`.
+/// Malformed `show` commands select `SHOW_USAGE`.
 /// `carry` requires a directory and accepts one optional path word matching `[a-z0-9-]{1,64}`. An invalid argument count
 /// or path word selects `CARRY_USAGE`.
 /// Malformed `link` commands select `LINK_USAGE`, and malformed `peer` commands select `PEER_USAGE`.
@@ -313,6 +368,9 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
             }
             _ => Err(CARRY_USAGE),
         };
+    }
+    if args.first().is_some_and(|word| word == "show") {
+        return show_line(&args[1..]).ok_or(SHOW_USAGE);
     }
     if args.first().is_some_and(|word| word == "link") {
         return link(&args[1..]).map(Line::Link).ok_or(LINK_USAGE);
@@ -460,6 +518,48 @@ mod tests {
         }
         assert_eq!(REPLACE_SPOOL_USAGE, "usage: tod replace-spool <root>");
         assert_eq!(parse(args(&["replace-spool", "r"])), Err(Usage));
+    }
+
+    #[test]
+    fn the_word_show_takes_a_root_and_one_of_its_four_forms() {
+        use super::{Line, SHOW_USAGE, line};
+
+        let (op, due) = ("0a".repeat(32), "0b".repeat(16));
+        let whole = |members: &str| format!(r#"{{"v":1,"command":"show"{members}}}"#);
+        let long = "k".repeat(257);
+        for (words, members) in [
+            (&[][..], String::new()),
+            (
+                &["operation", &op],
+                format!(r#","kind":"operation","id":"{op}""#),
+            ),
+            (&["wait", &due], format!(r#","kind":"wait","id":"{due}""#)),
+            (
+                &["post", "s \"", "a\\b\n"],
+                r#","kind":"post","source":"s \"","id":"a\\b\n""#.to_owned(),
+            ),
+        ] {
+            let parsed = line(args(&[&["show", "r"], words].concat()));
+            let shown = Line::Show(PathBuf::from("r"), whole(&members));
+            assert_eq!(parsed, Ok(shown), "{words:?}");
+        }
+        for words in [
+            &["show"][..],
+            &["show", "r", "operation"],
+            &["show", "r", "operation", &op[1..]],
+            &["show", "r", "operation", &op.to_uppercase()],
+            &["show", "r", "operation", &op, "x"],
+            &["show", "r", "wait", &op],
+            &["show", "r", "wait", "s", &due],
+            &["show", "r", "task", &due],
+            &["show", "r", "post", "s"],
+            &["show", "r", "post", "", "k"],
+            &["show", "r", "post", "s", &long],
+            &["show", "r", "post", "s", "k", "x"],
+        ] {
+            assert_eq!(line(args(words)), Err(SHOW_USAGE), "{words:?}");
+        }
+        assert_eq!(parse(args(&["show", "r"])), Err(Usage));
     }
 
     #[test]

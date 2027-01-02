@@ -1453,6 +1453,9 @@ fn operate_writes_the_model_where_the_client_looks_and_removes_it() {
         ("/shapes/OperatorRequest/members/v/shape", "Integer"),
         ("/shapes/OperatorRequest/members/command/shape", "String"),
         ("/shapes/OperatorRequest/members/task/shape", "String"),
+        ("/shapes/OperatorRequest/members/kind/shape", "String"),
+        ("/shapes/OperatorRequest/members/id/shape", "String"),
+        ("/shapes/OperatorRequest/members/source/shape", "String"),
         ("/shapes/OperatorAnswer/members/v/shape", "Integer"),
         ("/shapes/OperatorAnswer/members/exit/shape", "Integer"),
         ("/shapes/OperatorAnswer/members/out/shape", "Lines"),
@@ -1474,7 +1477,7 @@ fn operate_writes_the_model_where_the_client_looks_and_removes_it() {
     assert_eq!(names("/operations"), ["Operator"]);
     assert_eq!(
         names("/shapes/OperatorRequest/members"),
-        ["command", "task", "v"]
+        ["command", "id", "kind", "source", "task", "v"]
     );
     assert_eq!(
         names("/shapes/OperatorAnswer/members"),

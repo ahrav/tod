@@ -43,6 +43,24 @@ sends events to one. One file holds one procedure:
 - No page holds this state: `tod status` at the operator's endpoint ends with `tod status: the status read failed`,
   and the service ends `unhealthy` with `stores` behind it, for example at a damaged spend row of an idle scope. Say no
   further `tod status` beside the service, since each can end it again. Stop, and hand over that line with the unit's last.
+- No page holds this, and no state is needed for it: `tod show` reads one operation, one wait or one post of a root that a
+  service serves. It needs the front's three names, `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION`, and it changes
+  nothing on the root.
+  - *Was this report written?* `tod show "${data:?}" operation <64 hex>`, where the id is the `key` of a line of the reports.
+    `state=confirmed` stands at the destination. `state=dispatched` with `receipt=-` was handed over and never confirmed.
+    `intended` was not handed over, `failed` was refused, and of `unknown` the outcome is not established.
+  - *Is this wait still open?* `tod show "${data:?}" wait <32 hex>` prints `state=open`, or how the wait ended.
+  - From a sender's key, `tod show "${data:?}" post <source> <key>` prints the event, its task and a line `found` for each
+    operation and wait of that task. `<source>` is the name on the line of `tod status`. At `chain more=yes` the task has
+    more than eight of a kind, and the further ids are not printed.
+  - Each answer opens with a line `unit`: the invocation id of the service's unit, or `-`, and the store's time. Find a
+    member by its key and not by its place, and pass over a line whose first word you do not know.
+  - Status 0: the record lines stand.
+  - Status 1 with the line `unit`: `absent`, where the store holds no such row, or `tod show: the read failed`, which says
+    nothing about the row.
+  - Status 1 with no line `unit`: no answer of the service was read, and the line says why. The word changed nothing.
+  - Status 2: the usage. An id has another length or form, or a word is missing.
+  - Status 3: no front is named for the root, or the client sent nothing. It does not say whether a service holds the root.
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or
   the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads

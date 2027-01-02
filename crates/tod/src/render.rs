@@ -20,7 +20,7 @@ pub fn escape(text: &str) -> String {
     escaped
 }
 
-fn dash(value: Option<impl ToString>) -> String {
+pub(crate) fn dash(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 

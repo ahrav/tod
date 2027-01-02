@@ -18,7 +18,7 @@ fn sent(kind: &str) -> Operation {
     operation(kind, task(JUDGED), START)
 }
 
-fn kernel(mut ports: Ports, destination: Arc<dyn Destination>, worker: u128) -> Kernel {
+pub(super) fn kernel(mut ports: Ports, destination: Arc<dyn Destination>, worker: u128) -> Kernel {
     ports.destination = destination;
     Kernel::new(ports, WorkerId::mint(at(START), worker).expect("an id"))
 }
@@ -55,14 +55,8 @@ impl Destination for StopsInsideTheAppend {
     }
 }
 
-#[test]
-fn child() {
-    let Some((role, _)) = support::role() else {
-        return;
-    };
-    assert_eq!(role, TORN);
-    let root = std::env::current_dir().expect("the child's working directory");
-    let wired = support::wired_with(&root, &StoreClock::at(START), &support::keys());
+/// `granted` stores the publishing scope and its task, and returns the service's ports over `wired`.
+pub(super) fn granted(wired: &Wired) -> Ports {
     let (opened, clock, entropy) = (&wired.opened, wired.clock.clone(), wired.entropy.clone());
     let compartment = CompartmentId::of(scope());
     let authority = Authority::empty()
@@ -75,7 +69,18 @@ fn child() {
         .put(Record::Scope(publisher), Expect::Absent)
         .put(Record::Task(judged), Expect::Absent);
     opened.records.commit(rows).expect("the case's rows");
-    let ports = wire::service_ports(opened, &wired.fixed, clock, entropy);
+    wire::service_ports(opened, &wired.fixed, clock, entropy)
+}
+
+#[test]
+fn child() {
+    let Some((role, _)) = support::role() else {
+        return;
+    };
+    assert_eq!(role, TORN);
+    let root = std::env::current_dir().expect("the child's working directory");
+    let wired = support::wired_with(&root, &StoreClock::at(START), &support::keys());
+    let (opened, ports) = (&wired.opened, granted(&wired));
     let stopping = StopsInsideTheAppend {
         file: opened.sink.clone(),
         sink: wired.layout.data().join(SINK),

@@ -981,6 +981,7 @@ fn a_path_whose_place_the_door_s_list_lacks_reads_503_and_appends_nothing() {
         shown: support::board(&stepper, &wired.health, &wired.opened.spool).shown,
         ports,
         root: service.case.root().to_path_buf(),
+        invocation: None,
         sink: Sink::new(&wired.layout, &wired.opened),
         settled: settled.clone(),
     };
