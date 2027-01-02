@@ -590,6 +590,22 @@ mod tests {
         removed(case, world);
     }
 
+    /// The name that the marker holds is another for another main file.
+    #[test]
+    fn each_main_file_has_a_name_of_its_own_for_the_marker() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let case = Scratch::fresh(binary.parent().unwrap(), "drill-names").expect("a case");
+        let (dir, aside) = (case.path().join("records"), case.path().join("aside"));
+        let main = dir.join("store.db");
+        std::fs::create_dir(&dir).expect("the store's directory");
+        let named = || std::fs::write(&main, []).and_then(|()| super::identity(case.path()));
+        let first = named().expect("a name");
+        std::fs::rename(&main, &aside).expect("the first file goes");
+        assert_ne!(named().expect("a name"), first);
+        let dirs = [dir, case.path().to_path_buf()];
+        case.remove(&[main, aside], &dirs).expect("the case ends");
+    }
+
     #[test]
     fn a_holder_that_returned_from_its_dispatch_reads_invalid_and_plays_no_successor() {
         let returns = Box::new(|_: &_, _: &_, _: &_| {});

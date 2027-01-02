@@ -10582,6 +10582,27 @@ mod cq_17_a_root_has_one_owning_process {
         case.finish();
     }
 
+    /// Another process reads the record store behind the service's end, and is refused as busy while the service waits.
+    #[test]
+    fn another_process_reads_the_record_store_behind_the_service_s_end_alone() {
+        let case = Case::new("serve-own-outside");
+        assert_eq!(start(&case), 0);
+        support::append(&case.layout(), &["a"]);
+        let mut service = holder(&case, "hold");
+        service.line(OUT, "@waiting");
+        let main = case.layout().data().join("records/store.db");
+        let read = || {
+            let store = rusqlite::Connection::open(&main).expect("no read yet");
+            store.execute_batch("PRAGMA busy_timeout = 0").unwrap();
+            let rows = store.query_row("SELECT count(*) FROM record", [], |row| row.get(0));
+            rows.map_err(|error| error.sqlite_error_code())
+        };
+        assert_eq!(read(), Err(Some(rusqlite::ErrorCode::DatabaseBusy)));
+        released(service);
+        assert!(read().is_ok_and(|rows: i64| rows > 0));
+        case.finish();
+    }
+
     #[test]
     fn a_command_meets_the_lease_of_its_own_root_alone() {
         if reran_alone("a_command_meets_the_lease_of_its_own_root_alone") {

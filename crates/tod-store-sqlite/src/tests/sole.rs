@@ -358,6 +358,28 @@ fn a_log_that_falls_back_behind_the_first_reading_is_refused_with_both_files_unt
     remove(&dir);
 }
 
+/// Ahead of each sync a fold refuses a log whose header fell to other salts, where a later page hides it from the sum.
+#[test]
+fn a_log_of_other_salts_under_the_same_sum_is_refused_ahead_of_each_sync() {
+    let (dir, main, logs) = moments("sole-salts");
+    let (frames, _, sum) = lay(&dir, &main, &logs[4]);
+    let mut head = logs[4][..32].to_vec();
+    let (ahead, last) = logs[4][32..].split_at((frames as usize - 1) * FRAME);
+    head[16] ^= 1;
+    let other = checksum([0, 0], &head[..24], false);
+    head[24..].copy_from_slice(&other.map(u32::to_be_bytes).concat());
+    let chain = |sum, each: &[u8]| frame_sum(sum, each, false);
+    let before = ahead.chunks(FRAME).fold(other, chain);
+    let hides = cancelling(&last[..FRAME], 1_000, before, sum);
+    let store = Form::open_held(&dir, clock()).expect("a held handle");
+    write_over(&dir, &head, 0);
+    write_over(&dir, &hides, 32 + ahead.len() + 1_000);
+    let refused = store.fold_by(&|_| panic!("a sync ahead of the refusal"));
+    assert_eq!(refused, Err(OpenError::setting(crate::COMPARE)));
+    drop(store);
+    remove(&dir);
+}
+
 /// A page that falls back twice is no history of this case: each drawn page takes one older image at one moment.
 #[test]
 fn where_the_step_passes_the_rows_behind_it_are_those_of_the_recovery_in_400_drawn_histories() {
