@@ -71,6 +71,11 @@ pub struct UnitSettings {
 pub struct Inputs {
     pub file: PathBuf,
     pub task: TaskId,
+    /// A path in the directory that takes the last bytes of a failed session's error stream, which no session reads and
+    /// which is not the one of `file`. The file's name there is `task`, whatever name ends this path. Behind a whole
+    /// `LinkFrame::Failed` the peer removes the entry of that name, also where the program wrote no byte. `None` leaves
+    /// every file as it stands. A refused removal or write leaves the run's ending as it is.
+    pub errors: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +137,7 @@ pub const CARRY_USAGE: &str = "usage: tod carry <directory> [<path word>]";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
-pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]... -- <absolute program path> [<word>]...";
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id> [--errors <another file named by the same id>]] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -200,8 +205,8 @@ pub(crate) fn link(args: &[OsString]) -> Option<Link> {
 
 fn inputs_of(file: &OsString) -> Option<Inputs> {
     let task = Path::new(file).file_name()?.to_str()?.parse().ok()?;
-    let file = file.into();
-    Some(Inputs { file, task })
+    let (file, errors) = (file.into(), None);
+    Some(Inputs { file, task, errors })
 }
 
 fn peer(args: &[OsString]) -> Option<Line> {
@@ -215,6 +220,14 @@ fn peer(args: &[OsString]) -> Option<Line> {
             Some("--cover") if cover.is_none() => cover = Some(value.into()),
             Some("--show") => show.push(value.into()),
             Some("--inputs") if inputs.is_none() => inputs = Some(inputs_of(value)?),
+            Some("--errors") => {
+                let (own, held) = (inputs_of(value)?, inputs.as_mut()?);
+                // On one path for both, a program's words would take the place of the run's inputs.
+                let apart = own.task == held.task && own.file != held.file;
+                if !apart || held.errors.replace(own.file).is_some() {
+                    return None;
+                }
+            }
             _ => break,
         }
         rest = behind;
@@ -744,10 +757,25 @@ mod tests {
         for (own, unit) in [(&good[..], Some(settings)), (&good[..2], None)] {
             let link = args(&["s", "w", "--", "/bin/p"]);
             let file = PathBuf::from(&file);
-            let read = Line::PeerForTriage(link, unit, Inputs { file, task });
-            assert_eq!(line(words(own)), Ok(read), "{own:?}");
+            for errors in [None, Some(format!("/e/{task}"))] {
+                let option = errors.iter().flat_map(|file| ["--errors", file]);
+                let own: Vec<&str> = own.iter().copied().chain(option).collect();
+                let (file, errors) = (file.clone(), errors.as_ref().map(PathBuf::from));
+                let inputs = Inputs { file, task, errors };
+                let read = Line::PeerForTriage(link.clone(), unit.clone(), inputs);
+                assert_eq!(line(words(&own)), Ok(read), "{own:?}");
+            }
         }
+        let other = TaskId::mint(Timestamp::from_millis(1), 0xabd).unwrap();
+        let other = format!("/e/{other}");
+        let (own, spelled) = (format!("/e/{task}"), format!("/i/.//{task}"));
         let mut refused = vec![
+            vec!["--errors", &*own],
+            [&good[..2], &["--errors", &file]].concat(),
+            [&good[..2], &["--errors", &spelled]].concat(),
+            [&good[..2], &["--errors", &other]].concat(),
+            [&good[..2], &["--errors", "/e/none"]].concat(),
+            [&good[..2], &["--errors", &own, "--errors", &own]].concat(),
             [&unit[..], &["--inputs", "/i/none"]].concat(),
             [&good[..], &good[..2]].concat(),
             vec!["--inputs", "/i/none"],
@@ -765,7 +793,7 @@ mod tests {
         }
         assert_eq!(
             PEER_USAGE,
-            "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id>] [<name>=<value>]... -- <absolute program path> [<word>]..."
+            "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id> [--errors <another file named by the same id>]] [<name>=<value>]... -- <absolute program path> [<word>]..."
         );
     }
 
