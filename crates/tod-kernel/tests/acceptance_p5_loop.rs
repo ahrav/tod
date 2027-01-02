@@ -677,6 +677,36 @@ fn next_draw(fx: &Fixture) -> u128 {
     fx.own.ports().entropy.next_u128()
 }
 
+/// Beside an unread source, every due page holds each wait `Open` to `LEASE_TERM_MS` past its deadline and walks on.
+#[test]
+fn each_due_page_beside_an_unread_source_holds_a_wait_to_its_own_end_and_the_walk_goes_on() {
+    let mut fx = Fixture::new(limits(200, LONG, 31), 0, &["side"]);
+    let parked = |due: u64| {
+        let (lease, awaited) = (fx.rig.leased_task(&due.to_string()), fx.rig.correlation());
+        let waits = vec![wait_on(awaited, START + due)];
+        let park = tod_core::verbs::Step::new(vec![], waits, vec![], StepEnd::Park);
+        fx.rig.kernel.commit_step(&lease, park).unwrap();
+        awaited
+    };
+    let first = parked(1_000);
+    let later: Vec<_> = (20_000..20_031).map(parked).collect();
+    for stray in 0..31 {
+        let stray = arrival(&format!("stray-{stray}")).with_correlation_id(fx.rig.correlation());
+        fx.rig.ports.intake().push(&fx.rig.source, stray);
+    }
+    fx.at(1_000 + LEASE_TERM_MS);
+    let side = SourceId::new("side").unwrap();
+    fx.rig.ports.intake().fail_next_reads(&side, 3);
+    fx.did();
+    let rows = [(); 2].map(|()| {
+        fx.worker.take_in();
+        fx.clocked.wait_index_reads.swap(0, Ordering::SeqCst)
+    });
+    let open = |id: &&CorrelationId| fx.rig.wait(**id).state == WaitState::Open;
+    let read = (fx.rig.wait(first).state, later.iter().filter(open).count());
+    assert_eq!((read, rows[1]), ((WaitState::TimedOut, 31), 1));
+}
+
 mod acceptance {
     mod p5 {
         use super::super::*;
