@@ -2,10 +2,11 @@
 
 ## The state
 
-*The standing unit* serves `<root>` with none of the nine names of
-`docs/decisions/550-the-agent-s-names-the-construction-site-and-its-working-figu.md` (*the names' file*) set in its
-environment. A *configured* unit, one with any of them set, to an empty value too, is to serve in its place. Or a start
-ended at status 1 with a line of "The refusal lines" below: begin there.
+*The standing unit* serves `<root>` with none of the agent's eleven names set in its environment: the nine of
+`docs/decisions/550-the-agent-s-names-the-construction-site-and-its-working-figu.md` (*the names' file*), `TOD_PROJECTS`
+and `TOD_AGENT_SHOW`. A *configured* unit has the nine set, as far as the names' file asks for them, and is to serve in
+its place. A start with any of the eleven set, to an empty value too, and not each that is needed is refused (row 4). Or
+a start ended at status 1 with a line of "The refusal lines" below: begin there.
 
 A root is configured or it is not, from its first start on. A configured start refuses a root that holds the source
 `intake` alone, and it makes a fresh root with the sources `triage` and `intake`. So *the new unit* is to serve
@@ -86,18 +87,27 @@ this page: that tenth name and its refusals stand in
 **`TOD_AGENT_SHOW`,** the eleventh name, can be absent. It names what a session's program needs beside `/usr`, such as its
 own configuration file, by *the list's file*,
 `docs/decisions/822-a-session-s-unit-begins-from-an-empty-root-and-shows-a-close.md`. The service's user must not be able
-to write a path that it names. A build ahead of that change passes over the name, and
-`grep -c TOD_AGENT_SHOW "<tod>"` prints 0 for it. Which path a program lacks is read as the service's user, on a host
-that holds the program, by its command with one made prompt (played on one host with two programs that are not the
-agent's):
+to write a path that it names, and no start reads that. A build ahead of issue 822's change passes over the name: read in
+the deployment's record, by the sum of the `tod` that the unit starts, which commit it was built at.
 
-    strace -f -qq -z -e trace=%file -o <file> <the program's command>
-    grep -oh '"/[^"]*"' <file> | sort -u | grep -vE '^"/(usr|bin|sbin|lib|lib64|proc|sys|dev)(/|"$)'
+Which path a program lacks is asked on a host that serves nothing. The command below runs the program with all that its
+user can reach. So run it with made answers in the provider's place, as a user that holds no credential, in an empty home
+(the two lines were played on one host, with a shell and `git` for the program):
 
-Good end: one line for each path that the program reached outside the list. Name each file or directory there without
-which it does not do its work, and none that holds a secret. Leave out `/etc/ld.so.cache`, which each session is shown.
-Where a session still lacks one, its line ends with `link` or `failed program=`, and the last words of point 10 can name
-the path.
+    strace -f -qq -y -z -e trace=%file -o <file> <the program's command>
+    sed -nE 's/.* = [0-9]+<(\/[^>]*)>$/\1/p; s/.*execve\("([^"]*)".*/\1/p' <file> | sort -u | grep -vE '^/(usr|bin|sbin|lib|lib64|proc)/'
+
+Good end: one line for each file or directory that the program opened or started outside the list, by its resolved path.
+They are candidates and no whole list: a path that it only looked at has no line, and an act that the made answers leave
+out opened nothing. Of `/dev` a session has `null`, `zero`, `full`, `random` and `urandom`, and of `/sys` the control
+groups alone. Name each file or directory without which the program does not do its work, and none that holds a secret.
+Leave out `/etc/ld.so.cache`, which each session is shown. The unit decides: where a session still lacks a path, its line
+ends with `link` or `failed program=`, and the last words of point 10 can name the path. The one placed program that was
+played without its configuration file ended so, over 80 seconds on, with no last words.
+
+**The manager's release.** As the service's user, `systemctl --user show -p Version --value` prints that of the manager
+that starts the sessions. Stop at another than 252: only there was the list of what a session reads played, and a later
+release can bind more of the host into the unit (a limit of the list's file).
 
 **What a start will receive.** No line reads it whole: "The unit" in point 2 of `a-deploy-of-a-new-build.md` prints what the
 manager holds, without the text of a file. The deployment's record names what reads the values that a unit's next start
@@ -233,7 +243,10 @@ root aside stands outside `var/tod`". That holds of the fresh root's `var/tod`, 
 configured start beside it ends at status 1 (row 2).
 
 - **Its place and its user.** The launch's file says: "So a deployment keeps a root aside below a home, or under
-  another user, before a configured service starts." A home is one of the three paths of point 1: a user's home directory
+  another user, before a configured service starts." That is of a build ahead of issue 822's change. At a build with it
+  take *the reach read* of "The state" of `the-way-back-from-a-configured-root.md` for `<root>` and for each copy: where
+  it holds, a session reads none of them at any place and under any user, and this act has nothing to change. Ahead of
+  that change a home is one of the three paths of point 1: a user's home directory
   at any other path hides nothing from a session. The copies of points 4 and 5 hold the bytes of `<data>`, and so does
   each other copy of it that was kept, a discarded one too. This page asks the same for each that the service's user can
   read, at any place. What lists them: no line. Where `<root>` or a copy stands below no home and under the service's
@@ -345,7 +358,7 @@ Then take the two reads of step 7:
 Good end: started healthy, as step 7 has it, with the second reading a minute behind the first. Step 7 says what each
 other reading means. At the reason `gate` it leaves the unit as it runs.
 
-**Read that the start was configured,** ahead of point 9. A start with none of the nine names makes a root of `intake`
+**Read that the start was configured,** ahead of point 9. A start with none of the eleven names makes a root of `intake`
 alone and reads healthy too, and `health.json` does not tell the two apart. Take step 1 on the new unit. Then run the
 word, by the path of the `tod` that this unit starts, as the record names it:
 
@@ -439,8 +452,9 @@ waits for the recorded word of whoever owns the deployment.
   its lease of 30 s spaces the starts. With more tasks undone a start takes another at once, and the unit can reach its
   start limit, 5 starts in 10 s where neither the unit nor the manager sets another: step 7 has the look at it (not played).
   The same line with `unit` for `call-recover`, every 30 s under a `healthy` document, says
-  that the wrapper made no process namespace, that the session's unit failed ahead of the link or that the link stood on
-  another `/` than `var/tod/agent/root` (not played).
+  that the wrapper made no process namespace, that the session's unit failed ahead of the link, that the link stood on
+  another `/` than `var/tod/agent/root`, that a call on keys was not absent there, or that the manager bound something
+  below the unit's `/run` (the first three not played).
   A line that ends with `failed program=` says how the session's program ended, and not why the turn failed:
   - `exit-<status>` says that the program ended by itself with that status, and `signal-<number>` that this signal ended it.
   - `signal-9` says that the link had seen the program ended ahead of its own kill. `killed` says that signal 9 ended it and
@@ -537,7 +551,7 @@ taken out starts unconfigured and needs none of it.
 | 2 | `tod serve: stores: <root>/var/tod/data-aside-<time>: an entry that no start makes, beside an absent data` | a configured start beside a copy aside and no `data` | step 1; point 6, and the act below |
 | 3 | `tod serve: stores: <data>/records: TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` | a start with no configuration, or under another cap, on a configured root | step 1; the root serves under its stored cap alone, `<cap>`, by the act below; the page of the way back, where the list of `README.md` holds it |
 | 4 | `tod serve: agent: <NAME>: absent`, the same with `outside its form`, and `tod serve: agent: the feature agent: absent from this build` | a name of the nine or `TOD_AGENT_SHOW`, `TOD_PROJECTS` or `TOD_AGENT_SHOW` with none of the nine, or the build | step 1; the act below, by the unit that was refused |
-| 5 | `tod serve: stores: <root>/var/tod: ` with `TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program`, `TOD_AGENT_SHOW: path <n> is none that a session's unit shows` or `TOD_UNIT_WRAP: no session's unit shows its first word`; or `tod serve: stores: <root>/var/tod/agent/root/<entry>: <what stands there>: no empty mount point of the service's user` | a path that no session's unit shows, by the list's file, or an entry that no manager leaves | step 1; the act below |
+| 5 | `tod serve: stores: <root>/var/tod: TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program`; or `tod serve: stores: agent: ` with `TOD_AGENT_SHOW: path <n> is none that a session's unit shows` or `TOD_UNIT_WRAP: no session's unit shows its first word`; or `tod serve: stores: <root>/var/tod/agent/root/<entry>: <what stands there>: no empty mount point of the service's user` | a path that no session's unit shows, by the list's file, or an entry that no manager leaves | step 1; the act below |
 
 - **Row 1** (`capped`, `crates/tod/src/serve/wire.rs`). Where the refused unit is that of a copy, lay its hold first, as
   point 1 has it, since the next sentence can stop. Read in the deployment's record which root is to serve, and stop
@@ -614,7 +628,9 @@ taken out starts unconfigured and needs none of it.
   the lines of that unit. On a root that started healthy as configured before, cure the line and start it by step 7.
   - *A line with a name.* Read the value in the deployment's record against the rules 4 to 7 of the list's file: `<n>`
     counts the paths of `TOD_AGENT_SHOW` from 1. Set a resolved path that stands, that no other rule refuses and that the
-    service's user cannot write, or take it out where the program does without it.
+    service's user cannot write, or take it out where the program does without it. `TOD_AGENT` is refused too where its
+    path leads to a directory, and `TOD_UNIT_WRAP` where it is a link to a place that nothing shows. A directory that
+    takes the program's place behind the start ends each launch with `no session is launched: Program`.
   - *A line with an entry of `agent/root`.* Somebody else than the manager put it there, and the start removed nothing.
     With step 1 taken, see that `systemctl --user list-units 'tod-session-*'` lists no unit for the service's user. Then
     move that one entry out of `<root>/var/tod`, and write its place down. Where it comes back, stop.
