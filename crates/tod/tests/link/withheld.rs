@@ -65,6 +65,7 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             r#"incomplete tool_use "id":7,"name":"bad-name","input":{"a":"bad-canary"}"#,
             r#"incomplete tool_use "id":"bad-id","input":{"a":"bad-canary"}"#,
             r#"incomplete tool_use "id":"bad-id","name":"","input":{"a":"bad-canary"}"#,
+            r#"incomplete tool_use "id":"bad-id","name":7,"input":{}"#,
             r#"incomplete max_tokens "id":"sound-id","name":"bad-name""#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":["bad-canary"]"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name"},7,{"type":"text""#,
