@@ -1639,7 +1639,9 @@ fn each_end_of_a_read_has_its_statement() {
                 entry.inputs.len(),
                 &entry.cause,
             );
-            let stored = ("reuse", world.lease.task, run, 0, &Cause::Unrecorded);
+            let first = world.rig.entry(world.lease.task, "bind", &[]);
+            let first = Cause::By(Key::TraceEntry(first.id));
+            let stored = ("reuse", world.lease.task, run, 0, &first);
             assert_eq!(
                 held, stored,
                 "{what}: the entry's label, task, run, inputs and cause"

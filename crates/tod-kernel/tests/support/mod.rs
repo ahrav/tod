@@ -16,7 +16,9 @@ mod store;
 
 pub use blobs::{BlobLog, Counted};
 pub use destination::{Call, Scripted};
-pub use refusal::{Handoff, assert_refused, assert_refused_after_hook, snapshot};
+pub use refusal::{
+    Handoff, assert_refused, assert_refused_after_hook, begun, derived, gained, snapshot,
+};
 pub use rig::{
     Hook, Rig, STALE_AFTER_MS, START, arrival, entry_set, kernel_of, kernel_on, kernel_with,
     locked, peer_put, tracker, wait_on,

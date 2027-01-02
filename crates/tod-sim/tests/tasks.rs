@@ -1075,7 +1075,7 @@ mod witness {
         (
             wait_cases::I3,
             &["i3_c", "end_waits", "commit_step", "end_work"],
-            &["i3_a", "i3_d", "registration"],
+            &["i3_a", "i3_d", "ended_rows", "registration"],
         ),
         (
             wait_cases::I6_CRASH,
@@ -1085,7 +1085,7 @@ mod witness {
         (
             wait_cases::I6_STALE,
             &["i6_c", "commit_step", "end_work"],
-            &["i6_h"],
+            &["i6_h", "ended_rows"],
         ),
         (
             wait_cases::I11,
@@ -1094,17 +1094,17 @@ mod witness {
         ),
         (
             wait_cases::I6_WORKER,
-            &["pass_fence", "i6_c", "end_work"],
+            &["pass_fence", "i6_c", "end_work", "run_paths"],
             &[],
         ),
         (
             wait_cases::I6_PAGED,
-            &["pass_fence", "i6_c", "end_work"],
+            &["pass_fence", "i6_c", "end_work", "run_paths"],
             &[],
         ),
         (
             wait_cases::I6_RESTED,
-            &["pass_fence", "i6_c", "end_work"],
+            &["pass_fence", "i6_c", "end_work", "run_paths"],
             &["rests"],
         ),
     ];
@@ -1136,6 +1136,16 @@ mod witness {
             let found = unjudged(case, every, some);
             assert!(found.is_empty(), "{name}:\n{}", found.join("\n"));
         }
+        // `I3_SHAPE` cancels no task and `I2_SHAPE` holds no wait, so the two counts are timeouts and cancels.
+        let cancels = Case {
+            name: I2,
+            invariant: 2,
+            run: |seed, oracle| run_shape(&I2_SHAPE, I2, seed, oracle),
+        };
+        assert_eq!(
+            unjudged(&cancels, &[], &["ended_rows"]),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

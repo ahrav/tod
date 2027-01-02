@@ -1,19 +1,31 @@
 //! `fact_paths` checks invariant 11 for one snapshot. It derives receipt and error facts from the snapshot's
 //! operations and `Paths::open`, finds the trace entries that stand for each fact, and walks each such entry's
-//! causal path once with the core's `causal_root`.
+//! causal path once with the core's `causal_root`. `run_paths` judges the cause and the causal path of each entry of
+//! a run.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::predicates::{Concern, Root, Snapshot, Tally, Violation, causal_root};
-use tod_core::records::{EventId, Key, OperationId, OperationState, Outcome, TaskId, TraceEntry};
+use tod_core::records::{
+    Cause, EventId, Key, OperationId, OperationState, Outcome, TaskId, TaskState, TraceEntry,
+    TraceId, WaitState,
+};
 
 pub const NAME: &str = "fact_paths";
 
-/// `Paths` holds the expected causal roots and the attempts left open. `fact_paths` takes both as given.
+/// `run_paths` counts each entry that it judges under `RUN`.
+pub const RUN: &str = "run_paths";
+
+/// `ended_rows` counts each row that it judges under `ENDED`.
+pub const ENDED: &str = "ended_rows";
+
+/// `Paths` holds the expected causal roots, the first trace entries and the attempts left open.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Paths {
     /// `starts` identifies the expected causal root event for each task.
     pub starts: BTreeMap<TaskId, EventId>,
+    /// `firsts` holds the id of the trace entry that the commit which created the task stored for it.
+    pub firsts: BTreeMap<TaskId, TraceId>,
     /// An operation in `open` contributes an error fact when its state differs from `Dispatched`.
     pub open: BTreeSet<OperationId>,
 }
@@ -22,12 +34,33 @@ fn failed(entry: &TraceEntry) -> bool {
     matches!(entry.outcome, Some(Outcome::Failed { .. }))
 }
 
+/// `by_worker` returns true for an entry that a worker commits on its own: one of the kind `refused` or `wake`, or
+/// one with the code `destination-unavailable`.
+fn by_worker(entry: &TraceEntry) -> bool {
+    let unavailable = matches!(&entry.outcome, Some(Outcome::Failed { code, .. })
+        if code.as_str() == "destination-unavailable");
+    unavailable || matches!(entry.kind.as_str(), "refused" | "wake")
+}
+
+/// `ends` returns true where `root` is the event `start` and the snapshot associates that event with `task`.
+fn ends(after: &Snapshot, root: Option<Root>, start: Option<&EventId>, task: TaskId) -> bool {
+    start.is_some_and(|start| {
+        let owner = after.event(*start).and_then(|event| event.task);
+        owner == Some(task) && root == Some(Root::Record(Key::Event(*start)))
+    })
+}
+
 /// Each operation with a receipt contributes one receipt fact. Each operation that is `Failed` or `Unknown`, or
-/// that stands in `paths.open` outside `Dispatched`, contributes one error fact. A fact with no standing entry
-/// fails `I11.W5` for a receipt or `I11.W6` for an error at the operation's key. A standing entry fails `I11.W7`
+/// that stands in `paths.open` outside `Dispatched`, contributes one error fact. An entry for which `by_worker` holds
+/// stands for no error fact. A fact with no standing entry fails `I11.W5` for a receipt or `I11.W6` for an error at the operation's key. A standing entry fails `I11.W7`
 /// at the entry's key unless it traces to the event recorded in `paths.starts` for its task and the snapshot
 /// associates that event with the same task.
 pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
+    judge(after, paths, |entry| causal_root(after, entry).ok())
+}
+
+/// `judge` calls `walk` once for each standing entry, whether or not `paths.starts` holds the entry's task.
+fn judge(after: &Snapshot, paths: &Paths, mut walk: impl FnMut(TraceId) -> Option<Root>) -> Tally {
     let mut violations = Vec::new();
     let mut facts = 0;
     let mut standing = BTreeSet::new();
@@ -43,7 +76,7 @@ pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
             let stands = |entry: &&TraceEntry| {
                 let own = entry.task == operation.task && entry.inputs.contains(&key);
                 let fits = if is_error {
-                    failed(entry)
+                    failed(entry) && !by_worker(entry)
                 } else {
                     entry.kind.as_str() == "receipt" && !failed(entry)
                 };
@@ -60,15 +93,79 @@ pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
         }
     }
     for (entry, task) in standing {
-        let start = paths.starts.get(&task);
-        let root = start.map(|event| Root::Record(Key::Event(*event)));
-        let owner = start.and_then(|event| after.event(*event)?.task);
-        if causal_root(after, entry).ok() != root || owner != Some(task) {
+        if !ends(after, walk(entry), paths.starts.get(&task), task) {
             let concern = Concern::Key(Key::TraceEntry(entry));
             violations.push(Violation::new(NAME, "I11.W7", concern));
         }
     }
     Tally::new(violations, BTreeMap::from([(NAME, facts)]), BTreeMap::new())
+}
+
+/// `of_a_host` returns true where `entry` has the shape of a receipt or of an error, names an operation of its task and
+/// `by_worker` is false for it.
+fn of_a_host(after: &Snapshot, entry: &TraceEntry) -> bool {
+    let named = |id| entry.inputs.contains(&Key::Operation(id));
+    let mut own = after.operations().filter(|held| held.task == entry.task);
+    let shaped = failed(entry) || entry.kind.as_str() == "receipt";
+    shaped && !by_worker(entry) && own.any(|held| named(held.id))
+}
+
+/// `run_paths` judges each trace entry whose task `paths.starts` holds, apart from the task's entry in `paths.firsts`
+/// and the entries that `of_a_host` names. An entry fails `I11.W2` at its key unless its cause is the entry that
+/// `paths.firsts` holds for its task, stored with that task, and the entry traces to the task's event.
+pub fn run_paths(after: &Snapshot, paths: &Paths) -> Tally {
+    let mut violations = Vec::new();
+    let mut judged = 0;
+    for entry in after.trace_entries() {
+        let start = paths.starts.get(&entry.task);
+        let first = paths.firsts.get(&entry.task);
+        if start.is_none() || first == Some(&entry.id) || of_a_host(after, entry) {
+            continue;
+        }
+        judged += 1;
+        let first = first.and_then(|first| after.trace_entry(*first));
+        let by_first = first.is_some_and(|first| {
+            first.task == entry.task && entry.cause == Cause::By(Key::TraceEntry(first.id))
+        });
+        let root = causal_root(after, entry.id).ok();
+        if !by_first || !ends(after, root, start, entry.task) {
+            let concern = Concern::Key(Key::TraceEntry(entry.id));
+            violations.push(Violation::new(RUN, "I11.W2", concern));
+        }
+    }
+    Tally::new(violations, BTreeMap::from([(RUN, judged)]), BTreeMap::new())
+}
+
+/// `ended_rows` judges each `TimedOut` wait and each `Cancelled` task whose task `paths.starts` holds. A row fails
+/// `I11.W9` at its key unless the inputs of a `timeout` entry of that task hold the wait's key, or those of a
+/// `cancel` entry the task's key.
+pub fn ended_rows(after: &Snapshot, paths: &Paths) -> Tally {
+    let waits = after
+        .waits()
+        .filter(|wait| wait.state == WaitState::TimedOut);
+    let waits = waits.map(|wait| (wait.task, Key::Wait(wait.correlation_id), "timeout"));
+    let tasks = after
+        .tasks()
+        .filter(|task| task.state == TaskState::Cancelled);
+    let tasks = tasks.map(|task| (task.id, Key::Task(task.id), "cancel"));
+    let (mut violations, mut judged) = (Vec::new(), 0);
+    for (task, key, label) in waits.chain(tasks) {
+        if !paths.starts.contains_key(&task) {
+            continue;
+        }
+        judged += 1;
+        let names = |entry: &TraceEntry| {
+            entry.task == task && entry.kind.as_str() == label && entry.inputs.contains(&key)
+        };
+        if !after.trace_entries().any(names) {
+            violations.push(Violation::new(ENDED, "I11.W9", Concern::Key(key)));
+        }
+    }
+    Tally::new(
+        violations,
+        BTreeMap::from([(ENDED, judged)]),
+        BTreeMap::new(),
+    )
 }
 
 #[cfg(test)]
@@ -78,13 +175,14 @@ mod tests {
     use tod_core::ports::record_store::{Record, Versioned};
     use tod_core::predicates::{Concern, Snapshot, Tally};
     use tod_core::records::{
-        Cause, CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey, DestinationId,
-        EffectKind, Event, EventId, EventKind, FaultClass, FaultCode, Key, Operation, OperationId,
-        OperationState, Outcome, PayloadRef, Receipt, RunId, ScopeId, Serves, SourceId, Task,
-        TaskId, Timestamp, TraceEntry, TraceId, TraceKind,
+        CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
+        DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, FaultClass, FaultCode,
+        Key, Operation, OperationId, OperationState, Outcome, PayloadRef, Receipt, RunId, ScopeId,
+        Serves, SourceId, Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind,
+        Trigger, Wait, WaitState,
     };
 
-    use super::{NAME, Paths, fact_paths};
+    use super::{ENDED, NAME, Paths, RUN, causal_root, ended_rows, fact_paths, judge, run_paths};
 
     const AT: Timestamp = Timestamp::from_millis(1_000_000);
 
@@ -130,6 +228,7 @@ mod tests {
                 records: BTreeMap::new(),
                 paths: Paths {
                     starts: BTreeMap::from([(task(1), event(1)), (task(2), event(3))]),
+                    firsts: BTreeMap::from([(task(1), entry_id(11)), (task(2), entry_id(12))]),
                     open: BTreeSet::new(),
                 },
             };
@@ -242,16 +341,51 @@ mod tests {
             self.records.remove(&Key::TraceEntry(entry_id(n)));
         }
 
-        fn judged(&self) -> Tally {
+        fn snapshot(&self) -> Snapshot {
             let held = self
                 .records
                 .values()
                 .map(|record| Versioned::new(record.clone(), 1));
-            fact_paths(
-                &Snapshot::new(AT, held, Vec::new(), Vec::new()),
-                &self.paths,
-            )
+            Snapshot::new(AT, held, Vec::new(), Vec::new())
         }
+
+        fn judged(&self) -> Tally {
+            fact_paths(&self.snapshot(), &self.paths)
+        }
+
+        /// Entries 31 and 32 are entries of a run; each cites the first entry of its task.
+        fn of_runs() -> Self {
+            let mut fixture = Self::new();
+            fixture.entry(31, 1, "checkpoint", by(11), Vec::new(), None);
+            fixture.entry(32, 2, "fault", by(12), vec![by_key(31)], None);
+            fixture
+        }
+
+        fn cites(&mut self, n: u128, cause: Cause) {
+            self.traced(n, |e| e.cause = cause);
+        }
+
+        /// The count of `run_paths` and the entries that it rejects, each by `I11.W2`.
+        fn run_judged(&self) -> (u64, Vec<Concern>) {
+            let tally = run_paths(&self.snapshot(), &self.paths);
+            let found = tally.violations.iter().map(|held| {
+                assert_eq!((held.function, held.clause), (RUN, "I11.W2"));
+                held.concern.clone()
+            });
+            (tally.premise_count(RUN), found.collect())
+        }
+    }
+
+    fn by_key(n: u128) -> Key {
+        Key::TraceEntry(entry_id(n))
+    }
+
+    fn by(n: u128) -> Cause {
+        Cause::By(by_key(n))
+    }
+
+    fn by_event(n: u128) -> Cause {
+        Cause::By(Key::Event(event(n)))
     }
 
     fn ops(n: u128) -> Vec<Key> {
@@ -463,6 +597,16 @@ mod tests {
             edit(&mut fixture);
             assert_eq!(found(&fixture.judged()), [(clause, concern)], "{name}");
         }
+        let (after, mut walked) = (Fixture::of_runs().snapshot(), Vec::new());
+        let tally = judge(&after, &Paths::default(), |id| {
+            walked.push(id);
+            causal_root(&after, id).ok()
+        });
+        assert_eq!(walked, [entry_id(21), entry_id(22)], "with no task mapped");
+        assert_eq!(
+            found(&tally),
+            [("I11.W7", entry(21)), ("I11.W7", entry(22))]
+        );
     }
 
     /// Each edit preserves a complete path for each fact.
@@ -507,6 +651,165 @@ mod tests {
             assert_eq!(found(&tally), [], "{name}");
             assert_eq!(tally.premise_count(NAME), 2, "{name}");
         }
+    }
+
+    /// Each edit leaves entry 32 whole.
+    #[test]
+    fn a_run_s_entry_passes_by_its_task_s_first_entry_alone() {
+        assert_eq!(Fixture::of_runs().run_judged(), (2, Vec::new()));
+        let edits: [(&str, Edit); 16] = [
+            ("no cause", |f| f.cites(31, Cause::Unrecorded)),
+            ("a legacy root", |f| f.cites(31, Cause::Legacy)),
+            ("the entry itself", |f| f.cites(31, by(31))),
+            ("the task's event", |f| f.cites(31, by_event(1))),
+            ("another task's first entry", |f| f.cites(31, by(12))),
+            ("an absent entry", |f| f.cites(31, by(99))),
+            ("a later event's first entry", |f| f.cites(11, by_event(2))),
+            ("a legacy first entry", |f| f.cites(11, Cause::Legacy)),
+            ("a receipt that cites the event", |f| {
+                f.cites(21, by_event(1));
+                f.cites(31, by(21));
+            }),
+            ("a second bind entry", |f| {
+                f.entry(13, 1, "bind", by_event(1), vec![], Some(Outcome::Completed));
+                f.cites(31, by(13));
+            }),
+            ("another task's entry 11", |f| {
+                f.traced(11, |e| e.task = task(2))
+            }),
+            ("no first entry", |f| {
+                f.paths.firsts.remove(&task(1));
+            }),
+            ("an absent input", |f| {
+                f.traced(31, |e| e.inputs = vec![by_key(99)])
+            }),
+            ("an event of another task", |f| f.bound(1, Some(2))),
+            ("a receipt of another task's operation", |f| {
+                f.entry(31, 1, "receipt", Cause::Unrecorded, ops(2), None);
+            }),
+            ("an outcome under a run's label", |f| {
+                let cause = Cause::Unrecorded;
+                f.entry(31, 1, "fault", cause, Vec::new(), Some(failure()));
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut fixture = Fixture::of_runs();
+            edit(&mut fixture);
+            let rejected: &[u128] = match name {
+                "a second bind entry" => &[13, 31],
+                "another task's entry 11" | "no first entry" => &[11, 31],
+                _ => &[31],
+            };
+            let concerns = rejected.iter().map(|n| Concern::Key(by_key(*n)));
+            let judged = (1 + rejected.len() as u64, concerns.collect());
+            assert_eq!(fixture.run_judged(), judged, "{name}");
+        }
+        for label in ["bind", "receipt", "send"] {
+            for outcome in [None, Some(Outcome::Completed)] {
+                let mut fixture = Fixture::of_runs();
+                fixture.entry(33, 1, label, Cause::Unrecorded, Vec::new(), outcome);
+                let rejected = vec![Concern::Key(by_key(33))];
+                assert_eq!(fixture.run_judged(), (3, rejected), "{label}");
+            }
+        }
+    }
+
+    fn wait_key() -> Key {
+        Key::Wait(CorrelationId::mint(AT, 1).expect("an id"))
+    }
+
+    /// A timed-out wait of task 1 and the cancelled task 2, each named by an entry of its kind.
+    fn of_ended() -> Fixture {
+        let mut fixture = Fixture::new();
+        let Key::Wait(id) = wait_key() else {
+            panic!("a wait's key")
+        };
+        let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let home = CompartmentId::of(scope());
+        let mut wait = Wait::new(id, task(1), on, AT, rule, scope(), home, AT);
+        wait.state = WaitState::TimedOut;
+        fixture.put(Record::Wait(wait));
+        let mut held = Task::new(task(2), Serves::Goal, scope(), home, AT);
+        held.state = TaskState::Cancelled;
+        fixture.put(Record::Task(held));
+        fixture.entry(41, 1, "timeout", by(11), vec![wait_key()], Some(failure()));
+        let inputs = vec![Key::Task(task(2))];
+        fixture.entry(42, 2, "cancel", by(12), inputs, Some(Outcome::Completed));
+        fixture
+    }
+
+    #[test]
+    fn a_timed_out_wait_and_a_cancelled_task_each_stand_by_an_entry_of_their_own_kind() {
+        let judged = |edit: &dyn Fn(&mut Fixture)| {
+            let mut fixture = of_ended();
+            edit(&mut fixture);
+            let tally = ended_rows(&fixture.snapshot(), &fixture.paths);
+            let found = tally.violations.iter().map(|held| {
+                assert_eq!((held.function, held.clause), (ENDED, "I11.W9"));
+                held.concern.clone()
+            });
+            (tally.premise_count(ENDED), found.collect::<Vec<_>>())
+        };
+        assert_eq!(judged(&|_| {}), (2, Vec::new()));
+        let cancelled = Key::Task(task(2));
+        for (n, row, other, kind) in [(41, wait_key(), 2, "cancel"), (42, cancelled, 1, "timeout")]
+        {
+            let kind = TraceKind::new(kind).expect("a label");
+            type Case<'a> = (&'a str, &'a dyn Fn(&mut Fixture));
+            let edits: [Case<'_>; 4] = [
+                ("no entry", &|f| f.unwrite(n)),
+                ("another task", &|f| f.traced(n, |e| e.task = task(other))),
+                ("no inputs", &|f| f.traced(n, |e| e.inputs.clear())),
+                ("the other kind", &|f| {
+                    f.traced(n, |e| e.kind = kind.clone())
+                }),
+            ];
+            for (name, edit) in edits {
+                let rejected = vec![Concern::Key(row.clone())];
+                assert_eq!(judged(edit), (2, rejected), "{name} of {row:?}");
+            }
+        }
+        let unmapped = judged(&|f| {
+            f.paths.starts.remove(&task(2));
+            f.unwrite(42);
+        });
+        assert_eq!(unmapped, (1, Vec::new()), "a task that no bind made");
+        let mut fixture = of_ended();
+        assert_eq!(fixture.run_judged(), (2, Vec::new()), "both paths");
+        fixture.cites(42, Cause::Unrecorded);
+        assert_eq!(fixture.run_judged(), (2, vec![Concern::Key(by_key(42))]));
+    }
+
+    /// An entry that a worker commits on its own stands for no error of its operation, and its own path is judged.
+    #[test]
+    fn an_entry_of_a_worker_stands_for_no_error_and_keeps_the_rule_of_a_run() {
+        let code = |text| FaultCode::new(text).expect("a code");
+        let refused = Outcome::failed(FaultClass::DeniedByPolicy, code("publish"));
+        let gone = Outcome::failed(FaultClass::Unavailable, code("destination-unavailable"));
+        let ended = Outcome::failed(FaultClass::Unavailable, code("unavailable"));
+        for (label, outcome) in [("refused", refused), ("send", gone), ("wake", ended)] {
+            let mut fixture = Fixture::new();
+            fixture.entry(22, 2, label, by(12), ops(2), Some(outcome));
+            let error = Concern::Key(Key::Operation(operation_id(2)));
+            assert_eq!(found(&fixture.judged()), [("I11.W6", error)], "{label}");
+            assert_eq!(fixture.run_judged(), (1, Vec::new()), "{label}");
+            fixture.cites(22, Cause::Unrecorded);
+            let rejected = vec![Concern::Key(by_key(22))];
+            assert_eq!(fixture.run_judged(), (1, rejected), "{label}");
+        }
+    }
+
+    #[test]
+    fn an_outcome_s_entry_and_an_unmapped_task_s_entry_stay_outside_the_rule_of_a_run() {
+        let mut fixture = Fixture::of_runs();
+        for n in [22, 31] {
+            fixture.cites(n, Cause::Unrecorded);
+        }
+        for (n, label, outcome) in [(23, "receipt", None), (24, "reconcile", Some(failure()))] {
+            fixture.entry(n, 2, label, Cause::Unrecorded, ops(2), outcome);
+        }
+        fixture.paths.starts.remove(&task(1));
+        assert_eq!(fixture.run_judged(), (1, Vec::new()));
     }
 
     /// Operation 1 has separate receipt and error obligations; failed entry 23 stands for its error.

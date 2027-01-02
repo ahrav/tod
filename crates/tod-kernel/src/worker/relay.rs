@@ -20,8 +20,9 @@ use tod_core::verbs::{
 };
 
 use super::{EndCause, RequestKind, Turn};
+use crate::entries::{Met, denied};
 use crate::model::{KeptRun, MAX_ANSWER_LEN};
-use crate::{Kernel, KernelError};
+use crate::{CheckStage, DenialKind, Kernel, KernelError};
 
 pub(super) struct Answer {
     pub reply: RunReply,
@@ -31,6 +32,8 @@ pub(super) struct Answer {
 
 enum Refused {
     ByRelay(RunRefusal),
+    /// A refusal of the relay on the host's own ground.
+    OnGround(RunRefusal, &'static str),
     ByVerb(KernelError),
     /// The run ends with no answer.
     Ends(EndCause),
@@ -57,7 +60,7 @@ pub(super) struct Rule {
     index: BTreeMap<CorrelationId, usize>,
     charged: Cost,
     budgeted: bool,
-    kept: KeptRun,
+    pub(super) kept: KeptRun,
 }
 
 /// A wait of the run's set. `settled` turns true once a load found it settled or stored with another task, so
@@ -147,7 +150,7 @@ impl Rule {
         }
         match self.reload(kernel, task) {
             Err(refusal) => Err(Refused::ByRelay(refusal)),
-            Ok(_) if self.budgeted => Err(Refused::ByRelay(RunRefusal::Quiet)),
+            Ok(_) if self.budgeted => Err(Refused::OnGround(RunRefusal::Quiet, "reads-and-plans")),
             Ok(_) => Ok(()),
         }
     }
@@ -176,12 +179,13 @@ impl Rule {
     }
 }
 
+/// The `Met` is the ground of a refusal that needs an entry ahead of its answer.
 pub(super) fn relay(
     kernel: &Kernel,
     lease: &Lease,
     request: RunRequest,
     rule: &mut Rule,
-) -> Result<Answer, EndCause> {
+) -> Result<(Answer, Met), EndCause> {
     let task = lease.task;
     let mut turn = Turn {
         request: kind_of(&request),
@@ -193,6 +197,7 @@ pub(super) fn relay(
         _ => None,
     };
     let settling = then.is_some();
+    let mut judged = None;
     let answered = match rule.admit(kernel, task, &request) {
         Err(refused) => Err(refused),
         Ok(()) => match request {
@@ -200,7 +205,9 @@ pub(super) fn relay(
             RunRequest::Read(key) => verb(kernel.read(task, &key).map(served)),
             RunRequest::CommitStep(step) => commit(kernel, lease, step, rule),
             RunRequest::RegisterWait(wait) => register(kernel, lease, wait, rule),
-            RunRequest::RequestEffect(effect) => effect_request(kernel, lease, effect, &mut turn),
+            RunRequest::RequestEffect(effect) => {
+                effect_request(kernel, lease, effect, &mut turn, &mut judged)
+            }
             RunRequest::RunTool(tool) => joined(rule, kernel.run_tool(lease, tool)),
             RunRequest::AskPerson(question) => joined(rule, kernel.ask_person(lease, question)),
             RunRequest::ModelCall(bytes) => model(kernel, lease, &bytes, rule, &mut then),
@@ -212,20 +219,37 @@ pub(super) fn relay(
         },
     };
     let refusal = match answered {
-        Ok(reply) => return Ok(Answer { reply, turn, then }),
+        Ok(reply) => return Ok((Answer { reply, turn, then }, None)),
         Err(Refused::Ends(cause)) => return Err(cause),
         Err(Refused::ByRelay(refusal)) => refusal,
+        Err(Refused::OnGround(refusal, ground)) => {
+            judged = Some((denied(ground), None));
+            refusal
+        }
         Err(Refused::ByVerb(error)) => {
             let refusal = map(&error, settling, turn.dispatched)?;
+            let ground = ground_of(turn.request, &error);
+            judged = judged.or(ground.map(|ground| (denied(ground), None)));
             turn.refused = Some(error);
             refusal
         }
     };
-    Ok(Answer {
-        reply: RunReply::Refused(refusal),
-        turn,
-        then: None,
-    })
+    let (reply, then) = (RunReply::Refused(refusal), None);
+    Ok((Answer { reply, turn, then }, judged))
+}
+
+/// `None` for an error that is no decision of the host. A denied read is a decision for a model's or a provider's
+/// call alone.
+const fn ground_of(request: RequestKind, error: &KernelError) -> Option<&'static str> {
+    let calls = matches!(request, RequestKind::ModelCall | RequestKind::ProviderCall);
+    match error {
+        KernelError::Paused => Some("paused"),
+        KernelError::Denied(DenialKind::Budget) => Some("cap"),
+        KernelError::Denied(DenialKind::Read) if calls => Some("authority"),
+        KernelError::Unproven(CheckStage::Evidence) => Some("evidence"),
+        KernelError::Unproven(_) => Some("protected-check"),
+        _ => None,
+    }
 }
 
 fn verb<T>(result: Result<T, KernelError>) -> Result<T, Refused> {
@@ -334,7 +358,7 @@ fn model(
         wait_budget,
     }) = policy.as_deref()
     else {
-        return Err(Refused::ByRelay(RunRefusal::Invalid));
+        return Err(Refused::OnGround(RunRefusal::Invalid, "no-policy"));
     };
     let outcome = rule.call(kernel, lease.task, *wait_budget, |kept, limit| {
         kernel.charged_model_call(lease, kept.run(), policy, bytes, limit)
@@ -361,7 +385,7 @@ fn provider(
         wait_budget,
     }) = policy.as_deref()
     else {
-        return Err(Refused::ByRelay(RunRefusal::Invalid));
+        return Err(Refused::OnGround(RunRefusal::Invalid, "no-policy"));
     };
     let mut class = None;
     let outcome = rule.call(kernel, lease.task, *wait_budget, |kept, limit| {
@@ -410,7 +434,7 @@ fn handed(outcome: ModelOutcome, then: &mut Option<EndCause>) -> Result<RunReply
         ModelOutcome::Faulted { recovery, .. } => {
             Err(Refused::ByRelay(RunRefusal::Recover(recovery)))
         }
-        ModelOutcome::OverLimit => Err(Refused::ByRelay(RunRefusal::Quiet)),
+        ModelOutcome::OverLimit => Err(Refused::OnGround(RunRefusal::Quiet, "wait-budget")),
     }
 }
 
@@ -462,6 +486,7 @@ fn effect_request(
     lease: &Lease,
     effect: EffectRequest,
     turn: &mut Turn,
+    met: &mut Met,
 ) -> Result<RunReply, Refused> {
     let (task, _) = verb(kernel.leased(lease))?;
     let id = verb(kernel.request_effect(lease, effect))?;
@@ -474,7 +499,7 @@ fn effect_request(
         }
         OperationState::Intended | OperationState::Dispatched => {
             turn.dispatched = true;
-            match kernel.dispatch(lease, id) {
+            match kernel.judged_dispatch(lease, id, met) {
                 Ok(state) => Ok(RunReply::Effect(id, state)),
                 Err(KernelError::OutcomeUnknown) => {
                     Ok(RunReply::Effect(id, OperationState::Unknown))

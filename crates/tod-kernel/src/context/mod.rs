@@ -1,6 +1,7 @@
 //! `begin_run` stores a run's checkpoint: the wake context and the probes of the task's jobs as lines of ids and
 //! state names. The first committed checkpoint of a run stands, and a later call returns its id.
 
+use tod_core::ports::record_store::Transaction;
 use tod_core::ports::sandbox::Presence;
 use tod_core::records::{
     CorrelationId, Cost, Key, Note, OperationState, RunId, TraceId, Wait, WaitState,
@@ -8,6 +9,7 @@ use tod_core::records::{
 use tod_core::trace::{TraceContext, TraceError, TraceLabel, run_entry_id};
 use tod_core::verbs::{CallKind, Lease, WakeContext, call_note_id};
 
+use crate::entries::{Met, port_fault};
 use crate::trace::{Written, kind_only};
 use crate::{Kernel, KernelError};
 
@@ -23,6 +25,17 @@ impl Kernel {
         lease: &Lease,
         run: RunId,
         jobs: &[(CorrelationId, Presence)],
+    ) -> Result<TraceId, KernelError> {
+        self.run_begun(lease, run, jobs, &mut None)
+    }
+
+    /// `begin_run`, with `met` set where the blob store refused the checkpoint's bytes.
+    pub(crate) fn run_begun(
+        &self,
+        lease: &Lease,
+        run: RunId,
+        jobs: &[(CorrelationId, Presence)],
+        met: &mut Met,
     ) -> Result<TraceId, KernelError> {
         let (task, version) = self.running(lease)?;
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
@@ -50,7 +63,10 @@ impl Kernel {
         };
         drop(wake);
         let kind = TraceLabel::Checkpoint.kind();
-        let wrote = self.write_entry_at(id, &context, kind, &bytes, &[]);
+        let stored = self.ports.blob_store.put(home, &bytes);
+        let stored = stored.inspect_err(|error| *met = Some((port_fault(error.kind()), None)));
+        let stored = stored.map_err(|error| kind_only(error.into()))?;
+        let wrote = self.commit_entry(id, &context, kind, stored, &Transaction::new());
         if wrote.map_err(kind_only)? != Written::New
             && self
                 .run_entry(id, &task, run, TraceLabel::Checkpoint)?

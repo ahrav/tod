@@ -2,11 +2,14 @@
 //! includes the receipt or error entry. If the commit settles an attempt left open, it also includes that
 //! attempt's entry. An entry's id derives from its role, its task's id and its operation's id. A verb computes
 //! the key of the task's first entry from the operation's `task` field, and the outcome's entries cite that key.
+//! `decided` builds the entry of a refusal, a stand, a timeout, a cancel and a failed wake:
+//! `docs/decisions/815-each-decision-of-the-host-has-a-trace-entry-with-its-ground.md`.
 //!
 //! `docs/decisions/205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md` specifies the id framing
 //! and its known answers. `docs/decisions/205-each-error-a-verb-records-on-an-operation-has-a-class-and-a.md`
 //! specifies the table of recorded errors.
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
     Cause, CompartmentId, ContentHash, ContentHasher, Cost, EventId, FaultClass, FaultCode, Key,
@@ -126,7 +129,7 @@ fn failed(error: Recorded) -> Outcome {
 /// # Panics
 ///
 /// `kind` panics if `TraceKind::new` rejects `label`.
-fn kind(label: &'static str) -> TraceKind {
+fn kind(label: &str) -> TraceKind {
     TraceKind::new(label).expect("each kind label of the verbs' entries is a valid kind label")
 }
 
@@ -165,6 +168,11 @@ fn entry_id(role: Role, task: TaskId, operation: Option<OperationId>) -> TraceId
     derive(TraceId::mint, role.text(), task, operation)
 }
 
+/// `first_key` derives the key of the first entry of `task` from `task` alone.
+pub(crate) fn first_key(task: TaskId) -> Key {
+    Key::TraceEntry(entry_id(Role::First, task, None))
+}
+
 fn host_run(task: TaskId) -> RunId {
     derive(RunId::mint, HOST_RUN, task, &[])
 }
@@ -174,6 +182,16 @@ pub(crate) struct Place {
     pub(crate) task: TaskId,
     pub(crate) scope: ScopeId,
     pub(crate) compartment: CompartmentId,
+}
+
+impl Place {
+    pub(crate) const fn new(task: TaskId, scope: ScopeId, compartment: CompartmentId) -> Self {
+        Self {
+            task,
+            scope,
+            compartment,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,7 +211,7 @@ fn put(transaction: Transaction, place: Place, fact: Fact, at: Timestamp) -> Tra
         scope,
         compartment,
     } = place;
-    let first = || Key::TraceEntry(entry_id(Role::First, task, None));
+    let first = || first_key(task);
     let (role, operation, cause, outcome) = match fact {
         Fact::First(event) => (Role::First, None, Key::Event(event), Outcome::Completed),
         Fact::Receipt(operation) => (Role::Receipt, Some(operation), first(), Outcome::Completed),
@@ -246,6 +264,55 @@ pub(crate) fn put_outcome(
     put(transaction, place, fact, at)
 }
 
+/// The class and the code of a failed outcome.
+pub(crate) type Fault = (FaultClass, &'static str);
+
+/// The fault that a call met, and the key of the operation or the wait that it names.
+pub(crate) type Met = Option<(Fault, Option<Key>)>;
+
+pub(crate) const fn denied(ground: &'static str) -> Fault {
+    (FaultClass::DeniedByPolicy, ground)
+}
+
+pub(crate) const fn port_fault(kind: PortErrorKind) -> Fault {
+    match kind {
+        PortErrorKind::Unavailable => (FaultClass::Unavailable, "unavailable"),
+        PortErrorKind::Refused => (FaultClass::InvalidInput, "refused"),
+        _ => (FaultClass::UnknownOutcome, "unknown-outcome"),
+    }
+}
+
+/// A failed read of a port other than the record store, for the row `named`.
+pub(crate) const fn unread(named: Key) -> Met {
+    Some((port_fault(PortErrorKind::Unavailable), Some(named)))
+}
+
+/// The entry of a decision of the host, or of an error that settles no operation. `label` is the entry's kind, and
+/// its id derives from `label`, the task and `by`. Its cause is the task's first entry.
+///
+/// # Panics
+///
+/// `decided` panics if `FaultCode::new` rejects the code of `fault`.
+pub(crate) fn decided(
+    place: Place,
+    (label, by): (&str, &[u8]),
+    inputs: Vec<Key>,
+    fault: Option<Fault>,
+    at: Timestamp,
+) -> TraceEntry {
+    let (task, scope, compartment) = (place.task, place.scope, place.compartment);
+    let (id, run) = (derive(TraceId::mint, label, task, by), host_run(task));
+    let payload = PayloadRef::Stored(ContentHash::of(&[]));
+    let (kind, cost) = (kind(label), Cost::from_billionths(0));
+    let mut entry = TraceEntry::new(id, task, run, kind, payload, cost, scope, compartment, at);
+    entry.cause = Cause::By(first_key(task));
+    entry.inputs = inputs;
+    entry.outcome = Some(fault.map_or(Outcome::Completed, |(class, code)| {
+        Outcome::failed(class, FaultCode::new(code).expect("a code label"))
+    }));
+    entry
+}
+
 #[cfg(test)]
 mod tests {
     use tod_core::ports::record_store::{Record, Transaction};
@@ -255,7 +322,8 @@ mod tests {
     };
 
     use super::{
-        Place, Recorded, Reply, Role, entry_id, failed, host_run, kind, put_first, put_outcome, row,
+        Place, Recorded, Reply, Role, decided, denied, entry_id, failed, host_run, kind, put_first,
+        put_outcome, row,
     };
 
     const TABLE: [(Recorded, FaultClass, &str, Role); 4] = [
@@ -382,6 +450,11 @@ mod tests {
         const FAILED: &str = "01a3185c5000851cc8f19fa0f07c06d4";
         const LEFT_OPEN: &str = "01a3185c50009a516a56db7a2232ae86";
         const RUN: &str = "01a3185c50000bfcf2aae1b8b866141e";
+        const KNOWN: [&str; 3] = [
+            "01a3185c5000c486d1beb6b4d7baf727",
+            "01a3185c5000fdbe3830385fdc8aef9f",
+            "01a3185c5000e2b29dda1773f7ffdaa7",
+        ];
         let at = Timestamp::from_millis(1_800_000_000_000);
         let task = TaskId::mint(at, 0x7a5c).expect("a task id inside the range");
         let scope = ScopeId::mint(at, 0x5c0e).expect("a scope id inside the range");
@@ -467,5 +540,15 @@ mod tests {
                 "{reply:?}: {rule}"
             );
         }
+
+        // The decisions of one task differ by their kind, and two of one kind by what they derive from.
+        let fault = Some(denied("cap"));
+        let made = [("refused", 1_u64), ("refused", 2), ("send", 1)].map(|(label, by)| {
+            let entry = decided(place, (label, &by.to_le_bytes()), vec![], fault, at);
+            assert_eq!(entry.run.to_string(), RUN, "the host's run");
+            assert_eq!(entry.cause, cites, "{label} {by} cites the first entry");
+            entry.id.to_string()
+        });
+        assert_eq!(made, KNOWN);
     }
 }

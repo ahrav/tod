@@ -11343,10 +11343,26 @@ mod the_status_judges_a_root_as_a_start_does {
         let low = level(&root);
         let above = above_level_1(&root);
         assert!(!above.is_empty(), "{name}: the lowered root's event");
-        let [(raised, rows, _), (lowered, found, out)] = twins.each_ref().map(ended);
-        assert_eq!(above_level_1(&root), above, "{name}: the level 2 rows");
+        let [(raised, rows, _), (lowered, mut found, out)] = twins.each_ref().map(ended);
+        // A cancel leaves its trace entry in a store at level 2 or above, and says so where the store takes none.
+        let entry = RecordKind::TraceEntry.code();
+        let untraced = name == "cancel" && low < 2;
+        let (kept, gained): (Vec<_>, Vec<_>) = above_level_1(&root)
+            .into_iter()
+            .partition(|row| above.contains(row));
+        assert_eq!(kept, above, "{name}: the level 2 rows");
+        let gained: Vec<_> = gained.into_iter().map(|(kind, _, at)| (kind, at)).collect();
+        let owed = usize::from(name == "cancel" && !untraced);
+        assert_eq!(gained, vec![(entry, 1); owed], "{name}: the cancel's entry");
+        if untraced {
+            found.push((entry, 1));
+            found.sort_by_key(|(kind, _)| *kind);
+        }
         let store = |form_level: u64| format!("\nstore form_level={form_level} layout=4\n");
-        let raised = raised.replace(&store(OWN), &store(low));
+        let mut raised = raised.replace(&store(OWN), &store(low));
+        if untraced {
+            raised.push_str(&format!("\ntrace entry=none form_level={low}"));
+        }
         assert_eq!(lowered, raised, "{name}: the printed words");
         assert_eq!(found, rows, "{name}: the rows' versions");
         let levels = twins.each_ref().map(|case| level(case.layout().data()));
@@ -11401,7 +11417,9 @@ mod the_status_judges_a_root_as_a_start_does {
         assert!(resumed.contains(" paused=no "), "{resumed}");
         let id = id.to_string();
         let cancelled = ended_alike(&twins, "cancel", Some(&id));
-        assert_eq!(cancelled, format!("task id={id} state=cancelled\n"));
+        let untraced = "trace entry=none form_level=1\n";
+        let printed = format!("task id={id} state=cancelled\n{untraced}");
+        assert_eq!(cancelled, printed);
         let wait = (RecordKind::Wait.code(), 2);
         assert!(versions(&data).contains(&wait), "the wait is put again");
 

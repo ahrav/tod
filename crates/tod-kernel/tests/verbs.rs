@@ -2752,11 +2752,29 @@ fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
         .clone();
     assert_eq!(rig.kernel.cancel_task(lease.task), Ok(()));
     assert_eq!(rig.task(lease.task).0.state, TaskState::Cancelled);
+    let bind = rig.entry(lease.task, "bind", &[]).id;
+    let cancel = rig.entry(lease.task, "cancel", &[Key::Task(lease.task)]);
+    assert_eq!(cancel.id, derived("cancel", lease.task, &[]));
+    assert_eq!(cancel.cause, Cause::By(Key::TraceEntry(bind)));
+    assert_eq!(cancel.outcome, Some(Outcome::Completed));
+    let rest_in_form = || {
+        assert_eq!(
+            rig.entry(lease.task, "cancel", &[Key::Task(lease.task)]),
+            cancel
+        );
+        let mut rest = rig.trace_entries();
+        rest.retain(|entry| ![bind, cancel.id].contains(&entry.id));
+        for entry in rest {
+            let named = (entry.task, entry.inputs);
+            let want = (lease.task, vec![Key::Operation(operation)]);
+            assert_eq!(named, want, "each entry beside these two");
+        }
+    };
     let no_answer = "send UnknownOutcome destination-no-valid-answer";
     let rule = "the lost answer's entry stands alone behind the cancel";
     let unknown = entry_set(&[no_answer]);
     assert_eq!(rig.outcome_entries(operation), unknown, "{rule}");
-    rig.entries_in_form(lease.task);
+    rest_in_form();
     let recorded = rig.kernel.record_receipt(operation, receipt.clone());
     assert_eq!(recorded, Ok(OperationState::Confirmed));
     let confirmed = rig.row(&Key::Operation(operation));
@@ -2764,7 +2782,7 @@ fn a_late_receipt_settles_after_a_cancel_and_a_repeat_changes_nothing() {
     let rule = "a receipt over an Unknown row of a cancelled task adds the receipt's entry alone";
     let want = entry_set(&[no_answer, "receipt completed"]);
     assert_eq!(rig.outcome_entries(operation), want, "{rule}");
-    rig.entries_in_form(lease.task);
+    rest_in_form();
     let stored = rig.trace_entries();
     assert_eq!(
         rig.kernel.record_receipt(operation, receipt),

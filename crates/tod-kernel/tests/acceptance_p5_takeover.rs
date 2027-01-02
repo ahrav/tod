@@ -148,8 +148,7 @@ impl World {
 
     /// A goal task of the rig's scope, `Pending` and claimable.
     fn task(&self, key: &str) -> TaskId {
-        let event = self.rig.take_in(arrival(key));
-        self.rig.kernel.bind(event).unwrap().expect("a new task")
+        self.rig.new_task(key)
     }
 
     fn at(&self, millis: u64) {
@@ -2193,7 +2192,7 @@ mod dead_holds_plants {
 mod dead_holds {
     use super::*;
     use std::collections::BTreeSet;
-    use tod_core::records::{Hold, TraceEntry, TraceId};
+    use tod_core::records::{Cause, Hold, TraceEntry, TraceId};
     use tod_core::verbs::ProviderPolicy;
 
     type Held = (u64, u64, Option<(RunId, u64)>);
@@ -3332,6 +3331,8 @@ mod dead_holds {
             (price(&bodies[0]), vec![]),
             "the charge once and no hold"
         );
+        let labels = world.rig.runs_traced(task, &[]).join(" ");
+        assert_eq!(labels, "checkpoint input late-output request");
     }
 
     /// Each stored entry but those of kind `bind` and `checkpoint`, which a new task and a start add.
@@ -3428,6 +3429,45 @@ mod dead_holds {
         assert_eq!(spent(&world), (hold, vec![]));
         let after = of_calls(&world).len();
         assert_eq!(after, 2, "a later start writes no second entry");
+    }
+
+    /// `aged` stores `cause` in the one `label` entry of `task` and returns the row's key and the row.
+    fn aged(world: &World, task: TaskId, label: TraceLabel, cause: &Cause) -> (Key, Versioned) {
+        let mut entry = entries(world, task, label).remove(0);
+        entry.cause = cause.clone();
+        let key = Key::TraceEntry(entry.id);
+        world.rig.put(Record::TraceEntry(entry));
+        let row = world.rig.row(&key);
+        (key, row)
+    }
+
+    #[test]
+    fn a_dead_call_of_an_older_build_gains_a_traced_fault_and_keeps_its_request() {
+        let name = "a_dead_call_of_an_older_build_gains_a_traced_fault_and_keeps_its_request";
+        let mut draws = Stream::new(tod_seed(), name);
+        let (none, legacy) = (Cause::Unrecorded, Cause::Legacy);
+        for causes in [[&none, &none], [&none, &legacy], [&legacy, &legacy]] {
+            let policy = provider_policy(&mut draws);
+            let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+            let world = World::new();
+            world.set_cap(quote(&bodies[0]) + quote(&bodies[1]));
+            let task = world.task("older");
+            let mut first = started(&world, &policy, &bodies[..1]);
+            dies_in_its_call(&mut first, 3);
+            let (checkpoint, began) = aged(&world, task, TraceLabel::Checkpoint, causes[0]);
+            let (request, asked) = aged(&world, task, TraceLabel::Request, causes[1]);
+
+            world.at(START + 60_000);
+            let mut second = started(&world, &policy, &bodies[1..]);
+            answers(&mut second, 1);
+            let stand = [&checkpoint, &request].map(|key| world.rig.row(key));
+            assert_eq!(stand, [began, asked], "{causes:?}");
+            let fault = entries(&world, task, TraceLabel::Fault).remove(0);
+            assert_eq!(fault.inputs, std::slice::from_ref(&request), "{causes:?}");
+            let both = world.rig.runs_traced(task, &[checkpoint, request]);
+            let new = "checkpoint fault output request";
+            assert_eq!(both.join(" "), new, "{causes:?}: both runs' new entries");
+        }
     }
 
     #[test]
@@ -3712,7 +3752,35 @@ mod dead_holds {
         let faults = entries(&world, cut, TraceLabel::Fault);
         let seen: Vec<_> = faults.iter().map(|one| (one.run, one.cost)).collect();
         assert_eq!(seen, [(run, Cost::from_billionths(quote(&bodies[0])))]);
+        let own = world.rig.runs_traced(cut, &[]);
+        assert_eq!(own, ["cancel", "checkpoint", "fault", "request"]);
         assert_eq!(entries(&world, starts, TraceLabel::Fault), []);
+    }
+
+    /// The fault of a request with no cause cites the first entry of the request's task where another task's start
+    /// settles the call.
+    #[test]
+    fn the_fault_of_an_older_request_cites_its_own_task_where_another_task_s_start_settles_it() {
+        let name = "the_fault_of_an_older_request_cites_its_own_task_where_another_task_s_start_settles_it";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]));
+        let cut = world.task("cut");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        let labels = [TraceLabel::Checkpoint, TraceLabel::Request];
+        let old = labels.map(|label| aged(&world, cut, label, &Cause::Unrecorded));
+        world.rig.kernel.cancel_task(cut).unwrap();
+        world.at(START + 60_000);
+        world.task("starts");
+        let _second = started(&world, &policy, &[]);
+        let old = old.map(|(key, row)| {
+            assert_eq!(world.rig.row(&key), row);
+            key
+        });
+        assert_eq!(world.rig.runs_traced(cut, &old), ["cancel", "fault"]);
     }
 
     #[test]
@@ -4766,13 +4834,13 @@ mod acceptance {
             let denied = turn(hand.did(), RequestKind::ModelCall);
             assert_eq!(denied.refused, Some(KernelError::Denied(DenialKind::Read)));
             assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
-            assert_eq!(
-                snapshot(rig.observer()),
-                before,
-                "a call under a revoked parent reserves nothing and writes no entry"
-            );
+            // A call under a revoked parent reserves nothing and writes its refusal's entry alone.
+            let ground = "refused DeniedByPolicy authority";
+            let after = snapshot(rig.observer());
+            let asked = Some((begun(&before, task), 1));
+            gained(&before, &after, task, asked, &[], ground);
             assert_eq!(world.spend(), None, "the denied call holds nothing");
-            assert_eq!((hand.commits(), hand.puts()), (commits, puts));
+            assert_eq!((hand.commits(), hand.puts()), (commits + 1, puts));
             assert!(stand_in.calls().is_empty(), "the denied call sends nothing");
             stands("revoked before the call");
 
@@ -10649,6 +10717,19 @@ mod acceptance {
             refused_at(world, hand, kind, 1);
         }
 
+        /// The one task of `world` that stands `Running`.
+        fn leased(world: &World) -> TaskId {
+            let rows = world.rig.observer().scan(RecordKind::Task).unwrap();
+            let running = rows.iter().filter_map(|row| match row.record() {
+                Record::Task(task) if task.state == TaskState::Running => Some(task.id),
+                _ => None,
+            });
+            let [task] = running.collect::<Vec<_>>()[..] else {
+                panic!("one running task: {rows:?}")
+            };
+            task
+        }
+
         #[track_caller]
         fn refused_at(world: &World, hand: &mut Hand, kind: RequestKind, seq: u64) {
             let stand_in = world.rig.ports.model_access();
@@ -10669,7 +10750,17 @@ mod acceptance {
             assert_eq!(turn(hand.did(), kind).refused, None);
             let reply = hand.answered(seq);
             assert_eq!(reply, RunReply::Refused(RunRefusal::Invalid));
-            assert_eq!(seen(hand), before, "{kind:?} reads and writes nothing");
+            let (rows, commits, blobs, mut reads, sent) = seen(hand);
+            let task = leased(world);
+            let ground = "refused DeniedByPolicy no-policy";
+            let asked = Some((begun(&before.0, task), seq));
+            gained(&before.0, &rows, task, asked, &[], ground);
+            let gets = reads.0.split_off(before.3.0.len());
+            let rule = "the entry reads its own task's row alone";
+            assert_eq!(gets, [Key::Task(task)], "{kind:?}: {rule}");
+            let beside = (before.0.clone(), commits - 1, blobs, reads, sent);
+            let rule = "reads and writes nothing beside its entry";
+            assert_eq!(beside, before, "{kind:?} {rule}");
         }
 
         #[test]
@@ -10877,7 +10968,11 @@ mod acceptance {
             let sent = || (stand_in.calls().len(), stand_in.forwards().len());
             assert_eq!(sent(), (0, 0), "the paused call sends nothing");
             assert_eq!(world.spend(), spend, "the paused call holds nothing");
-            assert_eq!(snapshot(world.rig.observer()), before);
+            let after = snapshot(world.rig.observer());
+            let ground = "refused DeniedByPolicy paused";
+            let task = leased(&world);
+            let asked = Some((begun(&before, task), 1));
+            gained(&before, &after, task, asked, &[], ground);
             world.rig.resume();
             assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
             assert!(matches!(hand.answered(2), RunReply::Model(_)));
@@ -10956,8 +11051,11 @@ mod acceptance {
             assert_eq!(refused, Some(KernelError::Paused));
             assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
             forwarded(&world, &policy, &[]);
+            // No entry of a call and no hold stands beside the refusal's entry.
             let after = snapshot(world.rig.observer());
-            assert_eq!(after, before, "no entry and no hold stands");
+            let ground = "refused DeniedByPolicy paused";
+            let asked = Some((begun(&before, task), 1));
+            gained(&before, &after, task, asked, &[], ground);
             world.rig.resume();
             assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
             let answer = hand.answered(2);
@@ -10984,7 +11082,11 @@ mod acceptance {
             let refused = turn(hand.did(), RequestKind::RunTool).refused;
             assert_eq!(refused, Some(KernelError::Paused));
             assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
-            assert_eq!(snapshot(world.rig.observer()), before, "no wait is stored");
+            // No wait is stored beside the refusal's entry.
+            let after = snapshot(world.rig.observer());
+            let ground = "refused DeniedByPolicy paused";
+            let asked = Some((begun(&before, task), 1));
+            gained(&before, &after, task, asked, &[], ground);
             assert_eq!((world.live(), world.submitted()), (vec![], vec![]));
             world.rig.resume();
             let gets = hand.store.gets().len();

@@ -7,13 +7,14 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::ports::record_store::{CommitError, Expect, Guard, Record, Transaction, Versioned};
 use tod_core::records::{
-    CompartmentId, ContentHash, EvidenceRef, Key, PayloadRef, TraceEntry, TraceId, TraceKind,
+    Cause, CompartmentId, ContentHash, EvidenceRef, Key, PayloadRef, TraceEntry, TraceId, TraceKind,
 };
 use tod_core::trace::{
     MAX_MANIFEST_LEN, Manifest, ManifestError, Prompt, TraceContext, TraceError, TraceLabel,
     TracePayload,
 };
 
+use crate::entries::first_key;
 use crate::{Kernel, KernelError};
 
 impl Kernel {
@@ -226,6 +227,7 @@ impl Kernel {
 
     /// `record_trace` of `bytes` at `id` in place of a minted id, committed with a check that each entry of
     /// `absent` is still absent.
+    #[cfg(test)]
     pub(crate) fn write_entry_at(
         &self,
         id: TraceId,
@@ -240,6 +242,7 @@ impl Kernel {
         self.write_guarded_entry(id, context, kind, bytes, &guards)
     }
 
+    #[cfg(test)]
     pub(crate) fn write_guarded_entry(
         &self,
         id: TraceId,
@@ -295,7 +298,8 @@ impl Kernel {
         })
     }
 
-    /// The put of the entry at `id` under `Expect::Absent`, its `created_at` from the record store's clock.
+    /// The put of the entry at `id` under `Expect::Absent`, its `created_at` from the record store's clock and its
+    /// `cause` the first entry of the context's task.
     fn entry_put(
         &self,
         transaction: Transaction,
@@ -315,6 +319,7 @@ impl Kernel {
             context.compartment,
             self.ports.record_store.now()?,
         );
+        entry.cause = Cause::By(first_key(context.task));
         entry.model_version.clone_from(&context.model_version);
         entry
             .instruction_version

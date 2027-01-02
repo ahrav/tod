@@ -202,10 +202,38 @@ fn kept(tree: &Tree) -> Vec<Versioned> {
         .iter()
         .map(|wait| Key::Wait(wait.correlation_id));
     let writable: BTreeSet<Key> = live.chain(opened).collect();
+    let of_a_cancel = |record: &Record| match record {
+        Record::TraceEntry(entry) => {
+            entry.kind.as_str() == "cancel" && writable.contains(&Key::Task(entry.task))
+        }
+        _ => false,
+    };
     snapshot(tree.rig.observer())
         .into_iter()
-        .filter(|row| !writable.contains(&row.record().key()))
+        .filter(|row| !writable.contains(&row.record().key()) && !of_a_cancel(row.record()))
         .collect()
+}
+
+/// Each task of the tree has one `cancel` entry where it stands `Cancelled`, and none where it does not. The entry
+/// stands at version 1 under the id that the cancel of its task derives.
+#[track_caller]
+fn cancels_traced(tree: &Tree, run: &str) {
+    for (stored, _) in &tree.rows {
+        let ended = tree.rig.task(stored.id).0.state == TaskState::Cancelled;
+        let rows = snapshot(tree.rig.observer()).into_iter();
+        let found = rows.filter_map(|row| match row.record() {
+            Record::TraceEntry(entry)
+                if entry.task == stored.id && entry.kind.as_str() == "cancel" =>
+            {
+                Some((entry.id, entry.inputs.clone(), row.version()))
+            }
+            _ => None,
+        });
+        let own = derived("cancel", stored.id, &[]);
+        let want = vec![(own, vec![Key::Task(stored.id)], 1); usize::from(ended)];
+        let found: Vec<_> = found.collect();
+        assert_eq!(found, want, "{run}: the cancel entries of {:?}", stored.id);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -464,6 +492,7 @@ fn ended(tree: &Tree, before: &[Versioned], run: &str) {
         before,
         "{run}: every row the cancel may not write stands"
     );
+    cancels_traced(tree, run);
 }
 
 #[track_caller]
@@ -497,6 +526,7 @@ fn prefix(tree: &Tree, run: &str) {
             );
         }
     }
+    cancels_traced(tree, run);
 }
 
 /// How the other wait of a parker settles while the parker runs.
@@ -2297,15 +2327,19 @@ mod acceptance {
                     [Ok(()), Ok(())],
                     "{run}: one commit for the settlement and one for the park"
                 );
-                let event = match offer {
-                    Settlement::Completion(id) => Some(Key::Event(id)),
-                    Settlement::Timeout => None,
+                let wait = Key::Wait(fx.other);
+                let first = match offer {
+                    Settlement::Completion(id) => Key::Event(id),
+                    Settlement::Timeout => {
+                        let entry = rig.entry(lease.task, "timeout", std::slice::from_ref(&wait));
+                        Key::TraceEntry(entry.id)
+                    }
                 };
                 let task = Key::Task(lease.task);
-                let settling = event.into_iter().chain([Key::Wait(fx.other), task.clone()]);
+                let settling = vec![first, wait, task.clone()];
                 assert_eq!(
                     put_keys(&committed),
-                    vec![settling.collect(), vec![task]],
+                    vec![settling, vec![task]],
                     "{run}: the puts of the settlement and of the park"
                 );
                 assert_eq!(rig.wait(fx.witness).state, WaitState::Open, "{run}");

@@ -5,6 +5,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, RESTART_BOUND, rest_ms};
 
+use crate::entries::{Place, decided, denied};
 use crate::{Kernel, KernelError, Plan, commit_error, unavailable};
 
 /// A task version mismatch causes the lease's commit to conflict.
@@ -63,7 +64,7 @@ impl Kernel {
     /// the two `OutOfRange` checks of the token and the expiry. Past a lease's
     /// expiry each of these answers still applies, so the expiry ends `LeaseHeld` alone.
     ///
-    /// A note's commit that answers
+    /// A note's commit also puts the stand's `restart-bound` trace entry. One that answers
     /// `Unavailable` can have applied, and a later refusal of the stand then finds the note. A refusal that finds
     /// the stand's note answers from its reads and commits nothing, so a step, a renewal or a pause that commits
     /// between its read of the task and its read of the note leaves that answer `RestartBound`, and the next claim
@@ -125,9 +126,14 @@ impl Kernel {
             .blob_store
             .put(held.compartment, text)
             .map_err(unavailable)?;
+        let place = Place::new(held.id, held.scope, held.compartment);
+        let named = ("restart-bound", &note.id.to_bytes()[..]);
+        let inputs = vec![Key::Note(note.id), Key::Task(held.id)];
+        let entry = decided(place, named, inputs, Some(denied(named.0)), now);
         let put = unpaused
             .check(Key::Task(held.id), Expect::Version(version))
-            .put(Record::Note(note), Expect::Absent);
+            .put(Record::Note(note), Expect::Absent)
+            .put(Record::TraceEntry(entry), Expect::Absent);
         Ok(Plan::Commit(put, Err(KernelError::RestartBound)))
     }
 

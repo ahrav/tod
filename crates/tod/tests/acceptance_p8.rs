@@ -2159,15 +2159,29 @@ mod acceptance {
                 Key::Wait(wait.correlation_id),
                 Key::Task(child.id),
             ];
+            let traced = |row: &Versioned| match row.record() {
+                Record::TraceEntry(entry) if entry.kind.as_str() == "cancel" => {
+                    Some((entry.task, entry.inputs.clone(), row.version()))
+                }
+                _ => None,
+            };
             let rest = |rows: &[Versioned]| -> Vec<Versioned> {
                 let kept = rows
                     .iter()
-                    .filter(|row| !owned.contains(&row.record().key()));
+                    .filter(|row| !owned.contains(&row.record().key()) && traced(row).is_none());
                 kept.cloned().collect()
             };
             let rule = "a cancel leaves every row it does not own as stored, at its version";
             assert_eq!(rest(&after), rest(&before), "{rule}");
-            assert_eq!(after.len(), before.len(), "{rule}");
+            assert_eq!(after.len(), before.len() + 2, "{rule}");
+            let mut entries: Vec<_> = after.iter().filter_map(traced).collect();
+            entries.sort();
+            let mut want = [task.id, child.id].map(|id| (id, vec![Key::Task(id)], 1));
+            want.sort();
+            assert_eq!(
+                entries, want,
+                "one entry for each task that the cancel ends"
+            );
             let unknown = TaskId::mint(at, draws[1] ^ 1).unwrap().to_string();
             let reasons = [
                 (unknown, "no task stands at the id"),

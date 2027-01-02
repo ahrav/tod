@@ -5,10 +5,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32};
 
-use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, EffectKind, Event, EventStatus, FencingToken, Key, OperationId,
-    OperationState, Task, TaskId, TaskState, Timestamp, Wait, WaitState,
+    Cause, DeliveryId, DeliveryKey, EffectKind, Event, EventStatus, FencingToken, Key, OperationId,
+    OperationState, Task, TaskId, TaskState, Timestamp, TraceId, TraceKind, Wait, WaitState,
 };
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Settlement};
 
@@ -568,6 +568,21 @@ struct Takeover {
 /// grant marker behind a forged put of the task, and the row 13 watch behind the commit of a late variant.
 /// Where the put replaces the claim, `behind` reads the counter once slot 0's registration has returned.
 /// The store refuses the kernel's single outer registration commit with `CommitError::Fenced(task)`.
+/// The entry that `I11.W9` asks beside a cancelled task, made from the task's first entry.
+fn forged_cancel(store: &dyn RecordStore, task: TaskId) -> Record {
+    let rows = store.scan(RecordKind::TraceEntry).expect("a scan");
+    let mut entries = rows.iter().filter_map(|row| match row.record() {
+        Record::TraceEntry(entry) if entry.task == task => Some(entry.clone()),
+        _ => None,
+    });
+    let mut entry = entries.next().expect("the task's first entry");
+    entry.cause = Cause::By(Key::TraceEntry(entry.id));
+    entry.id = TraceId::mint(entry.created_at, 0xca).expect("an id");
+    entry.kind = TraceKind::new("cancel").expect("a label");
+    entry.inputs = vec![Key::Task(task)];
+    Record::TraceEntry(entry)
+}
+
 fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
     let seed = seed_of(1, 2, 17);
     let (mut hooks, cell) = run_handle();
@@ -668,8 +683,12 @@ fn nested(oracle: Oracle, forged: Option<Nested>) -> Shown {
                     lapsed.lease_expires_at = Some(Timestamp::from_millis(now - 1));
                     Transaction::new().put(Record::Task(lapsed), Expect::Version(row.version() + 1))
                 });
-                let put =
+                let cancelled = held.state == TaskState::Cancelled;
+                let mut put =
                     Transaction::new().put(Record::Task(held), Expect::Version(row.version()));
+                if cancelled {
+                    put = put.put(forged_cancel(store, task), Expect::Absent);
+                }
                 let ports = crate::ports::slot_ports(slot, adapters, engine).0;
                 ports.record_store.commit(put).expect("the put applies");
                 let armed = run.core().granted.is_some();

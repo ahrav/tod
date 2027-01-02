@@ -893,7 +893,8 @@ const PUT_KINDS: [RecordKind; 5] = [
 /// The kind a verb may put beside `PUT_KINDS`, one row of it in a commit, except the `TraceEntry` rows of `bind`
 /// and of `OUTCOME_VERBS`: a commit of `bind` holds exactly one `TraceEntry` where it puts a `Task` and none where
 /// it puts none, and a commit of an outcome verb holds at most two, and an `Operation` where it holds any.
-const VERB_PUTS: [(&str, RecordKind); 16] = [
+/// `settle_wait` puts its `TraceEntry` for a timeout, and `cancel_task` one for each task that it cancels.
+const VERB_PUTS: [(&str, RecordKind); 18] = [
     ("reserve_spend", RecordKind::Spend),
     ("settle_spend", RecordKind::Spend),
     ("begin_run", RecordKind::TraceEntry),
@@ -910,6 +911,8 @@ const VERB_PUTS: [(&str, RecordKind); 16] = [
     ("reconcile", RecordKind::TraceEntry),
     ("reconcile_task", RecordKind::TraceEntry),
     ("record_receipt", RecordKind::TraceEntry),
+    ("settle_wait", RecordKind::TraceEntry),
+    ("cancel_task", RecordKind::TraceEntry),
 ];
 
 /// The verbs that store an operation's outcome through the ledger's one outcome commit.
@@ -976,7 +979,7 @@ fn run_puts(verb: &str, kind: RecordKind) -> usize {
     match (verb, kind) {
         ("reserve_spend" | "settle_spend", RecordKind::Spend) => 1,
         ("model_call", RecordKind::Spend) => 2,
-        ("begin_run" | "bind", RecordKind::TraceEntry) => 1,
+        ("begin_run" | "bind" | "cancel_task", RecordKind::TraceEntry) => 1,
         ("model_call", RecordKind::TraceEntry) => 3,
         ("provider_call", RecordKind::Spend | RecordKind::TraceEntry) => 2,
         _ => 0,
@@ -1203,9 +1206,11 @@ mod acceptance {
             let [due] = &woken.expect("the park's wait is due").due[..] else {
                 panic!("one due wait")
             };
+            *locked(&world.verb) = Some("settle_wait");
             let settled = world
                 .kernel()
                 .settle_wait(due.correlation_id, Settlement::Timeout);
+            *locked(&world.verb) = None;
             assert_eq!(settled, Ok(SettleOutcome::Settled));
             assert_eq!(rig.task(held).0.state, TaskState::Pending);
             assert_eq!(
@@ -1213,9 +1218,23 @@ mod acceptance {
                 (true, true),
                 "a park and a wake keep both facts"
             );
+            *locked(&world.verb) = Some("cancel_task");
             assert_eq!(world.kernel().cancel_task(held), Ok(()));
+            *locked(&world.verb) = None;
             assert_eq!(world.facts(held), (true, true), "a cancel keeps both facts");
             let parked = kinds.lock().unwrap().clone();
+            let entry = RecordKind::TraceEntry;
+            assert_eq!(
+                puts_of(&parked, "settle_wait").last(),
+                Some(&vec![entry, RecordKind::Wait, RecordKind::Task]),
+                "the timeout puts its entry beside the wait and the woken task"
+            );
+            let of_cancels = puts_of(&parked, "cancel_task");
+            assert_eq!(
+                of_cancels[puts_of(&swept, "cancel_task").len()..],
+                [vec![RecordKind::Task, entry]],
+                "the cancel of the held task is one commit of its row and its entry"
+            );
             assert!(
                 put_count(&parked) > put_count(&swept),
                 "the held task's park, wake and cancel put rows"

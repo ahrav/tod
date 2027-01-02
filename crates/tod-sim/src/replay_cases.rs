@@ -17,8 +17,9 @@ use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, SourceLog};
 use tod_core::records::{
     CancelRule, CorrelationId, DeliveryKey, EventId, EventKind, EventStatus, FencingToken, Key,
-    OperationState, Receipt, TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
+    OperationState, Receipt, TaskId, TaskState, Timestamp, TraceId, Trigger, WaitState, WorkerId,
 };
+use tod_core::trace::TraceLabel;
 use tod_core::verbs::{HealthState, IntakeHealth, Lease, Step, StepEnd, WaitRequest};
 use tod_kernel::Kernel;
 
@@ -113,13 +114,24 @@ fn check_coverage(report: &mut Report) {
         "end_work",
         "fact_paths",
     ];
-    let waits = ["i3_a", "i3_c", "i3_d", "i6_h", "end_waits"];
+    let evaluated = [
+        "i3_a",
+        "i3_c",
+        "i3_d",
+        "i6_h",
+        "end_waits",
+        "run_paths",
+        "ended_rows",
+    ];
     let count = |name: &&str| report.premises.get(*name).copied();
     let missing: Vec<_> = held
         .iter()
         .filter(|name| count(name).unwrap_or(0) == 0)
         .collect();
-    let unjudged: Vec<_> = waits.iter().filter(|name| count(name).is_none()).collect();
+    let unjudged: Vec<_> = evaluated
+        .iter()
+        .filter(|name| count(name).is_none())
+        .collect();
     let required = [
         Word::Crash,
         Word::Duplicate,
@@ -250,8 +262,8 @@ fn put(records: &mut BTreeMap<Key, Versioned>, key: &Key, change: impl FnOnce(&m
     records.insert(key.clone(), Versioned::new(record, version + 1));
 }
 
-/// One edit of a clean value for each of the ten predicate functions, the four end conditions and the two call
-/// rules, each passed through the engine's
+/// One edit of a clean value for each of the ten predicate functions, the four end conditions, the two call rules
+/// and the two rules of `facts.rs`, each passed through the engine's
 /// evaluation entry. Each is rejected with exactly its
 /// clause, and the failure text holds the seed, the words, the clause and both replay commands.
 fn edited_values(seed: u64, _: Oracle) -> Report {
@@ -368,6 +380,28 @@ fn judge_edits(
             }
         });
     });
+    let passed_over = edited(&b.claimed, |records, _| {
+        let entry = records.values().find_map(|held| match held.record() {
+            Record::TraceEntry(entry) => Some(entry.clone()),
+            _ => None,
+        });
+        let mut entry = entry.expect("the task's first entry, which cites the request event");
+        entry.id = TraceId::mint(STORE_START, 9).expect("an id");
+        entry.kind = TraceLabel::Checkpoint.kind();
+        entry.outcome = None;
+        let key = Key::TraceEntry(entry.id);
+        let held = records.insert(key, Versioned::new(Record::TraceEntry(entry), 1));
+        assert!(held.is_none(), "the run's entry under a key of its own");
+    });
+    let Key::Event(start) = &first else {
+        panic!("an event")
+    };
+    let first_entry = b.claimed.trace_entries().next().expect("a first entry");
+    let started = Paths {
+        starts: BTreeMap::from([(task, *start)]),
+        firsts: BTreeMap::from([(task, first_entry.id)]),
+        ..Paths::default()
+    };
     let none = ExpectedWork::new(Vec::new());
     let planned = ExpectedWork::new(vec![PlannedTask::new(
         vec![Row::new(delivery(0, 0), RowKind::Effect(destination(0)))],
@@ -514,6 +548,30 @@ fn judge_edits(
                 paths: Some(&paths),
             },
         ),
+        (
+            "run_paths",
+            "I11.W2",
+            Point::Change {
+                before: None,
+                after: &passed_over,
+                fence: None,
+                step: None,
+                registration: None,
+                paths: Some(&started),
+            },
+        ),
+        (
+            "ended_rows",
+            "I11.W9",
+            Point::Change {
+                before: None,
+                after: &cancelled,
+                fence: None,
+                step: None,
+                registration: None,
+                paths: Some(&started),
+            },
+        ),
     ];
     for (function, clause, point) in &edits {
         let mut report = Report::new(path, seed);
@@ -633,7 +691,15 @@ mod tests {
                 assert!(text.contains(&missing), "{name}, {count:?}: {text}");
             }
         }
-        for name in ["i3_a", "i3_c", "i3_d", "i6_h", "end_waits"] {
+        for name in [
+            "i3_a",
+            "i3_c",
+            "i3_d",
+            "i6_h",
+            "end_waits",
+            "run_paths",
+            "ended_rows",
+        ] {
             let text = covered(name, None).unwrap_or_default();
             let unjudged = format!("no premise: []; never evaluated: [\"{name}\"];");
             assert!(text.contains(&unjudged), "{name}: {text}");

@@ -440,7 +440,8 @@ fn a_failed_commit_of_the_note_changes_no_answer_and_the_next_refusal_raises_it(
     let (kind, home) = (PortErrorKind::Unavailable, world.home);
     let paused = (KernelError::Denied(DenialKind::Publish), RunRefusal::Denied);
     let denied = run(paused, &|_| world.rig.pause());
-    assert_eq!(denied, (vec![], vec![]), "a denied send");
+    let rule = "a denied send commits its refusal's entry alone";
+    assert_eq!(denied, (vec![Ok(())], vec![]), "{rule}");
     world.date(&alert, NO_ID_AT);
     let no_id = run(missing.clone(), &|_| {});
     assert_eq!(no_id, (vec![], vec![]), "an alert with no id");
