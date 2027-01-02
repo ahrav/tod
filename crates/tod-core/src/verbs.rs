@@ -625,5 +625,11 @@ mod tests {
             ),
             (None, None, None)
         );
+        let seventh = Position::new(7).unwrap();
+        let moved = IntakeHealth::new(HealthState::Quiet, seventh, 3);
+        assert_eq!(
+            (moved.state, moved.position, moved.pending),
+            (HealthState::Quiet, seventh, 3)
+        );
     }
 }

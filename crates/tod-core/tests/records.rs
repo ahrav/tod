@@ -80,12 +80,24 @@ mod records {
 
     fn core_sources() -> Vec<(PathBuf, String)> {
         fn walk(dir: &Path, found: &mut Vec<(PathBuf, String)>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
+            let entries = std::fs::read_dir(dir)
+                .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
+                .unwrap_or_else(|error| panic!("{} is not listed: {error}", dir.display()));
+            for entry in entries {
+                let path = entry.path();
+                let kind = entry.file_type().unwrap_or_else(|error| {
+                    panic!("the kind of {} is not read: {error}", path.display())
+                });
+                assert!(
+                    kind.is_dir() || kind.is_file(),
+                    "{} is neither a file nor a directory: {kind:?}",
+                    path.display()
+                );
+                if kind.is_dir() {
                     walk(&path, found);
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    let text = std::fs::read_to_string(&path).unwrap();
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap_or_else(|error| panic!("{} is not read: {error}", path.display()));
                     found.push((path, text));
                 }
             }
@@ -145,7 +157,7 @@ mod records {
                 declarations, 1,
                 "{name} is declared once in the core's src/"
             );
-            let head = format!("#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
+            let head = format!("\n#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
             let start = source.find(&head).expect("derive line above a plain head") + head.len();
             let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
             let later = LATER_FIELDS
