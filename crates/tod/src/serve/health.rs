@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
@@ -326,6 +327,10 @@ fn reason(status: Status, tenth: Option<u8>) -> Option<String> {
 /// 60,000 ms of a stale source.
 const AHEAD_MS: u64 = 10_000;
 
+/// `Shown::bytes` answers a `healthy` document as `pass_standing` once its post is more than `STANDING_MS` old.
+/// `serve/agent.rs` asserts that `STANDING_MS` is above a provider's call, the end of a run and one `run::IDLE` together.
+pub(super) const STANDING_MS: u64 = 90_000;
+
 const WORD_BYTES: u64 = 4_096;
 
 #[derive(serde::Deserialize)]
@@ -498,8 +503,9 @@ struct Gate {
 }
 
 /// `HealthFile::document` produces the serialized JSON that `Shown` accepts. The second field is the document's
-/// `store_ahead_ms` where it is above `AHEAD_MS`.
-pub struct HealthDocument(Vec<u8>, pub(super) Option<u64>);
+/// `store_ahead_ms` where it is above `AHEAD_MS`. The third field is a second encoding of a `healthy` document, which reads
+/// `degraded` with the reason `pass_standing` and is equal in every other member.
+pub struct HealthDocument(Vec<u8>, pub(super) Option<u64>, Option<Vec<u8>>);
 
 impl HealthDocument {
     #[must_use]
@@ -596,14 +602,44 @@ impl HealthFile {
                 tasks: sample.map(TaskId::to_string).collect(),
             }),
         };
-        let bytes = serde_json::to_vec(&document).expect("the document's members encode");
-        (HealthDocument(bytes, ahead), covered)
+        let encode = |document: &Document<'_>| {
+            serde_json::to_vec(document).expect("the document's members encode")
+        };
+        let bytes = encode(&document);
+        let standing = (word == "healthy").then(|| {
+            encode(&Document {
+                status: "degraded",
+                reason: Some("pass_standing"),
+                ..document
+            })
+        });
+        (HealthDocument(bytes, ahead, standing), covered)
+    }
+}
+
+/// `posted` is the reading of `Shown::clock` at the post of `bytes`, and `standing` is the third field of its
+/// `HealthDocument`.
+struct Slot {
+    posted: Instant,
+    bytes: Arc<[u8]>,
+    standing: Option<Arc<[u8]>>,
+}
+
+impl Slot {
+    fn of(document: HealthDocument, posted: Instant) -> Self {
+        Self {
+            posted,
+            bytes: Arc::from(document.0),
+            standing: document.2.map(Arc::from),
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct Shown {
-    slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
+    slot: Arc<std::sync::Mutex<Slot>>,
+    /// `show` and `bytes` read `clock`. `new` sets it to `Instant::now`, the process's monotonic clock.
+    pub clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     route: Arc<std::sync::Mutex<BTreeMap<SourceId, Route>>>,
     pub(super) routed: bool,
     appending: Arc<std::sync::Mutex<()>>,
@@ -622,7 +658,8 @@ impl Shown {
     #[must_use]
     pub fn new(first: HealthDocument) -> Self {
         Self {
-            slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
+            slot: Arc::new(std::sync::Mutex::new(Slot::of(first, Instant::now()))),
+            clock: Arc::new(Instant::now),
             route: Arc::default(),
             routed: false,
             appending: Arc::default(),
@@ -664,15 +701,22 @@ impl Shown {
     }
 
     pub fn show(&self, document: HealthDocument) {
-        *self.slot() = Arc::from(document.0);
+        *self.slot() = Slot::of(document, (self.clock)());
     }
 
+    /// `bytes` returns the last posted document, or its `standing` encoding where it has one and its post is more than
+    /// `STANDING_MS` old.
     #[must_use]
     pub fn bytes(&self) -> Arc<[u8]> {
-        Arc::clone(&self.slot())
+        let now = (self.clock)();
+        let slot = self.slot();
+        let stands = now.saturating_duration_since(slot.posted);
+        let standing = slot.standing.as_ref();
+        let standing = standing.filter(|_| stands > Duration::from_millis(STANDING_MS));
+        Arc::clone(standing.unwrap_or(&slot.bytes))
     }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
         held(&self.slot)
     }
 }

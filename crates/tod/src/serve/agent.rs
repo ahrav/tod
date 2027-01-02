@@ -21,6 +21,8 @@ pub const WAIT_BUDGET: Cost = Cost::from_billionths(0);
 /// `END_BOUND_MS` bounds a port call of the child-process runner that ends a run.
 const END_BOUND_MS: u64 = LEASE_TERM_MS / 3;
 const _: () = assert!(DEADLINE_MS + END_BOUND_MS < super::setup::STALE_AFTER_MS);
+const SOUND_MS: u128 = (DEADLINE_MS + END_BOUND_MS) as u128 + super::run::IDLE.as_millis();
+const _: () = assert!(SOUND_MS < super::health::STANDING_MS as u128);
 #[cfg(feature = "agent")]
 const _: () = assert!(
     DEADLINE_MS

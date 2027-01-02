@@ -377,7 +377,7 @@ impl Served {
         ports.clock = Arc::new(tod_core::ports::clock::InMemoryClock::new(
             Timestamp::from_millis(0),
         ));
-        let board = support::board(&stepper, &health, &opened.spool);
+        let mut board = support::board(&stepper, &health, &opened.spool);
         ports.record_store = Arc::new(Counted {
             inner: ports.record_store,
             calls: calls.clone(),
@@ -392,6 +392,7 @@ impl Served {
         let made = std::time::Instant::now();
         assert!((sink.clock)() >= made, "the shipped clock runs");
         sink.clock = Arc::new(move || *read.0.lock().expect("the clock"));
+        board.shown.clock = sink.clock.clone();
         let inner = endpoints::handler(Endpoints {
             producer: Arc::clone(&producer),
             spool: Arc::clone(&opened.spool),
@@ -2907,6 +2908,62 @@ mod figures_of_a_pass {
         while (wired.health.host)() == begun {}
         assert_eq!(format!("{:?}", wired.clock), greatest, "no reading of it");
         drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn a_healthy_document_past_the_bound_reads_a_standing_pass_until_the_next_post() {
+        let (case, clock) = (Case::new("figures-standing"), StoreClock::at(START));
+        let (keys, calls) = (support::keys(), Calls::default());
+        let wired = support::wired_with(case.root(), &clock, &keys);
+        let mut stepper = stepper(&wired, &calls);
+        let mut served = Served::from_wired(&case, &keys, wired, quiet());
+        let (address, client) = (served.address, served.client.clone());
+        let read = move || {
+            let answer = support::exchange(address, &client, &get("/v1/health"));
+            String::from_utf8(support::parts(&answer).2).expect("a text")
+        };
+        let past = |own: &str| {
+            let standing = r#""status":"degraded","reason":"pass_standing","#;
+            own.replace(r#""status":"healthy","reason":null,"#, standing)
+        };
+        let row = |served: &Served, stepper: &Stepper, word: &str| {
+            served.board.post(stepper, &served.health);
+            let own = read();
+            assert!(own.contains(&format!(r#""status":"{word}","#)), "{own}");
+            served.turned.advance(90_000);
+            assert_eq!(read(), own, "at the bound");
+            served.turned.advance(1);
+            assert_eq!(read(), past(&own), "past the bound");
+            assert_eq!(past(&own) == own, word != "healthy", "{own}");
+        };
+        row(&served, &stepper, "starting");
+        let health = &mut served.health;
+        health.write(Status::Healthy).expect("the settled write");
+        row(&served, &stepper, "healthy");
+        calls.fail_now();
+        row(&served, &stepper, "degraded");
+        row(&served, &stepper, "healthy");
+        served.board.post(&stepper, &served.health);
+        let (sent, held) = mpsc::channel();
+        let (turned, read_held) = (served.turned.clone(), read.clone());
+        let in_its_store = move || {
+            let own = read_held();
+            turned.advance(90_001);
+            sent.send((own, read_held())).expect("the case holds both");
+        };
+        *calls.refuse_commit.lock().unwrap() = Some(Box::new(in_its_store));
+        let arrival = support::arrival("a");
+        let appended = served.producer.append(&support::source(), &arrival);
+        appended.expect("one append");
+        let _ = stepper.step();
+        let (own, held) = held.try_recv().expect("a commit of the pass");
+        assert_eq!(held, past(&own), "while the pass is inside its store");
+        assert_ne!(held, own);
+        let _ = tod::serve::run::unhealthy(&mut served.health);
+        row(&served, &stepper, "unhealthy");
+        served.close();
+        drop(stepper);
         case.finish();
     }
 

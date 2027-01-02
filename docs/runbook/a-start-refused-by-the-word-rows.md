@@ -928,7 +928,8 @@ id together, in this order:
   `healthy` shows no sound store: `tod check`, on a root as laid (step 6), and check 1 of step 5 alone look for a damaged
   page. Behind a kill or a stop that left a log at 448 MiB ("A held log" below) the service first copies that log whole. The
   health document, the answer of `GET /v1/health` and not `health.json`, reads `"passes":0` until the copy ends (72 s in one
-  outside run, no bound), and each post is answered 202 and waits in the spool. Read it by what the deployment's record names,
+  outside run, no bound), and from 90 s on `degraded` with `pass_standing`, which is no fault there (read in the code). Each post is
+  answered 202 and waits in the spool. Read the document by what the deployment's record names,
   and wait for a `passes` above 0. Where nothing reads it, no line tells that end: report it as unread. End the process neither
   by TERM, which waits for that copy too, nor by a kill, behind which the next start begins it anew.
 - **`unhealthy`:** the start was refused, or, with the reason `gate` while the process of its `pid` runs, the service runs
@@ -1088,7 +1089,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   `HealthFile::document`, `crates/tod/src/serve/health.rs`) do not tell it. The document's `host_ms` against the clock
   does. In seven rows, five on the second built form and two on `7ca134c7b9d6` itself, the document stood up to 331 s old
   while it read `healthy`, and its `state` first read `stale` 85 to 390 s behind the start of the hold. Every post was
-  answered 202 through a hold of 600 s and handled behind its end. From the build that holds
+  answered 202 through a hold of 600 s and handled behind its end. From the build that holds decision file 784 on, as read in the
+  code, such a document reads `degraded` with `pass_standing` once it is over 90 s old. From the build that holds
   `docs/decisions/670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md` on, as read in the code and in none
   of these rows, a hold of the log of a compartment of the blob store at its bound, 256 MiB, or 448 MiB where the first use
   left a long log and its rounds have not caught up yet, shows in the document, whose
