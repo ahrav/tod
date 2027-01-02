@@ -227,6 +227,7 @@ impl Kernel {
 
     /// `record_trace` of `bytes` at `id` in place of a minted id, committed with a check that each entry of
     /// `absent` is still absent.
+    #[cfg(test)]
     pub(crate) fn write_entry_at(
         &self,
         id: TraceId,
@@ -241,6 +242,7 @@ impl Kernel {
         self.write_guarded_entry(id, context, kind, bytes, &guards)
     }
 
+    #[cfg(test)]
     pub(crate) fn write_guarded_entry(
         &self,
         id: TraceId,

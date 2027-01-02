@@ -21,8 +21,9 @@ its kind, its task and the value that the table names. `decided` of the kernel's
   The public errors, the answers on the wire and what each verb writes where it refuses stay as they were.
 - **Ahead of the answer.** The entry commits under the lease's fence alone. Where that commit's outcome is unknown, one read
   decides: the stored entry has to equal the one that was meant. Else the worker answers nothing and stops the run.
-- **A failed wake** ends as before, whether or not its entry was stored. A lookup that fails ahead of a send again counts as
-  an unavailable send.
+- **A failed wake** ends as before, whether or not its entry was stored. It has an entry where a call of another port than the
+  record store failed, where the runner knew the id already, and where the host denied the wake its own rows or found one out of
+  place. A lookup that fails ahead of a send again counts as an unavailable send.
 - **The rig.** `ended_rows` asks the entry of each `TimedOut` wait and each `Cancelled` task that the engine saw `bind` make, and
   fails as `I11.W9`. `run_paths` judges the path of every entry of the table. An entry of the first three kinds stands for no error
   of an operation under `I11.W6`. The edited-value case holds 19 edits, where file 803 says 18.
@@ -40,8 +41,9 @@ Limits, each with the promise that it touches.
 - Each refused request costs one commit more, up to the 200 turns of a run. No promise.
 - No decision, and no promise: a denied read, since a read changes nothing; a request that is malformed, too large, out of turn
   or names another task's row; a busy store; a run's deadline, its count of turns and a lost lease.
-- A record store that does not answer takes no entry. A wake goes on past a failed submit or probe of a parked job, so the
-  sandbox's error has none. For both this does not keep "each error has a trace entry".
+- A failed call of the record store, or one that lost to a peer, leaves no entry, also where the store answers the next call. A
+  wake goes on past a failed submit or probe of a parked job, so the sandbox's error has none. For both this does not keep "each
+  error has a trace entry".
 - The pause that stops a model call behind its stored input is answered as an unknown outcome, with no entry. A claim or a
   binding that the pause holds back, and the pause itself, have none. For them this does not keep "each decision has a trace
   entry"; whether an operator's pause gets one, and with which root, is a question for the specification.

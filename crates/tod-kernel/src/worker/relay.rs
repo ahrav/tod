@@ -20,12 +20,9 @@ use tod_core::verbs::{
 };
 
 use super::{EndCause, RequestKind, Turn};
-use crate::entries::{Fault, denied};
+use crate::entries::{Met, denied};
 use crate::model::{KeptRun, MAX_ANSWER_LEN};
 use crate::{CheckStage, DenialKind, Kernel, KernelError};
-
-/// The ground of an answer that needs an entry, and the key of the operation that a send names.
-pub(super) type Judged = Option<(Fault, Option<Key>)>;
 
 pub(super) struct Answer {
     pub reply: RunReply,
@@ -182,12 +179,13 @@ impl Rule {
     }
 }
 
+/// The `Met` is the ground of a refusal that needs an entry ahead of its answer.
 pub(super) fn relay(
     kernel: &Kernel,
     lease: &Lease,
     request: RunRequest,
     rule: &mut Rule,
-) -> Result<(Answer, Judged), EndCause> {
+) -> Result<(Answer, Met), EndCause> {
     let task = lease.task;
     let mut turn = Turn {
         request: kind_of(&request),
@@ -488,7 +486,7 @@ fn effect_request(
     lease: &Lease,
     effect: EffectRequest,
     turn: &mut Turn,
-    judged: &mut Judged,
+    met: &mut Met,
 ) -> Result<RunReply, Refused> {
     let (task, _) = verb(kernel.leased(lease))?;
     let id = verb(kernel.request_effect(lease, effect))?;
@@ -501,10 +499,7 @@ fn effect_request(
         }
         OperationState::Intended | OperationState::Dispatched => {
             turn.dispatched = true;
-            let mut why = None;
-            let sent = kernel.judged_dispatch(lease, id, &mut why);
-            *judged = why.map(|why| (why, Some(Key::Operation(id))));
-            match sent {
+            match kernel.judged_dispatch(lease, id, met) {
                 Ok(state) => Ok(RunReply::Effect(id, state)),
                 Err(KernelError::OutcomeUnknown) => {
                     Ok(RunReply::Effect(id, OperationState::Unknown))

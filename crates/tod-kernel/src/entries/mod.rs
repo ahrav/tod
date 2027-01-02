@@ -9,6 +9,7 @@
 //! and its known answers. `docs/decisions/205-each-error-a-verb-records-on-an-operation-has-a-class-and-a.md`
 //! specifies the table of recorded errors.
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
     Cause, CompartmentId, ContentHash, ContentHasher, Cost, EventId, FaultClass, FaultCode, Key,
@@ -266,8 +267,24 @@ pub(crate) fn put_outcome(
 /// The class and the code of a failed outcome.
 pub(crate) type Fault = (FaultClass, &'static str);
 
+/// The fault that a call met, and the key of the operation or the wait that it names.
+pub(crate) type Met = Option<(Fault, Option<Key>)>;
+
 pub(crate) const fn denied(ground: &'static str) -> Fault {
     (FaultClass::DeniedByPolicy, ground)
+}
+
+pub(crate) const fn port_fault(kind: PortErrorKind) -> Fault {
+    match kind {
+        PortErrorKind::Unavailable => (FaultClass::Unavailable, "unavailable"),
+        PortErrorKind::Refused => (FaultClass::InvalidInput, "refused"),
+        _ => (FaultClass::UnknownOutcome, "unknown-outcome"),
+    }
+}
+
+/// A failed read of a port other than the record store, for the row `named`.
+pub(crate) const fn unread(named: Key) -> Met {
+    Some((port_fault(PortErrorKind::Unavailable), Some(named)))
 }
 
 /// The entry of a decision of the host, or of an error that settles no operation. `label` is the entry's kind, and

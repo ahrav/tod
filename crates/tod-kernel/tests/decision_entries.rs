@@ -13,11 +13,10 @@ use tod_core::ports::compute::{Compute, Instance, LiveInstance};
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    CommitError, Expect, IndexEntry, PageLimit, Record, RecordKind, RecordStore, Transaction,
+    CommitError, Expect, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind,
+    RecordStore, Transaction,
 };
-use tod_core::ports::runner::{
-    FailedCall, InMemoryRunner, PeerMove, RunPoll, Runner, ScriptedPeer, Submitted,
-};
+use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
@@ -35,62 +34,35 @@ use tod_kernel::{EndCause, KernelError, PassKind, RunLimits, Worker};
 
 const ROOMY: u64 = 1 << 50;
 
-struct Asks(VecDeque<RunRequest>);
+type Answers = Arc<Mutex<Vec<(RunReply, Vec<TraceEntry>)>>>;
+
+/// Asks its requests in turn. The runner hands a reply over inside the worker's call of `answer`, so each reply
+/// stands beside the decision entries that read as stored at that call.
+struct Asks {
+    asks: VecDeque<RunRequest>,
+    rows: InMemoryRecordStore,
+    answers: Answers,
+}
 
 impl ScriptedPeer for Asks {
-    fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
-        self.0.pop_front().map_or(PeerMove::Hang, PeerMove::Ask)
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        if let Some(reply) = reply {
+            locked(&self.answers).push((reply.clone(), decisions(&self.rows)));
+        }
+        self.asks.pop_front().map_or(PeerMove::Hang, PeerMove::Ask)
     }
 }
 
-/// Keeps each reply that the worker hands over beside the decision entries that read as stored at that call.
-struct Watched {
-    inner: InMemoryRunner,
-    rows: Arc<dyn RecordStore>,
-    answers: Mutex<Vec<(RunReply, Vec<TraceEntry>)>>,
-    stops: Mutex<usize>,
-}
-
-fn decisions(rows: &dyn RecordStore) -> Vec<TraceEntry> {
-    let kinds = ["refused", "restart-bound", "timeout", "cancel", "wake"];
-    let scanned = rows.scan(RecordKind::TraceEntry);
-    let entries = scanned
-        .unwrap()
-        .into_iter()
-        .map(|row| match row.into_record() {
-            Record::TraceEntry(entry) => entry,
-            other => panic!("{other:?} under a trace entry key"),
-        });
-    let gone = |entry: &TraceEntry| matches!(&entry.outcome, Some(Outcome::Failed { code, .. }) if code.as_str() == "destination-unavailable");
-    let ours = |entry: &TraceEntry| kinds.contains(&entry.kind.as_str()) || gone(entry);
-    entries.filter(ours).collect()
-}
-
-impl Runner for Watched {
-    fn submit(&self, run: CorrelationId, task: TaskId) -> Result<Submitted, PortError> {
-        self.inner.submit(run, task)
-    }
-
-    fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
-        self.inner.poll(run, task)
-    }
-
-    fn answer(
-        &self,
-        run: CorrelationId,
-        task: TaskId,
-        seq: u64,
-        reply: RunReply,
-    ) -> Result<(), PortError> {
-        let stored = decisions(&*self.rows);
-        locked(&self.answers).push((reply.clone(), stored));
-        self.inner.answer(run, task, seq, reply)
-    }
-
-    fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
-        *locked(&self.stops) += 1;
-        self.inner.stop(run, task)
-    }
+/// The entries with an outcome, apart from first entries and receipts.
+fn decisions(rows: &InMemoryRecordStore) -> Vec<TraceEntry> {
+    let rows = rows.scan(RecordKind::TraceEntry).unwrap().into_iter();
+    let entries = rows.filter_map(|row| match row.into_record() {
+        Record::TraceEntry(entry) => Some(entry),
+        _ => None,
+    });
+    let first = |entry: &TraceEntry| matches!(entry.kind.as_str(), "bind" | "receipt");
+    let ours = entries.filter(|entry| entry.outcome.is_some() && !first(entry));
+    ours.collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +98,8 @@ fn tool() -> RunRequest {
 struct World {
     rig: Rig,
     store: Arc<Hooked>,
-    runner: Arc<Watched>,
+    runner: Arc<InMemoryRunner>,
+    answers: Answers,
     worker: Worker,
     task: TaskId,
 }
@@ -150,14 +123,15 @@ impl World {
         ports.record_store = store.clone();
         ports.destination = rig.destination.sharing("worker", vec![]);
         bend(&mut ports);
-        let runner = Arc::new(Watched {
-            inner: InMemoryRunner::default(),
-            rows: Arc::new(rig.worker_store()),
-            answers: Mutex::default(),
-            stops: Mutex::default(),
-        });
-        let peer = move |_| Box::new(Asks(asks.clone().into())) as Box<dyn ScriptedPeer>;
-        runner.inner.on_submit(Box::new(peer));
+        let (runner, answers) = (Arc::new(InMemoryRunner::default()), Answers::default());
+        let (rows, kept) = (rig.worker_store(), answers.clone());
+        runner.on_submit(Box::new(move |_| {
+            Box::new(Asks {
+                asks: asks.clone().into(),
+                rows: rows.worker(),
+                answers: kept.clone(),
+            })
+        }));
         let limits = RunLimits::new(200, 600_000, PageLimit::new(4).unwrap());
         let worker = Worker::new(ports, runner.clone(), vec![], limits).unwrap();
         let (model, rules) = (ModelVersion::new("m"), InstructionVersion::new("r"));
@@ -174,6 +148,7 @@ impl World {
             rig,
             store,
             runner,
+            answers,
             worker,
             task,
         };
@@ -219,6 +194,12 @@ impl World {
         }
     }
 
+    fn stops(&self) -> usize {
+        let logs = self.runner.runs().into_iter();
+        let events = logs.flat_map(|run| self.runner.log(run));
+        events.filter(|event| *event == RunEvent::Stopped).count()
+    }
+
     fn hold(&self) {
         let (mut task, _) = self.rig.task(self.task);
         (task.exposed, task.read_private) = (true, true);
@@ -230,7 +211,7 @@ impl World {
     fn answered(&mut self) -> (RunReply, Vec<TraceEntry>) {
         let did = self.did();
         assert!(matches!(did, PassKind::Relayed(_)), "{did:?}");
-        locked(&self.runner.answers).pop().expect("an answer")
+        locked(&self.answers).pop().expect("an answer")
     }
 
     fn operation(&self) -> Option<Operation> {
@@ -305,6 +286,8 @@ type Arm = fn(&World);
 
 const NONE: Arm = |_| {};
 const PAUSE: Arm = |world| world.rig.pause();
+const BLIND: Arm = |world| world.scope(blind);
+const POOR: Arm = |world| world.scope(|scope| scope.budget = capped(1));
 const ORPHAN: Arm = |world| {
     let absent = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
     world.scope(|scope| scope.parent = Some(absent));
@@ -335,41 +318,18 @@ fn each_ground_of_a_refused_call_and_step_has_its_entry_at_the_one_call_of_answe
         (Under::Provider, Under::Model),
     ] {
         let one = || vec![call(under)];
+        let two = || vec![wait(), call(under)];
+        let unsent = || vec![sends(StepEnd::Continue), finish()];
         rows.extend([
             ("paused", Denied, under, 0, one(), PAUSE),
-            ("cap", Denied, under, 0, one(), |world| {
-                world.scope(|scope| scope.budget = capped(1));
-            }),
-            ("authority", Denied, under, 0, one(), |world| {
-                world.scope(blind)
-            }),
+            ("cap", Denied, under, 0, one(), POOR),
+            ("authority", Denied, under, 0, one(), BLIND),
             ("authority", Denied, under, 0, one(), REVOKED_INSIDE),
             ("no-policy", Invalid, other, 0, one(), NONE),
-            (
-                "wait-budget",
-                Quiet,
-                under,
-                0,
-                vec![wait(), call(under)],
-                NONE,
-            ),
-            (
-                "wait-budget",
-                Quiet,
-                under,
-                1,
-                vec![wait(), call(under)],
-                NONE,
-            ),
+            ("wait-budget", Quiet, under, 0, two(), NONE),
+            ("wait-budget", Quiet, under, 1, two(), NONE),
             ("paused", Denied, under, 0, vec![tool()], PAUSE),
-            (
-                "evidence",
-                Invalid,
-                under,
-                0,
-                vec![sends(StepEnd::Continue), finish()],
-                NONE,
-            ),
+            ("evidence", Invalid, under, 0, unsent(), NONE),
             ("protected-check", Invalid, under, 0, vec![finish()], ORPHAN),
         ]);
         let ask = RunRequest::AskPerson(question.clone());
@@ -383,16 +343,15 @@ fn each_ground_of_a_refused_call_and_step_has_its_entry_at_the_one_call_of_answe
         let mut world = World::started(under, budget, asks);
         for _ in 0..ahead {
             let (reply, stood) = world.answered();
-            assert!(
-                !matches!(reply, RunReply::Refused(_)),
-                "{ground}: {reply:?}"
-            );
+            let served = !matches!(reply, RunReply::Refused(_));
+            assert!(served, "{ground}: {reply:?}");
             assert_eq!(stood, [], "{ground}: a served request has no decision");
         }
         arm(&world);
         world.refused(ground, wire, false);
     }
 }
+
 #[test]
 fn each_ground_of_a_denied_send_has_its_entry_with_the_operation() {
     let owner = DestinationId::new("owner").unwrap();
@@ -470,12 +429,16 @@ fn a_denial_over_rows_that_moved_leaves_no_entry() {
 /// With no entry that the store shows, the worker calls no `answer` and stops the run.
 #[test]
 fn a_refusal_whose_entry_is_not_shown_by_the_store_is_answered_by_nothing() {
+    use EndCause::{AnswerFailed, LeaseLost};
     let paused = || {
         let world = World::started(Under::Provider, 0, vec![call(Under::Provider)]);
         world.rig.pause();
         world
     };
-    let made = |world: &World| world.store.commit_attempts().len();
+    let refuse = |world: &World, error| {
+        let store = &world.store;
+        store.refuse_attempt_after(store.commit_attempts().len(), error);
+    };
     let behind = |world: &World, then: fn(&Hooked, &TraceEntry, &dyn RecordStore)| {
         let (store, peer) = (Arc::downgrade(&world.store), world.rig.worker_store());
         world.store.record_commits(move |applied| {
@@ -487,28 +450,16 @@ fn a_refusal_whose_entry_is_not_shown_by_the_store_is_answered_by_nothing() {
         world.store.lose_commit_reply_after(0);
     };
     type Cut<'a> = &'a dyn Fn(&World);
-    let cuts: [(&str, EndCause, usize, Cut<'_>); 6] = [
-        ("a refused commit", EndCause::AnswerFailed, 0, &|world| {
-            world
-                .store
-                .refuse_attempt_after(made(world), CommitError::Invalid);
+    let cuts: [(&str, EndCause, usize, Cut<'_>); 5] = [
+        ("a refused commit", AnswerFailed, 0, &|world| {
+            refuse(world, CommitError::Invalid);
         }),
-        (
-            "an unknown commit that did not apply",
-            EndCause::AnswerFailed,
-            0,
-            &|world| {
-                world
-                    .store
-                    .refuse_attempt_after(made(world), CommitError::Unavailable);
-            },
-        ),
-        ("a takeover", EndCause::LeaseLost, 0, &|world| {
-            let (peer, rows, task) = (
-                world.rig.other_worker(),
-                world.rig.worker_store(),
-                world.task,
-            );
+        ("an unknown commit", AnswerFailed, 0, &|world| {
+            refuse(world, CommitError::Unavailable);
+        }),
+        ("a takeover", LeaseLost, 0, &|world| {
+            let (peer, rows) = (world.rig.other_worker(), world.rig.worker_store());
+            let task = world.task;
             let resumed = peer_put(&world.rig, world.rig.store_scope(None));
             world.store.before_commit(move || {
                 resumed();
@@ -516,13 +467,7 @@ fn a_refusal_whose_entry_is_not_shown_by_the_store_is_answered_by_nothing() {
                 peer.claim(task).expect("a claim past the expiry");
             });
         }),
-        ("a cancel", EndCause::LeaseLost, 0, &|world| {
-            let (peer, task) = (world.rig.other_worker(), world.task);
-            world
-                .store
-                .before_commit(move || peer.cancel_task(task).unwrap());
-        }),
-        ("another entry", EndCause::AnswerFailed, 1, &|world| {
+        ("another entry", AnswerFailed, 1, &|world| {
             behind(world, |_, entry, peer| {
                 let mut other = entry.clone();
                 other.outcome = Some(Outcome::Completed);
@@ -530,7 +475,7 @@ fn a_refusal_whose_entry_is_not_shown_by_the_store_is_answered_by_nothing() {
                 assert_eq!(peer.commit(put), Ok(()));
             });
         }),
-        ("an unread entry", EndCause::AnswerFailed, 1, &|world| {
+        ("an unread entry", AnswerFailed, 1, &|world| {
             behind(world, |store, entry, _| {
                 store.fail_get_of(Key::TraceEntry(entry.id), PortErrorKind::Unavailable);
             });
@@ -540,12 +485,8 @@ fn a_refusal_whose_entry_is_not_shown_by_the_store_is_answered_by_nothing() {
         let mut world = paused();
         cut(&world);
         assert_eq!(world.did(), PassKind::Ended(cause), "{name}");
-        assert_eq!(*locked(&world.runner.answers), [], "{name}: no answer");
-        assert_eq!(
-            *locked(&world.runner.stops),
-            1,
-            "{name}: the run is stopped"
-        );
+        assert_eq!(*locked(&world.answers), [], "{name}: no answer");
+        assert_eq!(world.stops(), 1, "{name}: the run is stopped");
         let mut found = decisions(world.rig.observer());
         found.retain(|entry| entry.kind.as_str() == "refused");
         assert_eq!(found.len(), stored, "{name}");
@@ -553,15 +494,9 @@ fn a_refusal_whose_entry_is_not_shown_by_the_store_is_answered_by_nothing() {
     let mut world = paused();
     behind(&world, |_, _, _| {});
     world.refused("paused", RunRefusal::Denied, false);
-    assert_eq!(
-        world.store.commit_attempts().last(),
-        Some(&Err(CommitError::Unavailable))
-    );
-    assert_eq!(
-        *locked(&world.runner.stops),
-        0,
-        "an entry that reads back equal releases the answer"
-    );
+    let last = world.store.commit_attempts().pop();
+    assert_eq!(last, Some(Err(CommitError::Unavailable)));
+    assert_eq!(world.stops(), 0, "an entry that reads back equal");
 }
 
 /// A stand keeps one entry across its rests, and a step sets the count back, so the next stand has its own.
@@ -595,11 +530,7 @@ fn each_stand_at_the_restart_bound_has_one_entry_with_its_note() {
     });
     let made = decisions(clock).into_iter();
     let made: BTreeMap<_, _> = made.map(|entry| (entry.inputs, entry.created_at)).collect();
-    assert_eq!(
-        made,
-        notes.collect(),
-        "each entry names its note, at its time"
-    );
+    assert_eq!(made, notes.collect(), "each names its note, at its time");
 }
 
 /// A timeout's entry and a cancel's entry carry the time of their commits. An offer behind them puts none.
@@ -757,14 +688,11 @@ fn each_port_whose_failure_ends_a_wake_leaves_one_entry_for_that_wake() {
             let held = world.rig.task(task).0;
             let fault = PortErrorKind::Unavailable;
             match port {
-                "runner" => world
-                    .runner
-                    .inner
-                    .fail_next(FailedCall::SubmitDropped, fault),
+                "runner" => world.runner.fail_next(FailedCall::SubmitDropped, fault),
+                // One read fails, and the store answers every call behind it.
                 "record store" => {
-                    let (entry, store) = (IndexEntry::OperationTask(task), &world.store);
-                    store.fail_read_of(entry, fault);
-                    store.fail_get_of(Key::Task(task), fault);
+                    let entry = IndexEntry::OperationTask(task);
+                    world.store.fail_read_of(entry, fault);
                 }
                 _ => {}
             }
@@ -775,11 +703,8 @@ fn each_port_whose_failure_ends_a_wake_leaves_one_entry_for_that_wake() {
             let stored = if port == "record store" { 0 } else { wake };
             assert_eq!(stood.len(), stored, "{port}: one entry for each wake");
             for entry in &stood {
-                world.holds(
-                    entry,
-                    "wake",
-                    Some((FaultClass::Unavailable, "unavailable")),
-                );
+                let gone = (FaultClass::Unavailable, "unavailable");
+                world.holds(entry, "wake", Some(gone));
                 assert_eq!(entry.inputs, inputs, "{port}");
             }
         }

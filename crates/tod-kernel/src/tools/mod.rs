@@ -14,6 +14,7 @@ use tod_core::verbs::{
     ToolRequest, call_note_id,
 };
 
+use crate::entries::{Met, unread};
 use crate::gate::chain_reads;
 use crate::leases::guarded;
 use crate::tasks::Reach;
@@ -212,20 +213,19 @@ impl Kernel {
         owner: &Task,
         jobs: &[JobReport],
         is_clear: impl Fn() -> bool,
-        met: &mut Option<Key>,
+        met: &mut Met,
     ) -> Result<bool, KernelError> {
         if !jobs.iter().any(|job| job.presence == Presence::Gone) {
             return Ok(false);
         }
         self.lease_held(lease)?;
         for report in jobs {
-            self.serve_call(owner, report, |_| {
+            self.serve_call(owner, report, met, |_| {
                 if !is_clear() {
                     return Ok(());
                 }
                 self.cancel_call(lease, report.job)
-            })
-            .inspect_err(|_| *met = Some(Key::Wait(report.job)))?;
+            })?;
         }
         Ok(true)
     }
@@ -242,7 +242,7 @@ impl Kernel {
         let Some(report) = self.job_report(wait)? else {
             return Ok(());
         };
-        self.serve_call(&owner, &report, |judged| {
+        self.serve_call(&owner, &report, &mut None, |judged| {
             if deferred(judged) {
                 return Ok(());
             }
@@ -260,6 +260,7 @@ impl Kernel {
         &self,
         owner: &Task,
         report: &JobReport,
+        met: &mut Met,
         cancel: impl FnOnce(&Wait) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
         if report.presence != Presence::Gone {
@@ -273,7 +274,9 @@ impl Kernel {
         let Some((wait, _)) = open.filter(placed) else {
             return Ok(());
         };
-        let Some(live) = self.instance_of(&wait)? else {
+        let failed = unread(Key::Wait(report.job));
+        let live = self.instance_of(&wait);
+        let Some(live) = live.inspect_err(|_| met.clone_from(&failed))? else {
             if self.completion_of(&wait, Reach::ToEnd)?.is_none() {
                 cancel(&wait)?;
             }
@@ -297,11 +300,15 @@ impl Kernel {
         let cap = MAX_FRAME_BODY_LEN as u64;
         let blobs = &self.ports.blob_store;
         let stored = blobs.get_within(wait.compartment, &report.command, cap);
+        let stored = stored.inspect_err(|_| met.clone_from(&failed));
         let bytes = match stored.map_err(unavailable)? {
             BoundedBlob::Within(bytes) if ContentHash::of(&bytes) == report.command => bytes,
             BoundedBlob::Absent if is_parked(owner) => return Err(KernelError::PayloadMissing),
             BoundedBlob::Absent => return Ok(()),
-            _ => return Err(KernelError::Unavailable),
+            _ => {
+                *met = failed;
+                return Err(KernelError::Unavailable);
+            }
         };
         if live.until <= self.now()? {
             return Ok(());

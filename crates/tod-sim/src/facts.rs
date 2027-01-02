@@ -700,7 +700,7 @@ mod tests {
 
     #[test]
     fn a_timed_out_wait_and_a_cancelled_task_each_stand_by_an_entry_of_their_own_kind() {
-        let judged = |edit: Edit| {
+        let judged = |edit: &dyn Fn(&mut Fixture)| {
             let mut fixture = of_ended();
             edit(&mut fixture);
             let tally = ended_rows(&fixture.snapshot(), &fixture.paths);
@@ -710,61 +710,33 @@ mod tests {
             });
             (tally.premise_count(ENDED), found.collect::<Vec<_>>())
         };
-        let label = |text| TraceKind::new(text).expect("a label");
-        assert_eq!(judged(|_| {}), (2, Vec::new()));
-        let (wait, cancelled) = (wait_key(), Key::Task(task(2)));
-        let edits: [(&str, Edit, &Key); 8] = [
-            ("no timeout entry", |f| f.unwrite(41), &wait),
-            (
-                "a timeout of another task",
-                |f| f.traced(41, |e| e.task = task(2)),
-                &wait,
-            ),
-            (
-                "a timeout with no wait",
-                |f| f.traced(41, |e| e.inputs.clear()),
-                &wait,
-            ),
-            ("no cancel entry", |f| f.unwrite(42), &cancelled),
-            (
-                "a cancel of another task",
-                |f| f.traced(42, |e| e.task = task(1)),
-                &cancelled,
-            ),
-            (
-                "a cancel with no task",
-                |f| f.traced(42, |e| e.inputs.clear()),
-                &cancelled,
-            ),
-            (
-                "a wait under a cancel",
-                |f| {
-                    f.traced(41, |e| e.kind = TraceKind::new("cancel").expect("a label"));
-                },
-                &wait,
-            ),
-            (
-                "a task under a timeout",
-                |f| {
-                    f.traced(42, |e| e.kind = TraceKind::new("timeout").expect("a label"));
-                },
-                &cancelled,
-            ),
-        ];
-        for (name, edit, row) in edits {
-            assert_eq!(judged(edit), (2, vec![Concern::Key(row.clone())]), "{name}");
+        assert_eq!(judged(&|_| {}), (2, Vec::new()));
+        let cancelled = Key::Task(task(2));
+        for (n, row, other, kind) in [(41, wait_key(), 2, "cancel"), (42, cancelled, 1, "timeout")]
+        {
+            let kind = TraceKind::new(kind).expect("a label");
+            type Case<'a> = (&'a str, &'a dyn Fn(&mut Fixture));
+            let edits: [Case<'_>; 4] = [
+                ("no entry", &|f| f.unwrite(n)),
+                ("another task", &|f| f.traced(n, |e| e.task = task(other))),
+                ("no inputs", &|f| f.traced(n, |e| e.inputs.clear())),
+                ("the other kind", &|f| {
+                    f.traced(n, |e| e.kind = kind.clone())
+                }),
+            ];
+            for (name, edit) in edits {
+                let rejected = vec![Concern::Key(row.clone())];
+                assert_eq!(judged(edit), (2, rejected), "{name} of {row:?}");
+            }
         }
-        let unmapped = judged(|f| {
+        let unmapped = judged(&|f| {
             f.paths.starts.remove(&task(2));
             f.unwrite(42);
         });
         assert_eq!(unmapped, (1, Vec::new()), "a task that no bind made");
         let mut fixture = of_ended();
-        let paths = fixture.run_judged();
-        assert_eq!(paths, (2, Vec::new()), "both paths are judged by I11.W2");
-        fixture.traced(42, |e| {
-            (e.kind, e.cause) = (label("cancel"), Cause::Unrecorded)
-        });
+        assert_eq!(fixture.run_judged(), (2, Vec::new()), "both paths");
+        fixture.cites(42, Cause::Unrecorded);
         assert_eq!(fixture.run_judged(), (2, vec![Concern::Key(by_key(42))]));
     }
 
