@@ -9,7 +9,8 @@
 //! - `world`: the fixture, the observer's reads, the snapshot builder and the slot fill.
 //! - `slot`: the slot context, the marks around each verb and the three call rules.
 //! - `facts`: `fact_paths` derives receipt and error facts from snapshot operations; `run_paths` judges the causes
-//!   of the entries of a run; `effect_entries` asks for an `effect` entry that names each stored operation.
+//!   of the entries of a run; `effect_entries` asks for an `effect` entry that names each stored operation of a task
+//!   that the engine saw start.
 //! - `roles`: the role core and the role steps.
 //! - `engine`: the loop with its nested steps, the oracle after each change and the fault phase.
 //! - `liveness`: the liveness phase, its bound and the verdict.
