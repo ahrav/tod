@@ -52,10 +52,12 @@ fn after_steps(later: &[&'static str]) -> Vec<&'static str> {
 }
 
 mod cells;
+type Form = SqliteStore;
 mod held;
 mod held_log;
 #[path = "../tests/scratch/mod.rs"]
 mod scratch;
+mod sole;
 mod trees;
 
 /// The cases that `fresh` started and `remove` has yet to end, each under the store directory `fresh` returned.
@@ -103,6 +105,10 @@ fn remove(store: &std::path::Path) {
 
 fn live(inner: &super::Inner) -> &Connection {
     inner.connection.as_ref().expect("a live connection")
+}
+
+fn at(main: &std::path::Path) -> super::At<'_> {
+    super::At { main, mark: None }
 }
 
 fn clock() -> HostClock {
@@ -1974,7 +1980,7 @@ mod adapter {
                 &mut connection,
                 steps::STEPS,
                 Older::AsFound,
-                &main,
+                crate::tests::at(&main),
                 true,
                 &sync,
                 None,
@@ -7875,7 +7881,7 @@ mod directory_sync {
                 assert!(found.is_file() && found.nlink() == 1, "one name; {on}");
                 let gate = crate::gate(&main, &sync).map(drop);
                 assert_eq!(gate, Err(OpenError::NotRegularFile), "the gate; {on}");
-                let step = crate::empty_log(&mut connection, &main, &sync, None);
+                let step = crate::empty_log(&mut connection, crate::tests::at(&main), &sync, None);
                 assert_eq!(step, Err(OpenError::NotRegularFile), "the step; {on}");
                 assert_eq!(*calls.borrow(), 0, "no sync; {on}");
                 assert_eq!(
@@ -9627,7 +9633,7 @@ mod directory_sync {
             let share = crate::Share::take(&found);
             let connection = connect(&dir);
             let sync = |handle: &File| handle.sync_all();
-            let answer = crate::rewrite(&connection, &main, &written, &sync);
+            let answer = crate::rewrite(&connection, crate::tests::at(&main), &written, &sync);
             assert_eq!(
                 answer,
                 Err(OpenError::setting(
@@ -9680,7 +9686,7 @@ mod directory_sync {
             let sum = sum.expect("rewrite with short writes");
             assert_eq!(
                 sum,
-                Some([0, 0]),
+                Some([[0; 2]; 2]),
                 "the sum over a header and 600 frames of zeros"
             );
             assert_eq!((file.read.get(), file.written.get()), (end, end));
@@ -9769,7 +9775,7 @@ mod directory_sync {
             };
             let answer = crate::rewrite_prefix(&file, end, frame, &[0; 8]);
             let answer = answer.map_err(|error| error.raw_os_error());
-            assert_eq!(answer, Ok(Some([0, 0])), "the control with no failure");
+            assert_eq!(answer, Ok(Some([[0; 2]; 2])), "the control with no failure");
             assert_eq!(file.written.get(), end, "the control writes the range");
         }
 
@@ -9810,7 +9816,12 @@ mod directory_sync {
                     .expect("commit behind the snapshot");
                 if step {
                     let before = bytes(&dir);
-                    let answer = crate::rewrite(&connection, &dir.join(FILE_NAME), &file, &sync);
+                    let answer = crate::rewrite(
+                        &connection,
+                        crate::tests::at(&dir.join(FILE_NAME)),
+                        &file,
+                        &sync,
+                    );
                     assert_eq!(
                         answer,
                         Err(busy()),
@@ -10076,7 +10087,7 @@ mod directory_sync {
                     }
                 };
                 let before = bytes(&dir);
-                let answer = crate::rewrite(&connection, &main, &file, &sync);
+                let answer = crate::rewrite(&connection, crate::tests::at(&main), &file, &sync);
                 let open = !connection.is_autocommit();
                 let found = (
                     count.load(Ordering::SeqCst),
@@ -11322,7 +11333,7 @@ mod directory_sync {
             };
             let (step, class, code) = (COMPARE, ErrorClass::Other, 0);
             let refusal = Err(OpenError::Failed { step, class, code });
-            let compare = || crate::compare(&main, &file, 4_120, &sync);
+            let compare = || crate::compare(crate::tests::at(&main), &file, 4_120, &sync);
             let call = |index: &[u8]| {
                 fs::write(shm(&dir), index).expect("write the index");
                 compare()
@@ -11418,7 +11429,7 @@ mod directory_sync {
                 let file = File::options().read(true).write(true).open(&path);
                 let file = file.expect("open the log");
                 let sum = crate::rewrite_prefix(&file, 64, 32, &[0; 8]);
-                assert_eq!(sum.ok(), Some(Some([41, 64])), "the sum; {leg}");
+                assert_eq!(sum.ok(), Some(Some([[41, 64], [u32::MAX; 2]])), "{leg}");
                 let back = fs::read(&path).ok();
                 assert_eq!(back, Some(bytes.to_vec()), "the bytes written back; {leg}");
             }
@@ -11471,7 +11482,10 @@ mod directory_sync {
             };
             let (step, class, code) = ("sync the store's log", ErrorClass::Io, 9);
             assert_eq!(
-                (crate::compare(&main, &file, 4_120, &sync), syncs.get()),
+                (
+                    crate::compare(crate::tests::at(&main), &file, 4_120, &sync),
+                    syncs.get()
+                ),
                 (Err(OpenError::Failed { step, class, code }), 0),
                 "a descriptor opened for writes alone: the system's error, and no sync"
             );
@@ -11482,7 +11496,10 @@ mod directory_sync {
             );
             let reads = File::open(log(&dir)).expect("open the log for reads");
             assert_eq!(
-                (crate::compare(&main, &reads, 4_120, &sync), syncs.get()),
+                (
+                    crate::compare(crate::tests::at(&main), &reads, 4_120, &sync),
+                    syncs.get()
+                ),
                 (Ok(()), 0),
                 "a readable descriptor over the whole header: a pass, and no sync"
             );
@@ -11503,7 +11520,7 @@ mod directory_sync {
                 fs::write(log(&dir), header).expect("change the log header");
                 assert_eq!(
                     (
-                        crate::compare(&main, &reads, 4_120, &sync),
+                        crate::compare(crate::tests::at(&main), &reads, 4_120, &sync),
                         syncs.get(),
                         fs::read(log(&dir)).ok()
                     ),
@@ -11517,7 +11534,7 @@ mod directory_sync {
                 file.set_len(length).expect("cut the log");
                 assert_eq!(
                     (
-                        crate::compare(&main, &file, 4_120, &sync),
+                        crate::compare(crate::tests::at(&main), &file, 4_120, &sync),
                         syncs.get(),
                         fs::read(log(&dir)).ok()
                     ),
@@ -12644,7 +12661,8 @@ mod directory_sync {
                     syncs.set(syncs.get() + 1);
                     Ok(())
                 };
-                let answer = crate::compare(&dir.join(FILE_NAME), &file, 536, &sync);
+                let answer =
+                    crate::compare(crate::tests::at(&dir.join(FILE_NAME)), &file, 536, &sync);
                 let time = file.metadata().and_then(|found| found.modified());
                 assert!(
                     answer.is_ok() || time.is_ok_and(|time| time == fixed()),
@@ -12668,7 +12686,7 @@ mod directory_sync {
                 for count in [0, 1] {
                     let index = admitting(count, salts, sums[count as usize]);
                     fs::write(shm(&dir), index).expect("write the index");
-                    let answer = crate::inspect(&main, &file, 536);
+                    let answer = crate::inspect(crate::tests::at(&main), &file, 536);
                     let expected = if count == 0 {
                         Ok(None)
                     } else {
@@ -13006,7 +13024,7 @@ mod directory_sync {
                 file.set_len(32 + (128 << 20)).expect("set the length");
                 fs::write(shm(&dir), admitting(0, SALTS, [0, 0])).expect("write the index");
                 let before = thread_io("rchar");
-                let answer = crate::inspect(&dir.join(FILE_NAME), &file, 536);
+                let answer = crate::inspect(crate::tests::at(&dir.join(FILE_NAME)), &file, 536);
                 let read = thread_io("rchar").zip(before);
                 let read = read.map(|(after, before)| after - before);
                 assert_eq!(answer, Ok(None), "a log of zeros behind its header");

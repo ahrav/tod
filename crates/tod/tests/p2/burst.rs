@@ -549,7 +549,7 @@ pub fn run(test: &str) {
     let (records, blobs) = case.stores(&held);
     let (records, blobs) = (Arc::new(records), Arc::new(blobs));
     let compartments =
-        [0, 1].map(|side| register(&records, &plan.sources[side], plan.scopes[side]));
+        [0, 1].map(|side| register(&*records, &plan.sources[side], plan.scopes[side]));
     let reader = FsBlobStore::open(&case.root.join(BLOBS)).expect("a second blob store handle");
     let watch = Arc::new(Watch {
         records: Arc::clone(&records),

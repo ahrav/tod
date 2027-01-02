@@ -1699,7 +1699,7 @@ mod sv_10_one_scope_one_cursor_one_commit {
     use super::*;
     use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
     use tod_core::records::{CompartmentId, DestinationId, Key};
-    use tod_store_sqlite::SqliteStore;
+    use tod_store_sqlite::{Sole, Store};
 
     fn registration(
         records: &dyn RecordStore,
@@ -1729,8 +1729,8 @@ mod sv_10_one_scope_one_cursor_one_commit {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone()
                     .expect("the staging path");
-                let records = SqliteStore::open(&dir.join("records"), store_clock.host())
-                    .expect("a second handle");
+                let second = Store::<Sole>::open_held(&dir.join("records"), store_clock.host());
+                let records = second.expect("a second handle");
                 let found = registration(&records);
                 let compartments = support::listing(&dir.join("blobs"))
                     .iter()
@@ -3281,7 +3281,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     use tod_core::ports::intake::{Batch, Intake};
     use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Transaction};
     use tod_core::records::{EventStatus, Position, SourceId};
-    use tod_store_sqlite::SqliteStore;
+    use tod_core::records::{Key, SubjectId, Timestamp};
 
     struct Down(Arc<AtomicUsize>);
 
@@ -3349,19 +3349,31 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         support::repaired(layout);
     }
 
-    fn quarantine(store: &SqliteStore, armed: &AtomicBool) {
-        armed.store(true, Ordering::SeqCst);
-        assert!(
-            store.commit(Transaction::new()).is_err(),
-            "the refused commit"
-        );
-        assert!(store.fault().is_some(), "the handle is quarantined");
+    fn damaged() -> Key {
+        Key::Subject(SubjectId::mint(Timestamp::from_millis(START), 1).expect("an id"))
+    }
+
+    /// A root that one start built, with a body under `damaged` that no record decodes from.
+    fn planted(case: &Case, clock: &StoreClock) {
+        drop(support::wired(case, clock));
+        let records = case.layout().data().join("records");
+        let store = Connection::open(records.join(tod_store_sqlite::FILE_NAME));
+        let sql = "INSERT INTO record (kind, key, version, body) VALUES (?1, ?2, 1, x'00')";
+        let row = rusqlite::params![damaged().kind().code(), damaged().to_bytes()];
+        store
+            .and_then(|store| store.execute(sql, row))
+            .expect("the damaged row");
+    }
+
+    fn quarantine(store: &dyn RecordStore) {
+        assert!(store.get(&damaged()).is_err(), "the read meets the damage");
     }
 
     /// Wires the case's root, plants one fault, and runs the loop with a wait that answers `Again` three times.
     /// Answers the loop's status, its waits and its steps.
     fn looped(case: &Case, plant: Plant) -> (u8, usize, usize) {
         let clock = StoreClock::at(START);
+        planted(case, &clock);
         let Wired {
             lock: _lock,
             layout,
@@ -3377,21 +3389,9 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             producer,
         } = support::wired(case, &clock);
         health.write(Status::Healthy).expect("the settled line");
-        let file = layout
-            .data()
-            .join("records")
-            .join(tod_store_sqlite::FILE_NAME);
-        let (connection, armed) = refusing(&file);
-        let store =
-            Arc::new(SqliteStore::from_connection(connection, clock.host()).expect("a handle"));
-        if matches!(
-            plant,
-            Plant::Records | Plant::RecordsAtBusy | Plant::RecordsAtWait | Plant::RecordsAtDone
-        ) {
-            opened.records = store.clone();
-        }
+        let store = opened.records.clone();
         if matches!(plant, Plant::Records) {
-            quarantine(&store, &armed);
+            quarantine(&*store);
         }
         let blob_plant = matches!(
             plant,
@@ -3454,7 +3454,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         if at_busy {
             support::append(&layout, &["a"]);
         }
-        let (busy_store, busy_armed) = (store.clone(), Arc::clone(&armed));
+        let busy_store = store.clone();
         let (blobs_at_wait, blobs_at_done) = (
             matches!(plant, Plant::BlobsAtWait),
             matches!(plant, Plant::BlobsAtDone),
@@ -3464,7 +3464,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             .then(|| (layout.clone(), opened.spool.clone()));
         let wait = Box::new(move |_| {
             if at_wait || at_done {
-                quarantine(&store, &armed);
+                quarantine(&*store);
             }
             if let Some((layout, spool)) = &dying {
                 killed(layout, spool);
@@ -3483,7 +3483,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             if let Stop::Stepped(step) = stop {
                 if at_busy && stepped.load(Ordering::SeqCst) == 0 {
                     assert!(!support::idle(step), "a busy first step: {step:?}");
-                    quarantine(&busy_store, &busy_armed);
+                    quarantine(&*busy_store);
                 }
                 stepped.fetch_add(1, Ordering::SeqCst);
             }
@@ -3501,6 +3501,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     fn the_first_faulted_handle_in_the_loop_s_order_is_named_with_its_part() {
         let case = Case::new("serve-fault-order-named");
         let clock = StoreClock::at(START);
+        planted(&case, &clock);
         let Wired {
             lock,
             layout,
@@ -3509,11 +3510,6 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             ..
         } = support::wired(&case, &clock);
         let data = layout.data().to_path_buf();
-        let file = data.join("records").join(tod_store_sqlite::FILE_NAME);
-        let (connection, armed) = refusing(&file);
-        let store =
-            Arc::new(SqliteStore::from_connection(connection, clock.host()).expect("a handle"));
-        opened.records = store.clone();
         let compartment =
             tod_core::records::CompartmentId::of(support::registered(&*opened.records));
         let hex = support::hex(&compartment.scope().to_bytes());
@@ -3548,11 +3544,8 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             named(),
             at("blobs", "commit the payload failed: other error, code 531")
         );
-        quarantine(&store, &armed);
-        assert_eq!(
-            named(),
-            at("records", "commit failed: other error, code 531")
-        );
+        quarantine(&*opened.records);
+        assert_eq!(named(), at("records", "read failed: corrupt error, code 0"));
         assert!(faults.any(), "the loop's read of the same handles");
         drop((faults, producer, opened, lock));
         case.finish();
@@ -5754,7 +5747,10 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         case.finish();
     }
 
-    fn half_leases(case: &Case, clock: &StoreClock) -> tod_store_sqlite::SqliteStore {
+    fn half_leases(
+        case: &Case,
+        clock: &StoreClock,
+    ) -> tod_store_sqlite::Store<tod_store_sqlite::Sole> {
         use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
         use tod_core::records::{CompartmentId, Serves, Task, TaskId, Timestamp};
 
@@ -10043,7 +10039,7 @@ mod cq_17_a_root_has_one_owning_process {
             watch::looked(layout.tod()),
             "the second start's lock of var/tod alone"
         );
-        let scope = support::registered(&support::open_records(&layout, &StoreClock::at(START)));
+        let scope = support::registered(&*support::image(&layout, &StoreClock::at(START)));
         let ((), events) = watched(&case, &[layout.tod()], || released(holder));
         closed_in_order(&events, layout.tod(), layout.data(), scope);
         case.finish();
@@ -10075,8 +10071,8 @@ mod cq_17_a_root_has_one_owning_process {
         support::append(&layout, &["a"]);
         let mut paused_service = holder(&case, "hold");
         paused_service.line(OUT, "@waiting");
-        let records = support::open_records(&layout, &clock);
-        let events = support::events(&records);
+        let records = support::image(&layout, &clock);
+        let events = support::events(&*records);
         let delivery = tod_core::records::DeliveryId::new(
             support::source(),
             tod_core::records::DeliveryKey::new("a").expect("a delivery key"),
@@ -10086,7 +10082,7 @@ mod cq_17_a_root_has_one_owning_process {
             "{events:?}"
         );
         assert!(
-            support::tasks(&records).is_empty(),
+            support::tasks(&*records).is_empty(),
             "no task under the pause"
         );
         drop(records);
@@ -10535,7 +10531,11 @@ mod cq_17_a_root_has_one_owning_process {
         let (layout, clock) = (case.layout(), StoreClock::at(START));
         assert_eq!(start(&case), 0);
         let data = layout.data().to_path_buf();
-        let records = support::open_records(&layout, &clock);
+        let log = stores::beside(
+            &data.join("records").join(tod_store_sqlite::FILE_NAME),
+            "-wal",
+        );
+        let logged = || std::fs::metadata(&log).is_ok_and(|log| log.len() > 32);
         let (reader, writer) = std::io::pipe().expect("a pipe");
         let filled = support::fill(&writer);
         let mut pause = Command::new(env!("CARGO_BIN_EXE_tod"));
@@ -10546,8 +10546,10 @@ mod cq_17_a_root_has_one_owning_process {
             .stdout(writer)
             .stderr(Stdio::piped());
         let mut pause = Child::start(pause, "pause");
-        pause.until("the pause's commit", || paused(&records));
-        drop(records);
+        let committed = || logged() && paused(&*support::image(&layout, &clock));
+        pause.until("the pause's commit", committed);
+        let index = log.with_file_name(format!("{}-shm", tod_store_sqlite::FILE_NAME));
+        assert!(!index.exists(), "no index file beside the running word");
         refused(&command("status", &data), "status");
         let (pause_run, events) = watched(&case, &[], || {
             pause.attach(OUT, reader, filled + support::CAPTURE);
@@ -12033,7 +12035,9 @@ mod the_status_judges_a_root_as_a_start_does {
         let data = case.layout().data().to_path_buf();
         let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
         let log = log_of(&main);
-        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let clock = StoreClock::at(START).host();
+        let records = tod_store_sqlite::SqliteStore::open(&data.join("records"), clock);
+        let records = records.expect("the shared form, which keeps its index in a file");
         let scope = support::registered(&records);
         let at = records.now().expect("the store's time");
         let subjects = (1..=20).map(|draw| {
@@ -12326,8 +12330,14 @@ mod the_status_judges_a_root_as_a_start_does {
             }
             for (store, files) in from.iter().enumerate() {
                 for (file, end) in files.iter().zip(ends) {
+                    let to = beside(&to, &format!("{store}{end}"));
+                    if (store, end) == (0, "-shm") {
+                        assert!(!file.exists(), "no index file beside the live service");
+                        fs::write(&to, []).expect("an empty index");
+                        continue;
+                    }
                     let mut command = Command::new("/bin/cp");
-                    let ran = command.arg(file).arg(beside(&to, &format!("{store}{end}")));
+                    let ran = command.arg(file).arg(&to);
                     assert!(ran.status().expect("cp starts").success(), "{ran:?}");
                 }
             }
@@ -12483,6 +12493,7 @@ mod the_status_judges_a_root_as_a_start_does {
         laid[..earlier.len()].copy_from_slice(&earlier);
         fs::write(&log, &laid).expect("the earlier filling's first commit");
         let stands = fs::read(&main).expect("the main file");
+        let laid_index = fs::read(beside(&main, "-shm")).expect("the writer's index");
         let kept = |behind: &str| {
             let found = [&main, &log].map(|file| fs::read(file).expect("a file"));
             assert!(found[0] == stands, "{behind} changed the main file");
@@ -12506,12 +12517,13 @@ mod the_status_judges_a_root_as_a_start_does {
             assert_eq!(found, (Some(1), line), "{name}");
             assert!(ran.stdout.is_empty(), "{name}: {ran:?}");
             kept(name);
-            let index = fs::read(beside(&main, "-shm")).expect("the index made anew");
-            assert_eq!(
-                index[16..20],
-                1_u32.to_ne_bytes(),
-                "{name}: one frame admitted"
+            let index = fs::read(beside(&main, "-shm")).expect("the writer's index");
+            assert!(
+                index == laid_index,
+                "{name} changed the index that lay there"
             );
+            let copy = support::image(&case.layout(), &StoreClock::at(START));
+            assert_eq!(copy.admitted(), 1, "{name}: one frame admitted");
         }
         assert_eq!(refused(&case, "stores"), judged);
         kept("a start");
@@ -12705,6 +12717,7 @@ mod the_status_judges_a_root_as_a_start_does {
         let again = format!("UPDATE record SET version = version + 1 WHERE kind = {kind}");
         write_and_keep_the_log(&main, &again);
         let older = fs::read(&log).expect("the older log");
+        fs::remove_file(beside(&main, "-shm")).expect("the writer's index goes");
         let later = StoreClock::at(START + 60_000);
         let host = support::host(&later, support::done_at_first_wait(), support::no_stops());
         assert_eq!(support::entry(support::line(), case.root(), host), 0);
@@ -12883,7 +12896,8 @@ mod the_status_judges_a_root_as_a_start_does {
                 let case = Case::new(name);
                 assert_eq!(start(&case), 0);
                 let dir = case.layout().data().join("records");
-                let store = support::open_records(&case.layout(), &StoreClock::at(START));
+                let clock = StoreClock::at(START);
+                let store = SqliteStore::open(&dir, clock.host()).expect("the shared form");
                 Self {
                     main: dir.join(tod_store_sqlite::FILE_NAME),
                     scope: support::registered(&store),

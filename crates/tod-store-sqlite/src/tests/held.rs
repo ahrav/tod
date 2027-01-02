@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::config::DbConfig;
 use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
 
-use super::{clock, connect, fresh, remove, subject};
+use super::{Form, clock, connect, fresh, remove, subject};
 use crate::{
     ErrorClass, FILE_NAME, Older, OpenError, Phase, Share, SqliteStore, Unwritten, layout, sidecar,
 };
@@ -57,7 +57,7 @@ fn run_keeping(dir: &Path, sql: &str) {
     store.execute_batch(sql).expect("the statements run");
 }
 
-fn holds_the_record(store: &SqliteStore) -> bool {
+fn holds_the_record(store: &dyn RecordStore) -> bool {
     let read = store.get(&subject(1).key()).expect("a read");
     read.is_some()
 }
@@ -69,7 +69,7 @@ fn k6_a_first_step_whose_directory_sync_fails_leaves_the_main_file_and_the_log_a
     let open = |path: &Path| File::open(path);
     let sync = |_: &File| Err(std::io::Error::from_raw_os_error(5));
     let older = Older::Held { raises: true };
-    let store = SqliteStore::enter_by(&dir, clock(), older, &open, &sync).expect("a handle");
+    let store = Form::enter_by(&dir, clock(), older, &open, &sync).expect("a handle");
     let fault = store.fault().expect("the failed sync's fault");
     let found = (fault.phase(), fault.class(), fault.code());
     assert_eq!(found, (Phase::DirectorySync, ErrorClass::Io, 5));
@@ -89,7 +89,7 @@ fn a_held_handle_reads_the_log_s_rows_and_its_drop_leaves_the_main_file_and_the_
     assert_eq!(Unwritten(&log).write_at(&[0; 7], 3).ok(), Some(7));
     drop(log);
     let before = main_and_log(&dir);
-    for held in [SqliteStore::open_held, SqliteStore::open_held_as_found] {
+    for held in [Form::open_held, Form::open_held_as_found] {
         let store = held(&dir, clock()).expect("a held handle");
         assert!(holds_the_record(&store));
         assert!(!store.layout_pending());
@@ -104,7 +104,7 @@ fn a_held_handle_reads_the_log_s_rows_and_its_drop_leaves_the_main_file_and_the_
 #[test]
 fn a_fold_empties_the_log_and_the_handle_commits_and_closes_as_an_open_one() {
     let dir = killed("held-folds");
-    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    let store = Form::open_held(&dir, clock()).expect("a held handle");
     store.fold().expect("the second step");
     assert_eq!(log_length(&dir), Some(0), "the log is empty");
     assert!(holds_the_record(&store));
@@ -120,7 +120,7 @@ fn a_fold_empties_the_log_and_the_handle_commits_and_closes_as_an_open_one() {
 
 #[test]
 fn a_held_handle_refuses_a_commit_and_commits_behind_its_fold() {
-    for held in [SqliteStore::open_held, SqliteStore::open_held_as_found] {
+    for held in [Form::open_held, Form::open_held_as_found] {
         let dir = killed("held-commit");
         let before = main_and_log(&dir);
         let store = held(&dir, clock()).expect("a held handle");
@@ -144,7 +144,16 @@ fn a_first_step_refuses_a_log_that_gained_a_second_name_behind_the_gate() {
         let kept = store.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
         kept.expect("the close checkpoint is off");
         let older = Older::Held { raises: true };
-        crate::validate(&mut store, layout::STEPS, older, &main, true, &sync, None).map(drop)
+        crate::validate(
+            &mut store,
+            layout::STEPS,
+            older,
+            super::at(&main),
+            true,
+            &sync,
+            None,
+        )
+        .map(drop)
     };
     let before = main_and_log(&dir);
     assert_eq!(validated(), Ok(()), "one name");
@@ -168,7 +177,7 @@ fn a_fold_whose_sync_fails_closes_the_handle_and_its_drop_changes_nothing() {
     for (sync, passed) in syncs {
         let dir = killed("held-fold-sync");
         let before = main_and_log(&dir);
-        let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+        let store = Form::open_held(&dir, clock()).expect("a held handle");
         let (step, class, code) = ("sync the store's log", ErrorClass::Io, 5);
         assert_eq!(
             store.fold_by(sync),
@@ -207,7 +216,7 @@ fn a_fold_raises_the_form_level_behind_a_held_open_and_keeps_it_behind_one_as_fo
     let dir = killed("held-level");
     run_keeping(&dir, "UPDATE meta SET form_level = 2");
     let before = main_and_log(&dir);
-    let store = SqliteStore::open_held_as_found(&dir, clock()).expect("a handle as found");
+    let store = Form::open_held_as_found(&dir, clock()).expect("a handle as found");
     store.fold().expect("the second step");
     assert_eq!((store.form_level(), log_length(&dir)), (2, Some(0)));
     drop(store);
@@ -215,7 +224,7 @@ fn a_fold_raises_the_form_level_behind_a_held_open_and_keeps_it_behind_one_as_fo
         main_and_log(&dir) != before,
         "the second step copied the log"
     );
-    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    let store = Form::open_held(&dir, clock()).expect("a held handle");
     assert_eq!(store.form_level(), 2, "the first step raises no level");
     store.fold().expect("the second step");
     let raised = store.form_level();
@@ -232,10 +241,10 @@ fn a_pending_layout_step_is_named_by_a_held_handle_run_by_its_fold_and_refused_a
                 PRAGMA user_version = 3; UPDATE meta SET layout = 3;";
     run_keeping(&dir, back);
     let before = main_and_log(&dir);
-    let refused = SqliteStore::open_held_as_found(&dir, clock()).map(drop);
+    let refused = Form::open_held_as_found(&dir, clock()).map(drop);
     let (step, class, code) = ("run the pending layout steps", ErrorClass::Other, 0);
     assert_eq!(refused, Err(OpenError::Failed { step, class, code }));
-    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    let store = Form::open_held(&dir, clock()).expect("a held handle");
     assert!(store.layout_pending());
     assert!(main_and_log(&dir) == before, "the first steps");
     store.fold().expect("the second step");
@@ -250,7 +259,7 @@ fn a_held_open_over_no_log_leaves_neither_a_log_nor_an_index_at_its_drop() {
     let dir = fresh("held-no-log");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let main = fs::read(file(&dir, "")).expect("the store file");
-    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    let store = Form::open_held(&dir, clock()).expect("a held handle");
     assert_eq!(log_length(&dir), Some(0), "the first read makes the log");
     drop(store);
     let left = SUFFIXES.map(|suffix| file(&dir, suffix).exists());
@@ -272,14 +281,14 @@ fn a_changed_log_is_refused_by_a_held_open_and_by_a_fold_and_keeps_its_bytes() {
         let changed = log.and_then(|log| log.write_all_at(&[0xff; 8], 16));
         changed.expect("another salt in the log's header");
     };
-    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    let store = Form::open_held(&dir, clock()).expect("a held handle");
     change();
     let before = main_and_log(&dir);
     assert_eq!(store.fold(), Err(refusal.clone()), "the second step");
     assert!(store.fold().is_err(), "a second call over a closed handle");
     assert!(store.get(&subject(1).key()).is_err(), "a closed handle");
     drop(store);
-    let refused = SqliteStore::open_held(&dir, clock()).map(drop);
+    let refused = Form::open_held(&dir, clock()).map(drop);
     assert_eq!(refused, Err(refusal), "the first step");
     assert!(main_and_log(&dir) == before, "the store file and the log");
     remove(&dir);
@@ -301,7 +310,7 @@ fn a_held_open_refuses_whole_commits_behind_a_failing_frame_and_keeps_its_bytes(
         changed[32 + frame * FRAME + 124] ^= 1;
         fs::write(file(&dir, "-wal"), &changed).expect("the changed log");
         let before = main_and_log(&dir);
-        for held in [SqliteStore::open_held, SqliteStore::open_held_as_found] {
+        for held in [Form::open_held, Form::open_held_as_found] {
             let refused = held(&dir, clock()).map(drop);
             assert_eq!(
                 refused,

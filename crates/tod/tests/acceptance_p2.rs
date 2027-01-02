@@ -45,13 +45,13 @@ mod bounds {
     };
     use tod_intake_spool::IntakeSpool;
     use tod_kernel::Kernel;
-    use tod_store_sqlite::SqliteStore;
+    use tod_store_sqlite::{Sole, Store};
 
     use crate::kill::{self, Draws};
     use crate::seam::{self, Seam};
     use crate::shared::{Case, HOUR, entropy, register, source, spool_time, worker};
 
-    fn stored(records: &SqliteStore, id: EventId) -> (Event, u64) {
+    fn stored(records: &Store<Sole>, id: EventId) -> (Event, u64) {
         let row = records.get(&Key::Event(id)).expect("a read of the event");
         let row = row.expect("the event is stored");
         let version = row.version();
@@ -62,7 +62,7 @@ mod bounds {
     }
 
     fn wait(
-        records: &SqliteStore,
+        records: &Store<Sole>,
         arrival: &Arrival,
         compartment: CompartmentId,
         draw: u128,
@@ -109,7 +109,7 @@ mod bounds {
         let made = stores::create(&case.root).expect("both stores are made");
         let records = Arc::new(made.records);
         let blobs = Arc::new(made.blobs);
-        let compartment = register(&records, &ci, scope);
+        let compartment = register(&*records, &ci, scope);
         let waiting = wait(&records, &arrival, compartment, task);
         let seam = Seam::child(None);
         let ports = seam::ports(

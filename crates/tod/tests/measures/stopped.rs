@@ -29,7 +29,9 @@ fn change(data: &Path, sql: &str) {
 }
 
 fn logged(data: &Path, commit: impl FnOnce()) {
-    let engine = Connection::open(main_file(data)).expect("a connection of the case");
+    let flags = rusqlite::OpenFlags::default();
+    let engine = Connection::open_with_flags_and_vfs(main_file(data), flags, "unix-excl");
+    let engine = engine.expect("a connection that joins the handle's index");
     let kept = engine.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
     assert!(kept.expect("the close keeps the log"));
     let read = engine.query_row("SELECT count(*) FROM record", [], |_| Ok(()));
@@ -92,7 +94,7 @@ fn no_case_changes_a_byte_beneath_the_root_it_reads() {
     let mut moved = root.scope(BETA);
     moved.parent = None;
     logged(&data, || root.put(Record::Scope(moved)));
-    fs::remove_file(&index).expect("the index file goes");
+    assert!(!index.exists(), "no index file stands");
     let with_log = unchanged("with a commit in the log");
     let main = main_file(&data);
     assert!(with_log[&main] == rested[&main], "the commit is in the log");

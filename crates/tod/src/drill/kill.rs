@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -151,7 +152,8 @@ pub(super) fn script(
     let task = bound?.ok_or(Missed)?;
     world.mark()?;
     let at = Clock::now(&*world.clock);
-    (seen.reported, seen.signal) = killed(run.holder, world.root(), at, run.seed);
+    let killed = world.apart(|root| killed(run.holder, root, at, run.seed));
+    (seen.reported, seen.signal) = killed?;
     recover(world, judge, schedule, run, &Cut { task, at }, facts, seen)
 }
 
@@ -374,6 +376,12 @@ fn opened(
     Ok((Kernel::new(ports, worker), task))
 }
 
+/// `World::mark` writes this name of the record store's file into the marker.
+pub(super) fn identity(data: &Path) -> io::Result<String> {
+    let main = fs::symlink_metadata(data.join(RECORDS).join(tod_store_sqlite::FILE_NAME))?;
+    Ok(format!("{} {}", main.dev(), main.ino()))
+}
+
 fn confined(dir: &Path, layout: &Layout, uid: u32) -> bool {
     let data = layout.data();
     let (records, sink) = (data.join(RECORDS), data.join(SINK));
@@ -382,13 +390,16 @@ fn confined(dir: &Path, layout: &Layout, uid: u32) -> bool {
         (dir.join(MARKER), false),
         (data.to_path_buf(), true),
         (records.join(tod_store_sqlite::FILE_NAME), false),
-        (log, false),
         (records, true),
         (data.join(BLOBS), true),
         (sink.clone(), false),
     ];
     let private = |(path, dir): &(PathBuf, bool)| setup::private(path, *dir, uid);
-    parts.iter().all(private) && stores::refused(&sink, dir, uid).is_none()
+    let logged = match stores::stands(&log) {
+        Ok(false) => fs::read_to_string(dir.join(MARKER)).ok() == identity(data).ok(),
+        stands => stands.is_ok() && private(&(log, false)),
+    };
+    logged && parts.iter().all(private) && stores::refused(&sink, dir, uid).is_none()
 }
 
 fn one_task(records: &dyn RecordStore) -> Result<TaskId, Held> {

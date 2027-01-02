@@ -27,7 +27,7 @@ use tod_core::records::{
     Authority, Budget, CompartmentId, ContentHash, Cost, DestinationId, Key, Position, Scope,
     ScopeId, SourceCursor, SourceId, Timestamp,
 };
-use tod_store_sqlite::{HostClock, SqliteStore};
+use tod_store_sqlite::{HostClock, Sole, SqliteStore, Store};
 
 const START: u64 = 1_750_000_000_000;
 const IDS: u64 = START + 5_000;
@@ -2301,8 +2301,11 @@ mod sv_10_one_scope_one_cursor_one_commit {
         )
     }
 
-    fn staged_records(staging: &Path) -> SqliteStore {
-        SqliteStore::open(&staging.join("records"), store_clock(START)).expect("a second handle")
+    fn staged_records(staging: &Path) -> Store<Sole> {
+        let records = Store::open_held(&staging.join("records"), store_clock(START));
+        let records = records.expect("a second handle");
+        records.fold().expect("its fold");
+        records
     }
 
     #[test]
@@ -5371,12 +5374,10 @@ mod the_set_ups_syncs {
     }
 
     #[cfg(feature = "host-os")]
-    fn shared_lock(info: &str) -> bool {
+    fn holds_lock(info: &str, kind: &str) -> bool {
         info.lines()
             .filter(|line| line.starts_with("lock:"))
-            .any(|line| {
-                line.contains("POSIX") && line.contains("ADVISORY") && line.contains("READ")
-            })
+            .any(|line| line.contains("POSIX") && line.contains("ADVISORY") && line.contains(kind))
     }
     #[cfg(feature = "host-os")]
     fn step_set_up(case: &Case) -> (Result<Opened, Reason>, Vec<Seen>) {
@@ -5507,14 +5508,14 @@ mod the_set_ups_syncs {
             .collect();
         assert_eq!(
             read_only,
-            [&indexes[1], &files[3], &indexes[2], &files[5]],
-            "one read-only descriptor on each live store's index and log"
+            [&files[3], &indexes[2], &files[5]],
+            "one read-only descriptor on each live store's log and on the spool's index"
         );
-        for main in [&files[2], &files[4]] {
+        for (main, kind) in [(&files[2], "WRITE"), (&files[4], "READ")] {
             let locked = held
                 .iter()
-                .any(|(file, info)| file == main && shared_lock(info));
-            assert!(locked, "{main:?}: the handle's shared lock: {held:?}");
+                .any(|(file, info)| file == main && holds_lock(info, kind));
+            assert!(locked, "{main:?}: the handle's {kind} lock: {held:?}");
         }
         assert_eq!(length(&files[3]), 0, "the record store's log holds no byte");
         drop(opened);

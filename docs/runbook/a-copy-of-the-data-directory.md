@@ -105,7 +105,9 @@ is unusable or you cannot establish those facts, keep the copy unchanged and sto
 alone and status 0 from `tod status` do not establish that the second open will succeed.
 
 The command does not copy a root that a service holds (step 3). A program that has a store open by the engine beside the running
-service, such as `sqlite3`, can hold its log back (for a compartment "A held log" of step 7). For `rsync -a` and `tar` these lines give no command.
+service, such as `sqlite3`, can hold its log back (for a compartment "A held log" of step 7). From the build of decision
+file 788 on it opens no record store beside the service: it is answered `database is locked`, and `tod status` through the
+service answers in its place. For `rsync -a` and `tar` these lines give no command.
 "What was measured" holds the rows of their copies, taken without the lease under a running service, each a copy that
 point 5 discards.
 

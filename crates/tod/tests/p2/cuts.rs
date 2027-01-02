@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use tod::stores::{BLOBS, RECORDS};
 use tod_blob_fs::FsBlobStore;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::{Arrival, Intake};
@@ -154,11 +155,14 @@ fn kernel(
     ci: &SourceId,
     seed: u64,
 ) -> ! {
-    let stores = tod::stores::open(&dir.join(STORES)).expect("the kernel opens the stores");
+    let (root, clock) = (dir.join(STORES), Arc::new(tod_store_sqlite::system_clock));
+    let records = SqliteStore::open(&root.join(RECORDS), clock);
+    let records = Arc::new(records.expect("the kernel opens the records beside its parent"));
+    let blobs = FsBlobStore::open(&root.join(BLOBS));
+    let blobs = Arc::new(blobs.expect("the kernel opens the blobs"));
     let spool = IntakeSpool::open(&dir.join(SPOOL)).expect("the kernel opens the spool");
     let seam = Seam::child(armed);
     let stream = entropy(seed, ordinal);
-    let (records, blobs) = (Arc::new(stores.records), Arc::new(stores.blobs));
     let ports = seam::ports(&seam, records, blobs, Arc::new(spool), stream);
     let kernel = Kernel::new(ports, worker(stream));
     let outcome = kernel

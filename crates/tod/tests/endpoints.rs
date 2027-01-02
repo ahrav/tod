@@ -491,6 +491,13 @@ fn waking(clock: &StoreClock) -> (Wait, Wake, Shared) {
     std::thread::spawn(move || {
         for line in std::io::BufRead::lines(std::io::stdin().lock()) {
             let line = line.unwrap_or_default();
+            if let Some((word @ ("pause" | "resume" | "sql" | "entry"), rest)) =
+                line.split_once(' ')
+            {
+                act(word, rest);
+                println!("\n@acted");
+                continue;
+            }
             let mut held = control(&read);
             match line.split_once(' ') {
                 Some(("advance", millis)) => at.advance(millis.parse().expect("a count")),
@@ -532,6 +539,32 @@ fn waking(clock: &StoreClock) -> (Wait, Wake, Shared) {
         }
     });
     (wait, wake, lines)
+}
+
+/// Acts on the record store of the child's root through one more handle of the child's own process.
+fn act(word: &str, rest: &str) {
+    let dir = std::env::current_dir().expect("the child's working directory");
+    let layout = Layout::new(&dir).expect("the child's root");
+    let clock = |at: &str| StoreClock::at(at.parse().expect("a time"));
+    match word {
+        "pause" => support::pause(&layout, &clock(rest)),
+        "resume" => support::resume(&layout, &clock(rest)),
+        "sql" => {
+            let main = layout
+                .data()
+                .join("records")
+                .join(tod_store_sqlite::FILE_NAME);
+            let store = rusqlite::Connection::open(main).expect("a connection");
+            store.execute_batch(rest).expect("the statement");
+        }
+        _ => {
+            let byte = |at| u8::from_str_radix(&rest[at..at + 2], 16).expect("a byte");
+            let body: Vec<u8> = (0..rest.len()).step_by(2).map(byte).collect();
+            let entry = tod_core::records::decode(RecordKind::TraceEntry, &body);
+            let records = support::open_records(&layout, &StoreClock::at(START));
+            facts::put(&records, [entry.expect("a trace entry")]);
+        }
+    }
 }
 
 /// `held` prints `@at <mark>` and consumes one parent `pass`, waiting only if none is pending.
@@ -637,6 +670,11 @@ impl Up {
 
     fn send(&mut self, line: &str) {
         self.child.feed(format!("{line}\n").as_bytes());
+    }
+
+    fn act(&mut self, line: &str) {
+        self.send(line);
+        self.line("@acted");
     }
 
     fn idle(&mut self) {
@@ -1981,7 +2019,6 @@ mod ep_11_health_is_the_last_pass {
     #[test]
     fn the_count_of_passes_rises_while_the_stores_time_stands_ahead_of_the_hosts_clock() {
         let case = Case::new("ep-11-ahead");
-        let layout = case.layout();
         let keys = support::keys();
         let stand_in = support::StandIn::serving(&keys);
         let client = support::client(&keys, true);
@@ -2000,9 +2037,9 @@ mod ep_11_health_is_the_last_pass {
             (at, count)
         };
         let mut rows = vec![row(&up, false)];
-        let ahead = StoreClock::at(START + 60_000);
-        support::pause(&layout, &ahead);
-        support::resume(&layout, &ahead);
+        let ahead = START + 60_000;
+        up.act(&format!("pause {ahead}"));
+        up.act(&format!("resume {ahead}"));
         up.pass();
         rows.push(row(&up, false));
         up.send("advance 3");
@@ -2010,9 +2047,8 @@ mod ep_11_health_is_the_last_pass {
         rows.push(row(&up, false));
         assert_eq!(rows, [(START, 1), (START + 60_000, 2), (START + 60_000, 3)]);
         let mark = (1_u64 << 48) - 1;
-        let ahead = StoreClock::at(mark);
-        support::pause(&layout, &ahead);
-        support::resume(&layout, &ahead);
+        up.act(&format!("pause {mark}"));
+        up.act(&format!("resume {mark}"));
         for count in [4, 5] {
             up.send("advance 3");
             up.pass();
@@ -2060,27 +2096,27 @@ mod ep_11_health_is_the_last_pass {
             read,
             "no pass between two reads"
         );
-        let records = support::open_records(&layout, &clock);
-        let before = support::versioned(&records);
+        let records = || support::image(&layout, &clock);
+        let before = support::versioned(&*records());
         let held = up.exchange(&client, &get("/v1/health"));
         assert_eq!(
-            support::versioned(&records),
+            support::versioned(&*records()),
             before,
             "a read writes nothing"
         );
-        support::pause(&layout, &clock);
-        let paused = support::versioned(&records);
+        up.act(&format!("pause {START}"));
+        let paused = support::versioned(&*records());
         assert_eq!(
             up.exchange(&client, &get("/v1/health")),
             held,
             "a pause through the case's handles"
         );
         assert_eq!(
-            support::versioned(&records),
+            support::versioned(&*records()),
             paused,
             "a read writes nothing"
         );
-        support::resume(&layout, &clock);
+        up.act(&format!("resume {START}"));
         let direct = support::client(&keys, false);
         assert!(support::refused(&up.exchange(&direct, &get("/v1/health"))));
         up.pass();
@@ -2120,7 +2156,7 @@ mod ep_11_health_is_the_last_pass {
             );
         }
         up.idle();
-        let stored = support::events(&records);
+        let stored = support::events(&*records());
         let unbound: Vec<_> = stored
             .iter()
             .filter(|event| event.status == EventStatus::Pending)
@@ -2153,12 +2189,11 @@ mod ep_11_health_is_the_last_pass {
         let answer = up.exchange(&client, &operator("resume", None));
         assert_eq!(status_line(&answer), "HTTP/1.1 200 OK");
         up.pass();
-        support::ended(&records, 5);
+        support::ended(&*records(), 5);
         assert_eq!(
             figures(&health(&up, &client)),
             (8, 0, "quiet".into(), false)
         );
-        drop(records);
         up.kill();
         stand_in.serve(&keys);
         let again = Up::start(case.root(), "up", &stand_in);
@@ -2191,9 +2226,8 @@ mod ep_11_health_is_the_last_pass {
             );
         }
         up.idle();
-        let records = support::open_records(&layout, &clock);
-        support::pause(&layout, &clock);
-        support::resume(&layout, &clock);
+        up.act(&format!("pause {START}"));
+        up.act(&format!("resume {START}"));
         let direct = support::client(&keys, false);
         assert!(support::refused(&up.exchange(&direct, &get("/v1/health"))));
         up.pass();
@@ -2221,12 +2255,11 @@ mod ep_11_health_is_the_last_pass {
         let answer = up.exchange(&client, &operator("resume", None));
         assert_eq!(status_line(&answer), "HTTP/1.1 200 OK");
         up.pass();
-        support::ended(&records, 5);
+        support::ended(&*support::image(&layout, &clock), 5);
         assert_eq!(
             figures(&health(&up, &client)),
             (8, 0, "quiet".into(), false)
         );
-        drop(records);
         assert_eq!(up.finish().status.code(), Some(0));
         case.finish();
     }
@@ -2274,13 +2307,13 @@ mod the_posts_wait_for_the_settled_write {
         let address = listening(child.id());
         let file = support::health(&layout);
         assert_eq!(file["status"], "starting", "the file before its rename");
-        let records = support::open_records(&layout, &clock);
-        let rows = support::versioned(&records);
+        let records = || support::image(&layout, &clock);
+        let rows = support::versioned(&*records());
         for request in &posts {
             let answer = support::exchange(address, &client, request);
             assert_eq!(answer, support::UNAVAILABLE, "ahead of the settled write");
         }
-        assert_eq!(support::versioned(&records), rows, "no command ran");
+        assert_eq!(support::versioned(&*records()), rows, "no command ran");
         let read = support::exchange(address, &client, &get("/v1/health"));
         assert_eq!(support::document(&read)["status"], "starting");
         let listed = support::exchange(address, &client, &get("/v1/reports"));
@@ -2302,9 +2335,8 @@ mod the_posts_wait_for_the_settled_write {
         assert_eq!(ran["exit"], 0, "the pause ran: {ran}");
         up.idle();
         assert_eq!(accepted(&up, &client), Some(1), "one append");
-        let notes = support::rows(&records, RecordKind::Note);
+        let notes = support::rows(&*records(), RecordKind::Note);
         assert_eq!(notes.len(), 1, "the pause's alert note: {notes:?}");
-        drop(records);
         assert_eq!(up.finish().status.code(), Some(0));
         case.finish();
     }
@@ -2548,7 +2580,7 @@ mod ep_14_no_clear_payload {
             let shown = String::from_utf8_lossy(answer);
             assert!(!support::found(answer, &all), "{shown}");
         }
-        support::ended(&support::open_records(&layout, &clock), 1);
+        support::ended(&*support::image(&layout, &clock), 1);
         let ran = up.finish();
         assert_eq!(ran.status.code(), Some(0));
         assert!(

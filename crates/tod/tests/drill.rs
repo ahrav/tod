@@ -857,6 +857,24 @@ mod dr_4_one_line_and_status {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_run_whose_last_state_is_unread_behind_a_seen_kill_names_it_on_the_error_writer() {
+        const FILL: &str = "TOD_DRILL_FILL";
+        const BUDGET: i64 = 8 << 20;
+        if let Some(store) = std::env::var_os(FILL) {
+            let store = rusqlite::Connection::open(store).expect("the killed holder's store");
+            let size = "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()";
+            let size = || store.query_row(size, [], |row| row.get::<_, i64>(0));
+            let row = "INSERT INTO record (kind, key, version, body) \
+                       VALUES (200, randomblob(16), 1, zeroblob(4000))";
+            while size().expect("the file's size") < BUDGET {
+                assert_eq!(store.execute(row, []), Ok(1));
+            }
+            assert_eq!(
+                size(),
+                Ok(BUDGET),
+                "the first read passes and a commit more does not"
+            );
+            return;
+        }
         let case = Case::new("drill-unread-run");
         let parent = dir(&case, "runs", 0o700);
         let data = case.layout().data().to_path_buf();
@@ -870,13 +888,15 @@ mod dr_4_one_line_and_status {
                 "'{holder}' \"$@\" < /dev/null > \"$0.report\"\n",
                 "[ $? -eq 3 ] || exit 1\n",
                 "store=\"$2/{store}\"\n",
-                "truncate -s $(({budget} - $(stat -c %s \"$store-wal\"))) \"$store\" || exit 1\n",
+                "{fill}=\"$store\" '{image}' --exact '{test}' > \"$0.filled\" || exit 1\n",
                 "cat \"$0.report\"\n",
                 "read end\n",
             ),
             holder = holder().display(),
             store = store.display(),
-            budget = 8 << 20,
+            fill = FILL,
+            image = std::env::current_exe().expect("the test binary").display(),
+            test = std::thread::current().name().expect("the case's name"),
         );
         fs::write(&planted, lines).expect("a planted holder");
         fs::set_permissions(&planted, Permissions::from_mode(0o700)).expect("the mode is set");
@@ -1233,7 +1253,7 @@ mod dr_7_kill_after_accept_one_write {
         for (sent, left) in [("", ""), ("xy", "y")] {
             let left_alone = Recovery::Left;
             let played = drill::world::play(Drill::KillAfterAccept, 0, &runs, left_alone, &absent);
-            let played = played.expect("the world builds");
+            let mut played = played.expect("the world builds");
             let made = support::listing(&runs);
             let [(run, _)] = &made[..] else {
                 panic!("{sent:?}: one run directory: {made:?}");
@@ -1249,7 +1269,10 @@ mod dr_7_kill_after_accept_one_write {
                 .args([at.as_str(), "0"])
                 .env("TMPDIR", &tmp)
                 .stdin(reader);
-            let output = command.output().expect("the binary runs");
+            let output = played.world.apart(|_| command.output());
+            let output = output
+                .expect("the world opens again")
+                .expect("the binary runs");
             drop(command);
             assert_eq!(output.status.code(), Some(3), "{sent:?}: {output:?}");
             assert_eq!(output.stdout, kill::REPORT.as_bytes(), "{sent:?}");

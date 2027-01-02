@@ -193,8 +193,15 @@ impl Laid {
         for (log, bytes) in laid.iter().filter(|(at, _)| self.sidecar(at, "-wal")) {
             let main = log.to_str().and_then(|name| name.strip_suffix("-wal"));
             let name = format!("{}-shm", main.expect("a UTF-8 name"));
-            let index = found.get(Path::new(&name)).map(Vec::len);
-            assert_eq!(index, Some(index_length(bytes)), "{what}: {name}");
+            let index = |files: &Files| files.get(Path::new(&name)).map(Vec::len);
+            let records = log
+                .parent()
+                .is_some_and(|dir| dir.ends_with(tod::stores::RECORDS));
+            let made = match records {
+                true => index(&self.files),
+                false => Some(index_length(bytes)),
+            };
+            assert_eq!(index(&found), made, "{what}: {name}");
         }
     }
 

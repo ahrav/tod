@@ -14,7 +14,7 @@ use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
     Kernel, KernelError, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
 };
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{Sole, Store};
 
 use super::Stops;
 use super::agent::UnitDirectory;
@@ -391,7 +391,7 @@ fn wait_on(woken: mpsc::Receiver<()>) -> Wait {
 pub type StopAsked = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub struct Faults {
-    records: Arc<SqliteStore>,
+    records: Arc<Store<Sole>>,
     blobs: Arc<FsBlobStore>,
     spool: Arc<IntakeSpool>,
     producer: Arc<IntakeSpool>,

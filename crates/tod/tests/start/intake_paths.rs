@@ -88,7 +88,7 @@ impl Service {
         }
     }
 
-    fn records(&self) -> tod_store_sqlite::SqliteStore {
+    fn records(&self) -> tod_store_sqlite::Store<tod_store_sqlite::Sole> {
         support::open_records(&self.case.layout(), &self.clock)
     }
 

@@ -17,6 +17,11 @@ a word in milliseconds.
 `unread` above 0 has a backlog; those readings do not establish a size limit or a blocking reader. Use the stopped
 root's `range` reading above to identify exhausted positions.
 
+**From the build of decision file 788 on, no outside program reads the record store of a running root.** The service
+holds `<data>/records/store.db` for itself, so the host's `sqlite3` beside it is answered `database is locked`, for a read
+too, and no transaction outside the service holds the record log. Read a running root by `GET /v1/health` and
+the operator's `status`, which answer in its place. The next paragraph is for a build ahead of it.
+
 In the measured size-limit case, a known read transaction held the record log. What tells such a hold:
 `<data>/records/store.db-wal` stands at 256 MiB (268,435,456 bytes, or a little above) from look to look, while `pending`
 of the health document (`GET /v1/health`) stands still and its `host_ms` ages. The document's `sources` lists `intake`

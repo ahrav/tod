@@ -24,7 +24,7 @@ use tod_core::records::{
     Alias, AliasSet, Budget, Cost, GoalVersion, Key, Position, Scope, SourceId, Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{Sole, Store};
 
 use crate::configured::{self, CAP};
 use crate::support::{self, Case, LINE, Ran, START, StoreClock};
@@ -428,7 +428,7 @@ fn serves(case: &Case, projects: &str) {
     assert_eq!(connections(case), 2);
 }
 
-fn rescoped(records: &SqliteStore, change: impl FnOnce(&mut Scope)) {
+fn rescoped(records: &Store<Sole>, change: impl FnOnce(&mut Scope)) {
     let (_, mut scope) = configured::registered(records, &label("acme/beta"));
     change(&mut scope);
     let row = records.get(&Key::Scope(scope.id)).expect("a read");
@@ -896,12 +896,16 @@ fn a_spool_log_with_answered_appends_behind_a_failing_frame_keeps_each_file_of_t
     let record_store = || {
         ["", "-wal", "-shm"].map(|end| {
             let name = format!("{}{end}", tod_store_sqlite::FILE_NAME);
-            std::fs::read(part(&case, RECORDS).join(name)).expect("a file of the record store")
+            std::fs::read(part(&case, RECORDS).join(name)).ok()
         })
     };
     let refused = |run: &dyn Fn() -> Ran| {
         let before = record_store();
-        assert!(before[1].len() > 32, "the record store's log holds frames");
+        let log = before[1].as_ref().is_some_and(|log| log.len() > 32);
+        assert!(
+            log && before[0].is_some(),
+            "the record store's log holds frames"
+        );
         let ran = run();
         assert!(record_store() == before, "the record store's three files");
         ran

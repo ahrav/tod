@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tod_blob_fs::{Durability, FsBlobStore, SyncRange};
 use tod_core::records::CompartmentId;
-use tod_store_sqlite::{HeldRead, HostClock, READ_FLAGS, SqliteStore, system_clock};
+use tod_store_sqlite::{HeldRead, HostClock, READ_FLAGS, Sole, Store, system_clock};
 
 pub const RECORDS: &str = "records";
 pub const BLOBS: &str = "blobs";
@@ -38,7 +38,7 @@ const SYNC_RANGE: Option<SyncRange> = None;
 
 #[derive(Debug)]
 pub struct Stores {
-    pub records: SqliteStore,
+    pub records: Store<Sole>,
     pub blobs: FsBlobStore,
 }
 
@@ -188,7 +188,7 @@ fn create_with(
     File::open(root.join(".."))
         .and_then(|parent| sync(&parent))
         .map_err(root_error)?;
-    let records = SqliteStore::create(&root.join(RECORDS), clock).map_err(Error::Records)?;
+    let records = Store::<Sole>::create(&root.join(RECORDS), clock).map_err(Error::Records)?;
     check_fault(&records)?;
     let blobs = FsBlobStore::create(&root.join(BLOBS), Durability::Full).map_err(Error::Blobs)?;
     let blobs = blobs.ranged(SYNC_RANGE);
@@ -226,7 +226,7 @@ pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
 }
 
 pub(crate) fn open_held_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
-    open_by(root, clock, SqliteStore::open_held)
+    open_by(root, clock, Store::open_held)
 }
 
 /// `open_as_found_on` preserves the record store's existing form level.
@@ -239,7 +239,7 @@ pub fn open_as_found_on(root: &Path, clock: HostClock) -> Result<Stores, Error> 
 }
 
 pub(crate) fn open_held_as_found_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
-    open_by(root, clock, SqliteStore::open_held_as_found)
+    open_by(root, clock, Store::open_held_as_found)
 }
 
 fn folded(stores: Stores) -> Result<Stores, Error> {
@@ -250,7 +250,7 @@ fn folded(stores: Stores) -> Result<Stores, Error> {
 fn open_by(
     root: &Path,
     clock: HostClock,
-    open_records: fn(&Path, HostClock) -> Result<SqliteStore, tod_store_sqlite::OpenError>,
+    open_records: fn(&Path, HostClock) -> Result<Store<Sole>, tod_store_sqlite::OpenError>,
 ) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
     check_private_root(&root).map_err(root_error)?;
@@ -266,7 +266,7 @@ fn open_by(
 }
 
 /// `create` and `open` return `Error::Quarantined` when the adapter returns a faulted handle.
-pub fn check_fault(records: &SqliteStore) -> Result<(), Error> {
+pub fn check_fault(records: &Store<Sole>) -> Result<(), Error> {
     records.fault().map(Error::Quarantined).map_or(Ok(()), Err)
 }
 

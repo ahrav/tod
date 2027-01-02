@@ -175,6 +175,7 @@ fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_one_proces
         entry(15, task(4), 23, "output", 500_000),
     ];
     put(&records, rows.into_iter().chain(entries));
+    drop(records);
     let sink = layout.data().join(SINK);
     deliver(&sink, &[&first, &second, &again]);
     let sink = std::fs::read(sink).expect("the sink");
@@ -186,16 +187,17 @@ fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_one_proces
     let keys = support::keys();
     let stand_in = support::StandIn::serving(&keys);
     let client = support::client(&keys, true);
-    let up = Up::start(case.root(), "up", &stand_in);
-    let read = || support::parts(&up.exchange(&client, &get("/v1/reports"))).2;
+    let mut up = Up::start(case.root(), "up", &stand_in);
+    let read = |up: &Up| support::parts(&up.exchange(&client, &get("/v1/reports"))).2;
     let asked = Instant::now();
-    assert_eq!(read(), expected(2_107), "both runs with the fault");
+    assert_eq!(read(&up), expected(2_107), "both runs with the fault");
     let answered = Instant::now();
-    put(&records, [entry(16, twice, 21, "output", 1)]);
+    let later = tod_core::records::encode(&entry(16, twice, 21, "output", 1));
+    up.act(&format!("entry {}", support::hex(&later.expect("a body"))));
     let due = answered + REST.max((answered - asked) * SHARE);
     loop {
         let sent = Instant::now();
-        let later = read();
+        let later = read(&up);
         if later == expected(2_108) {
             assert!(asked.elapsed() >= REST, "a scan ahead of 10 s");
             break;
@@ -203,7 +205,6 @@ fn each_line_s_fact_holds_its_operation_s_time_and_its_task_s_cost_at_one_proces
         assert_eq!(later, expected(2_107), "one entry later, ahead of a scan");
         assert!(sent < due, "the old cost at a read behind the due scan");
     }
-    drop(records);
     assert_eq!(up.finish().status.code(), Some(0));
     case.finish();
 }
@@ -365,6 +366,7 @@ fn a_read_over_a_damaged_trace_row_gives_503_and_ends_the_waiting_host_at_its_ne
         assert_eq!(rows.execute(row, [&id[..], body]), Ok(1));
     };
     write(&body[..body.len() - 1]);
+    drop(rows);
 
     let keys = support::keys();
     let stand_in = support::StandIn::serving(&keys);
@@ -376,8 +378,9 @@ fn a_read_over_a_damaged_trace_row_gives_503_and_ends_the_waiting_host_at_its_ne
     let answer = up.exchange(&client, &get("/v1/reports"));
     assert_eq!(answer, support::UNAVAILABLE);
     up.idle();
-    write(&body);
-    drop(rows);
+    let (body, id) = (support::hex(&body), support::hex(&id));
+    let row = format!("sql UPDATE record SET body = x'{body}' WHERE key = x'{id}'");
+    up.act(&row);
     up.send("pass");
     let ran = up.finish();
     assert_eq!(ran.status.code(), Some(1));

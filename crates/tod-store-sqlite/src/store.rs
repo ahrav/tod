@@ -31,7 +31,7 @@ use tod_core::records::{
 };
 
 use crate::error::{ErrorClass, Fault, Phase, extended_code};
-use crate::{Counted, Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout};
+use crate::{Counted, Inner, META, Meta, Mode, NO_CHECKPOINT, Store, layout};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
     pending_since, pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, \
@@ -117,7 +117,7 @@ const MARK: &str = "SELECT clock_mark FROM main.meta WHERE id = 1";
 const SCHEMA_VERSION: &str = "PRAGMA main.schema_version";
 pub(crate) const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
-const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+pub(crate) const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 pub(crate) const THRESHOLD: i64 = 1_000;
 pub(crate) const BOUND: u64 = 256 << 20;
 /// `judge` reuses a passed `layout::holds_kept` result for up to this many later commits with the same pair.
@@ -368,7 +368,7 @@ fn primary(error: &rusqlite::Error) -> i32 {
     extended_code(error) & 0xff
 }
 
-fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
+pub(crate) fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
     connection.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
 }
 
@@ -382,7 +382,7 @@ enum Bad {
     Damaged,
 }
 
-impl SqliteStore {
+impl<M: Mode> Store<M> {
     /// `fault()` returns the first fault that quarantined the handle. A busy `BEGIN IMMEDIATE` leaves the handle
     /// usable only if SQLite remains in autocommit mode. Both `Pass::Held` from `checkpoint` and `SQLITE_BUSY` from
     /// the NOOP read leave the handle usable. Any other commit engine error, corruption detected during a read, or an
@@ -920,7 +920,7 @@ fn limit(limit: PageLimit) -> i64 {
     i64::try_from(limit.get()).unwrap_or(i64::MAX)
 }
 
-impl RecordStore for SqliteStore {
+impl<M: Mode> RecordStore for Store<M> {
     fn max_version(&self) -> u64 {
         i64::MAX as u64
     }
