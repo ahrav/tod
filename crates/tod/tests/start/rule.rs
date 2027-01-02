@@ -96,6 +96,7 @@ fn a_root_changes_hands_with_a_finished_an_intended_and_a_dispatched_report() {
     for rule in [false, true] {
         let service = Service::new("rule-hands");
         service.cut(rule);
+        service.checked();
         let ports = support::operator_ports(&service.case.layout(), &service.clock);
         let rows = support::rows(&*ports.record_store, RecordKind::Operation).into_iter();
         let stood = |state| {
