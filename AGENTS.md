@@ -39,7 +39,8 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `crates/tod/tests/measures/stopped.rs` two cases start a measure case under `PTRACE_TRACEME` and step the thread that the
   test harness starts for it; in
   `crates/tod/tests/endpoints.rs` the case of a failed sync of the record of `tod carry` installs such a filter on
-  threads of its own, and in `crates/tod/tests/holders/cases.rs` the case of a failed listing on two. The
+  threads of its own, and in `crates/tod/tests/holders/cases.rs` three cases install one on threads of their own that hands
+  each of four calls to another thread by `SECCOMP_RET_USER_NOTIF`, which wants Linux 5.5. The
   queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
   shutdown. The case `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails
   where `unshare` gives no user and process namespace with a procfs of its own, unless `TOD_SERVE_WAIVED_ARMS` lists

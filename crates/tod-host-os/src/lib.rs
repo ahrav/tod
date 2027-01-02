@@ -5,6 +5,9 @@
 //! On Unix, [`nowait::wait_writable`] waits indefinitely for write readiness or a terminal event.
 //!
 //! [`cache::lock_index`] requests a nonblocking exclusive record lock on byte 128 of the index file.
+//!
+//! [`cache::pinned`] opens a path by `openat2` and limits the links and mounts that it follows, [`cache::tick`] reads the
+//! time of the kernel's tick, and [`dumps::put`] writes through a borrowed descriptor.
 
 #![deny(unsafe_code)]
 
