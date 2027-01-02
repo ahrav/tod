@@ -140,7 +140,15 @@ a fed root. "Set the names" of the first procedure says what to do where the she
 
 - **Good end:** status 0 with no line. `diff` read the same names and bytes in both. It reads no mode and no owner, and
   it does not say that the directory was sound.
-- **Status 1,** with a line `Only in ...` or `Files ... differ`: record the copy as discarded (point 5), set a new `at`,
+- **Status 1 behind a failed write-back:** each line is `Files ... differ`, and since its last good start the unit's journal holds `I/O error` or `handle is dead`. The kernel's cache can then hold bytes that the volume
+  lacks, and so does a copy by shared blocks (`reflink=1`, one volume). Keep this copy, its `at` and a mark of point 4 as they stand. With root's rights read `dmesg | grep -E 'Shutting down filesystem|Filesystem has been shut down'`.
+  Go on to act 1 where that prints nothing and one file alone differs: a `blobs/<name>.db` behind the line `copy the compartment's log failed: I/O error, code 5`, or `spool/spool.db-wal` behind `the spool's handle is dead` and a
+  failed flush of an earlier copy. Everywhere else keep this copy, lay it nowhere, take no other, leave the unit stopped and hand it over to whoever owns the deployment (not played): at the first line with code 1034, or beside a
+  line of `dmesg`, no run took a copy, and behind no other line did a run's copy differ.
+  1. Act 2 drops the bytes that the cache alone holds. So first copy `<data>` to `<other>`, an absent name on another volume, by the command of point 2 with `--reflink=never`, finish its flush, take `diff -rq --no-dereference "${data:?}" <other>` to status 0, and keep `<other>` at every end (not played).
+  2. Only where the stop covers every program of the host, since this drops the cached pages of the whole host: say once, with root's rights, `sync && echo 1 > /proc/sys/vm/drop_caches`, to status 0.
+  3. Say the read back above again, `<data>` against this copy, the one aside or in `<new>`, and write both ends down. Status 0 with no line is the good end: in 4 of 4 runs the service started from such a copy held each post answered 202 (decision file 749), no proof for another root. At status 1, and there alone, record this copy as discarded, take and lay no other, leave the unit stopped and stop (not played). At any other end of an act, or where one cannot be taken, keep this copy and hand it over as above (not played).
+- **Any other status 1,** with a line `Only in ...` or `Files ... differ`: record the copy as discarded (point 5), set a new `at`,
   write it down, and take points 1 and 2 again.
 - **Any other end,** or a word or a start that ran between the copy and this command: stop, and keep the copy. Behind
   the first word that opens the stores this command tells nothing of it: it then ended at status 1 on a copy that had read
