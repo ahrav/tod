@@ -32,6 +32,7 @@ answers `Unavailable`, the worker reads the row again, and goes on to the next t
   first write ends late, and not at all where the change is undone. A held compartment's line that fails is said at the next pass.
 - *The health document,* at `v` 1: `degraded` with `task_undecoded`, and while an id is held, whatever the reason,
   `"undecoded":{"store":"records","count":<n>,"tasks":[<up to 2 ids>]}`. `count` is the number of all held ids.
+  The first reason that holds is shown: `source_refuses_posts`, `log_pass_held`, `task_undecoded`, `operations_unheld`.
 - *`tod check`,* the full list: a line `check task=<id> undecoded pending=<yes|no>` for each row, on standard output, with `yes`
   where a pending event is bound to the task, or completes an open wait of it: one of its compartment, bound to no other task.
   A wait under another key than its body's or at a version below 1 is none. The members `tasks_undecoded=<n> pending_undecoded=<m>`
@@ -47,8 +48,6 @@ their order, one at least, and starts no look behind one second. The next period
 reading over 4,096 held ids took 29 ms for all of them (aarch64, a release build). Where one second does not suffice for a set, an
 id waits over several periods, where item 4 has each looked at in one: this does not keep that. An id is named once an open wait
 or a pending event names the task, and let go once the row decodes or neither does. A look that fails or is due yet changes nothing.
-
-The document shows the first reason that holds: `source_refuses_posts`, `log_pass_held`, `task_undecoded`, `operations_unheld`.
 
 ## Set aside
 
@@ -100,3 +99,4 @@ them: the cancel of a sound task writes its row over a body that broke at the sa
 - `653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md`: "The kinds that `Stored::row` decodes are four, and it passes over the rest." They are six. "With a record and every line `done`, entry 626's eleven members follow `traces_unheld=0` and end the line." They follow `pending_undecoded=0`. "A refusal by the fourth read, on standard error at status 1 with nothing on standard output:" and "A landed refusal gains neither member." Each refusal by a class gains the two task counts, and the tasks' lines stand on standard output beside it. "The four reads found none of the six classes." There are seven.
 - `660-an-effect-refused-for-a-missing-payload-raises-one-alert-and.md`: "While the list holds an alert and the file's last write reads `healthy`, the document reads `"status":"degraded","reason":"operations_unheld"`." It does where no undecoded task is held. "It reads each task that such an event is bound to once, and passes over an absent task and one stored `Cancelled`." It passes over an undecoded one too.
 - `670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md`: "A document reads one reason: the file's, then `log_pass_held`, then `operations_unheld`, which issue #660 adds." `task_undecoded` stands between the last two. "The first is written at the pass in which the document's word begins, and the second at the pass in which it ends, for each compartment that the word covers." and "A standard error that takes no byte costs the loop 5 s a line at most, by the wait of `said`, but for a regular file with no thread to write it, where that write has no bound." A line that is not written is tried again at each later pass while the change stands, and the lines of one pass share the five seconds, so such a standard error costs each of those passes up to 5 s.
+- `691-the-rule-on-rests-reads-the-term-of-a-lease-from-the-two-sna.md`: "It takes the first seed of 0 to 1,023 whose run of that case grants a task that stood at more than ten grants, 451 on this tree, and judges that run with the oracle on." It takes the first of 0 to 8,191, by the second step of entry 271 at a miss. Beside tickets 743 and 764 the schedules moved, and the first such seed is 3,339. Of 8,192 seeds 4 reach the premise there, against 9 with those two alone, 15 with this change alone and 13 ahead of both. The grants of a task at 0 to 10 earlier ones stand close together on all four, over 4,096 seeds.

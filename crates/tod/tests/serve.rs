@@ -2841,6 +2841,7 @@ mod sv_22_alerts_on_a_period_of_store_time {
 mod an_effect_refused_for_a_missing_payload {
     use super::*;
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
     use tod::serve::endpoints::{Endpoints, Sink, handler};
     use tod::serve::run::{Faults, Stepper};
     use tod::serve::setup::Opened;
@@ -2848,23 +2849,27 @@ mod an_effect_refused_for_a_missing_payload {
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::ports::clock::InMemoryClock;
     use tod_core::ports::record_store::RecordKind;
-    use tod_core::records::{AlertKind, TaskId, Timestamp, WorkerId};
+    use tod_core::ports::runner::InMemoryRunner;
+    use tod_core::records::{
+        Alert, AlertKind, CompartmentId, ContentHash, Event, EventId, EventStatus, Task, TaskId,
+        TaskState, Timestamp, WorkerId,
+    };
     use tod_kernel::{Kernel, KernelError, RequestKind, StandingAlert, Turn};
     use unheld::Made;
 
     type Stage = Box<dyn FnOnce() + Send>;
 
-    struct Watch {
+    struct Watch<M = Made> {
         clock: StoreClock,
         opened: Arc<Opened>,
         kernel: Kernel,
-        made: Made,
+        made: M,
         address: std::net::SocketAddr,
         client: Arc<rustls::ClientConfig>,
         passes: Mutex<Vec<(PassKind, Value)>>,
     }
 
-    impl Watch {
+    impl<M> Watch<M> {
         fn unheld(&self) -> Vec<StandingAlert> {
             let mut alerts = self.kernel.status().expect("the fleet's status").alerts;
             alerts.retain(|one| one.alert.kind() == AlertKind::OperationUnheld);
@@ -2935,6 +2940,16 @@ mod an_effect_refused_for_a_missing_payload {
         made: impl FnOnce(&Opened) -> Made,
         stages: impl FnOnce(&Arc<Watch>) -> Vec<Stage>,
     ) -> Arc<Watch> {
+        looped_over(case, clock, (unheld::runner(), support::SPIN), made, stages)
+    }
+
+    fn looped_over<M: Send + Sync + 'static>(
+        case: &Case,
+        clock: &StoreClock,
+        (runner, spin): (Arc<InMemoryRunner>, usize),
+        made: impl FnOnce(&Opened) -> M,
+        stages: impl FnOnce(&Arc<Watch<M>>) -> Vec<Stage>,
+    ) -> Arc<Watch<M>> {
         let keys = support::keys();
         let Wired {
             layout,
@@ -2952,7 +2967,7 @@ mod an_effect_refused_for_a_missing_payload {
         let made = made(&opened);
         let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         let faults = Faults::of(&opened, &producer);
-        let stepper = Stepper::new(ports.clone(), unheld::runner()).expect("a worker");
+        let stepper = Stepper::new(ports.clone(), runner).expect("a worker");
         let board = support::board(&stepper, &health, &opened.spool);
         let zero = Timestamp::from_millis(0);
         ports.clock = Arc::new(InMemoryClock::new(zero));
@@ -2996,11 +3011,198 @@ mod an_effect_refused_for_a_missing_payload {
                 passes.push((pass.did.clone(), document));
             }
         });
-        let (wait, stops) = support::guarded(wait, stops);
+        let (wait, stops) = support::guarded_within(spin, wait, stops);
         let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!(status, 0, "the loop ends at its last wait");
         drop((serving, lock));
         watch
+    }
+
+    struct Lost {
+        events: Vec<EventId>,
+        file: std::path::PathBuf,
+    }
+
+    impl Lost {
+        fn is_sound(nth: usize) -> bool {
+            nth % 7 == 6
+        }
+
+        fn taken_in(opened: &Opened, case: &Case) -> Self {
+            let ids: Vec<_> = (0..35).map(|nth| format!("delivery-{nth}")).collect();
+            let (spool, source) = (&opened.spool, support::source());
+            for id in &ids {
+                let appended = spool.append(&source, &support::arrival(id));
+                appended.expect("the append returns");
+            }
+            let (records, blobs) = (opened.records.clone(), opened.blobs.clone());
+            let mut ports = tod::operator::ports(records, blobs);
+            ports.intake = spool.clone();
+            let taker = WorkerId::mint(Timestamp::from_millis(START), 2).expect("a worker id");
+            let taken = Kernel::new(ports, taker).intake(&source, 64);
+            let events = taken.expect("the take-in").stored;
+            let home = CompartmentId::of(support::registered(&*opened.records));
+            let file = case
+                .layout()
+                .data()
+                .join(format!("blobs/{}.db", home.scope()));
+            let made = Self { events, file };
+            for nth in (0..ids.len()).filter(|nth| !Self::is_sound(*nth)) {
+                let hash = ContentHash::of(support::arrival(&ids[nth]).payload());
+                made.stored("DELETE FROM blob WHERE hash = ?1", &hash);
+            }
+            made
+        }
+
+        fn stored(&self, act: &str, hash: &ContentHash) {
+            let file = support::standing_db(&self.file);
+            assert_eq!(file.execute(act, [hash.as_bytes()]), Ok(1), "{act}");
+        }
+
+        fn rows(&self, opened: &Opened, sound: bool) -> Vec<(Event, Task)> {
+            let events = support::events(&*opened.records);
+            let tasks = support::tasks(&*opened.records);
+            let placed = self.events.iter().enumerate();
+            let chosen = placed.filter(|(nth, _)| Self::is_sound(*nth) == sound);
+            let mut rows = Vec::from_iter(chosen.map(|(_, id)| {
+                let event = events.iter().find(|one| one.id == *id).expect("the event");
+                let task = tasks.iter().find(|one| Some(one.id) == event.task);
+                (event.clone(), task.expect("its task").clone())
+            }));
+            rows.sort_by_key(|(event, _)| event.id);
+            rows
+        }
+    }
+
+    /// The places in `lost` of the three tasks that a walk over equal lease ends meets first.
+    fn first_walked(lost: &[(Event, Task)]) -> [usize; 3] {
+        let mut places: Vec<_> = (0..lost.len()).collect();
+        places.sort_by_key(|&nth| lost[nth].1.id);
+        [places[0], places[1], places[2]]
+    }
+
+    fn lines_of(lost: &[(Event, Task)], but: &[usize]) -> Vec<Value> {
+        let line = |(_, (event, task)): (usize, &(Event, Task))| {
+            json!(format!(
+                "alert kind=unheld subject={} onset_ms={START} recorded=yes \
+                 reason=payload_missing event={} \
+                 cancel=tod_cancel_through_the_front_or_with_service_stopped",
+                task.id, event.id
+            ))
+        };
+        let rows = lost.iter().enumerate().filter(|(n, _)| !but.contains(n));
+        rows.map(line).collect()
+    }
+
+    fn unheld_lines<M>(watch: &Watch<M>) -> Vec<Value> {
+        let mut lines = watch.ran("status", None);
+        lines.retain(|line| line.as_str().is_some_and(|line| line.contains("=unheld ")));
+        lines
+    }
+
+    /// The case holds the findings 504 and 508.
+    #[test]
+    fn no_session_starts_over_a_lost_payload_and_each_event_has_one_alert_and_two_ways_out() {
+        let case = Case::new("serve-lost-payloads");
+        let clock = StoreClock::at(START);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let runner = InMemoryRunner::default();
+        let log = Arc::clone(&asked);
+        runner.on_submit(Box::new(move |task| {
+            let mut asked = log.lock().unwrap_or_else(PoisonError::into_inner);
+            asked.push(task);
+            Box::new(tod::serve::peer::FixedPeer)
+        }));
+        let runner = Arc::new(runner);
+        let sessions = move || {
+            let asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
+            asked.clone()
+        };
+        let made = |opened: &Opened| Lost::taken_in(opened, &case);
+        let at_first = sessions.clone();
+        let stages = |watch: &Arc<Watch<Lost>>| -> Vec<Stage> {
+            let mut stages: Vec<Stage> = Vec::new();
+            for _ in 0..10 {
+                let watch = Arc::clone(watch);
+                stages.push(Box::new(move || watch.clock.advance(30_000)));
+            }
+            let [first, between, second] = [(); 3].map(|()| Arc::clone(watch));
+            stages.push(Box::new(move || {
+                let sound = first.made.rows(&first.opened, true);
+                let done = |(event, task): &(Event, Task)| {
+                    (event.status, task.state) == (EventStatus::Handled, TaskState::Done)
+                };
+                assert!(sound.iter().all(done), "{sound:?}");
+                let sound: BTreeSet<_> = sound.iter().map(|(_, task)| task.id).collect();
+                let asked = at_first();
+                assert_eq!(asked.len(), 5, "one session for each sound task");
+                assert_eq!(BTreeSet::from_iter(asked), sound);
+                let lost = first.made.rows(&first.opened, false);
+                assert!(lost.iter().all(|(_, task)| task.grants_since_step == 1));
+                let noted = |(event, task): &(Event, Task)| {
+                    let (task, event, onset) = (task.id, event.id, event.created_at);
+                    StandingAlert::new(Alert::EventUnheld { task, onset, event }, true)
+                };
+                assert_eq!(first.unheld(), lost.iter().map(noted).collect::<Vec<_>>());
+                assert_eq!(unheld_lines(&first), lines_of(&lost, &[]));
+                assert_eq!(first.since().1.last(), Some(&degraded()));
+                let [unread, _, again] = first_walked(&lost);
+                let put = "INSERT INTO blob (hash, data) VALUES (?1, X'00')";
+                first.made.stored(put, &lost[unread].0.payload_hash);
+                let (id, before) = (lost[again].0.delivery_id.key().as_str(), first.notes());
+                let posted = support::post("/v1/intake", support::arrival(id).payload());
+                let posted = support::exchange(first.address, &first.client, &posted);
+                assert_eq!(support::parts(&posted).0, "HTTP/1.1 202 Accepted");
+                assert_eq!(before, 31, "beside the old-work alert's note");
+            }));
+            stages.push(Box::new(move || {
+                let lost = between.made.rows(&between.opened, false);
+                let again = first_walked(&lost)[2];
+                assert_eq!(lost[again].0.status, EventStatus::Pending);
+                let lines = lines_of(&lost, &[again]);
+                assert_eq!(unheld_lines(&between), lines, "behind the take-in alone");
+            }));
+            stages.push(Box::new(move || {
+                let (did, _) = second.since();
+                let asks = PassKind::Relayed(Turn {
+                    request: RequestKind::WakeContext,
+                    refused: None,
+                    dispatched: false,
+                });
+                let run = [
+                    PassKind::Idle,
+                    PassKind::Claimed,
+                    PassKind::Started,
+                    asks,
+                    PassKind::Ended(EndCause::Finished),
+                    PassKind::Idle,
+                ];
+                assert_eq!(did, run, "one session, behind the unread payload");
+                let lost = || second.made.rows(&second.opened, false);
+                let [_, ended, again] = first_walked(&lost());
+                second.ran("cancel", Some(lost()[ended].1.id));
+                assert_eq!(unheld_lines(&second), lines_of(&lost(), &[again, ended]));
+                assert_eq!(lost()[ended].0.status, EventStatus::Pending);
+            }));
+            stages
+        };
+        let steps = 30 * 2 + 5 * 4 + 1;
+        let played = (Arc::clone(&runner), steps);
+        let first = looped_over(&case, &clock, played, made, stages);
+        let notes = first.notes();
+        let lost = Arc::into_inner(first).expect("the first loop's end").made;
+        clock.advance(30_000);
+        let played = (runner, support::SPIN);
+        let twice = |_: &Arc<Watch<Lost>>| -> Vec<Stage> { vec![Box::new(|| ())] };
+        let second = looped_over(&case, &clock, played, |_| lost, twice);
+        let walked = [const { PassKind::Idle }; 2];
+        assert_eq!(second.since().0, walked, "a second start");
+        let mut rows = second.made.rows(&second.opened, false);
+        rows.retain(|(_, task)| task.state == TaskState::Cancelled);
+        assert_eq!(rows[0].0.status, EventStatus::Handled);
+        assert_eq!((second.notes(), sessions().len()), (notes, 6));
+        drop(second);
+        case.finish();
     }
 
     #[test]
@@ -4263,7 +4465,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     fn change(file: &Path, sql: &str) {
-        let connection = Connection::open(file).expect("open the compartment's file");
+        let connection = support::standing_db(file);
         let changed = connection.execute(sql, []).expect("the statement runs");
         assert_eq!(changed, 1, "{sql}");
     }
@@ -4288,14 +4490,14 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
         let sql = "DELETE FROM blob WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-absent", sql);
-        assert_eq!(served, ((0, 4, 9), EventStatus::Pending));
+        assert_eq!(served, ((0, 4, 6), EventStatus::Pending));
     }
 
     #[test]
     fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
         let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
         let served = served_behind("serve-payload-changed", sql);
-        assert_eq!(served, ((0, 4, 8), EventStatus::Pending));
+        assert_eq!(served, ((0, 4, 6), EventStatus::Pending));
     }
 }
 

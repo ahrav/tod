@@ -157,8 +157,8 @@ impl Kernel {
     /// leased task.
     /// With `refuse_foreign_waits` enabled, the planner returns `WrongTask` when a pending event's correlation ID
     /// resolves through storage to another task's wait.
-    pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
-        self.commit(lease, &step, true)
+    pub(crate) fn commit_own_step(&self, lease: &Lease, step: &Step) -> Result<(), KernelError> {
+        self.commit(lease, step, true)
     }
 
     fn commit(
@@ -748,7 +748,7 @@ impl Kernel {
 
     /// `plan_leased`, `new_wait` and `settle_under` call this ahead of each move of a `Pending` event to `Handled`,
     /// so a lost payload leaves its event `Pending`.
-    fn payload_stands(&self, event: &Event) -> Result<(), KernelError> {
+    pub(crate) fn payload_stands(&self, event: &Event) -> Result<(), KernelError> {
         let blobs = &self.ports.blob_store;
         match blobs.get(event.compartment, &event.payload_hash) {
             Ok(Some(bytes)) if ContentHash::of(&bytes) == event.payload_hash => Ok(()),

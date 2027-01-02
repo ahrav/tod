@@ -7186,8 +7186,8 @@ mod acceptance {
             stand(&fx, tasks[0], 2 * RESTART_BOUND);
             assert_eq!(
                 pass(&mut fx),
-                (65, 64, 2, true),
-                "a page with a claim call, which reads the task and its note, leaves the bound of 64 to the pages with none"
+                (65, 64, 3, true),
+                "a page with a claim call, which reads the task and its note behind the note of its event, leaves the bound of 64 to the pages with none"
             );
 
             let mut fx = Fixture::new(limits(200, LONG, 1), 0, &[]);
