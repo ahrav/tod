@@ -2619,6 +2619,7 @@ mod dead_holds {
         assert_eq!(forwarded.len(), 1);
         assert_eq!(forwarded[0].body, bodies[1]);
         assert_eq!(spent(&world), (paid, dead));
+        assert_eq!(requested(&world, task, run), [1]);
         past_the_lease(&world, task);
         let _next = started(&world, &policy, &[]);
         assert_eq!(spent(&world), (paid, vec![]));
@@ -2721,7 +2722,8 @@ mod dead_holds {
         kernel.begin_run(&lease, run, &[]).unwrap();
         let (scope, at) = (world.rig.scope, world.rig.at());
         let mut row = Spend::new(scope, CompartmentId::of(scope), at);
-        let first = vec![Some((other, 2)), None, Some((run, 1)), Some((run, 0))];
+        let mut first = vec![Some((other, 2)), None, Some((run, 1)), Some((run, 0))];
+        first.push(Some((run, 5)));
         for (calls, taken) in [(first, &[2][..]), (vec![Some((run, 3))], &[2, 4])] {
             row.holds.extend(calls.into_iter().map(|call| Hold {
                 call,
@@ -11479,6 +11481,8 @@ mod acceptance {
                 second.start();
                 let ran = second.store.ran();
                 assert_eq!(ran.read_faults + ran.clock_faults, 1, "{leg}");
+                let row_reads = second.store.reads(&Key::Spend(world.rig.scope));
+                assert!(leg != "lease" || row_reads == 0, "{leg}");
                 assert_eq!(spent(&world), (0, dead.to_vec()), "{leg}");
 
                 past_the_lease(&world, task);

@@ -448,8 +448,8 @@ fn an_answered_call_reads_the_spend_row_three_times_and_a_failed_first_read_refu
     assert_eq!(relay.refused(), KernelError::Unavailable);
     assert_eq!((relay.spent(), relay.sent()), (spent, sent));
     let after = port_calls(&relay);
-    let made = [0, 2].map(|at| after[at] - before[at]);
-    assert_eq!(made, [1, 0], "one read of the row and no commit");
+    let made = [0, 2, 4].map(|at| after[at] - before[at]);
+    assert_eq!(made, [1, 0, 0], "the row, the commits, the blob calls");
     relay.holds(&[0, 1].map(body));
 }
 
