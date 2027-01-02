@@ -80,14 +80,15 @@ mod records {
 
     fn core_sources() -> Vec<(PathBuf, String)> {
         let mut found = Vec::new();
-        let mut waiting = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut waiting = vec![src.clone()];
         while let Some(path) = waiting.pop() {
             let kind = std::fs::symlink_metadata(&path)
                 .unwrap_or_else(|error| panic!("the kind of {path:?} is not read: {error}"))
                 .file_type();
             assert!(
-                kind.is_dir() || kind.is_file(),
-                "{path:?} is neither a file nor a directory: {kind:?}"
+                kind.is_dir() || (kind.is_file() && path != src),
+                "{path:?} is neither a directory nor a file below src/: {kind:?}"
             );
             if kind.is_dir() {
                 let entries = std::fs::read_dir(&path)

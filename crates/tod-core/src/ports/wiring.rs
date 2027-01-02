@@ -349,9 +349,7 @@ mod tests {
     /// The bits of a draw that reach an id.
     const ID_BITS: u128 = (1 << 80) - 1;
 
-    #[test]
-    fn the_last_draw_inside_the_streams_bound_is_given() {
-        let seed = 7;
+    fn with_one_draw_left(seed: u64) -> InMemoryPorts {
         let mut first = InMemoryPorts::new(seed);
         // The first worker's stream and its count stand one draw below the bound: a draw takes two steps.
         let drawn = MAX_WORKER_DRAWS - 1;
@@ -361,6 +359,13 @@ mod tests {
             ),
             draws: AtomicU64::new(drawn),
         });
+        first
+    }
+
+    #[test]
+    fn the_last_draw_inside_the_streams_bound_is_given() {
+        let seed = 7;
+        let first = with_one_draw_left(seed);
         let next_first_draw = first.worker().ports().entropy.next_u128();
         let refused = InMemoryEntropy::new(
             seed.wrapping_add(
@@ -391,28 +396,30 @@ mod tests {
 
     #[test]
     fn a_draw_past_the_streams_bound_panics() {
-        let mut first = InMemoryPorts::new(7);
-        let drawn = MAX_WORKER_DRAWS - 1;
-        first.entropy = Arc::new(WorkerEntropy {
-            stream: InMemoryEntropy::new(
-                7_u64.wrapping_add(drawn.wrapping_mul(2).wrapping_mul(SPLIT_MIX_INCREMENT)),
-            ),
-            draws: AtomicU64::new(drawn),
-        });
-        let _next_first_draw = first.worker().ports().entropy.next_u128();
-        let entropy = first.ports().entropy;
-        let _last = entropy.next_u128();
-        let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entropy.next_u128()))
-            .expect_err("the draw behind the last one panics");
-        let text = past
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| past.downcast_ref::<String>().map(String::as_str))
-            .expect("a panic message");
-        assert!(
-            text.starts_with("a worker of the in-memory ports takes at most 2^31 draws"),
-            "the panic names the worker's bound: {text}"
-        );
+        let (first, alone) = (with_one_draw_left(7), with_one_draw_left(7));
+        // `alone` makes no worker, so its family is without a sibling when its draws end.
+        let sibling = first.worker();
+        let _next_first_draw = sibling.ports().entropy.next_u128();
+        let held = first.ports().entropy;
+        let _last = (held.next_u128(), alone.ports().entropy.next_u128());
+        for (entropy, handle) in [
+            (held, "held since the last draw, beside a sibling"),
+            (alone.ports().entropy, "made behind the last draw"),
+        ] {
+            let past =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entropy.next_u128()))
+                    .expect_err(handle);
+            let text = past
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| past.downcast_ref::<String>().map(String::as_str))
+                .expect("a panic message");
+            assert!(
+                text.contains("a worker of the in-memory ports takes at most 2^31 draws"),
+                "{handle}: the panic names the worker's bound: {text}"
+            );
+        }
+        drop(sibling);
     }
 
     #[test]
