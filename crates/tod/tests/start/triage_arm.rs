@@ -25,7 +25,11 @@ use crate::peer::{guarded, task};
 use crate::peer_loop::{QUIET, Sessions, VARIABLE};
 use crate::support::{self, Case, Log, START, StoreClock};
 
+#[path = "last_words.rs"]
+mod last_words;
+
 const TOD: &str = env!("CARGO_BIN_EXE_tod");
+const SPOKEN: &str = "canary-745-of-the-error-stream";
 
 /// The service starts `tod peer` from its own image, and the image of a service inside a case is this test binary.
 extern "C" fn become_tod() {
@@ -44,8 +48,8 @@ extern "C" fn become_tod() {
 
 fn strip_unit(words: &mut Vec<OsString>) {
     let unit = ["--wrap", "--hide", "--cover", "--show"].map(OsString::from);
-    while words.len() > 6 && unit.contains(&words[5]) {
-        words.drain(5..7);
+    while words.len() > 8 && unit.contains(&words[7]) {
+        words.drain(7..9);
     }
 }
 
@@ -63,6 +67,8 @@ fn the_stand_in_hands_the_built_peer_a_units_option_that_no_value_follows() {
         "w",
         "--inputs",
         "/i/0123456789abcdef0123456789abcdef",
+        "--errors",
+        "/e/0123456789abcdef0123456789abcdef",
     ];
     let mut words = prefix.map(OsString::from).to_vec();
     words.extend(["--hide", "/h", "--wrap"].map(OsString::from));
@@ -79,6 +85,11 @@ fn file(sessions: &Sessions) -> PathBuf {
     sessions.settings.sessions.with_file_name(name)
 }
 
+fn errors(sessions: &Sessions) -> PathBuf {
+    let dir = sessions.settings.sessions.with_file_name("errors");
+    dir.join(task().to_string())
+}
+
 fn arm(sessions: &Sessions) -> Child {
     arm_under(sessions, Some("1"))
 }
@@ -92,6 +103,7 @@ fn arm_under(sessions: &Sessions, variable: Option<&str>) -> Child {
     };
     let own = unit.iter().map(OsString::from);
     let own = own.chain(["--inputs".into(), file(sessions).into()]);
+    let own = own.chain(["--errors".into(), errors(sessions).into()]);
     words.splice(3..3, own);
     let mut peer = Command::new(TOD);
     peer.args(words).env_clear();
@@ -302,6 +314,7 @@ fn serve(body: &str, words: &[OsString]) -> ! {
         }
         let over = |step: &Stepped| matches!(step, Stepped::Passed(pass) if matches!(pass.did, PassKind::Ended(_)));
         if seen.steps().iter().any(over) {
+            assert!(!door.health().to_string().contains(SPOKEN));
             return Woke::Done;
         }
         std::thread::yield_now();
@@ -324,12 +337,14 @@ fn served(body: &str, words: &[&str], judge: impl FnOnce(&Path, String, Task, Ev
         .map(|word| word.replace("{root}", root))
         .collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let script = "echo canary >&2; echo started >ran\n";
+    let script = format!("echo {SPOKEN} >&2; echo started >ran\n");
     fs::write(case.root().join("program"), script).expect("the program's script");
     let command = support::rerun(ENTRY, body, case.root(), &words);
     let ran = support::ran_with(command, "the service", "");
     assert_eq!(ran.status.code(), Some(0), "{ran:?}");
     let errors = String::from_utf8_lossy(&ran.stderr).into_owned();
+    let needles = support::spellings(SPOKEN.as_bytes());
+    assert!(!support::found(&ran.stdout, &needles));
     let records = support::open_records(&case.layout(), &StoreClock::at(START));
     let (mut tasks, events) = (support::tasks(&records), support::events(&records));
     assert_eq!((tasks.len(), events.len()), (1, 1), "{tasks:?} {events:?}");
@@ -338,6 +353,7 @@ fn served(body: &str, words: &[&str], judge: impl FnOnce(&Path, String, Task, Ev
     case.finish();
 }
 
+/// Findings 623 and 627: the program's words reach the one file of its task and no other place of the root.
 #[test]
 fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
     if let Some((body, words)) = support::role() {
@@ -347,7 +363,7 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
         #[cfg(feature = "test-no-unit")]
         ("/nonexistent/program", "link", false),
         #[cfg(feature = "test-no-unit")]
-        ("/bin/sh {root}/program", "failed", true),
+        ("/bin/sh {root}/program", "failed program=exit-0", true),
         #[cfg(not(feature = "test-no-unit"))]
         ("/nonexistent/program", "unit", false),
         #[cfg(not(feature = "test-no-unit"))]
@@ -359,6 +375,13 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
             assert_eq!(read, (TaskState::Running, EventStatus::Pending), "{word}");
             let place = root.join("var/tod/agent/work").join(task.id.to_string());
             assert_eq!(place.join("ran").exists(), ran, "{program}");
+            let errors = root.join("var/tod/agent/errors").join(task.id.to_string());
+            let needles = support::spellings(SPOKEN.as_bytes());
+            let mut holders = support::scanned(root, &needles).expect("regular files alone");
+            holders.sort();
+            let given = [Some(root.join("program")), ran.then_some(errors)];
+            let given: Vec<_> = given.into_iter().flatten().collect();
+            assert_eq!(holders, given, "{program}");
         });
     }
     let words = ["/nonexistent/program", "var/tod/agent/sessions"];
