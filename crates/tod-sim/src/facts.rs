@@ -1,6 +1,7 @@
 //! `fact_paths` checks invariant 11 for one snapshot. It derives receipt and error facts from the snapshot's
 //! operations and `Paths::open`, finds the trace entries that stand for each fact, and walks each such entry's
-//! causal path once with the core's `causal_root`.
+//! causal path once with the core's `causal_root`. `run_paths` judges the cause and the causal path of each entry of
+//! a run.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -13,7 +13,8 @@ Issue 803 carries out W2 of `190-what-the-level-2-fields-of-event-and-traceentry
 - **The rule of the rig.** `run_paths` stands beside `fact_paths` and reads the same snapshot and the same map. It judges each
   entry of a run whose task the map holds: its cause is the task's first entry, and `causal_root` ends at the task's event. It
   fails as `I11.W2` at the entry. An entry with an `outcome` under the label `bind`, `receipt` or `send` comes from a host's
-  commit and stays with `fact_paths`, so the planted writer of issue 194 still fails by `I11.W7`.
+  commit and stays with `fact_paths`, so the planted writer of issue 194 still fails by `I11.W7`. The
+  edited-value case gains the edit that `I11.W2` rejects: it holds 18 edits, where file 271 says seventeen.
 
 These statements end as far as they give an entry of a run no cause; the rest of each stands. File 190: "The kernel's verbs
 store each trace entry with its level 2 fields as `TraceEntry::new` sets them". File 205 on the verbs: "That sentence now holds
