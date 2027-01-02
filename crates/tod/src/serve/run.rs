@@ -106,7 +106,7 @@ impl Stepper {
         ports: Ports,
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
-        room: Option<Look>,
+        room: Option<(Look, u64)>,
         mut projects: Vec<SourceId>,
     ) -> Result<Self, KernelError> {
         projects.sort_unstable();
@@ -118,8 +118,8 @@ impl Stepper {
         if let Some(policy) = policy {
             worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
         }
-        if let Some(room) = room {
-            worker = worker.with_room(room, super::agent::WINDOW_MS);
+        if let Some((look, most)) = room {
+            worker = worker.with_room(look, most);
         }
         Ok(Self {
             worker,

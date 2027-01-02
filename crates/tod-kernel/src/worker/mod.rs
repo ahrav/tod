@@ -5,7 +5,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::model_access::{ModelError, ModelFault};
 use tod_core::ports::record_store::{DueIndex, PageLimit};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
@@ -91,7 +90,8 @@ pub enum PassKind {
     Started,
     /// The phase stays as it was. A running pass whose `renewal_due` is still true after its renewal check also
     /// returns `Quiet` when it leaves a polled `RunRequest::ProviderCall` or `RunRequest::ModelCall` unanswered, and so
-    /// does a running pass that leaves a polled `RunRequest::ProviderCall` unanswered because `Worker::waits` is true.
+    /// does a running pass that leaves a polled `RunRequest::ProviderCall` unanswered until `Worker::with_room`'s look
+    /// has room.
     Quiet,
     Relayed(Turn),
     /// The run or the wake ended, and the next pass seeks.
@@ -171,20 +171,17 @@ enum Phase {
         lease: Lease,
         retry: Option<(CorrelationId, relay::Rule, u8)>,
     },
-    /// `calls` holds whether `run` has relayed a provider call of the run, and the reading of the pass that first
-    /// left the outstanding provider call pending for room.
     Running {
         lease: Lease,
         run: CorrelationId,
         deadline: Timestamp,
         rule: relay::Rule,
-        calls: (bool, Option<Timestamp>),
     },
 }
 
-/// The argument is the length of a provider call's body. `ModelFault::Overloaded` says that the call has no room now,
-/// and `ModelFault::Invalid` that no wait gives it room.
-pub type Look = Box<dyn Fn(u64) -> Result<(), ModelError> + Send>;
+/// Answers whether a provider call whose body has the given length has no room now. A call that no wait gives room
+/// reads `false`.
+pub type Look = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 pub struct Worker {
     kernel: Kernel,
@@ -217,8 +214,8 @@ pub struct Worker {
     limits: RunLimits,
     policy: Option<Arc<relay::Policy>>,
     room: Option<(Look, u64)>,
-    /// The greatest length of a run's first provider call that `room` did not answer with `ModelFault::Invalid`.
-    first_call: Cell<u64>,
+    /// The greatest length of a run's first provider call that `run` has polled.
+    first_call: u64,
     phase: Phase,
     held: Cell<Option<(CorrelationId, TaskId)>>,
 }
@@ -279,7 +276,7 @@ impl Worker {
             limits,
             policy: None,
             room: None,
-            first_call: Cell::new(0),
+            first_call: 0,
             phase: Phase::Seeking,
             held: Cell::new(None),
         })
@@ -306,33 +303,13 @@ impl Worker {
         self
     }
 
-    /// While `look` answers `ModelFault::Overloaded`, `claim` claims nothing, and `run` leaves a run's provider call
-    /// pending until the store's clock reads `wait_ms` or more past the pass that first left it, or the store is
-    /// paused.
+    /// While `full` answers true, `claim` claims nothing, and a provider call stays pending where its run is prepared
+    /// behind this call and no check ahead of the call's first id refuses it. `claim` asks for the longest first call of
+    /// a run so far, and for at most `most` bytes, the longest body that has room in an empty window.
     #[must_use]
-    pub fn with_room(mut self, look: Look, wait_ms: u64) -> Self {
-        self.room = Some((look, wait_ms));
+    pub fn with_room(mut self, full: Look, most: u64) -> Self {
+        self.room = Some((full, most));
         self
-    }
-
-    fn look(&self, len: u64) -> Option<ModelFault> {
-        let (look, _) = self.room.as_ref()?;
-        look(len).err().map(|error| error.fault())
-    }
-
-    fn waits(&self, now: Timestamp, len: u64, calls: &mut (bool, Option<Timestamp>)) -> bool {
-        let (fault, (relayed, since)) = (self.look(len), *calls);
-        if !relayed && fault != Some(ModelFault::Invalid) {
-            self.first_call.set(self.first_call.get().max(len));
-        }
-        let since = since.unwrap_or(now);
-        let waited = now.as_millis().saturating_sub(since.as_millis());
-        let wait_ms = self.room.as_ref().map_or(0, |room| room.1);
-        let waits = fault == Some(ModelFault::Overloaded)
-            && waited < wait_ms
-            && self.kernel.unpaused_store() != Err(KernelError::Paused);
-        *calls = (relayed || !waits, waits.then_some(since));
-        waits
     }
 
     /// If `self.kernel.now()` fails, the worker returns a quiet pass and preserves its phase. A running pass uses
@@ -393,18 +370,17 @@ impl Worker {
                 run,
                 deadline,
                 ref mut rule,
-                ref mut calls,
             } => {
                 let did = if take_in_due(now, self.taken_at, lease) {
                     self.taken_at = now;
                     self.take_in();
                     match self.kernel.now() {
                         Ok(later) if later >= deadline => Err(EndCause::Deadline),
-                        Ok(_) => self.run(now, lease, run, rule, calls),
+                        Ok(_) => self.run(now, lease, run, rule),
                         Err(_) => Ok(PassKind::Quiet),
                     }
                 } else {
-                    self.run(now, lease, run, rule, calls)
+                    self.run(now, lease, run, rule)
                 };
                 if did == Err(EndCause::Parked) {
                     self.keep(lease.task);
@@ -465,7 +441,9 @@ impl Worker {
     }
 
     fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
-        if self.look(self.first_call.get()) == Some(ModelFault::Overloaded) {
+        if let Some((full, most)) = &self.room
+            && full(self.first_call.min(*most))
+        {
             return None;
         }
         let page = self.limits.page;
@@ -595,7 +573,6 @@ impl Worker {
                     run,
                     deadline: Timestamp::from_millis(deadline),
                     rule,
-                    calls: (false, None),
                 };
                 Ok((running, PassKind::Started))
             }
@@ -623,7 +600,8 @@ impl Worker {
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         let _ = self.kernel.clear_dead_holds(lease, run_id);
-        Ok((run, relay::Rule::new(run_id, self.policy.clone())))
+        let room = self.room.as_ref().map(|(full, _)| Arc::clone(full));
+        Ok((run, relay::Rule::new(run_id, self.policy.clone(), room)))
     }
 
     fn repeated<T>(
@@ -638,14 +616,13 @@ impl Worker {
 
     /// If `renewal_due(now, lease)` is true and `seq` is at most `self.limits.turns`, `run` leaves a
     /// `RunRequest::ProviderCall` or a `RunRequest::ModelCall` pending and returns `Ok(PassKind::Quiet)`. It does the
-    /// same with a `RunRequest::ProviderCall` for which `waits` returns true.
+    /// same with a request for which `relay` returns `Ok(None)`.
     fn run(
-        &self,
+        &mut self,
         now: Timestamp,
         lease: &Lease,
         run: CorrelationId,
         rule: &mut relay::Rule,
-        calls: &mut (bool, Option<Timestamp>),
     ) -> Result<PassKind, EndCause> {
         let (seq, request) = match self
             .runner
@@ -669,11 +646,14 @@ impl Worker {
             return Ok(PassKind::Quiet);
         }
         if let RunRequest::ProviderCall(body) = &request
-            && self.waits(now, body.len() as u64, calls)
+            && !std::mem::replace(&mut rule.called, true)
         {
-            return Ok(PassKind::Quiet);
+            self.first_call = self.first_call.max(body.len() as u64);
         }
-        let relay::Answer { reply, turn, then } = relay::relay(&self.kernel, lease, request, rule)?;
+        let Some(answer) = relay::relay(&self.kernel, lease, request, rule)? else {
+            return Ok(PassKind::Quiet);
+        };
+        let relay::Answer { reply, turn, then } = answer;
         let answered = self.runner.answer(run, lease.task, seq, reply);
         if let Some(cause @ (EndCause::Parked | EndCause::Finished)) = then {
             return Err(cause);

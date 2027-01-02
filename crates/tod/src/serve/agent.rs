@@ -55,7 +55,8 @@ pub struct Agent {
 pub struct Made {
     pub runner: Arc<dyn Runner>,
     pub policy: ProviderPolicy,
-    pub room: Look,
+    /// The two arguments of `Worker::with_room`.
+    pub room: (Look, u64),
     pub model_access: Arc<dyn ModelAccess>,
     pub on_ready: Box<dyn FnOnce(Wake) + Send>,
     pub jobs: Option<Arc<UnitDirectory>>,
@@ -84,6 +85,7 @@ mod configured {
 
     use tod_core::port_error::PortError;
     use tod_core::ports::clock::Clock;
+    use tod_core::ports::model_access::ModelFault;
     use tod_core::records::TaskId;
     use tod_model_cli::{Attempts, ChildClient, ModelCli, fits_model, fits_region};
 
@@ -184,10 +186,16 @@ mod configured {
             let version = version(GOAL, MAX_OUTPUT);
             let model = Arc::new(ModelCli::new(self.values.clone(), client, clock));
             let looked = Arc::clone(&model);
+            let full = move |len| {
+                let look = looked.room(len, MAX_OUTPUT);
+                look.is_err_and(|error| error.fault() == ModelFault::Overloaded)
+            };
+            let most = self.values.budget;
+            let most = most.saturating_sub(FRAMING + u64::from(MAX_OUTPUT));
             Ok(Made {
                 runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
-                room: Box::new(move |len| looked.room(len, MAX_OUTPUT)),
+                room: (Arc::new(full), most),
                 model_access: model,
                 on_ready: Box::new(move |wake| hooked.on_ready(move || wake())),
                 jobs: None,

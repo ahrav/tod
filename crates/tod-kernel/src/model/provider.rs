@@ -12,7 +12,7 @@ use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy, ProviderPolicy};
 
 use super::{ENDS, MAX_ANSWER_LEN, NOTHING, Turn, malformed};
 use crate::trace::{check_parts, kind_only};
-use crate::{Kernel, KernelError};
+use crate::{Kernel, KernelError, Look};
 
 const PART_LEN: usize = 8_192;
 
@@ -20,12 +20,14 @@ const PART_LEN: usize = 8_192;
 const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 
 /// The `ModelFault` is `Some` where the call's `ModelError` became the `ModelOutcome`, and `None` for every other
-/// outcome.
+/// outcome. `ModelOutcome::OverLimit` with `Some(ModelFault::Overloaded)` says that `KeptRun::room` has no room for
+/// the call now.
 type Classed = (ModelOutcome, Option<ModelFault>);
 
 /// `KeptRun` carries state between provider calls for one run in host memory.
 pub(crate) struct KeptRun {
     run: RunId,
+    room: Option<Look>,
     retains: bool,
     next_request: u64,
     body: Vec<u8>,
@@ -34,9 +36,10 @@ pub(crate) struct KeptRun {
 }
 
 impl KeptRun {
-    pub(crate) const fn of(run: RunId) -> Self {
+    pub(crate) const fn of(run: RunId, room: Option<Look>) -> Self {
         Self {
             run,
+            room,
             retains: true,
             next_request: 0,
             body: Vec::new(),
@@ -48,7 +51,7 @@ impl KeptRun {
     fn for_one_call(run: RunId) -> Self {
         Self {
             retains: false,
-            ..Self::of(run)
+            ..Self::of(run, None)
         }
     }
 
@@ -138,6 +141,9 @@ impl Kernel {
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
         if limit.is_none_or(|limit| hold > limit) {
             return Ok((ModelOutcome::OverLimit, None));
+        }
+        if (kept.room.as_ref()).is_some_and(|full| full(body.len() as u64)) {
+            return Ok((ModelOutcome::OverLimit, Some(ModelFault::Overloaded)));
         }
         let correlation = self.mint(CorrelationId::mint)?;
         let placed = Some((task.scope, task.compartment));
@@ -317,7 +323,7 @@ mod tests {
             (&[], 0),
             (&whole[..9], 0),
         ];
-        let mut kept = KeptRun::of(run());
+        let mut kept = KeptRun::of(run(), None);
         for (body, shared) in bodies {
             let parts: Vec<_> = body.chunks(PART_LEN).map(ContentHash::of).collect();
             let prefix = &body[..body.len().min(shared * PART_LEN)];

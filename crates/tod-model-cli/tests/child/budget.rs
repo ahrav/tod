@@ -318,6 +318,8 @@ fn an_overflow_in_either_addition_is_invalid_and_takes_no_room() {
     assert_eq!(refused(first), above, "the length and the framing");
     let second = sized(&adapter, 2, LEN + 1);
     assert_eq!(refused(second), above, "their sum and the output limit");
+    assert_eq!(refused(adapter.room(LEN as u64 + 17, 0)), above);
+    assert_eq!(refused(adapter.room(LEN as u64 + 1, LIMIT)), above);
     assert_eq!(client.sent(), []);
     assert_eq!(forwarded(&adapter, 3), Ok(()), "the whole budget is free");
     assert_eq!(refused(forwarded(&adapter, 4)), full());
@@ -357,11 +359,7 @@ fn a_call_whose_second_pass_fails_keeps_its_quotes_units_until_the_window_has_pa
 fn ten_looks_record_no_call_and_answer_as_the_budget_would() {
     let client = Scripted::new();
     let (adapter, clock) = limited(&REGIONS, 100, Box::new(client.clone()));
-    let look = |len: usize| {
-        adapter
-            .room(len as u64, LIMIT)
-            .map_err(|error| error.fault())
-    };
+    let look = |len: usize| adapter.room(len as u64, LIMIT).map_err(|e| e.fault());
     let looks = |len| [(); 10].map(|()| look(len));
     assert_eq!(looks(LEN), [Ok(()); 10]);
     assert_eq!(forwarded(&adapter, 1), Ok(()));

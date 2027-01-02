@@ -21,7 +21,7 @@ use tod_core::verbs::{
 
 use super::{EndCause, RequestKind, Turn};
 use crate::model::{KeptRun, MAX_ANSWER_LEN};
-use crate::{Kernel, KernelError};
+use crate::{Kernel, KernelError, Look};
 
 pub(super) struct Answer {
     pub reply: RunReply,
@@ -34,6 +34,8 @@ enum Refused {
     ByVerb(KernelError),
     /// The run ends with no answer.
     Ends(EndCause),
+    /// The provider call stays pending until the run's `Look` has room.
+    Waits,
 }
 
 pub(super) enum Policy {
@@ -50,8 +52,9 @@ pub(super) enum Policy {
 /// The wait rule's state for one run, in the worker's memory. `waits` holds each wait this run stored.
 /// `charged` is what this run's model calls charged under an open wait of the set, and never falls. `budgeted`
 /// is true from the first such call that the limit did not refuse until a reload finds no wait of the set
-/// `Open`.
+/// `Open`. `called` is true once `Worker::run` has read the length of the run's first provider call.
 pub(super) struct Rule {
+    pub called: bool,
     policy: Option<Arc<Policy>>,
     waits: Vec<Joined>,
     index: BTreeMap<CorrelationId, usize>,
@@ -76,14 +79,15 @@ const fn rest(a: Cost, b: Cost) -> Cost {
 }
 
 impl Rule {
-    pub(super) const fn new(run_id: RunId, policy: Option<Arc<Policy>>) -> Self {
+    pub(super) const fn new(run: RunId, policy: Option<Arc<Policy>>, room: Option<Look>) -> Self {
         Self {
+            called: false,
             policy,
             waits: Vec::new(),
             index: BTreeMap::new(),
             charged: Cost::from_billionths(0),
             budgeted: false,
-            kept: KeptRun::of(run_id),
+            kept: KeptRun::of(run, room),
         }
     }
 
@@ -176,12 +180,13 @@ impl Rule {
     }
 }
 
+/// `Ok(None)` leaves the request pending, with nothing stored for it.
 pub(super) fn relay(
     kernel: &Kernel,
     lease: &Lease,
     request: RunRequest,
     rule: &mut Rule,
-) -> Result<Answer, EndCause> {
+) -> Result<Option<Answer>, EndCause> {
     let task = lease.task;
     let mut turn = Turn {
         request: kind_of(&request),
@@ -212,7 +217,8 @@ pub(super) fn relay(
         },
     };
     let refusal = match answered {
-        Ok(reply) => return Ok(Answer { reply, turn, then }),
+        Ok(reply) => return Ok(Some(Answer { reply, turn, then })),
+        Err(Refused::Waits) => return Ok(None),
         Err(Refused::Ends(cause)) => return Err(cause),
         Err(Refused::ByRelay(refusal)) => refusal,
         Err(Refused::ByVerb(error)) => {
@@ -221,11 +227,11 @@ pub(super) fn relay(
             refusal
         }
     };
-    Ok(Answer {
+    Ok(Some(Answer {
         reply: RunReply::Refused(refusal),
         turn,
         then: None,
-    })
+    }))
 }
 
 fn verb<T>(result: Result<T, KernelError>) -> Result<T, Refused> {
@@ -376,6 +382,7 @@ fn provider(
         return handed(outcome, then);
     };
     match class {
+        ModelFault::Overloaded if outcome == ModelOutcome::OverLimit => Err(Refused::Waits),
         ModelFault::Invalid => Err(Refused::ByRelay(RunRefusal::Invalid)),
         ModelFault::Throttled
         | ModelFault::Overloaded
