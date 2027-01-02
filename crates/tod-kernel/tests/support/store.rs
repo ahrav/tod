@@ -469,11 +469,11 @@ impl RecordStore for Hooked {
             self.inner.commit(transaction)
         };
         let reply = reply.and_then(|()| {
+            locked(&self.applied).push(kept.clone());
             if let Some(record) = locked(&self.record).as_mut() {
                 record(&kept);
                 locked(&self.ran).recorded += 1;
             }
-            locked(&self.applied).push(kept);
             let mut remaining = locked(&self.replies_before_loss);
             match remaining.as_mut() {
                 Some(0) => {

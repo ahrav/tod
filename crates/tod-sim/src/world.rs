@@ -20,7 +20,7 @@ use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
 use crate::ports::{
-    Call, Engine, Gate, Grant, Keys, Outcome, Probe, Reading, SlotId, Verb, hold, wired,
+    Call, Engine, Gate, Grant, Keys, Outcome, Probe, Reading, SlotId, Uncaused, Verb, hold, wired,
 };
 
 pub const JUDGES: &str = "judges";
@@ -129,7 +129,7 @@ pub struct World {
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
     names: Arc<Mutex<Names>>,
-    pub(crate) no_cause: bool,
+    pub(crate) no_cause: Uncaused,
 }
 
 const fn shifted(at: Timestamp, offset: i64) -> Timestamp {
@@ -286,7 +286,7 @@ impl World {
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
-            no_cause: false,
+            no_cause: Uncaused::None,
         })
     }
 
@@ -724,7 +724,7 @@ mod tests {
     };
 
     use super::testing::{A, B, START, arrival, fixture, rig, source, to};
-    use super::{Names, Watch, World};
+    use super::{Names, Uncaused, Watch, World};
     use crate::ports::scripted::{Scripted, Seen};
     use crate::ports::{Engine, Grant, Method, Verb, hold};
 
@@ -950,14 +950,16 @@ mod tests {
         assert_ne!(first.worker, second.worker);
     }
 
-    /// With `no_cause` set, the store wrapper of each fill, the refill of slot A among them, stores the first
-    /// entry of the task its `bind` makes with `Cause::Unrecorded`. With `no_cause` clear, each first entry
+    /// With `no_cause` at `Every`, the store wrapper of each fill, the refill of slot A among them, stores the first
+    /// entry of the task its `bind` makes with `Cause::Unrecorded`. With `no_cause` at `None`, each first entry
     /// cites the event of its `bind`.
     #[test]
     fn the_planted_switch_reaches_the_store_wrapper_of_each_fill_and_of_a_refill() {
         for planted in [true, false] {
             let mut world = World::new(5, START, fixture());
-            world.no_cause = planted;
+            if planted {
+                world.no_cause = Uncaused::Every;
+            }
             let engine = Arc::new(Scripted::default());
             let mut expected = Vec::new();
             for (nth, slot) in [A, B, A].into_iter().enumerate() {

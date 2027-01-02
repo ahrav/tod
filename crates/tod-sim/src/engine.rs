@@ -37,7 +37,7 @@ use crate::faults::{
 use crate::liveness::{PASS_CREDIT, PER_END, PER_GRANT, PER_SEEK, PER_UNKNOWN, PER_WAKE};
 use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Leased, Method, OperationPut, Outcome,
-    PassMark, Port, Probe, Reading, Slack, SlotId, Stage, Verb, Window, hold,
+    PassMark, Port, Probe, Reading, Slack, SlotId, Stage, Uncaused, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::operator::moved;
@@ -629,8 +629,13 @@ pub fn run(scenario: Scenario, case: &'static str, seed: u64, oracle: Oracle) ->
 }
 
 /// `planted` runs `scenario` with the oracle enabled and `no_cause` set on every slot's gate.
-pub(crate) fn planted(scenario: Scenario, case: &'static str, seed: u64) -> Report {
-    launch(scenario, case, seed, Oracle::On, Hooks::default(), true).0
+pub(crate) fn planted(
+    scenario: Scenario,
+    case: &'static str,
+    seed: u64,
+    no_cause: Uncaused,
+) -> Report {
+    launch(scenario, case, seed, Oracle::On, Hooks::default(), no_cause).0
 }
 
 pub(crate) fn execute(
@@ -640,7 +645,7 @@ pub(crate) fn execute(
     oracle: Oracle,
     hooks: Hooks,
 ) -> (Report, Weak<Run>) {
-    launch(scenario, case, seed, oracle, hooks, false)
+    launch(scenario, case, seed, oracle, hooks, Uncaused::None)
 }
 
 fn launch(
@@ -649,7 +654,7 @@ fn launch(
     seed: u64,
     oracle: Oracle,
     hooks: Hooks,
-    no_cause: bool,
+    no_cause: Uncaused,
 ) -> (Report, Weak<Run>) {
     let Scenario {
         slots,

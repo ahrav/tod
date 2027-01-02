@@ -5087,19 +5087,19 @@ mod acceptance {
             let seed = tod_seed();
             let mut stream = Stream::new(seed, "step_past_the_transaction_bound_stores_no_payload");
             let page = stream.between(4, 16);
-            // A continuing step commits its fence, one operation for each new effect, each event it marks and its
-            // task. A leg holds its count of new effects, whether it marks the task's goal event, and whether it
-            // rewords an effect that was sent, which adds no entry.
+            // A continuing step commits its fence, one operation for each new effect, the one trace entry that names
+            // them, each event it marks and its task. A leg holds its count of new effects, whether it marks the
+            // task's goal event, and whether it rewords an effect that was sent, which adds no entry.
             let legs = [
+                (TRANSACTION_BOUND - 3, false, false),
                 (TRANSACTION_BOUND - 2, false, false),
-                (TRANSACTION_BOUND - 1, false, false),
+                (TRANSACTION_BOUND - 4, true, false),
                 (TRANSACTION_BOUND - 3, true, false),
-                (TRANSACTION_BOUND - 2, true, false),
-                (TRANSACTION_BOUND - 2, false, true),
+                (TRANSACTION_BOUND - 3, false, true),
             ];
             for (count, marks, rewords) in legs {
                 let leg = format!("{count} new effects, marks: {marks}, rewords: {rewords}");
-                let fits = count + usize::from(marks) + 2 <= TRANSACTION_BOUND;
+                let fits = count + usize::from(marks) + 3 <= TRANSACTION_BOUND;
                 let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
                 let task = fx.task("many-effects");
                 let store = fx.rig.observer();

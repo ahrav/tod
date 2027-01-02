@@ -27,17 +27,21 @@ below name the operations and the tasks for which that does not hold.
   the operation, and an operation of a task outside the map counts nothing. This clause is the rig's own and no form of the
   convention W8 of file 205. `I11.W2` judges the path of the entry. In a pass with no verb mark the engine maps a task only from
   the commit that creates its row.
+- **The two controls.** A writer that records no cause stops at its first intent by `I11.W2`. A second one leaves the cause out of
+  the entries of receipts and errors alone and stops by `I11.W7`. The edited-value case holds 19 edits.
 
 These statements end; the rest of each file stands. File 82 on the order of a step: "one put for each intent, one for each
 handled event and the task's put" with its legs of 62 and 63 new effects, now 61 and 62. File 82 on the size rule: the list of
 the puts that follow, which gains the entry's key. File 172 loses no sentence: its rule holds for this key as for each row that
 the commit would put. File 190: that the verbs store an entry with its level 2 fields "as `TraceEntry::new` sets them", for
-this kind. File 205 on the verbs: "No other verb writes an entry of the causal path", for a step and `request_effect`, and
+this kind. File 194 on the planted writer: "a run that failed with `I11.W7` passes", and the switch `no_cause`, now of three
+values. File 205 on the verbs: "No other verb writes an entry of the causal path", for a step and `request_effect`, and
 "Every entry of this increment holds `Completed` or `Failed` in `outcome`". File 205 on the ids: "The roles are a closed set of
 five", now six, and the third field "here holds 32 bytes or none". File 467: `destinations.len() + 2 > TRANSACTION_BOUND` and
 "from 63 intents on", now 3 and 62, with each "step of 63 intents or more"; its `BULK` of 63 stays and passes the bound by two
 places. File 725: the 2 of `over_bound`, now 3 for a step that goes on or parks and 2 for a finish, and the steps of 63 and 62
-effects of its read credit, now 62 and 61. File 803: that "a request for an effect" writes no trace entry, for its intent.
+effects of its read credit, now 62 and 61. File 803: that "a request for an effect" writes no trace entry, for its intent; that
+the planted writer "still fails by `I11.W7`"; and "it holds 18 edits".
 
 Limits.
 

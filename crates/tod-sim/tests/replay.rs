@@ -65,7 +65,7 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
         "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause",
         Oracle::Off,
     );
-    assert_eq!(edited.witnesses.get("edits.rejected"), Some(&18));
+    assert_eq!(edited.witnesses.get("edits.rejected"), Some(&19));
     for case in [
         "acceptance::p10::every_word_at_once_passes_the_whole_oracle",
         "acceptance::p10::each_edited_value_is_rejected_by_exactly_its_clause",
@@ -92,7 +92,7 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
         let expected = (registered.run)(0, Oracle::On);
         assert_eq!(line, format!("{}\n", expected.line()));
         if case.ends_with("each_edited_value_is_rejected_by_exactly_its_clause") {
-            assert_eq!(expected.witnesses.get("edits.rejected"), Some(&18));
+            assert_eq!(expected.witnesses.get("edits.rejected"), Some(&19));
         }
         assert_eq!(line.lines().count(), 1, "{line}");
         assert!(
@@ -104,14 +104,22 @@ fn the_binary_replays_both_acceptance_cases_outside_the_normal_schedule() {
 }
 
 #[test]
-fn the_binary_replays_the_planted_control_of_invariant_11_where_its_name_is_given() {
-    let planted = replays_alone(
-        "sim::i11::a_writer_that_records_no_cause_is_rejected",
-        Oracle::Off,
-    );
-    assert_eq!(planted.failure, None);
-    let judged = planted.premises.get("fact_paths");
-    assert!(judged.is_some_and(|count| *count > 0), "{judged:?}");
+fn the_binary_replays_each_planted_control_of_invariant_11_where_its_name_is_given() {
+    for (case, rule) in [
+        (
+            "sim::i11::a_writer_that_records_no_cause_is_rejected",
+            "run_paths",
+        ),
+        (
+            "sim::i11::a_writer_that_records_no_cause_of_an_outcome_is_rejected",
+            "fact_paths",
+        ),
+    ] {
+        let planted = replays_alone(case, Oracle::Off);
+        assert_eq!(planted.failure, None);
+        let judged = planted.premises.get(rule);
+        assert!(judged.is_some_and(|count| *count > 0), "{case}: {judged:?}");
+    }
 }
 
 #[test]
@@ -133,7 +141,7 @@ fn the_binary_runs_its_listed_cases_alone_where_no_case_is_named() {
         .collect();
     let lines = report_lines(&output.stdout);
     let first = "tod-sim case=sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task seed=0 ";
-    let planted = "tod-sim case=sim::i11::a_writer_that_records_no_cause_is_rejected ";
+    let planted = "tod-sim case=sim::i11::a_writer_that_records_no_cause_";
     assert_eq!(
         lines.iter().filter(|line| line.starts_with(first)).count(),
         1

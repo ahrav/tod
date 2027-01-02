@@ -2385,14 +2385,14 @@ mod acceptance {
             assert_eq!(blobs.stored(), vec![], "{rule}: no plan puts a payload");
         }
 
-        /// A peer dispatches the first of 63 effects after a continuing step reads its stored `Intended`
-        /// operation, so the step plans again and puts the other 62 operations in its one commit.
+        /// A peer dispatches the first of 62 effects after a continuing step reads its stored `Intended`
+        /// operation, so the step plans again and puts the other 61 operations in its one commit.
         #[test]
         fn a_step_over_the_bound_beside_a_dispatched_operation_plans_again() {
             let (n, _) = seeded(DISPATCHED);
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
-            let named = effects(&fx, 63);
+            let named = effects(&fx, 62);
             let first = fx.operation_id(lease.task, Serves::Goal, "effect-0");
             assert_eq!(
                 fx.kernel().request_effect(&lease, named[0].clone()),
@@ -2415,7 +2415,7 @@ mod acceptance {
                 .map(|request| (fx.home(), request.payload.clone()))
                 .collect();
             fitting.sort();
-            assert_eq!(puts.len(), 62, "the plan that fits puts 62 payloads");
+            assert_eq!(puts.len(), 61, "the plan that fits puts 61 payloads");
             assert_eq!(puts, fitting, "the plan over the bound puts none");
             assert_eq!(fx.rig.operation(first).state, OperationState::Confirmed);
             let commits = commits.lock().unwrap();
@@ -2427,7 +2427,7 @@ mod acceptance {
                 _ => None,
             };
             let put: Vec<_> = commit.puts().iter().filter_map(operation).collect();
-            assert_eq!(put.len(), 62, "one commit puts the other 62 operations");
+            assert_eq!(put.len(), 61, "one commit puts the other 61 operations");
             assert!(
                 !put.contains(&first),
                 "the dispatched operation keeps its row"

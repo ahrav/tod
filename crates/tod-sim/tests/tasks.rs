@@ -128,6 +128,10 @@ mod sim {
             a_writer_that_records_no_cause_is_rejected,
             tod_sim::replay_cases::CASES
         );
+        graded!(
+            a_writer_that_records_no_cause_of_an_outcome_is_rejected,
+            tod_sim::replay_cases::CASES
+        );
     }
 }
 
