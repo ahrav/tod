@@ -13,7 +13,7 @@ Issue 811 gives each effect an entry from its intent on, so an operation is foun
   propose two ids. No label of a run's entry is `effect`, so no run's entry hashes the same bytes. The known answer for the task
   of file 205 at version 258 is `01a3185c5000e8be8c4afed24ac50e31`.
 - **Its time.** `created_at` is the store time of a new operation of the commit. Where each operation replaces a row, the pass
-  reads the store's clock once more. No other call is added for a commit that fits.
+  reads the store's clock once for it. No other call is added for a commit that fits.
 - **The bound.** The step counts the entry against the 64 places ahead of its first payload. The check of an oversized plan
   reads the entry's absent key behind the operations and ahead of the events. So the greatest step holds 61 new effects, and 60
   beside one event.

@@ -5804,6 +5804,8 @@ fn an_outcome_s_entries_hold_the_scope_and_the_compartment_of_the_operation_s_ro
     let sent = rig.kernel.dispatch(&lease, settled);
     assert_eq!(sent, Ok(OperationState::Confirmed));
     let entries = [
+        ("effect", refused, "none"),
+        ("effect", settled, "none"),
         ("send", refused, "destination-refused"),
         ("send", settled, "mark-without-outcome"),
         ("receipt", settled, "completed"),
@@ -5820,7 +5822,7 @@ fn an_outcome_s_entries_hold_the_scope_and_the_compartment_of_the_operation_s_ro
         assert_eq!(place, (child, home), "the {outcome} entry");
     }
     let stored = rig.trace_entries().len();
-    assert_eq!(stored, 5, "two intents and three outcomes");
+    assert_eq!(stored, entries.len(), "two intents and three outcomes");
 }
 
 fn effect_entries(rig: &Rig) -> Vec<TraceEntry> {
