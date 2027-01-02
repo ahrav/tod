@@ -369,8 +369,8 @@ impl Rig {
         found
     }
 
-    /// Each stored trace entry of `task` must be the task's one `bind` entry or hold exactly one input, the key
-    /// of a stored operation of `task`.
+    /// Each stored trace entry of `task` must be the task's one `bind` entry, a `cancel` entry that names the task, or
+    /// hold exactly one input, the key of a stored operation of `task`.
     #[track_caller]
     pub fn entries_in_form(&self, task: TaskId) {
         let rule = "each entry beside the bind entry holds one input, an operation of its task";
@@ -378,6 +378,9 @@ impl Rig {
         let mut entries = self.trace_entries();
         entries.retain(|entry| entry.task == task && entry.id != first);
         for entry in entries {
+            if entry.kind.as_str() == "cancel" && entry.inputs == [Key::Task(task)] {
+                continue;
+            }
             let named = match &entry.inputs[..] {
                 [key @ Key::Operation(_)] => self.observer().get(key).unwrap(),
                 _ => None,

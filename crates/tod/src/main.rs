@@ -21,6 +21,7 @@ use tod::serve::setup::{Handles, Opened};
 use tod::serve::{account::Account, across, replace, spend, status, wire};
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
+use tod_core::ports::record_store::RecordKind;
 use tod_host_os::OsClock;
 use tod_store_sqlite::{TreeFault, Trees, Value};
 
@@ -269,6 +270,7 @@ fn main() -> ExitCode {
                 // entropy needs host ports in their place first, and one that claims a lease needs a worker id
                 // that tells claimants apart, which the fixed id of `operator::run` does not. No command calls
                 // the model stand-in.
+                let level = stores.records.form_level();
                 let ports = operator::ports(Arc::new(stores.records), Arc::new(stores.blobs));
                 // `status` reads host time through `Beside::host`, which calls `OsClock::system().now()`.
                 let beside = operator::Beside {
@@ -279,7 +281,16 @@ fn main() -> ExitCode {
                     },
                     spooled: None,
                 };
-                operator::run_with(&command, &ports, &beside, &mut out, &mut err)
+                let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+                // A store below the level of a trace entry takes none, so the cancel stands without its entry.
+                let untraced = level < RecordKind::TraceEntry.level().get();
+                let named = untraced && exit == Exit::Ran;
+                if !named || !matches!(command, Command::Cancel { .. }) {
+                    return ExitCode::from(exit as u8);
+                }
+                let printed = writeln!(out, "trace entry=none form_level={level}");
+                let printed = printed.and_then(|()| out.flush());
+                printed.map_or(Exit::Failed, |()| exit)
             }
             Ok(Leased::Served(opened)) => {
                 let ports = operator::ports(opened.records.clone(), opened.blobs.clone());

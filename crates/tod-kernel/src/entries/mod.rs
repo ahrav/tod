@@ -303,7 +303,8 @@ mod tests {
     };
 
     use super::{
-        Place, Recorded, Reply, Role, entry_id, failed, host_run, kind, put_first, put_outcome, row,
+        Place, Recorded, Reply, Role, decided, denied, entry_id, failed, host_run, kind, put_first,
+        put_outcome, row,
     };
 
     const TABLE: [(Recorded, FaultClass, &str, Role); 4] = [
@@ -430,6 +431,11 @@ mod tests {
         const FAILED: &str = "01a3185c5000851cc8f19fa0f07c06d4";
         const LEFT_OPEN: &str = "01a3185c50009a516a56db7a2232ae86";
         const RUN: &str = "01a3185c50000bfcf2aae1b8b866141e";
+        const KNOWN: [&str; 3] = [
+            "01a3185c5000c486d1beb6b4d7baf727",
+            "01a3185c5000fdbe3830385fdc8aef9f",
+            "01a3185c5000e2b29dda1773f7ffdaa7",
+        ];
         let at = Timestamp::from_millis(1_800_000_000_000);
         let task = TaskId::mint(at, 0x7a5c).expect("a task id inside the range");
         let scope = ScopeId::mint(at, 0x5c0e).expect("a scope id inside the range");
@@ -515,5 +521,15 @@ mod tests {
                 "{reply:?}: {rule}"
             );
         }
+
+        // The decisions of one task differ by their kind, and two of one kind by what they derive from.
+        let fault = Some(denied("cap"));
+        let made = [("refused", 1_u64), ("refused", 2), ("send", 1)].map(|(label, by)| {
+            let entry = decided(place, (label, &by.to_le_bytes()), vec![], fault, at);
+            assert_eq!(entry.run.to_string(), RUN, "the host's run");
+            assert_eq!(entry.cause, cites, "{label} {by} cites the first entry");
+            entry.id.to_string()
+        });
+        assert_eq!(made, KNOWN);
     }
 }
