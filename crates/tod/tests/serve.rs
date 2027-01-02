@@ -16551,8 +16551,13 @@ mod the_status_judges_a_root_as_a_start_does {
                 let cell = "UPDATE record SET body = X'00'";
                 let cell = format!("{cell} WHERE kind = {kind} AND key = X'{entry}'");
                 change(&root.main, &cell);
-                let body = told("not judged: a stored body");
-                assert_eq!(read(), body, "the lines stand beside it");
+                let line = format!("{rest} {counts} {first}");
+                assert_eq!(read(), told(&line), "ahead of the fourth read's reason");
+                let pending = "DELETE FROM record WHERE pending_source IS NOT NULL";
+                change(&root.main, pending);
+                let line = "tod check: not judged: a stored body\n".to_owned();
+                let none = (Some(1), rows.replace("yes", "no"), line);
+                assert_eq!(read(), none, "the lines stand beside that reason");
                 root.lay("", &sound);
                 root.commit(Record::Operation(root.naming(5, own, b"absent")));
                 let line = format!("{rest} operations_unheld=1 traces_unheld=0 {counts} {first}");

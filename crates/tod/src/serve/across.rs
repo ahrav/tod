@@ -229,11 +229,12 @@ impl fmt::Display for Found {
 impl Found {
     #[must_use]
     pub fn refusal(&self) -> Option<String> {
-        if let Some(Err(reason)) = &self.others {
-            return Some(format!("not judged: {reason}"));
-        }
         let (class, tasks): (_, &[TaskId]) = match self {
             Self { waiting, .. } if !waiting.is_empty() => ("task", waiting),
+            Self {
+                others: Some(Err(reason)),
+                ..
+            } => return Some(format!("not judged: {reason}")),
             Self { unheld: 1.., .. } => ("payload", &[]),
             Self { apart: 1.., .. } => ("position", &[]),
             Self { lineless, .. } if !lineless.is_empty() => ("receipt", lineless),

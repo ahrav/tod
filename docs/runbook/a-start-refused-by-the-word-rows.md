@@ -745,8 +745,8 @@ build, cancel nothing there, and stop as at any other end. Else say
 `env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>` and read its end (`cancel`, `crates/tod/src/operator.rs`):
 
 - **Status 0 with `task id=<id> state=cancelled`:** a good end.
-- **Status 0 with `task id=<id> state=undecoded`:** a good end, also where the word is said again. The task's waits and events are
-  ended, and its row stands as it was (not played).
+- **Status 0 with `task id=<id> state=undecoded`:** a good end, also where the word is said again. The task's waits and the
+  events bound to it are ended, and its row stands as it was (not played).
 - **Status 1 with `tod cancel: <id>: the task is done`:** a good end.
 - **Status 1 with `tod cancel: <id>: no task stands at the id`:** read from the deployment's record on which side of the
   copy the arrival stands whose task the cancel names. The arrival's time is when this root, or a root that its data was

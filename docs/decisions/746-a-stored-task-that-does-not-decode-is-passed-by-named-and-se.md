@@ -37,17 +37,18 @@ answers `Unavailable`, the worker reads the row again, and goes on to the next t
   where a pending event is bound to the task, or completes an open wait of it: one of its compartment, bound to no other task.
   A wait under another key than its body's or at a version below 1 is none. The members `tasks_undecoded=<n> pending_undecoded=<m>`
   end those of each class and of a whole root. Above 0, `m` refuses the root at status 1 with `class=task` ahead of every other
-  class, and with the ids of at most two such tasks. The counts of the reads that ran stand beside it: a class of the first three
-  ends the word ahead of the fourth, and its two counts are absent then. The tasks' lines stand also where the fourth ends as
-  `not judged`. A task's row is `not judged: a stored body`, with or without a sender's record, at a version below 1, a body cell
-  that is no blob or a time of another length, and where its body has another key or time: it can close the store's handle.
+  class, and with the ids of at most two such tasks. The counts of the reads that ran to their end stand beside it: a class of the
+  first three ends the word ahead of the fourth, and its two counts are absent then, as where the fourth ends early. Where no event
+  waits on such a row, the fourth's reason stands as `not judged`, and the tasks' lines beside it. A task's row is
+  `not judged: a stored body`, with or without a sender's record, at a version below 1, a body cell that is no blob or a time of
+  another length, and where its body has another key or time: it can close the store's handle.
 
 The worker and the loop's read of the alerts share one set, which takes each task that any of their loads meets undecoded.
 So a parked one is named too once its completion is served. In the period of its alerts the loop looks at the ids again in
 their order, one at least, and starts no look behind one second. The next period begins behind the last id looked at. One
 reading over 4,096 held ids took 29 ms for all of them (aarch64, a release build). Where one second does not suffice for a set, an
 id waits over several periods, where item 4 has each looked at in one: this does not keep that. An id is named once an open wait
-or a pending event names the task, and let go once the row decodes or neither does. A look that fails or is due yet changes nothing.
+or a pending event names the task, and let go by the next look at it if the row decodes or neither does. A failed look keeps it.
 
 ## Set aside
 
@@ -59,12 +60,15 @@ a mend stands: where the mended task is done, the word says that the cancel may 
 correlation id names no settled wait stays pending, and the word ends at status 1 and says so. Box 5 has no event pending: in
 that state this does not keep it. No shipped source sends such an event. Else the word prints `task id=<id> state=undecoded` at
 status 0. A second call changes no row. A sound body that breaks behind its cancel is status 1. Each verb that adds an open wait
-loads the task and refuses an undecoded one. The take-in binds a completion with no such load and marks it `Handled`, since its wait
-is settled. So no work slips between the last plan's lists but a completion whose payload is lost, which a second cancel ends.
+loads the task and refuses an undecoded one. The take-in binds a completion with no such load and marks it `Handled` by a second
+commit, since its wait is settled. Where that second act fails, by a lost payload or a failed read, the event stays bound and
+pending until a later take-in or a second cancel. A pending completion of one of its waits that is bound to no task stays pending
+behind the cancel. It waits on the task no more, since its wait has ended, and the first take-in of a start that reaches it marks
+it. `tod check` counts it for no task. On a stopped root this does not keep "No event is pending" of box 5 for such an event.
 
 Set aside is a derived state: no open wait and no pending event names the task. Their rows stay, cancelled and handled. A stored
-state needs a body to be written, and the row's own bytes are the only evidence of what broke. In one moment this does not keep
-them: the cancel of a sound task writes its row over a body that broke at the same version behind the cancel's read.
+state needs a body to be written, and the row's own bytes are the only evidence of what broke. Three acts do not keep them: the
+cancel of a sound task, a claim and the settlement of a wait each write the row back at the version read, over bytes broken since.
 
 ## Limits
 
@@ -81,8 +85,15 @@ them: the cancel of a sound task writes its row over a body that broke at the sa
   this does not keep the goal, that such a row stops its own task alone. `Kernel::next_work`, which no part of the service calls,
   still ends at such a row: this does not keep item 3 there.
 - On a root at form level 1, which no start of this build has raised, the store takes no event (`RecordStore::takes`). The word
-  writes nothing for a task with a pending one, and its line has the act: a start raises the root, and the same word then sets
-  the task aside. Until then this does not keep box 5. A task with open waits alone is set aside there too.
+  writes nothing for a task that a pending one is bound to, and its line has the act: a start raises the root, and the same word
+  then sets the task aside. Until then this does not keep box 5. A task with open waits alone is set aside there too.
+- The line `alert kind=unheld` of a task leaves also where the task's own body breaks, since that read of the alerts passes the
+  task by. The payload stays lost, and the service names the task as undecoded.
+- Four states stand as on the default branch, for a ticket behind this one. `tod check` reads as whole a root where a completion
+  names an open wait at version 0, with `pending=no` for its task, or where a task's `child_of` cell is not its body's parent. The
+  take-in of that wait and the cancel of the task in that cell then close the store's handle. A cancel passes an open wait whose
+  `open_wait_task` cell is null. A bad task whose one event completes a settled wait, with its payload lost, behind 64 pending
+  events of its source, has no line behind a start. This does not keep "the full list" of item 6, nor boxes 4 and 5, there.
 
 ## The sentences this ends or narrows
 
@@ -93,11 +104,11 @@ them: the cancel of a sound task writes its row over a body that broke at the sa
 - `190-the-store-s-form-level-is-raised-at-open.md`: "A read refuses a body whose tag, in its shortest varint, is above its kind's level with `Refused` and quarantines nothing; a padded tag above the level is `NotCanonical`, which a read counts as damage." The SQLite store's `task_row` and `due_tasks` answer both as `Undecoded`, and every other read of a body answers so still.
 - `215-the-seek-s-cursor-is-the-page-s-own-last-pair.md`: "`claimable_page` of `crates/tod-kernel/src/worker/mod.rs` returns each task of the page with the time at which the page listed it, and `seek` sets the cursor from the last of them." It returns each row, decoded or not, and the cursor is the last row's time and key.
 - `273-a-seeking-pass-ends-at-the-first-claim-that-the-store-s-paus.md`: "A claim answered `Unavailable`, `LeaseHeld`, `RestartBound` or any other refusal is handled as before: `Unavailable` ends the pass, the walk keeps the task and goes on behind every other refusal, and the loop over a page moves on to the next listed task, with a full page whose every claim answered `RestartBound` read on." `Unavailable` passes a task by whose row reads undecoded behind the claim. So it does in entry 418.
-- `384-an-event-s-payload-is-read-in-full-before-the-event-moves-to.md`: "A cancel ends the wait and leaves the event as it stands; a restore of the root ends it." and "The take-in's `retire` marks an uncorrelated pending event of a `Cancelled` task `Handled` and keeps its bytes: the task's cancel is its cause, and a guard there would leave the event of a cancelled task `Pending` with no verb that ends it." The cancel of a task that does not decode is a second move with no read of the payload. It marks each bound pending event `Handled`, a completion beside its settled wait too, also where the payload is lost, and `tod check` still counts that event in `unheld`.
+- `384-an-event-s-payload-is-read-in-full-before-the-event-moves-to.md`: "A cancel ends the wait and leaves the event as it stands; a restore of the root ends it." and "The take-in's `retire` marks an uncorrelated pending event of a `Cancelled` task `Handled` and keeps its bytes: the task's cancel is its cause, and a guard there would leave the event of a cancelled task `Pending` with no verb that ends it." The cancel of a task that does not decode is a second move with no read of the payload. It marks each bound pending event `Handled`, a completion beside its settled wait too, also where the payload is lost. `tod check` counts that event in `unheld` where its compartment's file lacks the payload's hash, and not where other bytes stand under the hash.
 - `527-an-operator-s-word-opens-the-record-store-at-the-form-level.md`: "`pause` puts `Scope` and `Note`, `resume` puts `Scope`, and `cancel` puts `Task` and `Wait`." and "Each of those kinds stands at level 1, so each word lands over a store at level 1." For a task that does not decode `cancel` puts `Wait` and `Event`, and `Event` stands at level 2, so there the word refuses a task with a pending event.
 - `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`: "Two more shapes stand: a hold whose checkpoint names a task with no row, and a hold where an entry that the pass reads at the call's position names another task or run or holds another kind." A hold whose checkpoint names a task that does not decode stands as well.
 - `620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md`: "Rows of other kinds are passed over." The word decodes tasks and waits, holds a task's row against its body, and passes over a wait that does not decode.
-- `653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md`: "The kinds that `Stored::row` decodes are four, and it passes over the rest." They are six. "With a record and every line `done`, entry 626's eleven members follow `traces_unheld=0` and end the line." They follow `pending_undecoded=0`. "A refusal by the fourth read, on standard error at status 1 with nothing on standard output:" and "A landed refusal gains neither member." Each refusal by a class gains the two task counts, and the tasks' lines stand on standard output beside it. "The four reads found none of the six classes." There are seven.
+- `653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md`: "The kinds that `Stored::row` decodes are four, and it passes over the rest." They are six. "With a record and every line `done`, entry 626's eleven members follow `traces_unheld=0` and end the line." They follow `pending_undecoded=0`. "A refusal by the fourth read, on standard error at status 1 with nothing on standard output:" and "A landed refusal gains neither member." Each refusal by a class gains the two task counts, and the tasks' lines stand on standard output beside it. While an event waits on an undecoded task, `class=task` stands in the place of the fourth read's refusal. "The four reads found none of the six classes." There are seven.
 - `660-an-effect-refused-for-a-missing-payload-raises-one-alert-and.md`: "While the list holds an alert and the file's last write reads `healthy`, the document reads `"status":"degraded","reason":"operations_unheld"`." It does where no undecoded task is held. "It reads each task that such an event is bound to once, and passes over an absent task and one stored `Cancelled`." It passes over an undecoded one too.
 - `670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md`: "A document reads one reason: the file's, then `log_pass_held`, then `operations_unheld`, which issue #660 adds." `task_undecoded` stands between the last two. "The first is written at the pass in which the document's word begins, and the second at the pass in which it ends, for each compartment that the word covers." and "A standard error that takes no byte costs the loop 5 s a line at most, by the wait of `said`, but for a regular file with no thread to write it, where that write has no bound." A line that is not written is tried again at each later pass while the change stands, and the lines of one pass share the five seconds, so such a standard error costs each of those passes up to 5 s.
 - `691-the-rule-on-rests-reads-the-term-of-a-lease-from-the-two-sna.md`: "It takes the first seed of 0 to 1,023 whose run of that case grants a task that stood at more than ten grants, 451 on this tree, and judges that run with the oracle on." It takes the first of 0 to 8,191, by the second step of entry 271 at a miss. Beside tickets 743 and 764 the schedules moved, and the first such seed is 3,339. Of 8,192 seeds 4 reach the premise there, against 9 with those two alone, 15 with this change alone and 13 ahead of both. The grants of a task at 0 to 10 earlier ones stand close together on all four, over 4,096 seeds.
