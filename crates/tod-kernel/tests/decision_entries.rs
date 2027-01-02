@@ -205,6 +205,20 @@ impl World {
         self.rig.put(self.changed(change));
     }
 
+    /// Each of the next eight commits of the worker conflicts on the task's row.
+    fn contend(&self) {
+        for _ in 0..8 {
+            let task = self.rig.task(self.task).0;
+            let (rows, key) = (self.rig.worker_store(), Key::Task(self.task));
+            self.store.before_commit(move || {
+                let row = rows.get(&key).unwrap().unwrap();
+                let expect = Expect::Version(row.version());
+                let put = Transaction::new().put(Record::Task(task), expect);
+                assert_eq!(rows.commit(put), Ok(()));
+            });
+        }
+    }
+
     fn hold(&self) {
         let (mut task, _) = self.rig.task(self.task);
         (task.exposed, task.read_private) = (true, true);
@@ -433,6 +447,24 @@ fn a_grant_that_comes_back_behind_the_mark_leaves_the_ground_that_was_judged() {
     assert_eq!(ran, 2, "the grant came back ahead of the entry");
     let denial = world.rig.kernel.publish_denial(world.task, &tracker());
     assert_eq!(denial, Ok(Some(tod_core::verbs::Denial::Hold)));
+}
+
+/// The first pass of the mark lacks the grant over rows that then move. A later pass finds it and meets eight
+/// conflicts, so the answer is no decision, and the ground of the first pass is no one's.
+#[test]
+fn a_denial_over_rows_that_moved_leaves_no_entry() {
+    let mut world = World::started(Under::Model, 0, vec![effect(), effect()]);
+    let open = world.changed(|_| {});
+    world.scope(closed);
+    world.refused("publish", RunRefusal::Denied, true);
+    world.contend();
+    world.store.before_commit(|| {});
+    let scope = Key::Scope(world.rig.scope);
+    world.store.after_get(scope, peer_put(&world.rig, open));
+    let (reply, stood) = world.answered();
+    assert_eq!(reply, RunReply::Refused(RunRefusal::OutcomeUnknown));
+    assert_eq!(world.store.ran().after_get, 1, "the grant came back");
+    assert_eq!(stood.len(), 1, "the first request's entry alone");
 }
 
 /// With no entry that the store shows, the worker calls no `answer` and stops the run.
@@ -782,18 +814,7 @@ fn what_is_no_decision_of_the_host_leaves_no_entry() {
     world.rig.kernel.register_wait(&other, foreign).unwrap();
     for wire in [Denied, Invalid, Invalid, WrongTask, Busy] {
         if wire == Busy {
-            for _ in 0..8 {
-                let task = world.rig.task(world.task).0;
-                let rows = world.rig.worker_store();
-                let key = Key::Task(world.task);
-                let bump = move || {
-                    let row = rows.get(&key).unwrap().unwrap();
-                    let expect = Expect::Version(row.version());
-                    let put = Transaction::new().put(Record::Task(task), expect);
-                    assert_eq!(rows.commit(put), Ok(()));
-                };
-                world.store.before_commit(bump);
-            }
+            world.contend();
         }
         let (reply, stood) = world.answered();
         assert_eq!(reply, RunReply::Refused(wire));
