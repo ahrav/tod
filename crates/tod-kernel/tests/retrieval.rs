@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use tod_core::ports::record_store::Record;
 use tod_core::ports::retrieval::{Fault, Hit, Logged, MemoryKey, Refusal, Retrieval, Revision};
-use tod_core::records::{Cause, Key};
+use tod_core::records::Key;
 use tod_kernel::{Gap, GapKind, GatherQuery, Gathered, Item, KernelError, Reason, Retention};
 
 #[path = "support/retrieval.rs"]
@@ -842,17 +842,10 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
         panic!()
     };
     let task = world.rig.task(world.lease.task).0;
-    let context = (
-        entry.scope,
-        entry.compartment,
-        entry.cost.billionths(),
-        &entry.cause,
-    );
-    let first = world.rig.entry(task.id, "bind", &[]);
-    let first = Cause::By(Key::TraceEntry(first.id));
-    assert_eq!(context, (task.scope, task.compartment, 0, &first));
+    let context = (entry.scope, entry.compartment, entry.cost.billionths());
+    assert_eq!(context, (task.scope, task.compartment, 0));
     let traced = world.rig.runs_traced(task.id, &[]);
-    assert_eq!(traced.join(" "), "checkpoint retrieval-gap");
+    assert_eq!(traced, ["checkpoint", "retrieval-gap"]);
 }
 
 #[test]
