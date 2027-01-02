@@ -7,6 +7,7 @@ use super::*;
 
 const CANARY: &[u8] = b"canary-745";
 const KEPT: usize = 2_048;
+const OLDER: &[u8] = b"an older session's";
 
 struct Failing(Sessions);
 
@@ -52,8 +53,9 @@ fn the_line_of_a_failed_session_says_how_its_program_ended() {
     guarded("the built peer", || {
         let mut failing = Failing::new("words-ends", &[]);
         let none = Path::new("/");
-        for _ in 0..100 {
-            failing.runs("exit 3", none, "failed program=exit-3");
+        for status in [3; 100].into_iter().chain([4]) {
+            let says = format!("failed program=exit-{status}");
+            failing.runs(&format!("exit {status}"), none, &says);
         }
         // The program's output stays open until the program is a zombie, so the link's look finds it ended.
         let killed =
@@ -72,10 +74,11 @@ fn the_last_2048_bytes_of_the_error_stream_take_the_place_of_the_task_s_older_fi
     guarded("the built peer", || {
         let mut failing = Failing::new("words-file", &[Act::End("max_tokens".to_owned())]);
         let (file, spoken) = (errors(&failing.0), failing.beside("spoken"));
-        fs::write(&file, "an older session's").expect("the older file");
+        fs::write(&file, OLDER).expect("the older file");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("its mode");
+        let older = File::open(&file).expect("the older file");
         failing.says("max_tokens");
-        assert_eq!(failing.kept(), Some(b"an older session's".to_vec()));
+        assert_eq!(failing.kept().as_deref(), Some(OLDER));
         let mut bytes: Vec<u8> = (0..=u8::MAX).cycle().take(5_000).collect();
         let cut = bytes.len() - KEPT;
         bytes[cut - 5..][..CANARY.len()].copy_from_slice(CANARY);
@@ -85,6 +88,8 @@ fn the_last_2048_bytes_of_the_error_stream_take_the_place_of_the_task_s_older_fi
         assert_eq!(failing.kept().as_deref(), Some(&bytes[cut..]));
         let mode = fs::metadata(&file).expect("the file").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        let older = std::io::read_to_string(older).expect("the older file reads");
+        assert_eq!(older.as_bytes(), OLDER, "the words stand in a new file");
         failing.runs("exit 3", &spoken, ended);
         assert!(!file.exists(), "no file of an earlier session");
         fs::create_dir(&file).expect("a directory in the file's place");
@@ -100,28 +105,26 @@ fn a_full_pipe_stops_no_program_and_a_process_left_behind_holds_no_link() {
     guarded("the built peer", || {
         let mut failing = Failing::new("words-stays", &[]);
         let (spoken, gate) = (failing.beside("spoken"), failing.beside("gate"));
-        let bytes: Vec<u8> = (0..=250).cycle().take(300_000).collect();
+        // A pipe of 16 pages of 64 KiB holds 1,048,576 bytes.
+        let bytes: Vec<u8> = (0..=250).cycle().take(2_000_000).collect();
         fs::write(&spoken, &bytes).expect("the program's words");
         let ended = "failed program=exit-3";
         failing.runs("cat \"$0\" >&2; echo >wrote; exit 3", &spoken, ended);
         let place = failing.0.settings.working.join(task().to_string());
         assert!(place.join("wrote").exists(), "the program went on");
-        assert_eq!(
-            failing.kept().as_deref(),
-            Some(&bytes[bytes.len() - KEPT..])
-        );
+        let last = Some(&bytes[bytes.len() - KEPT..]);
+        assert_eq!(failing.kept().as_deref(), last);
         let made = Command::new("mkfifo").arg(&gate).status();
         assert!(made.expect("the program mkfifo").success());
         let silent = "echo last >&2; cat \"$0\" </dev/null >/dev/null & exit 3";
         failing.runs(silent, &gate, ended);
-        drop(
-            File::options()
-                .write(true)
-                .open(&gate)
-                .expect("the process left behind"),
-        );
-        // `yes` writes until the link's exit closes the pipe.
-        failing.runs("yes </dev/null >&2 & exit 3", &gate, ended);
+        let released = File::options().write(true).open(&gate);
+        drop(released.expect("the process left behind"));
+        // The process left behind has written ahead of the program's end, and it writes until the link's exit closes the
+        // pipe.
+        let writes = "while echo y; do echo >spoke; done </dev/null >&2 & until test -e spoke; do :; done; exit 3";
+        failing.runs(writes, &gate, ended);
+        assert!(failing.kept().is_some_and(|kept| kept.starts_with(b"y\n")));
         failing.0.finish();
     });
 }
@@ -138,30 +141,37 @@ fn a_link_at_the_file_s_name_is_never_followed() {
     failing.0.finish();
 }
 
-/// The image of the peer's link is a script that writes the frames of `<image>.frames`.
+/// The image of the peer's link is a script that writes the frames of `<image>.frames` and ends by `<image>.end`.
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
-fn a_failed_frame_out_of_its_form_ends_the_session_as_frame_and_writes_no_file() {
-    let name = "triage_arm::last_words::a_failed_frame_out_of_its_form_ends_the_session_as_frame_and_writes_no_file";
-    if support::role().is_some() {
+fn a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file() {
+    let name = "triage_arm::last_words::a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file";
+    if let Some((role, _)) = support::role() {
+        if role == "full" {
+            let (rlim_cur, rlim_max) = (1_000, 1_000);
+            let most = libc::rlimit { rlim_cur, rlim_max };
+            // SAFETY: `signal` takes the system's own ignoring action.
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+            // SAFETY: `setrlimit` reads `most` alone.
+            let set = unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const most) };
+            assert_eq!(set, 0, "a write past 1,000 bytes of a file fails");
+        }
         let root = std::env::current_dir().expect("the case's root");
-        let link = LinkProcess {
-            image: root.join("link"),
-            words: Vec::new(),
-        };
+        let (image, words) = (root.join("link"), Vec::new());
         let inputs = Inputs {
             file: root.join("inputs"),
             task: task(),
             errors: Some(root.join("errors")),
         };
-        let ended = host::run(link, None, Some(inputs), true);
+        let ended = host::run(LinkProcess { image, words }, None, Some(inputs), true);
         eprintln!("{}", ended.line().expect("an ending with no step"));
         exit(0);
     }
     let case = Case::new("words-frame");
     let at = |name: &str| case.root().join(name);
     fs::write(at("inputs"), bundled().1.into_bytes()).expect("the inputs file");
-    fs::write(at("link"), "#!/bin/sh\nexec cat \"$0.frames\"\n").expect("the link's script");
+    let script = "#!/bin/sh\ncat \"$0.frames\"\n. \"$0.end\"\n";
+    fs::write(at("link"), script).expect("the link's script");
     fs::set_permissions(at("link"), fs::Permissions::from_mode(0o700)).expect("its mode");
     let replies = [
         RunReply::WakeContext(bundled().0),
@@ -173,19 +183,32 @@ fn a_failed_frame_out_of_its_form_ends_the_session_as_frame_and_writes_no_file()
         let length = u32::try_from(5 + words.len()).expect("a length of 32 bits");
         [&[5], &length.to_le_bytes()[..], &[kind, 3, 0, 0, 0], words].concat()
     };
-    for (frames, word, file) in [
-        (frame(0, &[7; KEPT + 1]), "frame", None),
-        (frame(3, CANARY), "frame", None),
-        ([&frame(0, CANARY)[..], b"x"].concat(), "frame", None),
-        (frame(0, CANARY), "failed program=exit-3", Some(CANARY)),
+    let (trailed, stopped) = (
+        [&frame(0, CANARY)[..], b"x"].concat(),
+        b"\x02\x01\0\0\0\x02",
+    );
+    let (stays, exited) = (Some(OLDER), "failed program=exit-3");
+    for (role, frames, end, word, file) in [
+        ("peer", frame(0, &[7; KEPT + 1]), "exit", "frame", stays),
+        ("peer", frame(3, CANARY), "exit", "frame", stays),
+        ("peer", trailed, "exit", "frame", stays),
+        ("peer", frame(0, CANARY), "exit 1", "link", stays),
+        ("peer", frame(0, CANARY), "kill -9 $$", "link", stays),
+        // The status of a link decides nothing behind a frame of another kind.
+        ("peer", stopped.to_vec(), "exit 1", "max_tokens", stays),
+        ("peer", frame(0, CANARY), "exit", exited, Some(CANARY)),
+        ("full", frame(0, &[7; KEPT]), "exit", exited, None),
     ] {
-        fs::write(at("link.frames"), &frames).expect("the link's frames");
-        let mut peer = support::rerun(name, "peer", case.root(), &[]);
+        fs::write(at("link.frames"), frames).expect("the link's frames");
+        fs::write(at("link.end"), end).expect("the link's end");
+        fs::write(at("errors"), OLDER).expect("the older file");
+        let mut peer = support::rerun(name, role, case.root(), &[]);
         peer.stdin(File::open(at("replies")).expect("the peer's input"));
         let ran = guarded("the peer", move || peer.stdout(Stdio::null()).output());
         let errors = String::from_utf8(ran.expect("the peer's exit").stderr);
-        assert_eq!(errors.expect("a text"), line(task(), word), "{frames:?}");
-        assert_eq!(fs::read(at("errors")).ok().as_deref(), file, "{frames:?}");
+        assert_eq!(errors.expect("a text"), line(task(), word), "{end}");
+        assert_eq!(fs::read(at("errors")).ok().as_deref(), file, "{word} {end}");
+        assert_eq!(at("errors").exists(), file.is_some(), "{role} {end}");
     }
     case.finish();
 }

@@ -114,8 +114,8 @@ impl Hosting for Script {
         Ok((io::sink(), Cursor::new(self.frames()), ()))
     }
 
-    fn end((): ()) -> io::Result<()> {
-        Ok(())
+    fn end((): ()) -> io::Result<bool> {
+        Ok(true)
     }
 }
 

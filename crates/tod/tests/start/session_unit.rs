@@ -101,7 +101,7 @@ impl Scripted {
             let (input, mut output, client) = unit.start()?;
             drop(input);
             output.read_to_end(&mut Vec::new())?;
-            SessionUnit::end(client)
+            SessionUnit::end(client).map(drop)
         })
     }
 
@@ -731,13 +731,13 @@ fn a_sessions_client_words_hold_no_byte_of_a_file_in_the_session_directory() {
 }
 
 #[test]
-fn the_units_wait_collects_its_client_and_its_exit_status_decides_nothing() {
+fn the_units_wait_collects_its_client_and_says_whether_it_ended_with_success() {
     for script in ["exit 0", "exit 1", "kill -9 $$"] {
         let client = Command::new("/bin/sh").args(["-c", script]).spawn();
         let client = client.expect("a shell starts");
         let identity = crate::peer::identity::Identity::of(client.id());
         let waited = guarded("the wait for the client", move || SessionUnit::end(client));
         assert!(identity.gone(), "{script}: the client is collected");
-        assert!(waited.is_ok(), "{script}: {waited:?}");
+        assert_eq!(waited.ok(), Some(script == "exit 0"), "{script}");
     }
 }

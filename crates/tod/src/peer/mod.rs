@@ -36,8 +36,9 @@ pub trait Hosting {
     }
 
     fn start(self) -> io::Result<(Self::Input, Self::Output, Self::Child)>;
-    /// `end` waits for the child's exit. The caller drops `Input` and `Output` first.
-    fn end(child: Self::Child) -> io::Result<()>;
+    /// `end` waits for the child's exit and returns whether the child ended with success. The caller drops `Input` and
+    /// `Output` first.
+    fn end(child: Self::Child) -> io::Result<bool>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,18 +214,19 @@ pub fn run_course<H: Hosting>(
                 })
             }
             State::EndTaken(session, end, document) => match session.end_behind_frame() {
-                Ok(()) => {
+                Ok(_) => {
                     let exit = State::NoResult(Cause::Turn(end));
                     shell.hand(&mut host, Event::Ended(end, document), exit)
                 }
                 Err(cause) => State::Broken(cause),
             },
             State::FailedTaken(session, ended, words) => match session.end_behind_frame() {
-                Ok(()) => {
+                Ok(true) => {
                     shell.words = Some(words);
                     let failed = Event::Ended(TurnEnd::Failed, Vec::new());
                     shell.hand(&mut host, failed, State::NoResult(Cause::Program(ended)))
                 }
+                Ok(false) => State::Broken(Cause::Link),
                 Err(cause) => State::Broken(cause),
             },
             State::Broken(cause) => {
@@ -316,7 +318,7 @@ impl<H: Hosting> Session<H> {
         let _ = H::end(self.child);
     }
 
-    fn end_behind_frame(mut self) -> Result<(), Cause> {
+    fn end_behind_frame(mut self) -> Result<bool, Cause> {
         drop(self.input);
         let rest = self.output.read_exact(&mut [0]);
         drop(self.output);
@@ -459,8 +461,8 @@ impl Hosting for LinkProcess {
         piped(&mut link)
     }
 
-    fn end(mut link: Child) -> io::Result<()> {
-        link.wait().map(drop)
+    fn end(mut link: Child) -> io::Result<bool> {
+        link.wait().map(|status| status.success())
     }
 }
 
@@ -495,7 +497,7 @@ mod tests {
     use super::{
         Cause, Course, Ended, Event, HostSide, Hosting, LinkProcess, Move, finish, run_course,
     };
-    use crate::link::{TurnEnd, write_call, write_end};
+    use crate::link::{ProgramEnd, TurnEnd, write_call, write_end};
 
     fn context() -> WakeContext {
         let at = Timestamp::from_millis(5);
@@ -614,9 +616,9 @@ mod tests {
             Ok((io::sink(), output, (self.waited, self.ended)))
         }
 
-        fn end((waited, ended): Self::Child) -> io::Result<()> {
+        fn end((waited, ended): Self::Child) -> io::Result<bool> {
             ended.set(true);
-            waited.map_or(Ok(()), |kind| Err(kind.into()))
+            waited.map_or(Ok(true), |kind| Err(kind.into()))
         }
     }
 
@@ -667,6 +669,9 @@ mod tests {
         let turn = Cause::Turn(TurnEnd::EndTurn);
         let call_denied = Cause::Call(RunRefusal::Denied);
         assert_eq!(seen(&end, None, None, None, turn), framed);
+        let words = b"\x05\x06\0\0\0\0\x03\0\0\0w";
+        let program = Cause::Program(ProgramEnd::Exit(3));
+        assert_eq!(seen(words, None, None, None, program), failed);
         assert_eq!(seen(&[], None, None, None, Cause::Link), failed);
         assert_eq!(seen(&longer, None, None, None, Cause::Frame), failed);
         assert_eq!(seen(&end, broken, None, None, Cause::Link), failed);
@@ -686,8 +691,8 @@ mod tests {
             Ok((io::sink(), io::Cursor::new(self.0), ()))
         }
 
-        fn end((): ()) -> io::Result<()> {
-            Ok(())
+        fn end((): ()) -> io::Result<bool> {
+            Ok(true)
         }
     }
 

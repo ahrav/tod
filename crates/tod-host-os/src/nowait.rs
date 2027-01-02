@@ -1,9 +1,10 @@
 #[cfg(unix)]
-use std::{io, os::fd::BorrowedFd};
+use std::io::{self, PipeReader, PipeWriter};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, BorrowedFd};
 
 #[cfg(target_os = "linux")]
 pub fn send(socket: BorrowedFd<'_>, bytes: &[u8]) -> io::Result<usize> {
-    use std::os::fd::AsRawFd;
     // SAFETY: The slice keeps `bytes.len()` bytes at `bytes.as_ptr()` valid for reading throughout `libc::send`.
     // `libc::send` treats the buffer as read-only and reads at most `bytes.len()` bytes. The borrow of `socket`
     // keeps the descriptor open throughout the call.
@@ -26,20 +27,17 @@ pub fn send(_: BorrowedFd<'_>, _: &[u8]) -> io::Result<usize> {
 /// Waits for write readiness or a terminal event. The caller's write reports the outcome.
 #[cfg(unix)]
 pub fn wait_writable(fd: BorrowedFd<'_>) -> io::Result<()> {
-    poll(fd, libc::POLLOUT, -1).map(drop)
+    poll(fd, libc::POLLOUT)
 }
 
-/// Returns whether the next read of `fd` returns at once. With `wait`, `readable` blocks until that holds or `poll`
-/// fails.
+/// Waits for read readiness or a terminal event. The caller's read reports the outcome.
 #[cfg(unix)]
-#[must_use]
-pub fn readable(fd: BorrowedFd<'_>, wait: bool) -> bool {
-    poll(fd, libc::POLLIN, if wait { -1 } else { 0 }).unwrap_or(false)
+pub fn wait_readable(fd: BorrowedFd<'_>) -> io::Result<()> {
+    poll(fd, libc::POLLIN)
 }
 
 #[cfg(unix)]
-fn poll(fd: BorrowedFd<'_>, events: libc::c_short, timeout: libc::c_int) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
+fn poll(fd: BorrowedFd<'_>, events: libc::c_short) -> io::Result<()> {
     let mut event = libc::pollfd {
         fd: fd.as_raw_fd(),
         events,
@@ -47,15 +45,36 @@ fn poll(fd: BorrowedFd<'_>, events: libc::c_short, timeout: libc::c_int) -> io::
     };
     loop {
         // SAFETY: `event` is one writable pollfd and `fd` keeps its descriptor open throughout the call.
-        let found = unsafe { libc::poll(&mut event, 1, timeout) };
-        if found >= 0 {
-            return Ok(found > 0);
+        if unsafe { libc::poll(&mut event, 1, -1) } > 0 {
+            return Ok(());
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
     }
+}
+
+/// A pipe whose read end answers `WouldBlock` where the pipe is empty and a write end is open. The write end blocks.
+#[cfg(unix)]
+pub fn pipe() -> io::Result<(PipeReader, PipeWriter)> {
+    let (output, input) = io::pipe()?;
+    let mut on: libc::c_int = 1;
+    // SAFETY: `FIONBIO` reads the one integer `on`, and `output` keeps its descriptor open throughout the call.
+    if unsafe { libc::ioctl(output.as_raw_fd(), libc::FIONBIO, &raw mut on) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((output, input))
+}
+
+/// The count of bytes that `fd` holds for its next reads, or 0 where the system refuses the count.
+#[cfg(unix)]
+#[must_use]
+pub fn held(fd: BorrowedFd<'_>) -> u64 {
+    let mut held: libc::c_int = 0;
+    // SAFETY: `FIONREAD` writes the one integer `held`, and `fd` keeps its descriptor open throughout the call.
+    unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &raw mut held) };
+    held.try_into().unwrap_or_default()
 }
 
 #[must_use]
@@ -74,15 +93,17 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn a_pipe_is_readable_with_a_byte_or_at_its_end_and_an_empty_one_is_not() {
-        let (mut output, mut input) = std::io::pipe().unwrap();
-        assert!(!super::readable(output.as_fd(), false));
-        input.write_all(b"x").unwrap();
-        assert!(super::readable(output.as_fd(), true));
-        output.read_exact(&mut [0]).unwrap();
-        assert!(!super::readable(output.as_fd(), false));
+    fn a_pipe_counts_what_it_holds_and_its_read_end_waits_for_no_byte() {
+        let (mut output, mut input) = super::pipe().unwrap();
+        let empty = output.read(&mut [0]).map_err(|error| error.kind());
+        assert_eq!(empty, Err(ErrorKind::WouldBlock));
+        input.write_all(b"ab").unwrap();
+        super::wait_readable(output.as_fd()).unwrap();
+        assert_eq!(super::held(output.as_fd()), 2);
+        output.read_exact(&mut [0; 2]).unwrap();
         drop(input);
-        assert!(super::readable(output.as_fd(), false));
+        super::wait_readable(output.as_fd()).unwrap();
+        assert_eq!(output.read(&mut [0]).unwrap(), 0, "the stream's end");
     }
 
     #[test]

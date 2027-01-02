@@ -73,9 +73,10 @@ mod wire {
             new.write(true).create_new(true).mode(0o600);
             // A failed write changes neither the run's line nor its end.
             if !words.is_empty()
-                && let Ok(mut file) = new.open(file)
+                && let Ok(mut new) = new.open(&file)
+                && new.write_all(&words).is_err()
             {
-                let _ = file.write_all(&words);
+                let _ = fs::remove_file(file);
             }
         }
         match (ended, task) {

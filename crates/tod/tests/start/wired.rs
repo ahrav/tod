@@ -187,9 +187,9 @@ impl Hosting for KilledAheadOfItsStep {
         Ok((io::sink(), Cursor::new(frames), ()))
     }
 
-    fn end((): ()) -> io::Result<()> {
+    fn end((): ()) -> io::Result<bool> {
         peer::kill9_self();
-        Ok(())
+        Ok(true)
     }
 }
 

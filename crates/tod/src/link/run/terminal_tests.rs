@@ -1,19 +1,30 @@
 use super::*;
 use crate::link::{LinkFrame, read_link, write_call};
+use std::io::{Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, TryLockError, mpsc};
 use std::time::Duration;
 
+fn errors(stream: impl Into<OwnedFd>) -> Errors {
+    let (stream, kept) = (stream.into().into(), Mutex::default());
+    Errors { stream, kept }
+}
+
 #[test]
 fn a_peer_that_receives_the_complete_end_cannot_claim_the_exit_or_append_a_call() {
+    let end = LinkFrame::End(TurnEnd::EndTurn, b"{}".to_vec());
+    received(b"\x02\x03\x00\x00\x00\x01{}", end);
+    let (ended, words) = (ProgramEnd::Exit(3), b"w".to_vec());
+    let failed = LinkFrame::Failed { ended, words };
+    received(b"\x05\x06\x00\x00\x00\x00\x03\x00\x00\x00w", failed);
+}
+
+fn received(frame: &[u8], expected: LinkFrame) {
     let (mut output, pipe) = io::pipe().unwrap();
     let session = Arc::new(Session {
         output: Mutex::new(File::from(OwnedFd::from(pipe))),
         program: Mutex::new(None),
-        errors: Errors {
-            stream: File::open("/dev/null").unwrap(),
-            kept: Mutex::default(),
-        },
+        errors: errors(File::open("/dev/null").unwrap()),
         place: PathBuf::new(),
     });
     let publishing = session.output.lock().unwrap();
@@ -28,7 +39,7 @@ fn a_peer_that_receives_the_complete_end_cannot_claim_the_exit_or_append_a_call(
         ));
         pending.send(()).unwrap();
         let end = read_link(&mut output);
-        assert_eq!(end, Ok(LinkFrame::End(TurnEnd::EndTurn, b"{}".to_vec())));
+        assert_eq!(end, Ok(expected));
         at_exit.recv_timeout(Duration::from_secs(10)).unwrap();
         let outside = matches!(peer.program.try_lock(), Err(TryLockError::WouldBlock));
         let appended = match peer.output.try_lock() {
@@ -43,7 +54,7 @@ fn a_peer_that_receives_the_complete_end_cannot_claim_the_exit_or_append_a_call(
         rest
     });
     queued.recv_timeout(Duration::from_secs(10)).unwrap();
-    session.publish(publishing, b"\x02\x03\x00\x00\x00\x01{}", |status| {
+    session.publish(publishing, frame, |status| {
         assert_eq!(status, Exit::Ran);
         exiting.send(()).unwrap();
         let (outside_blocked, appended) = attempted.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -71,25 +82,33 @@ fn signal_9_reads_as_the_links_kill_unless_the_program_had_ended_ahead_of_it() {
 
 #[test]
 fn the_words_still_in_the_pipe_are_taken_while_another_process_holds_the_stream_open() {
-    let (output, mut held) = io::pipe().unwrap();
-    let bytes: Vec<u8> = (0..=250).cycle().take(5_000).collect();
+    let (errors, mut held) = Errors::piped().unwrap();
+    // A pipe of one page of 4,096 bytes takes the whole write.
+    let bytes: Vec<u8> = (0..=250).cycle().take(3_000).collect();
     held.write_all(&bytes).unwrap();
-    let errors = Errors {
-        stream: File::from(OwnedFd::from(output)),
-        kept: Mutex::default(),
-    };
     assert_eq!(*errors.rest(), bytes[bytes.len() - WORDS_MAX..]);
 }
 
-/// `rest` stops at `PIPE_MAX` bytes and leaves the others, so a process left behind that writes on holds no link.
+/// Another reader of the stream can take the byte that the wait saw.
 #[test]
-fn the_read_behind_the_programs_end_stops_at_its_bound() {
-    let errors = Errors {
-        stream: File::open(std::env::current_exe().unwrap()).unwrap(),
-        kept: Mutex::default(),
-    };
-    drop(errors.rest());
-    assert!(errors.take(&mut errors.kept()), "bytes behind the bound");
+fn a_read_of_an_empty_error_stream_returns_at_once_and_the_stream_goes_on() {
+    let (errors, _held) = Errors::piped().unwrap();
+    let (sender, returned) = mpsc::channel();
+    thread::spawn(move || sender.send(errors.take(&mut errors.kept(), PIECE)));
+    assert_eq!(returned.recv_timeout(Duration::from_secs(10)), Ok(true));
+}
+
+/// A file of `/proc` counts 0 bytes and gives a read its text, so the text stands for bytes written behind the count.
+#[test]
+fn the_read_behind_the_programs_end_takes_what_the_stream_held_and_no_more() {
+    let uncounted = File::open("/proc/self/status").unwrap();
+    assert_eq!(*errors(uncounted).rest(), b"");
+    let mut image = File::open(std::env::current_exe().unwrap()).unwrap();
+    let mut last = [0; WORDS_MAX];
+    image.seek(SeekFrom::End(-2_048)).unwrap();
+    image.read_exact(&mut last).unwrap();
+    image.seek(SeekFrom::End(-2_000_000)).unwrap();
+    assert!(*errors(image).rest() == last, "the last of 2,000,000 bytes");
 }
 
 #[test]

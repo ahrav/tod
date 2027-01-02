@@ -27,7 +27,7 @@ impl Hosting for Unwaited {
         Ok((io::sink(), Cursor::new(self.0), ()))
     }
 
-    fn end((): ()) -> io::Result<()> {
+    fn end((): ()) -> io::Result<bool> {
         Err(io::ErrorKind::Other.into())
     }
 }
@@ -130,9 +130,9 @@ impl Hosting for UnreadBehindTheEnd {
         Ok((io::sink(), frame.chain(Unread), self.0))
     }
 
-    fn end(log: Log) -> io::Result<()> {
+    fn end(log: Log) -> io::Result<bool> {
         log.push(Entry::Ended);
-        Ok(())
+        Ok(true)
     }
 }
 

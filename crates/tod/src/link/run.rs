@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, ErrorKind, PipeWriter, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
@@ -55,17 +55,14 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
     let (listener, port) = http::link_listener(link.port).map_err(|_| Unstarted::Listener)?;
     let output = io::stdout().as_fd().try_clone_to_owned();
     let output = output.map_err(|_| Unstarted::Program)?;
-    let mut program = started(&link, port).map_err(|_| Unstarted::Program)?;
+    let (errors, stream) = Errors::piped().map_err(|_| Unstarted::Program)?;
+    let mut program = started(&link, port, stream).map_err(|_| Unstarted::Program)?;
     let mut input = program.stdin.take().expect("a piped input");
     let lines = program.stdout.take().expect("a piped output");
-    let errors = program.stderr.take().expect("a piped error stream");
     let session = Arc::new(Session {
         output: Mutex::new(File::from(output)),
         program: Mutex::new(Some(program)),
-        errors: Errors {
-            stream: OwnedFd::from(errors).into(),
-            kept: Mutex::default(),
-        },
+        errors,
         place: link.place,
     });
     let following = Arc::clone(&session);
@@ -99,7 +96,7 @@ fn admitted(status: &str, output: &mut impl Write, input: &mut impl Read) -> Res
     Err(Unstarted::Unadmitted)
 }
 
-fn started(link: &Link, port: u16) -> io::Result<Child> {
+fn started(link: &Link, port: u16, errors: PipeWriter) -> io::Result<Child> {
     let port = port.to_string();
     let ported = |text: &String| text.replace("{port}", &port);
     let pairs = link.pairs.iter();
@@ -112,46 +109,54 @@ fn started(link: &Link, port: u16) -> io::Result<Child> {
         .current_dir(&link.place)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(errors)
         .spawn()
 }
 
-const PIECE: usize = 4_096;
-/// The greatest size that Linux by default lets a process with no privilege give a pipe.
-const PIPE_MAX: usize = 1 << 20;
+/// The most bytes that `follow` takes with `kept` locked once.
+const PIECE: u64 = 4_096;
 
-/// The program's error stream and the last `WORDS_MAX` bytes read from it.
+/// The program's error stream and the last `WORDS_MAX` bytes read from it. No read of `stream` waits for a byte.
 struct Errors {
     stream: File,
     kept: Mutex<Vec<u8>>,
 }
 
 impl Errors {
+    /// Returns the write end for the program.
+    fn piped() -> io::Result<(Self, PipeWriter)> {
+        let (stream, errors) = nowait::pipe()?;
+        let (stream, kept) = (OwnedFd::from(stream).into(), Mutex::default());
+        Ok((Self { stream, kept }, errors))
+    }
+
     fn kept(&self) -> MutexGuard<'_, Vec<u8>> {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// `follow` waits for the stream with `kept` unlocked, so `rest` never waits for a program that writes nothing.
     fn follow(&self) {
-        while nowait::readable(self.stream.as_fd(), true) && self.take(&mut self.kept()) {}
+        while nowait::wait_readable(self.stream.as_fd()).is_ok()
+            && self.take(&mut self.kept(), PIECE)
+        {}
     }
 
-    fn take(&self, kept: &mut Vec<u8>) -> bool {
-        let mut piece = [0; PIECE];
-        let Ok(length @ 1..) = (&self.stream).read(&mut piece) else {
-            return false;
-        };
-        kept.extend_from_slice(&piece[..length]);
+    /// Takes at most `most` bytes that the stream holds, and returns whether the stream goes on.
+    fn take(&self, kept: &mut Vec<u8>, most: u64) -> bool {
+        // `read_to_end` tries an interrupted read again, and keeps what it read ahead of an error.
+        let read = (&self.stream).take(most).read_to_end(kept);
         kept.drain(..kept.len().saturating_sub(WORDS_MAX));
-        true
+        match read {
+            Ok(length) => length as u64 == most,
+            Err(error) => error.kind() == ErrorKind::WouldBlock,
+        }
     }
 
-    /// `rest` takes what the pipe holds behind the program's end and stops at `PIPE_MAX` bytes, since a process that the
-    /// program left behind can write on.
+    /// `rest` takes what the stream holds behind the program's end, by one count, since a process that the program left
+    /// behind can write on.
     fn rest(&self) -> MutexGuard<'_, Vec<u8>> {
         let mut kept = self.kept();
-        let mut held = || nowait::readable(self.stream.as_fd(), false) && self.take(&mut kept);
-        let _emptied = (0..PIPE_MAX / PIECE).all(|_| held());
+        self.take(&mut kept, nowait::held(self.stream.as_fd()));
         kept
     }
 }

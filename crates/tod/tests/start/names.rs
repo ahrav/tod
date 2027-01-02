@@ -117,9 +117,9 @@ impl Hosting for ScriptedUnit {
         Ok((answers, Cursor::new(frames), self.log))
     }
 
-    fn end(log: Log) -> io::Result<()> {
+    fn end(log: Log) -> io::Result<bool> {
         log.push(Entry::Ended);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -399,8 +399,8 @@ impl Hosting for LiveLink {
         Ok((input, output, link))
     }
 
-    fn end(mut link: Child) -> io::Result<()> {
-        link.wait().map(drop)
+    fn end(mut link: Child) -> io::Result<bool> {
+        link.wait().map(|status| status.success())
     }
 }
 

@@ -170,14 +170,14 @@ impl Hosting for ScriptedLink {
         Ok((input, output, playing))
     }
 
-    fn end(playing: Playing) -> io::Result<()> {
+    fn end(playing: Playing) -> io::Result<bool> {
         if let Some(mut answers) = playing.answers {
             io::copy(&mut answers, &mut io::sink())?;
         }
         let written = playing.writes.join();
         drop(written.expect("the link's writes return"));
         playing.log.push(Entry::Ended);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -448,14 +448,14 @@ fn a_peer_with_no_hosting_reads_the_contexts_reply_ahead_of_its_refusal() {
 }
 
 #[test]
-fn the_links_wait_collects_it_and_its_exit_status_decides_nothing() {
+fn the_links_wait_collects_it_and_says_whether_it_ended_with_success() {
     for script in ["exit 0", "exit 1", "kill -9 $$"] {
         let link = Command::new("/bin/sh").args(["-c", script]).spawn();
         let link = link.expect("a shell starts");
         let identity = Identity::of(link.id());
         let waited = guarded("the wait for the link", move || LinkProcess::end(link));
         assert!(identity.gone(), "{script}: the link is collected");
-        assert!(waited.is_ok(), "{script}: {waited:?}");
+        assert_eq!(waited.ok(), Some(script == "exit 0"), "{script}");
     }
 }
 
@@ -666,7 +666,7 @@ impl Hosting for BrokenLink {
         Ok((io::sink(), io::Cursor::new(end(TurnEnd::EndTurn)), self.log))
     }
 
-    fn end(log: Log) -> io::Result<()> {
+    fn end(log: Log) -> io::Result<bool> {
         log.push(Entry::Ended);
         Err(io::ErrorKind::Other.into())
     }
@@ -725,7 +725,7 @@ impl Hosting for TurnLink {
         Ok((input, output, playing))
     }
 
-    fn end(playing: Playing) -> io::Result<()> {
+    fn end(playing: Playing) -> io::Result<bool> {
         ScriptedLink::end(playing)
     }
 }

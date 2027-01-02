@@ -131,7 +131,7 @@ pub const CARRY_USAGE: &str = "usage: tod carry <directory> [<path word>]";
 
 pub const LINK_USAGE: &str = "usage: tod link <session directory> <working place> [--port <port>] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
-pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id> [--errors <file named by the same id>]] [<name>=<value>]... -- <absolute program path> [<word>]...";
+pub const PEER_USAGE: &str = "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id> [--errors <another file named by the same id>]] [<name>=<value>]... -- <absolute program path> [<word>]...";
 
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
@@ -216,7 +216,9 @@ fn peer(args: &[OsString]) -> Option<Line> {
             Some("--inputs") if inputs.is_none() => inputs = Some(inputs_of(value)?),
             Some("--errors") => {
                 let (own, held) = (inputs_of(value)?, inputs.as_mut()?);
-                if own.task != held.task || held.errors.replace(own.file).is_some() {
+                // On one path for both, a program's words would take the place of the run's inputs.
+                let apart = own.task == held.task && own.file != held.file;
+                if !apart || held.errors.replace(own.file).is_some() {
                     return None;
                 }
             }
@@ -744,15 +746,16 @@ mod tests {
                 assert_eq!(line(words(&own)), Ok(read), "{own:?}");
             }
         }
-        let other = format!(
-            "/e/{}",
-            TaskId::mint(Timestamp::from_millis(1), 0xabd).unwrap()
-        );
+        let other = TaskId::mint(Timestamp::from_millis(1), 0xabd).unwrap();
+        let other = format!("/e/{other}");
+        let (own, spelled) = (format!("/e/{task}"), format!("/i/.//{task}"));
         let mut refused = vec![
-            vec!["--errors", &*file],
+            vec!["--errors", &*own],
+            [&good[..2], &["--errors", &file]].concat(),
+            [&good[..2], &["--errors", &spelled]].concat(),
             [&good[..2], &["--errors", &other]].concat(),
             [&good[..2], &["--errors", "/e/none"]].concat(),
-            [&good[..2], &["--errors", &file, "--errors", &file]].concat(),
+            [&good[..2], &["--errors", &own, "--errors", &own]].concat(),
             [&unit[..], &["--inputs", "/i/none"]].concat(),
             [&good[..], &good[..2]].concat(),
             vec!["--inputs", "/i/none"],
@@ -770,7 +773,7 @@ mod tests {
         }
         assert_eq!(
             PEER_USAGE,
-            "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id> [--errors <file named by the same id>]] [<name>=<value>]... -- <absolute program path> [<word>]..."
+            "usage: tod peer <session directory> <working place> [(--wrap <word>)... --hide <directory> --cover <directory> [--show <path>]...] [--inputs <file named by a task id> [--errors <another file named by the same id>]] [<name>=<value>]... -- <absolute program path> [<word>]..."
         );
     }
 

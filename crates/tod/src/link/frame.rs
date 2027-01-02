@@ -109,8 +109,8 @@ fn failed(body: &[u8]) -> Result<LinkFrame, FrameFault> {
     let (&[kind, ref number @ ..], words) =
         body.split_first_chunk::<ENDED>().ok_or(FrameFault::Bound)?;
     let ended = match (kind, i32::from_le_bytes(*number)) {
-        (0, status) => ProgramEnd::Exit(status),
-        (1, signal) => ProgramEnd::Signal(signal),
+        (0, status @ 0..=255) => ProgramEnd::Exit(status),
+        (1, signal @ 1..=64) => ProgramEnd::Signal(signal),
         (2, 0) => ProgramEnd::Killed,
         _ => return Err(FrameFault::End),
     };
@@ -234,8 +234,10 @@ mod tests {
     #[test]
     fn each_of_the_three_ends_of_a_program_reads_as_itself_and_a_fourth_is_refused() {
         for (body, ended) in [
-            ([0, 3, 0, 0, 0], ProgramEnd::Exit(3)),
-            ([1, 9, 0, 0, 0], ProgramEnd::Signal(9)),
+            ([0, 0, 0, 0, 0], ProgramEnd::Exit(0)),
+            ([0, 255, 0, 0, 0], ProgramEnd::Exit(255)),
+            ([1, 1, 0, 0, 0], ProgramEnd::Signal(1)),
+            ([1, 64, 0, 0, 0], ProgramEnd::Signal(64)),
             ([2, 0, 0, 0, 0], ProgramEnd::Killed),
         ] {
             let mut frame = Vec::new();
@@ -248,9 +250,10 @@ mod tests {
         let mut most = Vec::new();
         write_failed(&mut most, ProgramEnd::Killed, &[7; WORDS_MAX]).expect("a failed frame");
         assert!(read_link(&mut &*most).is_ok(), "words at the bound");
-        for body in [[3, 0, 0, 0, 0], [2, 1, 0, 0, 0]] {
-            let frame = [&header(FAILED, 5)[..], &body].concat();
-            assert_eq!(read_link(&mut &*frame), Err(FrameFault::End), "{body:?}");
+        for (kind, number) in [(3, 0), (2, 1), (0, -1), (0, 256), (1, 0), (1, 65)] {
+            let frame = [&header(FAILED, 5)[..], &[kind], &i32::to_le_bytes(number)].concat();
+            let read = read_link(&mut &*frame);
+            assert_eq!(read, Err(FrameFault::End), "{kind} {number}");
         }
     }
 }
