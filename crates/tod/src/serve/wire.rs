@@ -393,6 +393,9 @@ fn open(
     if args.rule.is_some() {
         projects::compared(records, &args.projects).map_err(|found| at_records(data, found))?;
         ahead()?;
+        if records.layout_pending() {
+            steps.fold(data)?;
+        }
     }
     let compared = |_| projects::compared(records, &args.projects).err();
     let differs = args.agent.as_ref().and_then(compared);

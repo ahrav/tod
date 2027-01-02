@@ -87,6 +87,15 @@ unconfigured start does, by the line on the stored cap. With the agent's names a
 
 ## Sentences that this file narrows
 
+- `522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md`: "It judges the event's row with `owns`: the row names
+  the task and stands in the task's compartment." `typed` in `crates/tod/src/triage/inputs.rs` compares the event's scope with
+  the task's too, ahead of `owns`, and gives none where the two differ, on the agent's road as well. The projects share the
+  triage root's compartment, so `owns` alone passes an event of another project's scope.
+- The same file, and `551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`, on the list of
+  `no_source_file_names_the_module_of_the_launch_by_a_path`: it gains `src/serve/peer.rs`. The type of the launch's error,
+  `Unlaunched`, stands there, since a build without the feature `agent` holds no `serve/launch.rs` and the rule's peer makes the
+  launch's check of the authority. Its variant `Session` holds `triage::session::Unlaunched`, a type that no other path
+  gives. The file starts no session.
 - `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: what it says of a configured service's root,
   sources and scopes holds under the rule too. What it says of the runner, the adapter and the policy holds for the agent, as
   the one `tod peer` of each grant does (`551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`).
@@ -96,5 +105,8 @@ unconfigured start does, by the line on the stored cap. With the agent's names a
   every root. That holds for the agent; a report of the rule has the two members there too.
 - `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`: `TOD_PROJECTS` with none of the nine names is
   refused. With `TOD_TRIAGE` it stands beside `TOD_SPEND_CAP` alone.
+- The same file, on the closed list of the binary's environment reads: "It holds, and the list gains the row `TOD_PROJECTS`."
+  It gains the rows `TOD_TRIAGE` and `TOD_REPLAY` too, and stands once, as `READS` in
+  `crates/tod/tests/service/parent_arms.rs`, where `serve.rs` and `serve_parts.rs` each held a copy.
 - `623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`: the order of a start, with a pending layout step
   ahead of the registration and the listener behind the writes, holds for the agent and with no name set.
