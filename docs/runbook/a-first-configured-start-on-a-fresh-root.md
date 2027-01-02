@@ -437,9 +437,9 @@ waits for the recorded word of whoever owns the deployment.
 - **`alert kind=pending subject=<source>`** names `triage` and each project whose oldest pending event is older than 60 s:
   the one at work and each that waits behind it. It falls once no event of that source is so old, and is by itself no sign
   of a fault (not played).
-- **`alert kind=unheld subject=<task id>`** names a lost payload, and its member `reason=` says whose. With
-  `reason=payload_missing` it is an event's, and the work can come back: post that delivery again ahead of any cancel, as
-  `README.md` of this directory has it, and take nothing more from this point.
+- **`alert kind=unheld subject=<task id>`** names a loss, and its member `reason=` says which. With
+  `payload_missing`, `command_missing` or `losses_not_listed` the work can come back: take the act of `README.md` of this
+  directory ahead of any cancel, and take nothing more from this point.
   With `reason=operations_unheld` a stored operation of that task has lost its payload and cannot be
   sent. The document turns `degraded` at the loop's next read of these alerts, about 35 s behind the line at most where no
   call runs, and 15 s in one reading (`ALERTS_MS`, `crates/tod/src/serve/run.rs`). The line's member `cancel=` names the
@@ -451,8 +451,9 @@ waits for the recorded word of whoever owns the deployment.
   or more behind that grant. Its `onset_ms` is the task's creation and not the time of the alert, and the line names no cause.
   Where `alert kind=unheld` with `reason=operations_unheld` names the same task, it came here by one grant each 30 s: take
   the act above. On a stopped root `operations_unheld=` above 0 on the line of `tod check` tells the same (read in the code).
-  Where `alert kind=budget` stands too, take `a-scope-at-its-cap.md`. Where `reason=payload_missing` names the same task, no
-  grant behind its rest starts a session: take the act of `README.md` of this directory first. Else wait: the task is claimed
+  Where `alert kind=budget` stands too, take `a-scope-at-its-cap.md`. Where `reason=payload_missing` with no `completion=yes`
+  names the same task, no grant behind its rest starts a session: take the act of `README.md` of this directory first. Else wait:
+  the task is claimed
   again behind its rest. For 30 s behind an end of the service the word prints fewer of these lines, until its last leases end: compare no count with one just behind a stop.
 - **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
   user. Before a start or a `tod resume` that lets a session run, apply point 6 to those copies and moved-aside directories.
