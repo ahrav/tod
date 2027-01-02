@@ -38,6 +38,9 @@ use tod_runner_child::Launch;
 use crate::configured::{self, ANSWER, Client, MODEL};
 use crate::support::{self, Case, START, StandIn, StoreClock};
 
+#[path = "hands.rs"]
+mod hands;
+
 const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
 const AT: Timestamp = Timestamp::from_millis(5);
 /// `STORED` preserves a locator, two unknown members, and extra whitespace that distinguish it from `TYPED`.
@@ -117,7 +120,12 @@ fn launcher_on(
 ) -> io::Result<Launcher> {
     let agent = agent::judged(names).expect("the names stand");
     let agent = agent.expect("a configured service");
-    Launcher::new(&agent, layout, records, blobs)
+    Launcher::new(&agent, layout, records, blobs, sink_of(layout))
+}
+
+fn sink_of(layout: &Layout) -> (u64, u64, u32) {
+    let found = fs::symlink_metadata(layout.data().join("sink.jsonl"));
+    found.map_or((0, 0, 0), |found| (found.dev(), found.ino(), found.uid()))
 }
 
 fn stored(publish: &[&str], payload: &str) -> Stores {
@@ -428,7 +436,13 @@ fn a_start_refuses_a_wrapper_and_a_program_that_each_session_s_unit_would_refuse
     let agent = agent.as_mut().expect("a configured service");
     agent.program.clear();
     let (records, blobs) = stored(&["private"], EMPTY);
-    let launcher = Launcher::new(agent, &layout, Arc::new(records), Arc::new(blobs));
+    let launcher = Launcher::new(
+        agent,
+        &layout,
+        Arc::new(records),
+        Arc::new(blobs),
+        (0, 0, 0),
+    );
     let error = launcher.err().expect("no program is configured");
     assert_eq!(error.kind(), ErrorKind::InvalidInput);
     service.finish();

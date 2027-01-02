@@ -64,13 +64,13 @@ fn assert_plain(path: &Path) {
     );
 }
 
-struct Scripted {
+pub struct Scripted {
     scratch: Scratch,
     client: PathBuf,
 }
 
 impl Scripted {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
         assert_plain(root);
         assert_plain(&kill::image());
@@ -89,7 +89,7 @@ impl Scripted {
         })
     }
 
-    fn start_resolved(&self, unit: SessionUnit) -> io::Result<()> {
+    pub fn start_resolved(&self, unit: SessionUnit) -> io::Result<()> {
         let unit = SessionUnit {
             client: self.client.clone(),
             user: || Ok(4242),
@@ -103,11 +103,11 @@ impl Scripted {
         })
     }
 
-    fn wrote(&self, what: &str) -> Option<String> {
+    pub fn wrote(&self, what: &str) -> Option<String> {
         fs::read_to_string(self.client.with_extension(what)).ok()
     }
 
-    fn finish(self) {
+    pub fn finish(self) {
         fs::remove_dir_all(self.scratch.path()).expect("the scratch directory is removed");
     }
 }
@@ -163,6 +163,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         "MemorySwapMax=0",
         "OOMPolicy=continue",
         "TasksMax=256",
+        "CPUQuota=200%",
         "LimitCORE=0",
     ]
     .map(|property| format!("--property\n{property}\n"));

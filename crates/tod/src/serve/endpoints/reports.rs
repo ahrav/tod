@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Display};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::FileExt;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +14,7 @@ use tod_core::records::{Key, TaskId, Timestamp};
 use tod_listener_https::{Answer, Code, Cutoff, Query, WORKERS, WorkerClock};
 
 use super::{Endpoints, refused, unavailable};
+use crate::serve::setup::admitted;
 
 const CHUNK: usize = 64 * 1024;
 
@@ -61,10 +62,6 @@ impl Sink {
     }
 }
 
-fn private(found: &Metadata, uid: u32) -> bool {
-    found.is_file() && found.nlink() == 1 && found.uid() == uid && found.mode() & 0o077 == 0
-}
-
 fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
     held.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -96,7 +93,7 @@ pub(super) fn answer(endpoints: &Endpoints, query: Query) -> Answer {
 
 fn page(sink: &Sink, query: Query, store: &dyn RecordStore) -> Option<Answer> {
     let _permit = permit(&sink.at_work)?;
-    let file = opened(sink)?;
+    let file = admitted(&sink.path, sink.admitted)?;
     let (limit, offset) = (query.limit.unwrap_or(LINES), query.offset.unwrap_or(0));
     if !(1..=MOST).contains(&limit) {
         return Some(refused());
@@ -304,27 +301,6 @@ fn key(line: &[u8]) -> Option<(&str, Key)> {
     }
     let key = Key::from_bytes(RecordKind::Operation, &id).ok()?;
     Some((text, key))
-}
-
-/// `opened` returns the file only when the path at lookup and the descriptor after open identify the admitted file.
-fn opened(sink: &Sink) -> Option<File> {
-    let (dev, ino, uid) = sink.admitted;
-    let admitted =
-        |found: &Metadata| private(found, uid) && (found.dev(), found.ino()) == (dev, ino);
-    let named = fs::symlink_metadata(&sink.path).ok()?;
-    if !admitted(&named) {
-        return None;
-    }
-    let mut options = OpenOptions::new();
-    let file = options
-        .read(true)
-        .custom_flags(crate::serve::setup::SINK_FLAGS?)
-        .open(&sink.path)
-        .ok()?;
-    if !admitted(&file.metadata().ok()?) {
-        return None;
-    }
-    Some(file)
 }
 
 /// `listed` includes only newline-terminated lines, and returns `None` where its body cannot be reserved.

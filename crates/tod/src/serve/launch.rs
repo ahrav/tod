@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,28 +9,39 @@ use tod_core::message::is_owner_bound;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{Record, RecordStore, Versioned};
-use tod_core::records::{Authority, DestinationId, Key, TaskId};
+use tod_core::records::{Authority, DestinationId, Key, Task, TaskId};
 use tod_sandbox_unit::unit::Unit;
 
 use super::agent::{Agent, Launch, MAX_OUTPUT};
-use super::layout::{AGENT, ERRORS, INPUTS, Layout, ROOT, SESSIONS, WORK};
-use super::setup::sink;
+use super::layout::{AGENT, ERRORS, INPUTS, Layout, ROOT, SESSIONS, SINK, WORK};
+use super::setup::{admitted, sink};
 use crate::session::{PROMPT_MAX, Settings, launch_into_absent};
-use crate::triage::inputs::Snapshot;
-use crate::triage::session::{self, GOAL};
+use crate::triage::hands::{self, EVIDENCE, Hands, KNOWN};
+use crate::triage::inputs::{Snapshot, found, investigated};
+use crate::triage::projects::scopes;
+use crate::triage::session::{self, GOAL, INVESTIGATION};
 
 const IMAGE: &str = "/proc/self/exe";
 const PROMPT: &str = "prompt.md";
 const BUNDLE: &str = "bundle.json";
 const PATH_MAX: usize = 4_096;
-const _: () = assert!(GOAL.len() + PATH_MAX < PROMPT_MAX);
+const LINE_MAX: usize = "evidence \n".len() + PATH_MAX;
+const _: () = assert!(GOAL.len() + 5 * LINE_MAX < PROMPT_MAX);
+const _: () = assert!(INVESTIGATION.len() + 5 * LINE_MAX < PROMPT_MAX);
 const _: () = assert!(matches!(GOAL, [.., b'\n']));
+const _: () = assert!(matches!(INVESTIGATION, [.., b'\n']));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unlaunched {
     Read(PortError),
     Publish,
     ReadGrant,
+    /// The stored report or its delivery does not give each part that an investigation is handed.
+    Bundle,
+    /// The deployment placed no tree or no program of the failing build.
+    Build(ErrorKind),
+    /// The reports sink did not open, was locked or did not read.
+    Sink(ErrorKind),
     Session(session::Unlaunched),
     Files(ErrorKind),
 }
@@ -50,6 +61,8 @@ pub struct Launcher {
     errors: PathBuf,
     options: Vec<OsString>,
     runtime: String,
+    tod: PathBuf,
+    sink: (PathBuf, (u64, u64, u32)),
 }
 
 impl Launcher {
@@ -58,6 +71,7 @@ impl Launcher {
         layout: &Layout,
         records: Arc<dyn RecordStore>,
         blobs: Arc<dyn BlobStore>,
+        sink: (u64, u64, u32),
     ) -> io::Result<Self> {
         let cover = fs::canonicalize(layout.tod())?;
         let own = cover.join(AGENT);
@@ -91,8 +105,6 @@ impl Launcher {
         for path in &seen {
             options.extend(["--show".into(), path.into()]);
         }
-        // `cli::peer` stops at the first word outside its own options, so `--output-limit` stands behind them.
-        options.extend(["--output-limit".into(), MAX_OUTPUT.to_string().into()]);
         Ok(Self {
             records,
             blobs,
@@ -106,31 +118,41 @@ impl Launcher {
             errors: own.join(ERRORS),
             options,
             runtime: format!("/run/user/{}", layout.user()),
+            tod: cover,
+            sink: (layout.data().join(SINK), sink),
         })
     }
 
     pub fn launch(&self, task: TaskId) -> Result<Launch, Unlaunched> {
-        self.granted(task)?;
+        let row = self.granted(task)?;
         let failed = |error: io::Error| Unlaunched::Files(error.kind());
         let name = task.to_string();
         let session = self.settings.sessions.join(&name);
-        cleared(&session, &[PROMPT, BUNDLE]).map_err(failed)?;
+        cleared(&session, &[PROMPT, BUNDLE, EVIDENCE, KNOWN]).map_err(failed)?;
         cleared(&self.settings.working.join(&name), &[]).map_err(failed)?;
+        let hands = self.hands(&row)?;
         let (create, stores) = (launch_into_absent, (&*self.records, &*self.blobs));
-        let launched = session::launch_with(create, &self.settings, stores, task);
+        let launched = session::launch_with(create, &self.settings, stores, task, hands.as_ref());
         let (mut words, read) = launched.map_err(Unlaunched::Session)?;
         let inputs = self.inputs.join(&name);
-        handed_over(&session, &inputs, read).map_err(failed)?;
+        handed_over(&session, &inputs, read, hands.as_ref()).map_err(failed)?;
         let own = [("--inputs", inputs), ("--errors", self.errors.join(&name))];
         let own = own
             .into_iter()
             .flat_map(|(word, file)| [word.into(), file.into()]);
-        words.splice(3..3, own.chain(self.options.iter().cloned()));
+        let shown = hands
+            .iter()
+            .flat_map(|hands| [&hands.source, &hands.program]);
+        let shown = shown.flat_map(|path| ["--show".into(), path.into()]);
+        // `cli::peer` stops at the first word outside its own options, so `--output-limit` stands behind them.
+        let limit = ["--output-limit".into(), MAX_OUTPUT.to_string().into()];
+        let options = self.options.iter().cloned().chain(shown).chain(limit);
+        words.splice(3..3, own.chain(options));
         let launch = Launch::new(IMAGE).env("XDG_RUNTIME_DIR", &self.runtime);
         Ok(words.into_iter().fold(launch.host_errors(), Launch::arg))
     }
 
-    fn granted(&self, task: TaskId) -> Result<(), Unlaunched> {
+    fn granted(&self, task: TaskId) -> Result<Task, Unlaunched> {
         let row = |key| self.records.get(&key).map_err(Unlaunched::Read);
         let task = row(Key::Task(task))?.map(Versioned::into_record);
         let Some(Record::Task(task)) = task else {
@@ -147,7 +169,42 @@ impl Launcher {
         if scope.authority != own.with_publish(sink()) {
             return Err(Unlaunched::ReadGrant);
         }
-        Ok(())
+        Ok(task)
+    }
+
+    /// `hands` reads each part that an investigation is handed, and is `None` for every other task.
+    fn hands(&self, task: &Task) -> Result<Option<Hands>, Unlaunched> {
+        let (records, blobs) = (&*self.records, &*self.blobs);
+        let report = investigated(records, task, &sink()).map_err(Unlaunched::Read)?;
+        let Some(report) = report else {
+            return Ok(None);
+        };
+        let found = found(blobs, task, &report).map_err(Unlaunched::Read)?;
+        let found = found.ok_or(Unlaunched::Bundle)?;
+        let placed = hands::placed(&self.tod, &found.binary);
+        let [source, program] = placed.map_err(|error| Unlaunched::Build(error.kind()))?;
+        let projects = scopes(records, task.compartment).map_err(Unlaunched::Read)?;
+        let mut homes = projects.iter().filter(|(scope, _)| *scope == task.scope);
+        let home = homes.next().map(|(_, name)| name.as_str());
+        let tail = self
+            .tail()
+            .map_err(|error| Unlaunched::Sink(error.kind()))?;
+        Ok(Some(Hands {
+            known: hands::known(&tail, &sink(), home, &found),
+            found,
+            source,
+            program,
+        }))
+    }
+
+    fn tail(&self) -> io::Result<Vec<u8>> {
+        let (path, identity) = &self.sink;
+        let file = admitted(path, *identity).ok_or(ErrorKind::PermissionDenied)?;
+        file.try_lock_shared()?;
+        let end = file.metadata()?.len();
+        let tail = hands::tail(end, |bytes, at| file.read_exact_at(bytes, at));
+        file.unlock()?;
+        tail
     }
 }
 
@@ -213,7 +270,13 @@ struct Handed<'a> {
     invariant: &'a str,
 }
 
-fn handed_over(session: &Path, inputs: &Path, read: Snapshot) -> io::Result<()> {
+fn handed_over(
+    session: &Path,
+    inputs: &Path,
+    read: Snapshot,
+    hands: Option<&Hands>,
+) -> io::Result<()> {
+    let mut lines = String::new();
     let delivered = read.delivered.as_ref();
     if let Some(bundle) = delivered.and_then(|delivered| delivered.bundle.as_ref()) {
         let path = session.join(BUNDLE);
@@ -223,9 +286,24 @@ fn handed_over(session: &Path, inputs: &Path, read: Snapshot) -> io::Result<()> 
             invariant: &bundle.observed.invariant,
         });
         private(&path, &typed.expect("three texts have a JSON form"))?;
-        let prompt = OpenOptions::new().append(true).open(session.join(PROMPT));
-        prompt?.write_all(format!("{}\n", path.display()).as_bytes())?;
+        let word = if hands.is_some() { "bundle " } else { "" };
+        lines = format!("{word}{}\n", path.display());
     }
+    if let Some(hands) = hands {
+        let [evidence, known] = [EVIDENCE, KNOWN].map(|name| session.join(name));
+        private(&evidence, hands.found.evidence.as_bytes())?;
+        private(&known, &hands.known)?;
+        for (word, path) in [
+            ("evidence", &evidence),
+            ("known", &known),
+            ("source", &hands.source),
+            ("binary", &hands.program),
+        ] {
+            lines += &format!("{word} {}\n", path.display());
+        }
+    }
+    let prompt = OpenOptions::new().append(true).open(session.join(PROMPT));
+    prompt?.write_all(lines.as_bytes())?;
     absent(fs::remove_file(inputs))?;
     private(inputs, &read.into_bytes())
 }

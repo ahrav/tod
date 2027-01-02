@@ -173,8 +173,12 @@ fn a_configured_start_holds_the_child_runner_the_policy_and_the_adapter_and_anot
     let wiring = wired(&case, configured::names()).expect("the root wires");
     let made = wiring.agent.as_ref().expect("the site's three values");
     let model = ModelVersion::new(MODEL).expect("a model");
-    let goal = include_bytes!("../../goal/triage.md");
-    let version = agent::version(goal, 2_000);
+    let goals: [&[u8]; 2] = [
+        include_bytes!("../../goal/triage.md"),
+        include_bytes!("../../goal/investigation.md"),
+    ];
+    let version = agent::version(&goals.concat(), 2_000);
+    assert_ne!(version, agent::version(goals[0], 2_000), "both files");
     let policy = ProviderPolicy::new(model.clone(), version, 2_000);
     assert_eq!(made.policy, policy);
     let quote = made.model_access.quote(&model, 10, 2_000);

@@ -89,7 +89,7 @@ mod configured {
     use super::super::launch::hosted;
     use super::*;
     use crate::descriptors::{Refusal, child_runner};
-    use crate::triage::session::GOAL;
+    use crate::triage::session::{GOAL, INVESTIGATION};
 
     const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";
     const SHOWN_MAX: usize = 8;
@@ -197,7 +197,7 @@ mod configured {
                 clock: clock.clone(),
                 attempts: Attempts::default(),
             });
-            let version = version(GOAL, MAX_OUTPUT);
+            let version = version(&[GOAL, INVESTIGATION].concat(), MAX_OUTPUT);
             Ok(Made {
                 runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),

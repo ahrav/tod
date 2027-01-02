@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::stores;
+use crate::triage::hands::BUILDS;
 
 pub const HEALTH: &str = "health.json";
 pub const TOD: &str = "var/tod";
@@ -133,7 +134,8 @@ impl Layout {
     }
 
     fn keeps(&self, name: &OsStr) -> bool {
-        let configured = self.triage_cap.is_some() && name == AGENT;
+        let configured =
+            self.triage_cap.is_some() && [AGENT, BUILDS].iter().any(|own| name == *own);
         configured || KEPT.iter().any(|kept| name == *kept)
     }
 

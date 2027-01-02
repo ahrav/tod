@@ -52,6 +52,22 @@ pub(crate) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
     None
 };
 
+/// `admitted` returns the file only when the path at lookup and the descriptor after open identify the admitted file.
+#[cfg(any(feature = "listener-https", feature = "agent"))]
+pub(crate) fn admitted(path: &Path, (dev, ino, uid): (u64, u64, u32)) -> Option<File> {
+    let own =
+        |found: &fs::Metadata| kept(found, false, uid) && (found.dev(), found.ino()) == (dev, ino);
+    fs::symlink_metadata(path).ok().filter(own)?;
+    let mut options = OpenOptions::new();
+    let file = options
+        .read(true)
+        .custom_flags(SINK_FLAGS?)
+        .open(path)
+        .ok()?;
+    file.metadata().ok().filter(own)?;
+    Some(file)
+}
+
 #[must_use]
 pub fn source() -> SourceId {
     SourceId::new(SOURCE).expect("the source's name is valid")

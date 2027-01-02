@@ -11,11 +11,13 @@ use tod_core::ports::record_store::{
     IndexEntry, PageLimit, Record, RecordKind, RecordStore, Versioned,
 };
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryKey, Event, EventId, EventStatus, Key,
-    Operation, OperationId, OperationState, Serves, SubjectId, Task, TaskId, Wait, WaitState,
+    CompartmentId, ContentHash, CorrelationId, DeliveryKey, DestinationId, Event, EventId,
+    EventStatus, Key, Operation, OperationId, OperationState, Serves, SubjectId, Task, TaskId,
+    Wait, WaitState,
 };
 
-use super::envelope::{Typed, decode};
+use super::envelope::{Typed, binary, decode, evidence};
+use super::hands::{digits, reported};
 use super::judgment::{Delivery, Observed, Replay, own_ids};
 use super::projects::{MOST, NAME_MAX, Projects, scopes, tabled};
 use super::replay::{RESULT_LINE_MAX, exit};
@@ -55,6 +57,14 @@ pub enum Outcome {
     Untyped(CorrelationId),
 }
 
+/// The binary of an investigation's build and the hashes of `evidence.txt` and `known.json` as its launch laid them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Laid {
+    pub binary: String,
+    pub evidence: ContentHash,
+    pub known: ContentHash,
+}
+
 /// When `intended` is `None`, `Triage::resend` returns `(State::Over, Move::Exit)` for an `Intended` row. When
 /// `replay` is `None`, `Standing::at` returns `None` for a single `Completed` wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +73,7 @@ pub struct Snapshot {
     pub(super) intended: Option<(OperationId, Vec<u8>)>,
     pub(super) replay: Option<Outcome>,
     pub(super) projects: Projects,
+    pub(super) laid: Option<Laid>,
 }
 
 impl Snapshot {
@@ -75,6 +86,11 @@ impl Snapshot {
     pub fn replay(&self) -> Option<&Outcome> {
         self.replay.as_ref()
     }
+
+    #[must_use]
+    pub fn laid(&self) -> Option<&Laid> {
+        self.laid.as_ref()
+    }
 }
 
 impl From<Inputs> for Snapshot {
@@ -84,20 +100,23 @@ impl From<Inputs> for Snapshot {
             intended: None,
             replay: None,
             projects: Projects::new(),
+            laid: None,
         }
     }
 }
 
 /// The judgment contains at most `JUDGMENT_BYTES_MAX` bytes; the build, invariant, and delivery key together contain at
 /// most `TEXTS_MAX` bytes. The assertion charges 4 JSON bytes for each judgment byte and 6 for each text byte. It adds
-/// `PROJECTS_BYTES_MAX` for up to `MOST` pairs of a scope id and a name, plus 1,024 bytes.
+/// `PROJECTS_BYTES_MAX` for up to `MOST` pairs of a scope id and a name, `LAID_BYTES_MAX` and 1,024 bytes.
 pub const INPUTS_MAX: u64 = 164_368;
 const TEXTS_MAX: usize = MAX_BUILD_LEN + MAX_INVARIANT_LEN + DeliveryKey::MAX_LEN;
 const SCOPE_ID_BYTES_MAX: usize = "[]".len() + 16 * "255,".len();
 const PAIR_MARKS: usize = r#"[,""],"#.len();
 const PROJECTS_BYTES_MAX: usize = MOST * (6 * NAME_MAX + SCOPE_ID_BYTES_MAX + PAIR_MARKS);
+const LAID_BYTES_MAX: usize =
+    r#"{"binary":"","evidence":[],"known":[]}"#.len() + 64 + 2 * 32 * "255,".len();
 const SNAPSHOT_BYTES_MAX: u64 =
-    4 * JUDGMENT_BYTES_MAX + (6 * TEXTS_MAX + PROJECTS_BYTES_MAX) as u64 + 1_024;
+    4 * JUDGMENT_BYTES_MAX + (6 * TEXTS_MAX + PROJECTS_BYTES_MAX + LAID_BYTES_MAX) as u64 + 1_024;
 const _: () = assert!(SNAPSHOT_BYTES_MAX <= INPUTS_MAX);
 
 type Handed = (
@@ -105,6 +124,7 @@ type Handed = (
     Option<(OperationId, Vec<u8>)>,
     Option<(CorrelationId, Option<(EventId, u8)>)>,
     Projects,
+    Option<Laid>,
 );
 
 impl Snapshot {
@@ -117,7 +137,7 @@ impl Snapshot {
             Outcome::Exited(Replay { job, event, exit }) => (job, Some((event, exit))),
             Outcome::Untyped(job) => (job, None),
         });
-        let handed: Handed = (delivered, self.intended, replay, self.projects);
+        let handed: Handed = (delivered, self.intended, replay, self.projects, self.laid);
         serde_json::to_vec(&handed).expect("each part of the inputs has a JSON form")
     }
 
@@ -129,8 +149,9 @@ impl Snapshot {
             return Err(ErrorKind::FileTooLarge.into());
         }
         let handed: Result<Handed, _> = serde_json::from_slice(&bytes);
-        let (delivered, intended, replay, projects) = handed.map_err(|_| ErrorKind::InvalidData)?;
-        if !tabled(&projects) {
+        let (delivered, intended, replay, projects, laid) =
+            handed.map_err(|_| ErrorKind::InvalidData)?;
+        if !tabled(&projects) || laid.as_ref().is_some_and(|laid| !digits(&laid.binary)) {
             return Err(ErrorKind::InvalidData.into());
         }
         let delivered = delivered.map(|(key, event, payload, bundle)| Delivered {
@@ -150,6 +171,7 @@ impl Snapshot {
             intended,
             replay,
             projects,
+            laid,
         })
     }
 }
@@ -170,6 +192,7 @@ pub(super) fn snapshot(
         intended: intended(records, blobs, &task)?,
         replay: replayed(records, blobs, &task)?,
         projects: scopes(records, task.compartment)?,
+        laid: None,
     })
 }
 
@@ -292,6 +315,76 @@ fn typed(blobs: &dyn BlobStore, task: &Task, event: &Event) -> Read {
         payload: event.payload_hash,
     };
     Ok(Some(Delivered { delivery, bundle }))
+}
+
+/// What the stored rows of an investigation's task give its launch. `evidence` and `binary` are members of the payload
+/// that `delivery` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub delivery: Delivery,
+    pub bundle: Bundle,
+    pub evidence: String,
+    pub binary: String,
+}
+
+/// `investigated` gives the task's own confirmed report to `to` where no event is pending for the task, and `None` for
+/// each other task. A launch of a task with such a report is an investigation's.
+pub fn investigated(
+    records: &dyn RecordStore,
+    task: &Task,
+    to: &DestinationId,
+) -> Result<Option<Operation>, PortError> {
+    let [report, _] = own_ids(task, to);
+    let row = records.get(&Key::Operation(report))?;
+    let pending = records.records_with(&IndexEntry::PendingEventTask(task.id), None, TWO)?;
+    Ok(match row.map(Versioned::into_record) {
+        Some(Record::Operation(row))
+            if owns(task, Some(row.task), row.compartment)
+                && row.state == OperationState::Confirmed
+                && pending.is_empty() =>
+        {
+            Some(row)
+        }
+        _ => None,
+    })
+}
+
+/// `found` gives `None` where a stored payload is absent, past its bound or without one of the parts, or where the
+/// delivery's bundle and the report do not agree.
+pub fn found(
+    blobs: &dyn BlobStore,
+    task: &Task,
+    report: &Operation,
+) -> Result<Option<Found>, PortError> {
+    let report = judgment(blobs, task, report)?;
+    let Some((delivery, bundle)) = report.and_then(|(_, report)| reported(&report)) else {
+        return Ok(None);
+    };
+    let payload = blobs.get_within(task.compartment, &delivery.payload, ENVELOPE_MAX)?;
+    if let BoundedBlob::Within(payload) = payload
+        && let (Some(evidence), Some(binary)) = (evidence(&payload), binary(&payload))
+        && let Typed::Bundle {
+            build,
+            seed,
+            invariant,
+            ..
+        } = decode(&payload)
+        && bundle.observed
+            == (Observed {
+                build,
+                seed,
+                invariant,
+            })
+        && task.serves == Serves::Finding(bundle.finding)
+    {
+        return Ok(Some(Found {
+            delivery,
+            bundle,
+            evidence,
+            binary,
+        }));
+    }
+    Ok(None)
 }
 
 fn owns(task: &Task, holder: Option<TaskId>, compartment: CompartmentId) -> bool {
@@ -1094,7 +1187,7 @@ mod tests {
 
         use super::*;
         use crate::stores::Scratch;
-        use crate::triage::inputs::{INPUTS_MAX, JUDGMENT_BYTES_MAX, Snapshot};
+        use crate::triage::inputs::{INPUTS_MAX, JUDGMENT_BYTES_MAX, Laid, Snapshot};
         use crate::triage::projects::{MOST, NAME_MAX};
 
         fn round(name: &str, inputs: Snapshot) -> (usize, Snapshot) {
@@ -1210,6 +1303,11 @@ mod tests {
                     exit: 255,
                 })),
                 projects: longest_names(),
+                laid: Some(Laid {
+                    binary: "0f".repeat(32),
+                    evidence: ContentHash::of(b"print"),
+                    known: ContentHash::of(b"list"),
+                }),
             };
             let names: Vec<_> = whole.projects.iter().map(|(_, name)| name.len()).collect();
             assert_eq!(names, [NAME_MAX; MOST]);
@@ -1234,9 +1332,32 @@ mod tests {
             let written = String::from_utf8(inputs.clone().into_bytes()).unwrap();
             assert_eq!(
                 written,
-                format!(r#"[null,null,null,[[{id},"acme/alpha"]]]"#)
+                format!(r#"[null,null,null,[[{id},"acme/alpha"]],null]"#)
             );
             assert_eq!(round("inputs-table", inputs.clone()).1, inputs);
+        }
+
+        #[test]
+        fn what_an_investigation_was_laid_reads_back_and_a_binary_out_of_its_form_does_not() {
+            let laid = |binary: String| Snapshot {
+                laid: Some(Laid {
+                    binary,
+                    evidence: ContentHash::of(b"print"),
+                    known: ContentHash::of(b"list"),
+                }),
+                ..None.into()
+            };
+            let whole = laid("0f".repeat(32));
+            assert_eq!(round("inputs-laid", whole.clone()).1, whole);
+            let binary = std::env::current_exe().unwrap();
+            let case = Scratch::new(binary.parent().unwrap(), "inputs-laid-form").unwrap();
+            let file = case.path().join("inputs");
+            for binary in ["0f".repeat(31), "0F".repeat(32), "../".repeat(22)] {
+                std::fs::write(&file, laid(binary.clone()).into_bytes()).unwrap();
+                let read = Snapshot::read(&file).map_err(|error| error.kind());
+                assert_eq!(read, Err(ErrorKind::InvalidData), "{binary}");
+            }
+            case.remove(&[file], &[case.path().to_path_buf()]).unwrap();
         }
     }
 }
