@@ -23,14 +23,15 @@
 //! A recheck commit that answers `Unavailable` may still have applied.
 //! `next_work` lists a due `Open` wait with the settlement a host can offer to `settle_wait`.
 //!
-//! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
+//! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`. For a
+//! named task whose body does not decode, it commits groups of that task's waits and bound events alone.
 
 #![forbid(unsafe_code)]
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tod_core::machines;
 use tod_core::port_error::PortError;
@@ -90,16 +91,16 @@ pub struct Kernel {
     ports: Ports,
     worker: WorkerId,
     /// Each task whose body `note_undecoded` met undecoded, with `true` once `undecoded` found work that waits on it.
-    undecoded: Mutex<BTreeMap<TaskId, bool>>,
+    undecoded: Arc<Mutex<BTreeMap<TaskId, bool>>>,
 }
 
 impl Kernel {
     #[must_use]
-    pub const fn new(ports: Ports, worker: WorkerId) -> Self {
+    pub fn new(ports: Ports, worker: WorkerId) -> Self {
         Self {
             ports,
             worker,
-            undecoded: Mutex::new(BTreeMap::new()),
+            undecoded: Arc::default(),
         }
     }
 }

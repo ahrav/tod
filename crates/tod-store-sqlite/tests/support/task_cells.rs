@@ -28,11 +28,11 @@ pub fn lay(store: &Path, task: TaskId, cells: &str) {
     assert_eq!(engine.execute(&sql, bound), Ok(1), "{cells}");
 }
 
-/// The version and the body.
-pub fn row(store: &Path, task: TaskId) -> (i64, Vec<u8>) {
-    let sql = "SELECT version, body FROM record WHERE kind = ?1 AND key = ?2";
+/// The version, the body and the two times.
+pub fn row(store: &Path, task: TaskId) -> (i64, [Option<Vec<u8>>; 3]) {
+    let sql = "SELECT version, body, claimable_from, at_restart_bound FROM record WHERE kind = ?1 AND key = ?2";
     let bound = params![RecordKind::Task.code(), task.to_bytes()];
-    let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+    let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, [row.get(1)?, row.get(2)?, row.get(3)?]));
     let row = engine(store).query_row(sql, bound, read);
     row.expect("the task's row")
 }

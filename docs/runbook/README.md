@@ -45,7 +45,7 @@ sends events to one. One file holds one procedure:
   the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the running service holds `does not decode and is
   passed by`, the health document, not `health.json`, holds the member `undecoded`, or `tod check` prints a line
-  `check task=<id> undecoded` or ends with `class=task`. Read it ahead of any `tod cancel`.
+  `check task=<id> undecoded` or one that holds `class=task`. Read it ahead of any `tod cancel`.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line

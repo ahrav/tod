@@ -16246,7 +16246,7 @@ mod the_status_judges_a_root_as_a_start_does {
             }
 
             #[test]
-            fn each_undecoded_task_has_a_line_and_one_with_a_pending_event_is_the_last_class() {
+            fn each_undecoded_task_has_a_line_and_one_with_a_pending_event_is_the_first_class() {
                 let root = Root::new("across-undecoded");
                 let (at, own, scope) = (Timestamp::from_millis(START), root.own, root.own.scope());
                 let event = |draw: u128, bound: TaskId, status: EventStatus, payload: &[u8]| {
@@ -16259,19 +16259,11 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.commit(Record::Event(event));
                 };
                 let states = [(1, "yes"), (2, "no"), (3, "yes"), (4, "yes")];
-                let of = |draw| {
-                    format!(
-                        "kind = {} AND key = X'{}'",
-                        RecordKind::Task.code(),
-                        task(draw)
-                    )
-                };
                 let set = |draw, cell: &str| {
-                    let sql = format!("UPDATE record SET {cell} WHERE {}", of(draw));
-                    change(
-                        &root.main,
-                        &format!("PRAGMA ignore_check_constraints = ON; {sql}"),
-                    );
+                    let (kind, key) = (RecordKind::Task.code(), task(draw));
+                    let open = "PRAGMA ignore_check_constraints = ON; UPDATE record SET";
+                    let sql = format!("{open} {cell} WHERE kind = {kind} AND key = X'{key}'");
+                    change(&root.main, &sql);
                 };
                 let mut rows = String::new();
                 for (draw, pending) in states {
@@ -16301,12 +16293,11 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.lay("", &sound);
                 }
                 root.commit(Record::Operation(root.naming(5, own, b"absent")));
-                let line =
-                    format!("{rest} operations_unheld=1 traces_unheld=0 {counts} class=operation");
+                let line = format!("{rest} operations_unheld=1 traces_unheld=0 {counts} {first}");
                 assert_eq!(read(), told(&line));
                 event(6, task(6), EventStatus::Handled, b"absent");
                 let rest = "pending_unheld=0 serves=1 cursors=1 apart=0";
-                let line = format!("events=8 unheld=1 {rest} {UNSENT} {counts} class=payload");
+                let line = format!("events=8 unheld=1 {rest} {UNSENT} {counts} {first}");
                 assert_eq!(read(), told(&line), "ahead of the fourth read");
                 root.case.finish();
             }

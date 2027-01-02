@@ -32,7 +32,7 @@ pub enum CancelOutcome {
 
 /// `InPart` asks for the next plan of the same node.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ended {
+pub(crate) enum End {
     Done,
     Cancelled,
     SetAside,
@@ -40,7 +40,7 @@ pub(crate) enum Ended {
 }
 
 /// One row of a read that asks for the first match alone.
-const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
+pub(crate) const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
 
 /// `plan_effect` requires four version increments within `max_version`: one for the payload put and three for
 /// the send.
@@ -755,7 +755,7 @@ impl Kernel {
         }
     }
 
-    /// `cancel_task` is `cancel` with its outcome left out.
+    /// `cancel` with its outcome left out: it returns `Ok(())` also for a task that `cancel` sets aside.
     pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
         self.cancel(task).map(drop)
     }
@@ -764,8 +764,9 @@ impl Kernel {
     /// reads a node's children after processing that node. A task met again is skipped and the walk goes on
     /// with the other tasks it holds, so a parent cycle that stored rows hold cannot keep it running.
     ///
-    /// `cancel` returns `SetAside` when the stored body of `task` does not decode: it cancels the task's open waits and
-    /// then marks each pending event bound to the task `Handled`. The row keeps its bytes and its version.
+    /// For a `task` whose stored body does not decode, `cancel` cancels its open waits and then marks its bound pending
+    /// events `Handled`, in groups. It returns `SetAside`, and writes neither the row nor a descendant. An event whose
+    /// `correlation_id` names no settled wait stays pending, and the answer is then `NotCorrelated`.
     pub fn cancel(&self, task: TaskId) -> Result<CancelOutcome, KernelError> {
         let mut nodes = vec![(task, true)];
         let mut visited = BTreeSet::new();
@@ -773,14 +774,15 @@ impl Kernel {
             if !visited.insert(node) {
                 continue;
             }
-            let mut ended = Ended::InPart;
-            while ended == Ended::InPart {
-                ended = self.attempt(|| self.cancel_node(node, root))?;
+            let (mut ended, mut part) = (End::InPart, false);
+            while ended == End::InPart {
+                ended = self.attempt(|| self.cancel_node(node, root, part))?;
+                part = true;
             }
-            if ended == Ended::SetAside {
+            if ended == End::SetAside {
                 return Ok(CancelOutcome::SetAside);
             }
-            if ended == Ended::Cancelled {
+            if ended == End::Cancelled {
                 while self.attempt(|| self.cancel_open_waits(Transaction::new(), node))? {}
             }
             let children = self
@@ -793,18 +795,19 @@ impl Kernel {
     }
 
     /// When a node transitions to `Cancelled`, the same commit advances its `fencing_token`. A node below the root whose
-    /// body does not decode ends the walk with `Unavailable`.
-    fn cancel_node(&self, node: TaskId, root: bool) -> Result<Plan<Ended>, KernelError> {
+    /// body does not decode is `Unavailable`. With `part`, behind a committed group, a `Done` root is `Contended`.
+    fn cancel_node(&self, node: TaskId, root: bool, part: bool) -> Result<Plan<End>, KernelError> {
         let row = self.task_row(node)?;
         let row = row.ok_or(KernelError::NotFound(Key::Task(node)))?;
         let (mut held, version) = match row {
             TaskRow::Sound(row) => unpack::<Task>(row)?,
-            TaskRow::Undecoded { version, .. } if root => return self.plan_aside(node, version),
+            TaskRow::Undecoded { version, .. } if root => return self.aside(node, version),
             TaskRow::Undecoded { .. } => return Err(KernelError::Unavailable),
         };
         match held.state {
-            TaskState::Cancelled => return Ok(Plan::Done(Ended::Cancelled)),
-            TaskState::Done if !root => return Ok(Plan::Done(Ended::Done)),
+            TaskState::Cancelled => return Ok(Plan::Done(End::Cancelled)),
+            TaskState::Done if !root => return Ok(Plan::Done(End::Done)),
+            TaskState::Done if part => return Err(KernelError::Contended),
             _ => {}
         }
         held.state = machines::task(held.state, TaskState::Cancelled, false)?;
@@ -813,7 +816,7 @@ impl Kernel {
             .successor()
             .ok_or(KernelError::OutOfRange)?;
         let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
-        Ok(Plan::Commit(put, Ended::Cancelled))
+        Ok(Plan::Commit(put, End::Cancelled))
     }
 
     /// Adds to `transaction` the cancel of as many open waits of `task` as fit in `TRANSACTION_BOUND`, with `true`

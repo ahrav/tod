@@ -636,7 +636,9 @@ stands already.
   Point 4 of `a-copy-of-the-data-directory.md` says what a line with `class=operation` or `class=trace` means. On a laid
   root this stop stands at it: "`<root>` serves on" there is of a root that stands beside `<new>`. A line with
   `class=receipt` or `class=shared` names at most two tasks, which can be of two projects. No word pairs a task with a
-  project (not played).
+  project (not played). A line with `class=task` says that an event waits on a task whose stored body this `tod` cannot read, and
+  the lines `check task=<id> undecoded pending=yes` name each: hand them over too. The act for such a task is point 10 of
+  `a-first-configured-start-on-a-fresh-root.md`, behind this stop and its copy (not played).
 
 The good end says that the record store's rows and indexes agree. The word walks the record store alone. Behind the walk it
 compares the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`). With
@@ -736,10 +738,14 @@ does not say so, the list is incomplete. With an incomplete list run no `tod res
 one that you did not read, stop the unit by step 1, lay the mark again by the command of act 1, and stop, with every
 directory kept, no cancel and no step 7, and with "The hand-over of a stop" below (not played).
 
-Then replay each recorded cancel since the copy, those of an incomplete list too:
-`env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>`. Read its end (`cancel`, `crates/tod/src/operator.rs`):
+Then replay each recorded cancel since the copy, those of an incomplete list too. Where `tod check` printed the line
+`check task=<id> undecoded` for its task, read point 10 of `a-first-configured-start-on-a-fresh-root.md` first: behind a later
+build, cancel nothing there, and stop as at any other end. Else say
+`env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>` and read its end (`cancel`, `crates/tod/src/operator.rs`):
 
 - **Status 0 with `task id=<id> state=cancelled`:** a good end.
+- **Status 0 with `task id=<id> state=undecoded`:** a good end, also where the word is said again. The task's waits and events are
+  ended, and its row stands as it was (not played).
 - **Status 1 with `tod cancel: <id>: the task is done`:** a good end.
 - **Status 1 with `tod cancel: <id>: no task stands at the id`:** read from the deployment's record on which side of the
   copy the arrival stands whose task the cancel names. The arrival's time is when this root, or a root that its data was
@@ -944,7 +950,10 @@ that its restart policy launched. If you cannot attribute a line that would chan
 the refusal is the newest that opens with `tod serve: ` and is neither a start line, `tod serve: started on <address>`,
 nor a line of a running service. Such a line opens with `tod serve: blobs: compartment ` (`turned`,
 `crates/tod/src/serve/run.rs`), or opens with `tod serve: task ` and holds `: no session is launched: ` (`wire`,
-`crates/tod/src/serve/wire.rs`), or is that of a sweep that failed, `tod serve: stores: <data>/sandbox: <error>`: behind
+`crates/tod/src/serve/wire.rs`), or opens with `tod serve: records: task ` and holds `does not decode and is passed by` or
+`the service no longer reports it as undecoded` (`Board::tell`, `crates/tod/src/serve/run.rs`; the first has its act in point 10
+of `a-first-configured-start-on-a-fresh-root.md`), or is that of a sweep that failed,
+`tod serve: stores: <data>/sandbox: <error>`: behind
 it, read the next older one. The last form can end the process too: it is the refusal where the manager says of that
 process `code=exited, status=1` and no later line of it stands (read in the code). Behind step 5, read the refusal as
 step 5 says; a failed check then takes steps 1 and 6.

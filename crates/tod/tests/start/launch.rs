@@ -333,9 +333,12 @@ fn a_task_whose_row_or_scope_is_absent_or_unread_is_not_launched_and_leaves_no_f
     service.finish();
 }
 
+#[path = "../../../tod-store-sqlite/tests/support/task_cells.rs"]
+mod task_cells;
+
 #[test]
 fn a_task_whose_body_stopped_decoding_is_not_launched_and_the_store_s_handle_stands() {
-    use tod_store_sqlite::{FILE_NAME, SqliteStore};
+    use tod_store_sqlite::SqliteStore;
     let service = Service::new("start-launch-undecoded");
     let layout = service.0.layout();
     let (made, blobs) = stored(&["private"], STORED);
@@ -350,10 +353,7 @@ fn a_task_whose_body_stopped_decoding_is_not_launched_and_the_store_s_handle_sta
     let ports: Ports = (records.clone(), blobs.clone());
     let launcher = launcher_on(configured::names(), &layout, ports).expect("the root resolves");
     assert!(launcher.launch(task()).is_ok(), "the sound body");
-    let engine = rusqlite::Connection::open(dir.join(FILE_NAME)).expect("a connection");
-    let sql = "UPDATE record SET body = substr(body, 1, length(body) - 1) WHERE kind = ?1";
-    assert_eq!(engine.execute(sql, [RecordKind::Task.code()]), Ok(1));
-    drop(engine);
+    task_cells::lay(&dir, task(), task_cells::FORMS[1]);
     let Err(Unlaunched::Read(granted)) = launcher.launch(task()) else {
         panic!("the launch is refused at its first read of the task");
     };

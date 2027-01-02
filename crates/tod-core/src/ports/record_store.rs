@@ -138,15 +138,13 @@ pub trait RecordStore: Send + Sync {
     ) -> Result<Vec<Versioned>, PortError>;
 
     /// `task_row` returns the stored row of `task`, or `None` if `task` has no row. The provided method reads through
-    /// [`RecordStore::get`]. An adapter that decodes stored bodies returns [`TaskRow::Undecoded`] for a row whose body
-    /// `decode` refuses.
+    /// [`RecordStore::get`]. An adapter that decodes stored bodies overrides it for [`TaskRow::Undecoded`].
     fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {
         Ok(self.get(&Key::Task(task))?.map(TaskRow::Sound))
     }
 
     /// `due_tasks` pairs each row of a [`RecordStore::records_due`] page with its time under `index`, in the order of that
-    /// page. [`DueIndex::holds_tasks`] refuses an index ahead of any read. An adapter that decodes stored bodies lists a
-    /// row whose body `decode` refuses as [`TaskRow::Undecoded`].
+    /// page, and refuses an index by [`DueIndex::holds_tasks`] ahead of any read. An adapter overrides it as `task_row`.
     fn due_tasks(
         &self,
         index: DueIndex,
@@ -315,7 +313,8 @@ impl Versioned {
 )]
 pub enum TaskRow {
     Sound(Versioned),
-    /// A stored row whose body `decode` refuses, by the key and the version that stand beside the body.
+    /// A stored row whose body `decode` refuses beside sound cells: a key that reads as a task's, a version of 1 or more and
+    /// each index time that the row holds. A row with a bad cell fails the read, whatever its body holds.
     Undecoded {
         id: TaskId,
         version: u64,
@@ -347,10 +346,12 @@ impl TaskRow {
 pub enum Expect {
     Absent,
     Version(u64),
+    /// A check of a task's key holds where the commit reads [`TaskRow::Undecoded`] at this version. Every put conflicts.
+    Undecoded(u64),
 }
 
 impl Expect {
-    /// `version` is the key's stored version, or `None` when the key is absent.
+    /// `version` is the key's stored version, or `None` when the key is absent. `Undecoded` holds for neither.
     #[must_use]
     pub const fn holds(self, version: Option<u64>) -> bool {
         match (self, version) {
@@ -361,12 +362,13 @@ impl Expect {
     }
 
     /// A put under `Absent` stores version 1. Under `Version(n)` with `n < u64::MAX`, it stores `n + 1`. At
-    /// `Version(u64::MAX)`, `next` returns `None`.
+    /// `Version(u64::MAX)` and at `Undecoded`, `next` returns `None`.
     #[must_use]
     pub const fn next(self) -> Option<u64> {
         match self {
             Self::Absent => Some(1),
             Self::Version(version) => version.checked_add(1),
+            Self::Undecoded(_) => None,
         }
     }
 }

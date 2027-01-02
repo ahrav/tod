@@ -438,8 +438,8 @@ waits for the recorded word of whoever owns the deployment.
   the one at work and each that waits behind it. It falls once no event of that source is so old, and is by itself no sign
   of a fault (not played).
 - **`alert kind=unheld subject=<task id>`** says that a stored operation of that task has lost its payload and cannot be
-  sent. The document turns `degraded` at the loop's next read of these alerts, about 35 s behind the line at most where no
-  call runs, and 15 s in one reading (`ALERTS_MS`, `crates/tod/src/serve/run.rs`). The line's member `cancel=` names the
+  sent. The document turns `degraded` at the loop's next good read of these alerts, which is due 30 s of the store's time behind
+  the last one (15 s on in one reading; `ALERTS_MS`, `crates/tod/src/serve/run.rs`). The line's member `cancel=` names the
   act: `tod cancel` of that task through the front, or with the service stopped. The report is lost for good, so take the
   delivery's key ahead of it from the sender's record, or write down that it is not known: what names the delivery of a
   task: no line. Behind the cancel `tod check` refuses the root for good: point 4 of the copy page, `class=operation` (not
@@ -447,17 +447,22 @@ waits for the recorded word of whoever owns the deployment.
 - **`undecoded` in the document,** or a line of the service that opens with `tod serve: records: task <id> does not decode and is
   passed by`, says that the stored body of that task cannot be read by this build. The other tasks are served, and `tod status`
   ends at status 0. The document names two such tasks at the most; on a stopped root `tod check` prints a line
-  `check task=<id> undecoded pending=<yes|no>` for each, ahead of its own line. While an event waits on one it ends at status 1,
-  with `class=task` or with an earlier class that the root fails as well, and `pending_undecoded=<n>` counts them at each class.
+  `check task=<id> undecoded pending=<yes|no>` for each, ahead of its own line. While an event waits on one it ends at status 1
+  with `class=task`, also where the root fails another class, whose count stands on the same line: once the last such event is
+  gone, the word names that class.
   Where the deployment's record shows that a later build served this root, cancel nothing and hand over the line: the body can
   be that build's. Else take a whole copy of the root first (the copy page), since the row is the only evidence of what broke.
   Then say `tod cancel` of each such id, one call an id, through the front, or with the service stopped. Good end of one call:
-  status 0 with the line `task id=<id> state=undecoded`. A running service takes that id off at its next read of the alerts that
-  meets no failed read, about 35 s on at the most where no call runs, and prints one more line for it; the member stands while
-  another id is held. A stopped service prints no such line. Behind the last id, on a root that fails no other class,
+  status 0 with the line `task id=<id> state=undecoded`. A running service takes that id off at its next good read of the alerts,
+  due 30 s of the store's time behind the last one, and prints one more line for it, or prints that line at a later read where
+  the write fails; the member stands while another id is held. A stopped service prints no such line. Behind the last id, on a
+  root that fails no other class,
   `tod check` ends at status 0 with `pending_undecoded=0`, and the lines `check task=<id> undecoded pending=no` still stand ahead
   of its own. The cancel ends the task's open waits and its events, and the row keeps its bytes. A job that the task had submitted
-  runs on, a hold of its spend stays reserved, and an operation may have been sent: nothing tells these from the row. What names
+  runs on, a hold of its spend stays reserved, and an operation may have been sent: nothing tells these from the row. At status 1
+  with `an event's wait is not settled` an event of the task is the completion of another task's open wait, or of none: it stays
+  pending, so hand that line over. At `the cancel stopped and may stand in part`, on a stopped root that no start of this build
+  served, start the service once and say the word again. What names
   the delivery of a task: no line (read in the code and held by a case; not played).
 - **`alert kind=restarts subject=<task id>`** stands once the lease of a task's eighth grant with no step committed is over, 30 s
   or more behind that grant. Its `onset_ms` is the task's creation and not the time of the alert, and the line names no cause.

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use task_cells::{FORMS, lay};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
-    DueIndex, Expect, PageLimit, Record, RecordKind, RecordStore, TaskRow, Transaction,
+    CommitError, DueIndex, Expect, PageLimit, Record, RecordKind, RecordStore, TaskRow, Transaction,
 };
 use tod_core::records::{CompartmentId, Key, ScopeId, Serves, Task, TaskId, Timestamp};
 use tod_store_sqlite::{ErrorClass, Phase, SqliteStore};
@@ -57,7 +57,8 @@ fn page(store: &SqliteStore, index: DueIndex) -> Result<Vec<(Timestamp, TaskRow)
 
 #[test]
 fn each_body_that_decode_refuses_is_an_undecoded_row_and_leaves_the_handle_usable() {
-    for (row, form) in FORMS.into_iter().chain(["body = X''"]).enumerate() {
+    let forms = FORMS.into_iter().chain(["body = zeroblob(1048577)"]);
+    for (row, form) in forms.enumerate() {
         let root = Root::new(&format!("task-rows-body-{row}"));
         let (id, version) = (task(2).id, 7);
         lay(&root.dir, id, &format!("version = {version}, {form}"));
@@ -85,7 +86,9 @@ fn a_bad_cell_is_damage_on_both_reads_also_beside_a_body_that_does_not_decode() 
         ("body = X'00', version = 0", true),
         (&newer, true),
         (another, true),
-        ("body = X'00', claimable_from = X'00'", false),
+        ("body = X'00', claimable_from = X'00'", true),
+        ("body = X'00', at_restart_bound = X'00'", true),
+        ("body = zeroblob(1048577), version = 0", true),
         ("claimable_from = zeroblob(8)", false),
         ("body = X'00', key = X'01'", false),
     ]
@@ -108,6 +111,18 @@ fn a_bad_cell_is_damage_on_both_reads_also_beside_a_body_that_does_not_decode() 
         }
         root.scratch.remove();
     }
+}
+
+#[test]
+fn a_check_of_an_undecoded_row_finds_a_bad_cell_as_damage() {
+    let root = Root::new("task-rows-check");
+    lay(&root.dir, task(2).id, "body = X'00', version = 0");
+    let (store, key) = (root.open(), Key::Task(task(2).id));
+    let check = Transaction::new().check(key, Expect::Undecoded(1));
+    assert_eq!(store.commit(check), Err(CommitError::Unavailable));
+    assert!(store.fault().is_some(), "damage, and no conflict");
+    drop(store);
+    root.scratch.remove();
 }
 
 #[test]

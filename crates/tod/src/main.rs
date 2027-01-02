@@ -511,11 +511,11 @@ fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> 
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
         let across = across.expect("the reads ran behind a whole walk");
         let across = across.map_err(|reason| unjudged(&reason))?;
-        let tasks = &across.rows;
         if let Some(counts) = refusal {
-            let rows = tasks.clone();
+            let rows = across.rows;
             return Ok(Checked::Unfinished { rows, counts });
         }
+        let tasks = &across.rows;
         let whole = format!(
             "{tasks}check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
         );

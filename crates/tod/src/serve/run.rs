@@ -24,6 +24,7 @@ use super::layout::{SANDBOX, SPOOL};
 use super::projects;
 use super::setup::{Opened, root_of, scope_of};
 use super::stop::Stop;
+use crate::operator;
 use crate::stores::{BLOBS, RECORDS};
 use crate::triage::route::Source;
 
@@ -59,8 +60,8 @@ impl Stepped {
 
 pub struct Stepper {
     worker: Worker,
-    /// The worker's own kernel, so a task that either meets undecoded enters one set.
-    reader: Arc<Kernel>,
+    /// It shares the worker's set of undecoded tasks, and its worker id is another than the worker's.
+    reader: Kernel,
     store: Arc<dyn RecordStore>,
     sources: Vec<Source>,
     /// The id of `sources[0]`, followed by the ids of `projects` in ascending order.
@@ -119,7 +120,7 @@ impl Stepper {
             worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
         }
         Ok(Self {
-            reader: worker.kernel(),
+            reader: worker.shares(operator::kernel(&ports)),
             worker,
             store: ports.record_store,
             sources,
@@ -351,7 +352,7 @@ impl Board {
 
     /// In a pass that ends a period of the alerts, `tell` reads the undecoded tasks again. It shows the document ahead of
     /// the first line, and hands `say` one deadline for every line of the call. A task whose line `say` answers with
-    /// `false` is told at the next period, and a compartment's line is said once.
+    /// `false` is told at the next period that finds it changed, and a compartment's line is said once.
     pub fn tell(
         &self,
         stepper: &Stepper,
@@ -371,12 +372,10 @@ impl Board {
         *passes = held.to_vec();
         let changed = period.then(|| &*tasks ^ &health.undecoded);
         for task in changed.iter().flatten() {
-            let text = match health.undecoded.contains(task) {
-                true => {
-                    " does not decode and is passed by: its event waits until the task is cancelled"
-                }
-                false => ": the service no longer reports it as undecoded",
-            };
+            let ended = ": the service no longer reports it as undecoded";
+            let begun =
+                " does not decode and is passed by: its event waits until the task is cancelled";
+            let text = [ended, begun][usize::from(health.undecoded.contains(task))];
             if say(format!("{RECORDS}: task {task}{text}"), until) && !tasks.remove(task) {
                 tasks.insert(*task);
             }
