@@ -23,7 +23,7 @@ Mutants: **Owed:** the settled-arm change and the `Open` arm without `Cancelled`
 2. `crates/tod-core/src/machines.rs`; `Open => matches!(to, Completed | TimedOut | Cancelled),` → `Open => matches!(to, Completed | TimedOut),`; “i3: open wait accepts exactly its three settlements”.
 3. `crates/tod-core/src/machines.rs`; `Open => matches!(to, Completed | TimedOut | Cancelled),` → `Open => true,`; “i3: open wait accepts exactly its three settlements” at `(Open, Open)`.
 
-Limit to state with the result: all three kernel callers pass `Open`, either in a wait just built or after a test/filter of the stored wait, and write only on `Ok`. No caller reaches a refused move from a settled state. Two settlers that read the same `Open` row rely on the version guard on the put. The store suite catches an ignored wait version; `i3::first_settlement_wins` is sequential, and no sealed case exercises that race. The 16-pair unit test already catches the changed edges.
+Limit to state with the result: five places of the kernel call `machines::wait`, and each passes `Open`: `new_wait` with a wait that it has just built, `settle_under` behind its test of the stored wait, `cancel_open_waits` with the rows of the store's read of open waits, `cancel_call` behind its test, and `cancel_parked` with a wait that equals the one judged as open. Each writes the wait only on `Ok`. No caller reaches a refused move from a settled state. Two settlers that read the same `Open` row rely on the version guard on the put. The store suite catches an ignored wait version; `i3::first_settlement_wins` is sequential, and no sealed case exercises that race. The 16-pair unit test already catches the changed edges.
 
 ## 2. `i2-operation-identity`
 
@@ -77,8 +77,9 @@ Mutants (all `crates/tod-core/src/records/values.rs`): **Owed:** `<=` (fence equ
 1. (the ledger row's mutant) In the `FencingToken::passes` factoring, fix `Some(s) => self.get() == s.get(),` → `Some(s) => self.get() <= s.get(),`; “i6: fence requires present equal token” for `x<y`; “i6: earlier token fails after one grant” for `x=1` (stored successor 2). The two checks exercise different calls.
 2. Same old comparison → `Some(s) => self.get() >= s.get(),` for a future token; same old comparison → `Some(s) => self.get() != s.get(),` for an equal token. For the absent case fix the `FencingToken::passes` arm `None => false, // absent task` → `None => true, // absent task`. Each fails “i6: fence requires present equal token”.
 3. `match self.0.checked_add(1) {` → `match self.0.checked_sub(1) {`; “i6: successor is the next value or none at maximum” (`x=0` suffices). Same old line → `match Some(self.0.wrapping_add(1)) {` isolates the maximum case with the same failure. An unchanged grant, `match Some(self.0) {`, fails only “i6: successor is the next value or none at maximum”; that first assertion fails on every input.
+Not kept: `checked_sub(1)` does not build, since a constant of the core evaluates `INITIAL.successor()`, and a build that fails is no red run. The runs that stand in its place are `wrapping_add(1)`, red at the greatest value alone, and an unchanged grant, red on every input.
 
-Limit to state with the result: no transaction or commit. The earlier-token check composes the equality rule and successor; it is a derived check. The store suite checks the pre-put fence against the stored token. In a kernel commit with a task put or check, the task version expectation also guards the write. Dropping the fence of `register_wait` and `mark` alone did not fail a test; the sealed I6 case detected the bad store comparison through the error of a fence-only commit, not an applied stale write. `bind` puts `INITIAL` under `Expect::Absent`; later kernel puts preserve the token read or store its successor under the version read. An unfenced store put can lower it.
+Limit to state with the result: no transaction or commit. The earlier-token check composes the equality rule and successor; it is a derived check. The in-memory store and the SQLite store both judge a fence by `FencingToken::passes`; the proof covers that function and no store. The store suite checks the pre-put fence against the stored token. In a kernel commit with a task put or check, the task version expectation also guards the write. Dropping the fence of `register_wait` and `mark` alone did not fail a test; the sealed I6 case detected the bad store comparison through the error of a fence-only commit, not an applied stale write. `bind` puts `INITIAL` under `Expect::Absent`; later kernel puts preserve the token read or store its successor under the version read. An unfenced store put can lower it.
 
 ## 5. `model-i2`
 
@@ -132,7 +133,7 @@ Mutants (prospective action expressions in `quint/tod_kernel.qnt`): **Owed:** bo
 1. (the ledger row's mutant) `def settleEligible(pick: str): bool = waitEdge(wait, pick)` → `def settleEligible(pick: str): bool = true`; `i3`, `firstStands`: register early as completed, read a timeout, commit it. With the same target check `not(hist.appliedTwice)` alone: a second successful completion also violates “once”.
 2. `def settleWaitVersionOK(w: str): bool = me(w).p.waitV == waitV` → `def settleWaitVersionOK(w: str): bool = true`; `i3`. Register open with the task running; two workers read the same version with distinct picks. The first commit changes the wait alone. The stale commit applies the losing pick, violating `firstStands`. The remaining task-version test still holds. A check of `not(hist.appliedTwice)` alone also rejects the same-pick race.
 
-Limit to state with the result: candidate 5's limits. Early registration chooses a Boolean; it does not model a pending event. `expire` admits every clock; checking a real deadline is outside the instance. Only commits are atomic; the interval between a read and its commit is explored.
+Limit to state with the result: candidate 5's limits. Early registration chooses a Boolean; it does not model a pending event. `expire` admits every clock; checking a real deadline is outside the instance. Only commits are atomic. The interval between a read and its commit is explored for the claim and for the settlement alone; every other commit of the model reads and puts in one step.
 
 ## 7. `model-i6`
 
@@ -163,9 +164,11 @@ Mutants (all `quint/tod_kernel.qnt`; exact prospective definition lines): **Owed
 3. `def claimVersionOK(w: str): bool = me(w).p.taskV == task.ver` → `def claimVersionOK(w: str): bool = true`; `i6/distinctGrants`. Both read token 0 and the same version while initially eligible. Both install and retain token 1. The second grant also fails `grantsRise`; run the exclusivity conjunct separately to see the duplicated positive token.
 
 Limit to state with the result: candidates 5 and 6's abstraction limits apply. Ordinary puts can replace a token in the store; only modeled kernel actions constrain writes here. No proof of store clock accuracy, completion after a kill or actual adapter atomicity. A wrong fence can admit a stale put in the model. An actual kernel transaction also guards the task version; dropping only its fence did not suffice to apply such a write in the store checks.
+Not kept: not each transaction that changes a task guards its version. A late event of a settled wait, the cancel of open waits and the settlement of a dead call's spend guard other rows.
 
 ## 8. `model-code-link`
 
+Not kept: nothing replays the traces of the model. The row stays open in the ledger.
 Row `model-code-link`. Statement file: `verification/statements.md`. Lane: `conformance / source / model-based trace replay`; model rows `model-i2`, `model-i3`, `model-i6`. The model uses the three independent edge definitions and the single fence definition in candidates 5 to 7.
 
 The conformance record `verification/conformance/core-follows-model.json` and the driver follow this statement; the model-side edge text stands in `quint/tod_kernel.qnt`.
