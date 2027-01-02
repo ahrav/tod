@@ -1646,3 +1646,69 @@ fn the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_
         assert_eq!(judged, premises, "{row:?}");
     }
 }
+
+#[test]
+fn the_engine_hands_its_judge_of_charges_each_commit_and_each_clean_start() {
+    use crate::charges::witness::LEFT;
+    use tod_core::records::{CompartmentId, Cost, Hold, RunId, Spend};
+
+    let rows = [
+        ("above", Some("S5"), 1),
+        ("started", Some("S6"), 1),
+        ("faulted", None, 1),
+    ];
+    for (act, rule, left) in rows {
+        let report = judged(move |stage| {
+            let (_, lease) = stage.claim();
+            let at = stage.run.world.store_time();
+            let run = |n| RunId::mint(at, n).expect("an id");
+            let start = |n| {
+                let begun = stage.kernel.begin_run(&lease, run(n), &[]);
+                assert!(begun.is_ok(), "{begun:?}");
+                answers(PassKind::Started)
+            };
+            stage.ctx.marked(None, &[], || start(1));
+            let scope = stage.run.world.task(lease.task).expect("the task").scope;
+            let mut spend = Spend::new(scope, CompartmentId::of(scope), at);
+            let amount = Cost::from_billionths(u64::from(act == "above"));
+            let mut hold = Hold::new(correlation(), amount, at);
+            hold.call = Some((run(1), 0));
+            spend.holds.push(hold);
+            stage.bare(Record::Spend(spend));
+            stage.ctx.marked(None, &[], || {
+                if act == "faulted" {
+                    stage.fail_a_call();
+                }
+                start(2)
+            });
+        });
+        ends(&report, &act, rule, &[(LEFT, left)]);
+    }
+}
+
+#[test]
+fn the_room_that_a_role_asks_for_joins_its_phase_s_credit_up_to_what_the_plan_can_make() {
+    let plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, 0);
+    let rows: usize = plan.tasks.iter().map(|task| task.rows.len()).sum();
+    let most = u32::try_from(rows).expect("small") * 13 * 2 * (30 + 11);
+    let (hooks, handle) = run_handle();
+    let done = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&done);
+    let role = script(move |ctx| {
+        if ctx.phase() == Phase::Liveness && !seen.swap(true, Ordering::Relaxed) {
+            let run = hold(&handle, "run").upgrade().expect("a live run");
+            let asked = [0, 7, 5, u32::MAX].map(|calls| {
+                ctx.room(calls);
+                run.core().credit
+            });
+            assert_eq!(asked, [[0, 0], [0, 7], [0, 12], [0, most]]);
+        }
+        Ok(Did::Idle)
+    });
+    let case = Scenario {
+        expected: plan.expected,
+        ..scenario(vec![vec![role]], Vec::new())
+    };
+    let _ = execute(case, CASE, 0, Oracle::Off, hooks);
+    assert!(done.load(Ordering::Relaxed), "the role asked");
+}

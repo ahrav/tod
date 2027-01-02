@@ -11,10 +11,10 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, DeliveryId,
-    DeliveryKey, DestinationId, Event, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind,
-    Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId,
-    SubjectKind, Task, TaskId, Timestamp, WaitState, WorkerId,
+    Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
+    DeliveryId, DeliveryKey, DestinationId, Event, EventStatus, EvidenceRef, Key, Link, LinkId,
+    LinkKind, Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject,
+    SubjectId, SubjectKind, Task, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -29,6 +29,8 @@ pub const JUDGES: &str = "judges";
 pub struct FixtureSource {
     pub source: SourceId,
     pub stale_after_ms: u64,
+    /// The cap of the scope that the fixture makes for the source.
+    pub cap: Cost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +116,10 @@ impl Engine for Watch {
     fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
         self.engine.reading(slot, read);
     }
+
+    fn sent(&self, correlation: CorrelationId, billed: Cost, lost: bool) {
+        self.engine.sent(correlation, billed, lost);
+    }
 }
 
 const NAMES: &str = "the world's names";
@@ -196,6 +202,7 @@ impl World {
             let cursor = SourceCursor::new(plan.source.clone(), bound, id, compartment, start);
             let mut delegated = grant(id);
             delegated.parent = Some(root);
+            delegated.budget = Budget::capped_at(plan.cap);
             records.extend([Record::Scope(delegated), Record::SourceCursor(cursor)]);
         }
         let finding = SubjectKind::new("finding").expect("a valid label");
@@ -406,6 +413,15 @@ impl World {
             .map_or(0, Vec::len)
     }
 
+    pub(crate) fn open_holds(&self) -> u32 {
+        let rows = stored(self.host.record_store().scan(RecordKind::Spend));
+        let holds = rows.iter().map(|row| match row.record() {
+            Record::Spend(row) => row.holds.len(),
+            _ => 0,
+        });
+        u32::try_from(holds.sum::<usize>()).unwrap_or(u32::MAX)
+    }
+
     pub(crate) fn needs_pump(&self, source: &SourceId) -> bool {
         let position = match self.read(&Key::SourceCursor(source.clone())) {
             Some(Record::SourceCursor(cursor)) if cursor.last_failure.is_some() => return true,
@@ -599,7 +615,9 @@ pub(crate) mod testing {
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::intake::Arrival;
     use tod_core::ports::record_store::{Expect, RecordStore, Transaction};
-    use tod_core::records::{DeliveryKey, DestinationId, EventKind, Key, SourceId, Timestamp};
+    use tod_core::records::{
+        Cost, DeliveryKey, DestinationId, EventKind, Key, SourceId, Timestamp,
+    };
 
     use super::{Fixture, FixtureSource, World};
     use crate::ports::scripted::Scripted;
@@ -622,6 +640,7 @@ pub(crate) mod testing {
         let source = |ordinal| FixtureSource {
             source: source(ordinal),
             stale_after_ms: 60_000,
+            cap: Cost::from_billionths(0),
         };
         Fixture {
             sources: vec![source(0), source(1)],

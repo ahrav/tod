@@ -7,7 +7,7 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::TRANSACTION_BOUND;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, SourceId, TaskId,
+    Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, SourceId, TaskId,
 };
 use tod_core::verbs::EffectRequest;
 
@@ -75,6 +75,8 @@ pub struct TaskPlan {
     pub ahead: bool,
     pub bulk: bool,
     pub worker: bool,
+    /// The cap under which each run makes two provider calls ahead of its first step; `None` for a plan of no such call.
+    pub calls: Option<Cost>,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -192,6 +194,7 @@ impl TaskPlan {
             ahead: shape.waits.ahead,
             bulk: false,
             worker: false,
+            calls: None,
         }
     }
 

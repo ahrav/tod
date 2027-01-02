@@ -790,7 +790,7 @@ pub(crate) mod tests {
     /// `STORED` exceeds `EXPIRY`, so a clock move from the stored expiry differs from one from the lease's.
     const STORED: u64 = 140_000;
 
-    const METHODS: [Method; 16] = [
+    const METHODS: [Method; 17] = [
         Method::Now,
         Method::Get,
         Method::Scan,
@@ -807,6 +807,7 @@ pub(crate) mod tests {
         Method::Ack,
         Method::Deliver,
         Method::Lookup,
+        Method::Forward,
     ];
 
     /// The exhaustive match makes `listed` fail to compile when `Method` gains a variant.
@@ -827,7 +828,8 @@ pub(crate) mod tests {
             | Method::Read
             | Method::Ack
             | Method::Deliver
-            | Method::Lookup => METHODS.contains(&method),
+            | Method::Lookup
+            | Method::Forward => METHODS.contains(&method),
         }
     }
 
@@ -2129,7 +2131,7 @@ pub(crate) mod tests {
             all_words: true,
         };
         let ordinals = METHODS.iter().map(|method| *method as usize);
-        assert!(ordinals.eq(0..16), "the list holds each method once");
+        assert!(ordinals.eq(0..17), "the list holds each method once");
         for method in METHODS {
             assert!(listed(method), "{method:?}");
             let mut built = plan(seed(7, 0, u64::from(method as u8)), 3, &profile);

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use tod_core::ports::record_store::PageLimit;
+use tod_core::records::Cost;
 
 use crate::engine::run;
 use crate::faults::Profile;
@@ -11,7 +12,9 @@ use crate::plan_waits::{Rows, Waits};
 use crate::report::{Case, Oracle, Report};
 use crate::roles::restarts::Restarts;
 use crate::roles::worker::Stepper;
+use crate::scenarios::Scenario;
 use crate::scenarios::tasks::{captured, run_shape, scenario};
+use crate::seed::{Stream, below, index, stream};
 
 pub const I3: &str = "sim::i3::waits_settle_once_under_racing_settlers";
 pub const I6_CRASH: &str = "sim::i6::two_workers_crash_one_other_finishes";
@@ -20,6 +23,7 @@ pub const I6_BOUND: &str = "sim::i6::a_step_over_the_bound_is_refused_under_its_
 pub const I6_WORKER: &str = "sim::i6::a_worker_runs_the_plan_s_rows";
 pub const I6_PAGED: &str = "sim::i6::a_worker_runs_the_plan_s_rows_by_pages_of_two";
 pub const I6_RESTED: &str = "sim::i6::a_worker_runs_a_task_at_the_restart_bound_behind_its_rest";
+pub const I6_PAID: &str = "sim::i6::a_worker_s_provider_calls_are_paid_for_what_they_cost";
 pub const I11: &str = "sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task";
 
 /// I3 exercises wait rows with two to three slots and drawn crashes.
@@ -94,10 +98,25 @@ fn worked(
     captured(name, seed, || {
         let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, name, seed);
         plan.worker = true;
-        let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
-        let stepper = stepper(Arc::new(plan));
-        scenario.slots.push(vec![Box::new(stepper)]);
-        run(scenario, name, seed, oracle)
+        run(staffed(plan, stepper), name, seed, oracle)
+    })
+}
+
+fn staffed(plan: TaskPlan, stepper: fn(Arc<TaskPlan>) -> Stepper) -> Scenario {
+    let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
+    scenario.slots.push(vec![Box::new(stepper(Arc::new(plan)))]);
+    scenario
+}
+
+/// A wide cap, and one under which each call fits alone and the second call does not fit behind the first bill.
+pub(crate) const CAPS: [u64; 2] = [1_000_000_000, 400_000];
+
+fn paid(seed: u64, oracle: Oracle) -> Report {
+    captured(I6_PAID, seed, || {
+        let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_PAID, seed);
+        let cap = CAPS[index(below(&stream(I6_PAID, seed, Stream::Cap), 2))];
+        (plan.worker, plan.calls) = (true, Some(Cost::from_billionths(cap)));
+        run(staffed(plan, Stepper::new), I6_PAID, seed, oracle)
     })
 }
 
@@ -155,6 +174,11 @@ pub fn cases() -> Vec<Case> {
             name: I6_RESTED,
             invariant: 6,
             run: |seed, oracle| rested(seed, oracle, Stepper::new),
+        },
+        Case {
+            name: I6_PAID,
+            invariant: 6,
+            run: paid,
         },
         Case {
             name: I11,
@@ -223,6 +247,20 @@ mod tests {
             }
             assert!(differs, "{name}: a control");
         }
+    }
+
+    #[test]
+    fn the_paid_case_records_the_cap_that_it_draws_from_the_two() {
+        use super::{CAPS, paid};
+        use crate::plan_waits::KIND_PLAN_CAP;
+        let drawn = |seed| {
+            let report = paid(seed, Oracle::Off);
+            let mut caps = report.trace.records().to_vec();
+            caps.retain(|d| d.kind == KIND_PLAN_CAP);
+            caps.iter().map(|d| d.value).collect::<Vec<_>>()
+        };
+        let caps = (0..8).map(drawn).collect::<BTreeSet<_>>();
+        assert_eq!(caps, CAPS.map(|cap| vec![cap]).into());
     }
 
     #[test]

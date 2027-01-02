@@ -100,6 +100,8 @@ pub enum Stream {
     Clock,
     /// The seed of `InMemoryPorts::new`, so minted ids follow the case and the seed.
     Ports,
+    /// The cap of a plan whose runs make provider calls.
+    Cap,
 }
 
 impl Stream {
@@ -113,6 +115,7 @@ impl Stream {
             Self::Fault => "fault".to_owned(),
             Self::Clock => "clock".to_owned(),
             Self::Ports => "ports".to_owned(),
+            Self::Cap => "cap".to_owned(),
         }
     }
 }

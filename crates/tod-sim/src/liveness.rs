@@ -11,6 +11,7 @@ use crate::engine::{KIND_LIVENESS_CLOCK, Run};
 use crate::faults::slot_id;
 use crate::report::{Failure, FailureId};
 use crate::roles::Did;
+use crate::roles::worker::CALLS;
 use crate::slot::Phase;
 
 /// The liveness bound's port calls for each planned task.
@@ -32,6 +33,10 @@ pub const PER_UNKNOWN: u32 = 2;
 /// An end mark with `ended` and without `started` credits `PER_END` where `passed_unknowns` returns `Some` for an
 /// admitted claim's task.
 pub const PER_END: u32 = 1;
+/// The port calls of a pass that relays one answered provider call.
+pub const PER_CALL: u32 = 30;
+/// The most port calls that a run's start makes for one dead hold.
+pub const PER_HOLD: u32 = 11;
 /// `sum_credit` takes at most `PASS_CREDIT` of each phase's `landed_credit` into `credit`.
 pub const PASS_CREDIT: u32 = RUN_BOUND;
 /// For a taskless scenario, each source that receives an arrival contributes `MIN_ARRIVALS` to the aggregate
@@ -66,6 +71,12 @@ pub fn bound(expected: &ExpectedWork, arrivals: usize, sources: usize) -> u32 {
             .saturating_add(times(effects.count(), PER_EFFECT_ROW))
     };
     sum.saturating_mul(2)
+}
+
+/// `claims` is the most claims of a task between two of its steps. Each planned row takes one step.
+pub(crate) fn most_room(expected: &ExpectedWork, claims: u32) -> u32 {
+    let rows = expected.tasks.iter().map(|task| task.rows.len()).sum();
+    times(rows, claims).saturating_mul(times(CALLS.len(), PER_CALL + PER_HOLD))
 }
 
 #[derive(Default)]

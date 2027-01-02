@@ -27,6 +27,8 @@ pub const KIND_PLAN_ROW: u16 = 0x0522;
 /// A `KIND_PLAN_DEADLINE` record holds one wait row's planned deadline, in milliseconds after the store's time
 /// at the request.
 pub const KIND_PLAN_DEADLINE: u16 = 0x0523;
+/// The cap of a plan whose runs make provider calls, in billionths of a dollar.
+pub const KIND_PLAN_CAP: u16 = 0x0524;
 
 /// The run step adds the drawn duration to the store's time when it builds the wait request. A wait of 0 is
 /// due at once; one of 1 stands one millisecond before its deadline until the store clock moves.
@@ -217,6 +219,7 @@ impl TaskPlan {
                 }
             }
         }
+        decisions.extend(self.calls.map(|cap| (KIND_PLAN_CAP, cap.billionths())));
         decisions
     }
 }

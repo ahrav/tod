@@ -12,15 +12,18 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::intake::{Batch, Intake};
+use tod_core::ports::model_access::{
+    ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRequest, ProviderRequest, Submitted,
+};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, IndexEntry, PageLimit, PendingSummary, Put, Record,
     RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    Cause, CompartmentId, ContentHash, CorrelationId, DeliveryId, DestinationId, EventId,
-    EventStatus, FencingToken, Key, Operation, OperationId, OperationState, Position, Receipt,
-    Serves, SourceId, TaskId, Timestamp, WaitState,
+    Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DestinationId, EventId,
+    EventStatus, FencingToken, Key, ModelVersion, Operation, OperationId, OperationState, Position,
+    Receipt, Serves, SourceId, TaskId, Timestamp, WaitState,
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 
@@ -73,6 +76,7 @@ pub enum Port {
     BlobStore,
     Intake,
     Destination,
+    ModelAccess,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -93,6 +97,7 @@ pub enum Method {
     Ack,
     Deliver,
     Lookup,
+    Forward,
 }
 
 impl Method {
@@ -112,6 +117,7 @@ impl Method {
             Self::BlobPut | Self::BlobGet => Port::BlobStore,
             Self::Read | Self::Ack => Port::Intake,
             Self::Deliver | Self::Lookup => Port::Destination,
+            Self::Forward => Port::ModelAccess,
         }
     }
 
@@ -129,7 +135,7 @@ impl Method {
             | Self::RecordsDue
             | Self::Read
             | Self::Ack => (true, false),
-            Self::Commit | Self::Deliver => (true, true),
+            Self::Commit | Self::Deliver | Self::Forward => (true, true),
             Self::BlobPut | Self::BlobGet | Self::Lookup => (false, false),
         };
         match grant {
@@ -370,6 +376,10 @@ pub trait Engine: Send + Sync {
 
     /// Call `scans` once per new worker. A second call resets the live worker's `WorkerHistory`.
     fn scans(&self, _slot: SlotId, _source: &SourceId, _page: PageLimit) {}
+
+    fn sent(&self, _correlation: CorrelationId, _billed: Cost, _lost: bool) {}
+
+    fn room(&self, _calls: u32) {}
 }
 
 pub type Leased = (TaskId, FencingToken);
@@ -773,6 +783,47 @@ impl Destination for Wrapper<InMemoryPorts> {
     }
 }
 
+impl ModelAccess for Wrapper<dyn ModelAccess> {
+    fn submit(&self, correlation: CorrelationId, request: &[u8]) -> Result<Submitted, PortError> {
+        self.inner.submit(correlation, request)
+    }
+
+    fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+        self.inner.quote(model, prompt_len, max_output)
+    }
+
+    fn call(
+        &self,
+        correlation: CorrelationId,
+        request: &ModelRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        self.inner.call(correlation, request)
+    }
+
+    fn forward(
+        &self,
+        correlation: CorrelationId,
+        request: &ProviderRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        let call = Call::plain(Method::Forward);
+        let Some(grant) = self.gate.admit(&call) else {
+            return Err(ModelError::new(ModelFault::Throttled, "nothing was sent"));
+        };
+        let answer = self.inner.forward(correlation, request);
+        let lost = grant == Grant::ApplyAndFail && answer.is_ok();
+        let mut outcome = Outcome::Failed(PortErrorKind::Refused);
+        if let Ok(answer) = &answer {
+            self.gate.engine.sent(correlation, answer.cost, lost);
+            outcome = Outcome::Done;
+        }
+        self.gate.after(&call, &outcome);
+        if lost {
+            return Err(ModelError::new(ModelFault::Unknown, "the answer is lost"));
+        }
+        answer
+    }
+}
+
 /// # Panics
 ///
 /// `slot_ports` panics when `slot.0 == Decision::NO_SLOT`.
@@ -809,7 +860,7 @@ pub(crate) fn wired(
         destination: wrapped(&gate, adapters),
         sandbox: inner.sandbox,
         compute: inner.compute,
-        model_access: inner.model_access,
+        model_access: wrapped(&gate, inner.model_access),
     };
     (ports, gate)
 }
@@ -822,6 +873,7 @@ pub(crate) mod scripted {
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     use std::sync::{Arc, Mutex};
 
+    use tod_core::records::{CorrelationId, Cost};
     use tod_core::verbs::Lease;
 
     use super::{Call, Engine, Grant, Leased, Outcome, PassMark, Probe, SlotId, Verb, hold};
@@ -850,6 +902,8 @@ pub(crate) mod scripted {
         calls: Mutex<BTreeMap<SlotId, u32>>,
         seen: Mutex<Vec<Seen>>,
         starts: Mutex<Vec<(Option<Leased>, Vec<Leased>)>>,
+        sends: Mutex<Vec<(CorrelationId, Cost, bool)>>,
+        room: Mutex<u32>,
         watch: Mutex<Option<Watch>>,
         /// `after` holds this lock while a watcher runs and while it drops its handle of the watcher, and `before`
         /// takes it first, so a wrapper call that reaches `before` from a watcher, or from the `Drop` of what a
@@ -939,6 +993,14 @@ pub(crate) mod scripted {
             hold(&self.seen, "seen").clone()
         }
 
+        pub(crate) fn sends(&self) -> Vec<(CorrelationId, Cost, bool)> {
+            hold(&self.sends, "sends").clone()
+        }
+
+        pub(crate) fn take_room(&self) -> u32 {
+            std::mem::take(&mut *hold(&self.room, "room"))
+        }
+
         pub(crate) fn take_starts(&self) -> Vec<(Option<Leased>, Vec<Leased>)> {
             std::mem::take(&mut *hold(&self.starts, "starts"))
         }
@@ -981,6 +1043,14 @@ pub(crate) mod scripted {
     }
 
     impl Engine for Scripted {
+        fn sent(&self, correlation: CorrelationId, billed: Cost, lost: bool) {
+            hold(&self.sends, "sends").push((correlation, billed, lost));
+        }
+
+        fn room(&self, calls: u32) {
+            *hold(&self.room, "room") += calls;
+        }
+
         fn reading(&self, _: SlotId, read: &dyn Fn() -> super::Reading) {
             if let Some(ids) = hold(&self.operation_reads, "operation reads").as_mut() {
                 for (key, _) in read().rows {
@@ -1055,6 +1125,7 @@ mod tests {
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::Arrival;
+    use tod_core::ports::model_access::{ModelFault, ProviderRequest};
     use tod_core::ports::record_store::{
         CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
         RecordStore, Transaction, Versioned,
@@ -1064,9 +1135,9 @@ mod tests {
     use tod_core::records::{
         CancelRule, Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
         DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
-        FencingToken, Key, Operation, OperationId, OperationState, PayloadRef, Position, RunId,
-        ScopeId, Serves, SourceId, SubjectId, Task, TaskId, Timestamp, TraceEntry, TraceId,
-        TraceKind, Trigger, Wait, WaitState,
+        FencingToken, Key, ModelVersion, Operation, OperationId, OperationState, PayloadRef,
+        Position, RunId, ScopeId, Serves, SourceId, SubjectId, Task, TaskId, Timestamp, TraceEntry,
+        TraceId, TraceKind, Trigger, Wait, WaitState,
     };
     use tod_core::verbs::{HealthState, IntakeHealth, Lease};
 
@@ -2552,10 +2623,11 @@ mod tests {
             Method::Ack => (Port::Intake, true, false),
             Method::Deliver => (Port::Destination, true, true),
             Method::Lookup => (Port::Destination, false, false),
+            Method::Forward => (Port::ModelAccess, true, true),
         }
     }
 
-    const METHODS: [Method; 16] = [
+    const METHODS: [Method; 17] = [
         Method::Now,
         Method::Get,
         Method::Scan,
@@ -2572,6 +2644,7 @@ mod tests {
         Method::Ack,
         Method::Deliver,
         Method::Lookup,
+        Method::Forward,
     ];
 
     #[test]
@@ -2651,6 +2724,40 @@ mod tests {
             Method::Ack => failed(ports.intake.ack(&source(), one())),
             Method::Deliver => failed(ports.destination.deliver(&operation, b"body")),
             Method::Lookup => failed(ports.destination.lookup(&operation)),
+            Method::Forward => forwarded(ports),
+        }
+    }
+
+    /// `forwarded` returns `Unavailable` for a call that the wrapper kept from the adapter and `OutcomeUnknown` for a
+    /// lost answer.
+    fn forwarded(ports: &Ports) -> Option<PortErrorKind> {
+        let id = CorrelationId::mint(at(), ports.entropy.next_u128()).expect("an id");
+        let request = ProviderRequest {
+            body: b"body",
+            model: &ModelVersion::new("m").expect("a version"),
+            max_output: 64,
+        };
+        let fault = ports.model_access.forward(id, &request).err()?.fault();
+        Some(match fault {
+            ModelFault::Throttled => PortErrorKind::Unavailable,
+            ModelFault::Unknown => PortErrorKind::OutcomeUnknown,
+            fault => panic!("a fault of another class: {fault:?}"),
+        })
+    }
+
+    #[test]
+    fn a_sent_forward_keeps_its_bill_and_an_apply_and_fail_grant_loses_its_answer() {
+        let bill = Cost::from_billionths(4 * 1_000 + 32 * 4_000);
+        let unknown = Some(PortErrorKind::OutcomeUnknown);
+        for (grant, fault) in [(Grant::Proceed, None), (Grant::ApplyAndFail, unknown)] {
+            let rig = rig();
+            rig.engine.grant(A, 0, grant);
+            assert_eq!(forwarded(&rig.a), fault, "{grant:?}");
+            let id = rig.adapters.model_access().forwards()[0].correlation;
+            let sends = [(id, bill, fault.is_some())];
+            assert_eq!(rig.engine.sends(), sends, "{grant:?}");
+            let seen = before_after(A, &plain(Method::Forward), Outcome::Done);
+            assert_eq!(rig.engine.seen(), seen, "{grant:?}");
         }
     }
 
@@ -2667,7 +2774,8 @@ mod tests {
             | Method::RecordsWith
             | Method::RecordsDue
             | Method::BlobPut
-            | Method::BlobGet => plain(method),
+            | Method::BlobGet
+            | Method::Forward => plain(method),
             Method::Commit => commit_call(&task(2)),
             Method::Read | Method::Ack => source_call(method),
             Method::Deliver | Method::Lookup => operation_call(method, &operation(3, b"body")),
@@ -2690,6 +2798,9 @@ mod tests {
         assert_eq!(rig.adapters.record_store().commits(), 0, "{why}");
         let acked = rig.adapters.intake().acked(&source());
         assert_eq!(acked, Position::START, "{why}: the ack");
+        let forwards = rig.adapters.model_access().forwards();
+        assert_eq!(forwards, [], "{why}: the forward");
+        assert_eq!(rig.engine.sends(), [], "{why}: the forward");
         assert_eq!(sent(&rig.adapters), [], "{why}: the deliver");
         let blob = raw.blob_store.get(compartment(), &ContentHash::of(b"x"));
         assert_eq!(blob, Ok(None), "{why}: the blob put");
@@ -2718,8 +2829,8 @@ mod tests {
             failed_before += 1;
         }
         assert_eq!(
-            failed_before, 12,
-            "the twelve rows of the table's first column"
+            failed_before, 13,
+            "the thirteen rows of the table's first column"
         );
     }
 

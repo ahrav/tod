@@ -10,11 +10,11 @@ use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::Ports;
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, DestinationId, EventId, EventStatus, EvidenceRef,
-    FencingToken, Key, Link, OperationState, Origin, Scope, ScopeId, Serves, SourceId, Task,
-    TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    ClaimState, CompartmentId, CorrelationId, Cost, DestinationId, EventId, EventStatus,
+    EvidenceRef, FencingToken, InstructionVersion, Key, Link, ModelVersion, OperationState, Origin,
+    Scope, ScopeId, Serves, SourceId, Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
+use tod_core::verbs::{IntakeHealth, Lease, ProviderPolicy, StepEnd};
 use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, Worker, WorkerPass};
 
 use crate::ports::{Engine, Found, Leased, PassMark, Probe, SlotId, Stage, Verb, Window, hold};
@@ -212,7 +212,11 @@ impl SlotContext {
 
     pub(crate) fn hire(&mut self, runner: InMemoryRunner, source: SourceId, limits: RunLimits) {
         self.scans(&source, limits.page);
-        self.hired = Worker::new(self.ports(), Arc::new(runner), vec![source], limits).ok();
+        let worker = Worker::new(self.ports(), Arc::new(runner), vec![source], limits).ok();
+        let model = ModelVersion::new("sim").expect("a valid version");
+        let instructions = InstructionVersion::new("sim").expect("a valid version");
+        let policy = ProviderPolicy::new(model, instructions, 64);
+        self.hired = worker.map(|w| w.with_provider(policy, Cost::from_billionths(u64::MAX)));
     }
 
     pub(crate) fn pass(&mut self, lease: Option<Leased>, kept: &[Leased]) -> Option<WorkerPass> {
@@ -241,6 +245,10 @@ impl SlotContext {
         };
         engine.pass(self.slot, mark);
         pass
+    }
+
+    pub(crate) fn room(&self, calls: u32) {
+        self.shared.engine.room(calls);
     }
 
     pub(crate) fn scans(&self, source: &SourceId, page: PageLimit) {
