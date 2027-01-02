@@ -920,6 +920,7 @@ mod tests {
             ahead: false,
             bulk: false,
             worker: false,
+            calls: None,
         })
     }
 
@@ -2264,6 +2265,7 @@ mod tests {
                 ahead: false,
                 bulk: false,
                 worker: false,
+                calls: None,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -2318,6 +2320,7 @@ mod tests {
                 ahead: true,
                 bulk: false,
                 worker: false,
+                calls: None,
             });
             let mut run = Run::new(plan, Sending::default());
             assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));

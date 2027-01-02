@@ -8,8 +8,9 @@ use tod_core::predicates::PlannedTask;
 use tod_core::records::{Event, OperationState, Task, TaskId, TaskState};
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, Step, StepEnd};
-use tod_kernel::{EndCause, PassKind, RunLimits};
+use tod_kernel::{DenialKind, EndCause, KernelError, PassKind, RequestKind, RunLimits};
 
+use crate::liveness::{PER_CALL, PER_HOLD};
 use crate::plan_tasks::{RowPlan, TaskPlan, request, source};
 use crate::ports::{Leased, Slack};
 use crate::report::Failure;
@@ -21,6 +22,8 @@ use crate::world::World;
 
 const PAGE: PageLimit = PageLimit::new(4).expect("the bound admits a page of 4");
 const DEADLINE_MS: u64 = 1 << 40;
+/// The body lengths of the provider calls that a run makes ahead of its first step.
+pub(crate) const CALLS: [usize; 2] = [64, 128];
 
 pub mod witness {
     pub const IDLE: &str = "pass.idle";
@@ -30,12 +33,14 @@ pub mod witness {
     pub const RELAYED: &str = "pass.relayed";
     pub const ENDED: &str = "pass.ended";
     pub const SWEPT: &str = "pass.swept";
+    pub const CAPPED: &str = "call.capped";
 }
 
 struct Peer {
     world: Arc<World>,
     plan: Arc<TaskPlan>,
     task: TaskId,
+    calls: std::slice::Iter<'static, usize>,
 }
 
 fn intent(to: usize) -> EffectRequest {
@@ -43,9 +48,12 @@ fn intent(to: usize) -> EffectRequest {
 }
 
 impl Peer {
-    fn ask(&self) -> Option<RunRequest> {
+    fn ask(&mut self) -> Option<RunRequest> {
         let view = self.world.snapshot();
         let at = ordinal(&view, &self.plan, self.task)?;
+        if let Some(&len) = self.calls.next() {
+            return Some(RunRequest::ProviderCall(vec![b'c'; len]));
+        }
         let rows = &self.plan.tasks[at].rows;
         let next = next_row(&view, at, rows.len(), self.task);
         if let NextRow::Ready(row, event) = next {
@@ -95,6 +103,11 @@ pub struct Stepper {
     /// `kept` stores the worker's parked leases, oldest first. `follow` sets `kept` to `None` when it finds zero or
     /// multiple newly claimed tasks.
     kept: Option<Vec<Leased>>,
+    /// The provider calls that the held run still makes, and the port calls to ask the engine for ahead of the next pass.
+    calls: usize,
+    room: u32,
+    /// `again` is true behind a quiet pass: the next pass is for the same ask.
+    again: bool,
 }
 
 pub(super) fn first_task(planned: &PlannedTask, world: &World) -> Option<(Event, Task)> {
@@ -110,12 +123,22 @@ fn leases(plan: &TaskPlan, world: &World) -> Vec<(TaskState, Leased)> {
     leases.collect()
 }
 
+fn planned_calls(plan: &TaskPlan) -> &'static [usize] {
+    plan.calls.map_or(&[], |_| &CALLS)
+}
+
 fn runner_of(plan: &Arc<TaskPlan>, ctx: &SlotContext) -> InMemoryRunner {
     let runner = InMemoryRunner::dropping_ended_logs();
     let (world, plan) = (ctx.shared_world(), Arc::clone(plan));
     runner.on_submit(Box::new(move |task| {
         let (world, plan) = (Arc::clone(&world), Arc::clone(&plan));
-        Box::new(Peer { world, plan, task })
+        let calls = planned_calls(&plan).iter();
+        Box::new(Peer {
+            world,
+            plan,
+            task,
+            calls,
+        })
     }));
     runner
 }
@@ -153,6 +176,9 @@ impl Stepper {
             slack: None,
             lease: None,
             kept: Some(Vec::new()),
+            calls: 0,
+            room: 0,
+            again: false,
         }
     }
 
@@ -198,10 +224,31 @@ impl Role for Stepper {
         }
         let kept = self.kept.as_deref().filter(|_| self.seeks);
         let before_pass = leases(&self.plan, ctx.world());
+        ctx.room(self.room, self.again);
         let Some(pass) = ctx.pass(self.lease, kept.unwrap_or_default()) else {
             return Ok(Did::Idle);
         };
         self.follow(&pass.did, &before_pass, ctx.world());
+        let mut called = false;
+        if let PassKind::Relayed(turn) = &pass.did {
+            called = turn.request == RequestKind::ProviderCall;
+            if turn.refused == Some(KernelError::Denied(DenialKind::Budget)) {
+                ctx.count(witness::CAPPED);
+            }
+        }
+        self.again = pass.did == PassKind::Quiet;
+        self.calls = match &pass.did {
+            PassKind::Started => planned_calls(&self.plan).len(),
+            PassKind::Relayed(_) => self.calls.saturating_sub(1),
+            PassKind::Quiet => self.calls,
+            _ => 0,
+        };
+        self.room = match &pass.did {
+            PassKind::Claimed => PER_HOLD.saturating_mul(ctx.world().open_holds()),
+            PassKind::Quiet => self.room,
+            _ if self.calls > 0 => PER_CALL,
+            _ => 0,
+        };
         let after = ctx.stamp();
         let (counter, seeks) = match pass.did {
             PassKind::Idle => (witness::IDLE, true),
@@ -217,7 +264,7 @@ impl Role for Stepper {
             return Ok(Did::Idle);
         }
         let lost = pass.did == PassKind::Ended(EndCause::LeaseLost);
-        if lost || !is_slack(&pass.did) && after != before {
+        if lost || called || !is_slack(&pass.did) && after != before {
             return Ok(Did::Acted);
         }
         let sweeps = if seeks {
@@ -248,11 +295,11 @@ mod tests {
     use crate::roles::tasks::Slot;
     use crate::roles::{claim, passed_unknowns};
     use crate::scenarios::View;
-    use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_WORKER};
-    use crate::world::testing::{A, Rig, START, arrival, rig, to};
-    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use crate::scenarios::waits::{CAPS, I6_CRASH_SHAPE, I6_WORKER};
+    use crate::world::testing::{A, Rig, START, arrival, fixture, rig_with, to};
+    use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
     use tod_core::predicates::{ExpectedWork, PlannedTask};
-    use tod_core::records::{EffectKind, OperationId, Serves, Timestamp, WorkerId};
+    use tod_core::records::{Cost, EffectKind, OperationId, Serves, Timestamp, WorkerId};
     use tod_core::verbs::{LEASE_TERM_MS, SettleOutcome, Settlement};
     use tod_kernel::Kernel;
 
@@ -264,8 +311,15 @@ mod tests {
 
     impl Stage {
         fn new() -> Self {
-            let plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, 0);
-            let rig = rig();
+            Self::paying(None)
+        }
+
+        fn paying(calls: Option<u64>) -> Self {
+            let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, 0);
+            plan.calls = calls.map(Cost::from_billionths);
+            let mut fixture = fixture();
+            fixture.sources[0].cap = Cost::from_billionths(calls.unwrap_or(0));
+            let rig = rig_with(fixture);
             Self {
                 slot: rig.slot(A, 0),
                 role: Stepper::new(Arc::new(plan)),
@@ -346,6 +400,16 @@ mod tests {
         fn wait(&self, ms: u64) {
             let world = &self.rig.shared.world;
             world.move_store(Timestamp::from_millis(world.store_time().as_millis() + ms));
+        }
+
+        fn held(&self) -> Vec<u64> {
+            let store = self.rig.shared.world.host().record_store();
+            let rows = store.scan(RecordKind::Spend).expect("a read").into_iter();
+            let holds = rows.flat_map(|row| match row.into_record() {
+                Record::Spend(row) => row.holds,
+                _ => Vec::new(),
+            });
+            holds.map(|hold| hold.amount.billionths()).collect()
         }
     }
 
@@ -454,6 +518,115 @@ mod tests {
         assert_eq!(stage.count(witness::CLAIMED), 1);
         assert_eq!(stage.step(), (Did::Acted, PER_WAKE), "a run's start");
         assert_eq!(stage.count(witness::STARTED), 1);
+        stage.rig.engine.release();
+        for (cap, calls) in [(CAPS[0], [PER_CALL; 4]), (CAPS[1], [PER_CALL, 21, 20, 20])] {
+            let mut stage = Stage::paying(Some(cap));
+            stage.arrive(0);
+            for (run, calls) in [1, 2].into_iter().zip(calls.chunks(2)) {
+                stage.step_until(witness::ENDED, run - 1);
+                stage.wait(50_000);
+                stage.step_until(witness::STARTED, run);
+                assert_eq!(stage.rig.engine.take_room(), 0, "{cap}, the start of {run}");
+                for &sent in calls {
+                    let step = (stage.step(), stage.rig.engine.take_room());
+                    assert_eq!(step, ((Did::Acted, sent), PER_CALL), "{cap}, run {run}");
+                }
+            }
+            stage.role.step(&mut stage.slot).expect("no failure");
+            assert_eq!(stage.rig.engine.take_room(), 0, "{cap}, behind the calls");
+            stage.rig.engine.release();
+        }
+    }
+
+    #[test]
+    fn a_start_beside_the_hold_of_a_call_cut_at_any_port_call_makes_at_most_the_calls_of_its_term()
+    {
+        let started = |nth| {
+            let mut stage = Stage::paying(Some(CAPS[0]));
+            stage.arrive(0);
+            stage.step_until(witness::STARTED, 1);
+            let first = before_calls(&stage.rig, A);
+            stage.rig.engine.grant(A, first + nth, Grant::Crash);
+            stage.role.step(&mut stage.slot).expect("no failure");
+            let holds = stage.rig.shared.world.open_holds();
+            stage.slot.refill(0);
+            stage.wait(60_001);
+            stage.step_until(witness::CLAIMED, 2);
+            stage.rig.engine.take_room();
+            let calls = stage.step().1;
+            let room = stage.rig.engine.take_room();
+            assert_eq!(room, holds * PER_HOLD, "call {nth}");
+            assert_eq!(stage.count(witness::STARTED), 2, "call {nth}");
+            assert_eq!(stage.rig.shared.world.open_holds(), 0, "call {nth}");
+            stage.rig.engine.release();
+            assert_eq!(holds == 0, calls == PER_WAKE, "call {nth}");
+            calls
+        };
+        let most = (0..PER_CALL).map(started).max();
+        assert_eq!(most, Some(PER_WAKE + PER_HOLD));
+    }
+
+    #[test]
+    fn each_run_sends_the_two_written_requests_and_holds_and_pays_their_written_prices() {
+        let prices =
+            [[320_000, 192_000], [384_000, 256_000]].map(|of| of.map(Cost::from_billionths));
+        for (nth, [quote, _]) in (0..).zip(prices) {
+            let held = |call| {
+                let mut stage = Stage::paying(Some(1_000_000_000));
+                stage.arrive(0);
+                stage.step_until(witness::STARTED, 1);
+                stage.step_until(witness::RELAYED, nth);
+                let first = before_calls(&stage.rig, A);
+                stage.rig.engine.grant(A, first + call, Grant::Crash);
+                stage.role.step(&mut stage.slot).expect("no failure");
+                stage.rig.engine.release();
+                stage.held()
+            };
+            let held: Vec<_> = (0..PER_CALL).flat_map(held).collect();
+            assert!(!held.is_empty(), "a cut leaves the hold of call {nth}");
+            let whole = quote.billionths();
+            assert!(held.iter().all(|&amount| amount == whole), "{held:?}");
+        }
+        let mut stage = Stage::paying(Some(1_000_000_000));
+        stage.arrive(0);
+        stage.step_until(witness::RELAYED, 2);
+        let sent = stage.rig.shared.world.host().model_access().forwards();
+        let sent = sent.iter().map(|call| (call.body.len(), call.max_output));
+        assert_eq!(sent.collect::<Vec<_>>(), [(64, 64), (128, 64)]);
+        let sends = stage.rig.engine.sends();
+        let costs = sends.iter().map(|(_, costs, lost)| (*costs, *lost));
+        assert_eq!(costs.collect::<Vec<_>>(), prices.map(|of| (of, false)));
+        stage.rig.engine.release();
+    }
+
+    #[test]
+    fn one_ask_is_given_its_room_once_and_a_run_that_ended_leaves_none_to_the_next_pass() {
+        let started = || {
+            let mut stage = Stage::paying(Some(CAPS[0]));
+            stage.arrive(0);
+            stage.step_until(witness::STARTED, 1);
+            stage.rig.engine.take_room();
+            stage
+        };
+        let mut stage = started();
+        stage.grant_next(1, Grant::FailBefore);
+        for kind in [witness::QUIET, witness::QUIET, witness::RELAYED] {
+            stage.mark_of(kind);
+            stage.wait(1);
+            let quiet = stage.count(witness::QUIET);
+            stage.grant_next(u32::from(quiet == 1), Grant::FailBefore);
+        }
+        let room = stage.rig.engine.take_room();
+        assert_eq!(room, PER_CALL, "two quiet passes and the call behind them");
+        stage.rig.engine.release();
+        let mut stage = started();
+        stage.wait(LEASE_TERM_MS + 1);
+        let next = stage.host().claim(stage.stored().0);
+        next.expect("the task's next lease");
+        stage.mark_of(witness::ENDED);
+        assert_eq!(stage.rig.engine.take_room(), PER_CALL, "the first ask");
+        stage.mark_of(witness::IDLE);
+        assert_eq!(stage.rig.engine.take_room(), 0, "behind the end of the run");
         stage.rig.engine.release();
     }
 
@@ -910,6 +1083,7 @@ mod tests {
             world: Arc::clone(world),
             plan: Arc::new(plan),
             task,
+            calls: [].iter(),
         };
         let step = |handled, waits, effects, then| {
             PeerMove::Ask(RunRequest::CommitStep(Step::new(

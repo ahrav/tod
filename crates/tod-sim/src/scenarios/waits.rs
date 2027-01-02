@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use tod_core::ports::record_store::PageLimit;
+use tod_core::records::Cost;
 
 use crate::engine::run;
 use crate::faults::Profile;
@@ -11,7 +12,9 @@ use crate::plan_waits::{Rows, Waits};
 use crate::report::{Case, Oracle, Report};
 use crate::roles::restarts::Restarts;
 use crate::roles::worker::Stepper;
+use crate::scenarios::Scenario;
 use crate::scenarios::tasks::{captured, run_shape, scenario};
+use crate::seed::{Stream, below, index, stream};
 
 pub const I3: &str = "sim::i3::waits_settle_once_under_racing_settlers";
 pub const I6_CRASH: &str = "sim::i6::two_workers_crash_one_other_finishes";
@@ -20,6 +23,7 @@ pub const I6_BOUND: &str = "sim::i6::a_step_over_the_bound_is_refused_under_its_
 pub const I6_WORKER: &str = "sim::i6::a_worker_runs_the_plan_s_rows";
 pub const I6_PAGED: &str = "sim::i6::a_worker_runs_the_plan_s_rows_by_pages_of_two";
 pub const I6_RESTED: &str = "sim::i6::a_worker_runs_a_task_at_the_restart_bound_behind_its_rest";
+pub const I6_PAID: &str = "sim::i6::a_worker_s_provider_calls_are_paid_for_what_they_cost";
 pub const I11: &str = "sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task";
 
 /// I3 exercises wait rows with two to three slots and drawn crashes.
@@ -94,10 +98,29 @@ fn worked(
     captured(name, seed, || {
         let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, name, seed);
         plan.worker = true;
-        let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
-        let stepper = stepper(Arc::new(plan));
-        scenario.slots.push(vec![Box::new(stepper)]);
-        run(scenario, name, seed, oracle)
+        run(staffed(plan, stepper), name, seed, oracle)
+    })
+}
+
+fn staffed(plan: TaskPlan, stepper: fn(Arc<TaskPlan>) -> Stepper) -> Scenario {
+    let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
+    scenario.slots.push(vec![Box::new(stepper(Arc::new(plan)))]);
+    scenario
+}
+
+/// A wide cap, and one under which each call fits alone and the second call does not fit behind the first bill.
+pub(crate) const CAPS: [u64; 2] = [1_000_000_000, 400_000];
+
+fn paying(seed: u64) -> TaskPlan {
+    let mut plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_PAID, seed);
+    let cap = CAPS[index(below(&stream(I6_PAID, seed, Stream::Cap), 2))];
+    (plan.worker, plan.calls) = (true, Some(Cost::from_billionths(cap)));
+    plan
+}
+
+fn paid(seed: u64, oracle: Oracle) -> Report {
+    captured(I6_PAID, seed, || {
+        run(staffed(paying(seed), Stepper::new), I6_PAID, seed, oracle)
     })
 }
 
@@ -155,6 +178,11 @@ pub fn cases() -> Vec<Case> {
             name: I6_RESTED,
             invariant: 6,
             run: |seed, oracle| rested(seed, oracle, Stepper::new),
+        },
+        Case {
+            name: I6_PAID,
+            invariant: 6,
+            run: paid,
         },
         Case {
             name: I11,
@@ -223,6 +251,37 @@ mod tests {
             }
             assert!(differs, "{name}: a control");
         }
+    }
+
+    #[test]
+    fn the_paid_case_draws_its_cap_under_its_own_name_and_records_and_installs_it() {
+        use super::{Cost, Stepper, paid, paying, staffed};
+        use crate::engine::STORE_START;
+        use crate::plan_waits::KIND_PLAN_CAP;
+        use crate::world::World;
+        use tod_core::ports::record_store::Record;
+        use tod_core::records::Key;
+        let drawn = (0..16).map(|seed| {
+            let report = paid(seed, Oracle::Off);
+            let records = report.trace.records().iter();
+            let recorded = records.filter(|d| d.kind == KIND_PLAN_CAP).map(|d| d.value);
+            let fixture = staffed(paying(seed), Stepper::new).fixture;
+            let world = World::new(seed, STORE_START, fixture);
+            let installed = world.caps().into_iter().flat_map(|(scope, cap)| {
+                let stored = world.read(&Key::Scope(scope));
+                let Some(Record::Scope(stored)) = stored else {
+                    panic!("a stored scope");
+                };
+                [stored.budget.cap(), cap].map(Cost::billionths)
+            });
+            recorded.chain(installed).collect::<Vec<_>>()
+        });
+        let (wide, narrow) = (1_000_000_000, 400_000);
+        let caps = (0..16).map(|seed| match seed {
+            4 | 12..=15 => vec![narrow; 3],
+            _ => vec![wide; 3],
+        });
+        assert_eq!(drawn.collect::<Vec<_>>(), caps.collect::<Vec<_>>());
     }
 
     #[test]

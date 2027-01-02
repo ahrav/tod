@@ -8,6 +8,7 @@
 //! - `faults`: gate admission, between-step checks and slot fills consult the run's pure fault plan.
 //! - `world`: the fixture, the observer's reads, the snapshot builder and the slot fill.
 //! - `slot`: the slot context, the marks around each verb and the three call rules.
+//! - `charges`: the judge of what each provider call of a run cost.
 //! - `facts`: `fact_paths` derives receipt and error facts from snapshot operations.
 //! - `roles`: the role core and the role steps.
 //! - `engine`: the loop with its nested steps, the oracle after each change and the fault phase.
@@ -31,6 +32,7 @@ mod search;
 
 pub mod bundle;
 pub mod cases;
+pub mod charges;
 pub mod cli;
 pub mod comparison;
 pub mod engine;

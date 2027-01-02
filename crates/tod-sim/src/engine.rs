@@ -23,13 +23,14 @@ use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId,
-    SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, Cost, EventId, EventStatus, FencingToken, Key, OperationId, OperationState,
+    ScopeId, SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     IntakeHealth, LEASE_TERM_MS, Lease, REST_CEILING_TERMS, RESTART_BOUND, StepEnd, rest_ms,
 };
 
+use crate::charges::Charges;
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
@@ -288,6 +289,11 @@ struct Core {
     /// `landed_credit[phase]` sums `credited`'s calls less those that `credited_outside` moves to `passed_credit`.
     landed_credit: [u32; 2],
     passed_credit: [u32; 2],
+    /// `room[phase]` sums what `Engine::room` asks for in the phase, up to `liveness::most_room`.
+    room: [u32; 2],
+    /// The phase and the port calls of the last request for room.
+    lent: (usize, u32),
+    charges: Charges,
     /// `rung_credit` counts the inserts into each flight's `first_reads`, up to `PASS_CREDIT`: a ladder rung's key and,
     /// when `over_bound` holds for the flight's verb, a `Key::Operation`. In either case, the key must identify the sole
     /// row in an `Asked::Row` reading.
@@ -409,7 +415,8 @@ impl Core {
 
     fn sum_credit(&mut self, phase: usize) {
         let landed = self.landed_credit[phase].min(PASS_CREDIT);
-        self.credit[phase] = landed.saturating_add(self.passed_credit[phase]);
+        let outside = self.passed_credit[phase].saturating_add(self.room[phase]);
+        self.credit[phase] = landed.saturating_add(outside);
     }
 
     /// `refused` includes verbs in flight. A flight with `refused_calls == None` contributes zero.
@@ -684,6 +691,9 @@ fn launch(
         credit: [0; 2],
         landed_credit: [0; 2],
         passed_credit: [0; 2],
+        room: [0; 2],
+        lent: (0, 0),
+        charges: Charges::new(world.caps(), oracle == Oracle::On),
         rung_credit: 0,
         refused_calls: 0,
         passed_claims: Default::default(),
@@ -1842,6 +1852,25 @@ impl Engine for Run {
         passes.worker = WorkerHistory::default();
     }
 
+    fn sent(&self, correlation: CorrelationId, quote: Cost, billed: Cost, lost: bool) {
+        self.charged(|charges| charges.sent(correlation, quote, billed, lost));
+    }
+
+    fn room(&self, calls: u32, again: bool) {
+        let most = crate::liveness::most_room(&self.expected, most_claims());
+        let mut core = self.core();
+        let phase = core.phase_index();
+        let (earlier, lent) = core.lent;
+        if again {
+            core.room[earlier] = core.room[earlier].saturating_sub(lent);
+            core.sum_credit(earlier);
+        }
+        let lent = calls.min(most.saturating_sub(core.room[phase]));
+        core.room[phase] += lent;
+        core.lent = (phase, lent);
+        core.sum_credit(phase);
+    }
+
     fn pass(&self, slot: SlotId, mark: PassMark<'_>) {
         let mut core = self.core();
         let mut passes = core.passes.remove(&slot).unwrap_or_default();
@@ -1874,6 +1903,9 @@ impl Engine for Run {
                     self.core().credited(PER_WAKE);
                 }
                 self.credit_passed(&mut passes, started, ended);
+                let clean = started && !passes.current.faulted;
+                let holds_run = passes.worker.holds_run && !self.core().plan.is_dead(slot);
+                self.charged(|charges| charges.passed(clean, holds_run));
             }
         }
         self.core().passes.insert(slot, passes);
@@ -2077,6 +2109,9 @@ impl Engine for Run {
         }
         if wrote {
             self.written.fetch_add(1, Ordering::Relaxed);
+        }
+        if wrote {
+            self.judge_charges(puts);
         }
         if call.method == Method::Deliver && self.core().lost_answer == Some(slot) {
             let held = matches!(&call.keys, Keys::Operation(id, _) if matches!(
@@ -2676,6 +2711,26 @@ impl Run {
             }
         }
         (end.position == current.sweep.position && !current.unbound.is_empty()).then_some(met)
+    }
+
+    fn judge_charges(&self, puts: &[Key]) {
+        let puts = puts.iter().filter(|key| crate::charges::is_read(key));
+        let puts = Vec::from_iter(puts.filter_map(|key| self.world.read(key)));
+        self.charged(|charges| charges.applied(&puts, self.world.store_time()));
+    }
+
+    fn charged(&self, judge: impl FnOnce(&mut Charges)) {
+        let mut core = self.core();
+        judge(&mut core.charges);
+        for name in std::mem::take(&mut core.charges.counts) {
+            core.count(name);
+        }
+        let broken = core.charges.broken.take();
+        drop(core);
+        if let Some((clause, detail)) = broken {
+            let id = FailureId::Clause(clause.to_owned());
+            self.fail(Failure { id, detail });
+        }
     }
 
     fn judged(&self, changed: bool, fence: Option<(TaskId, FencingToken)>, rules: Rules) {

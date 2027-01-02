@@ -381,6 +381,7 @@ mod tests {
             ahead: false,
             bulk: false,
             worker: false,
+            calls: None,
         });
         (rig, slot, plan, task)
     }

@@ -16,8 +16,8 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind, Snapshot, SourceLog};
 use tod_core::records::{
-    CancelRule, CorrelationId, DeliveryKey, EventId, EventKind, EventStatus, FencingToken, Key,
-    OperationState, Receipt, TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
+    CancelRule, CorrelationId, Cost, DeliveryKey, EventId, EventKind, EventStatus, FencingToken,
+    Key, OperationState, Receipt, TaskId, TaskState, Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, Lease, Step, StepEnd, WaitRequest};
 use tod_kernel::Kernel;
@@ -160,6 +160,7 @@ fn base() -> Base {
         sources: vec![FixtureSource {
             source: source(),
             stale_after_ms: 60_000,
+            cap: Cost::from_billionths(0),
         }],
         destinations: vec![destination(0)],
         subjects: 1,

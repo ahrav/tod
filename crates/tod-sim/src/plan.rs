@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::COMMIT_BOUND;
 use tod_core::predicates::ExpectedWork;
-use tod_core::records::SourceId;
+use tod_core::records::{Cost, SourceId};
 
 use crate::seed::{below, index};
 use crate::world::{Fixture, FixtureSource};
@@ -113,6 +113,7 @@ pub fn fixture() -> Fixture {
     let source = |name: &str, stale_after_ms| FixtureSource {
         source: SourceId::new(name).expect("a valid source"),
         stale_after_ms,
+        cap: Cost::from_billionths(0),
     };
     Fixture {
         sources: vec![

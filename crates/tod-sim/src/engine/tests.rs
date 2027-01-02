@@ -193,7 +193,8 @@ fn one_seed_gives_one_digest_and_the_oracle_switch_changes_neither_digest_nor_wi
             check: Some(check),
             ..Hooks::default()
         };
-        let _ = execute(pumps(2), CASE, seed, Oracle::Off, hooks);
+        let (unjudged, _) = execute(pumps(2), CASE, seed, Oracle::Off, hooks);
+        passed(&unjudged);
         assert_eq!(
             *hold(&calls, "calls"),
             0,

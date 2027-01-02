@@ -723,6 +723,10 @@ fn judged(act: impl Fn(Stage<'_>) + Send + 'static) -> Report {
 }
 
 fn judged_at(seed: u64, act: impl Fn(Stage<'_>) + Send + 'static) -> Report {
+    judged_under(Oracle::On, seed, act)
+}
+
+fn judged_under(oracle: Oracle, seed: u64, act: impl Fn(Stage<'_>) + Send + 'static) -> Report {
     let (hooks, handle) = run_handle();
     let none: Fault = Box::new(|_| None);
     let fault = Arc::new(Mutex::new(none));
@@ -749,7 +753,7 @@ fn judged_at(seed: u64, act: impl Fn(Stage<'_>) + Send + 'static) -> Report {
         Ok(Did::Acted)
     });
     let case = scenario(vec![vec![role]], one_arrival());
-    let (report, _) = execute(case, CASE, seed, Oracle::On, hooks);
+    let (report, _) = execute(case, CASE, seed, oracle, hooks);
     report
 }
 
@@ -1645,4 +1649,131 @@ fn the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_
         let judged = report.premises.get("pass_fence").copied().unwrap_or(0);
         assert_eq!(judged, premises, "{row:?}");
     }
+}
+
+#[test]
+fn the_engine_hands_its_judge_of_charges_each_commit_and_each_clean_start() {
+    use crate::charges::witness::LEFT;
+    use tod_core::records::{Budget, CompartmentId, Cost, Hold, RunId, Spend};
+
+    let rows = [
+        ("above", Oracle::On, Some("S5"), 1),
+        ("above", Oracle::Off, None, 1),
+        ("capped", Oracle::On, Some("S5"), 1),
+        ("started", Oracle::On, Some("S6"), 1),
+        ("faulted", Oracle::On, None, 1),
+    ];
+    for (act, oracle, rule, left) in rows {
+        let report = judged_under(oracle, 0, move |stage| {
+            let (_, lease) = stage.claim();
+            let at = stage.run.world.store_time();
+            let run = |n| RunId::mint(at, n).expect("an id");
+            let start = |n| {
+                let begun = stage.kernel.begin_run(&lease, run(n), &[]);
+                assert!(begun.is_ok(), "{begun:?}");
+                answers(PassKind::Started)
+            };
+            stage.ctx.marked(None, &[], || start(1));
+            let scope = stage.run.world.task(lease.task).expect("the task").scope;
+            let mut spend = Spend::new(scope, CompartmentId::of(scope), at);
+            let amount = Cost::from_billionths(u64::from(act == "above"));
+            let mut hold = Hold::new(correlation(), amount, at);
+            hold.call = Some((run(1), 0));
+            spend.holds.push(hold);
+            stage.bare(Record::Spend(spend));
+            if act == "above" {
+                return;
+            }
+            if act == "capped" {
+                let Some(Record::Scope(mut row)) = stage.run.world.read(&Key::Scope(scope)) else {
+                    panic!("the task's scope");
+                };
+                row.budget = Budget::capped_at(Cost::from_billionths(1));
+                stage.bare(Record::Scope(row));
+            }
+            stage.ctx.marked(None, &[], || {
+                if act == "faulted" {
+                    stage.fail_a_call();
+                }
+                start(2)
+            });
+        });
+        ends(&report, &(act, oracle), rule, &[(LEFT, left)]);
+    }
+}
+
+/// The judge keeps a sent call's bill and the loss of its answer where the slot hires its next worker.
+#[test]
+fn a_lost_answer_s_hold_is_judged_by_its_send_behind_a_new_hire() {
+    use crate::charges::Charges;
+    use tod_core::records::{CompartmentId, ContentHash, Cost, Hold, PayloadRef, RunId};
+    use tod_core::records::{ScopeId, Spend, TraceEntry, TraceId, TraceKind};
+    let report = judged(|stage| {
+        let (rig, whole) = (&stage.run, Cost::from_billionths(9));
+        let (at, task) = (rig.world.store_time(), stage.claim().1.task);
+        let (scope, run) = (ScopeId::mint(at, 1).unwrap(), |n| {
+            RunId::mint(at, n).unwrap()
+        });
+        rig.core().charges = Charges::new([(scope, whole)].into(), true);
+        let home = CompartmentId::of(scope);
+        let blob = PayloadRef::Stored(ContentHash::of(b""));
+        let put = |put| rig.charged(|judge| judge.applied(&[put], at));
+        let entry = |nth, of, kind, cost| {
+            let (kind, cost) = (TraceKind::new(kind).unwrap(), Cost::from_billionths(cost));
+            let (id, blob) = (TraceId::mint(at, nth).unwrap(), blob.clone());
+            TraceEntry::new(id, task, run(of), kind, blob, cost, scope, home, at)
+        };
+        put(Record::TraceEntry(entry(1, 1, "checkpoint", 0)));
+        let mut row = Spend::new(scope, home, at);
+        row.holds.push(Hold::new(correlation(), whole, at));
+        row.holds[0].call = Some((run(1), 0));
+        put(Record::Spend(row.clone()));
+        put(Record::TraceEntry(entry(2, 1, "request", 0)));
+        rig.sent(correlation(), whole, Cost::from_billionths(5), true);
+        put(Record::TraceEntry(entry(3, 1, "fault", 9)));
+        stage.scans(4);
+        put(Record::TraceEntry(entry(4, 2, "checkpoint", 0)));
+        (row.settled, row.holds) = (whole, Vec::new());
+        put(Record::Spend(row));
+    });
+    ends(&report, &"a new hire", None, &[("hold.settle_lost", 1)]);
+}
+
+#[test]
+fn the_room_that_a_role_asks_for_joins_its_phase_s_credit_up_to_what_the_plan_can_make() {
+    let plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, 0);
+    let rows: usize = plan.tasks.iter().map(|task| task.rows.len()).sum();
+    let most = u32::try_from(rows).expect("small") * 13 * 2 * (30 + 11);
+    let (hooks, handle) = run_handle();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (sink, mut acted) = (Arc::clone(&seen), None);
+    let role = script(move |ctx| {
+        let run = hold(&handle, "run").upgrade().expect("a live run");
+        if acted.replace(ctx.phase()) != Some(ctx.phase()) {
+            let asks: &[_] = match ctx.phase() {
+                Phase::Fault => &[(4, false), (9, false)],
+                Phase::Liveness => &[
+                    (9, true),
+                    (9, true),
+                    (7, false),
+                    (u32::MAX, false),
+                    (9, true),
+                ],
+            };
+            for &(calls, again) in asks {
+                ctx.room(calls, again);
+                hold(&sink, "seen").push(run.core().credit);
+            }
+        }
+        Ok(Did::Idle)
+    });
+    let case = Scenario {
+        expected: plan.expected,
+        ..scenario(vec![vec![role]], Vec::new())
+    };
+    let (report, _) = execute(case, CASE, 0, Oracle::Off, hooks);
+    passed(&report);
+    let fault = [[4, 0], [13, 0]];
+    let liveness = [[4, 9], [4, 9], [4, 16], [4, most], [4, 25]];
+    assert_eq!(*hold(&seen, "seen"), [&fault[..], &liveness].concat());
 }

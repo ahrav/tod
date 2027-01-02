@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use tod_core::records::Cost;
+
 use crate::engine::{panic_text, run};
 use crate::faults::Profile;
 use crate::plan_tasks::{DESTINATIONS, Shape, TaskPlan, destination, source};
@@ -44,6 +46,7 @@ pub(crate) fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
     let source = FixtureSource {
         source: source(),
         stale_after_ms: 60_000,
+        cap: plan.calls.unwrap_or(Cost::from_billionths(0)),
     };
     let probe = || -> Vec<Box<dyn Role>> { vec![Box::new(Probe::new(vec![0]))] };
     let operator = || -> Vec<Box<dyn Role>> { vec![Box::new(Operator::default())] };

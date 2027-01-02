@@ -100,6 +100,8 @@ pub enum Stream {
     Clock,
     /// The seed of `InMemoryPorts::new`, so minted ids follow the case and the seed.
     Ports,
+    /// The cap of a plan whose runs make provider calls.
+    Cap,
 }
 
 impl Stream {
@@ -113,6 +115,7 @@ impl Stream {
             Self::Fault => "fault".to_owned(),
             Self::Clock => "clock".to_owned(),
             Self::Ports => "ports".to_owned(),
+            Self::Cap => "cap".to_owned(),
         }
     }
 }
@@ -152,7 +155,8 @@ pub fn stream(case: &str, seed: u64, stream: Stream) -> InMemoryEntropy {
     InMemoryEntropy::new(sub_seed(case, seed, stream))
 }
 
-/// Every stream of one case and seed, with `ports` as the seed of `InMemoryPorts::new`.
+/// The streams that every case draws from at one seed, with `ports` as the seed of `InMemoryPorts::new`. The paying case
+/// makes its `Stream::Cap` for itself.
 #[derive(Debug)]
 pub struct Streams {
     pub params: InMemoryEntropy,

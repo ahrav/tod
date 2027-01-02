@@ -2749,32 +2749,74 @@ mod dead_holds {
     fn a_late_request_entry_charges_no_hold_that_was_reserved_behind_it() {
         let name = "a_late_request_entry_charges_no_hold_that_was_reserved_behind_it";
         let policy = provider_policy(&mut Stream::new(tod_seed(), name));
-        for (later, sum, faults) in [(1, 228_000, 0), (0, 584_000, 1)] {
+        let bodies = b"abc".map(|byte| vec![byte; 100]);
+        let rows = [
+            (1, 60_000, 228_000, 0),
+            (0, 60_000, 584_000, 1),
+            (1, 40_000, 228_000, 0),
+        ];
+        for (later, wait, sum, faults) in rows {
             let world = World::new();
             world.set_cap(ROOMY);
             let task = world.task("late request");
-            let mut first = started(&world, &policy, &[(); 3].map(|()| vec![b'a'; 100]));
+            let mut first = started(&world, &policy, &bodies);
             let (run, store) = (run_of(&world, task), first.store.clone());
             let request = store.commit_attempts().len() + 1;
             store.refuse_attempt_after(request, CommitError::Unavailable);
-            turn(first.did(), RequestKind::ProviderCall);
+            let refused = turn(first.did(), RequestKind::ProviderCall).refused;
+            let unknown = TraceError::Port(PortError::new(PortErrorKind::OutcomeUnknown, ""));
+            assert_eq!(refused, Some(KernelError::Trace(unknown)), "no request");
             let late = store.take_refused_transaction().unwrap();
             assert_eq!(spent(&world), (0, vec![]), "the first hold is settled");
 
             world.at(START + later);
             store.lose_commit_reply_after(0);
-            turn(first.did(), RequestKind::ProviderCall);
+            let refused = turn(first.did(), RequestKind::ProviderCall).refused;
+            assert_eq!(refused, Some(KernelError::Unavailable), "no reply");
             answers(&mut first, 3);
             let hold = (356_000, START + later, Some((run, 0)));
             assert_eq!(spent(&world), (228_000, vec![hold]));
             assert_eq!(world.rig.worker_store().commit(late), Ok(()));
 
-            world.at(START + later + 60_000);
+            world.at(START + later + wait);
             let _next = started(&world, &policy, &[]);
-            assert_eq!(spent(&world), (sum, vec![]), "{later} ms later");
+            assert_eq!(spent(&world), (sum, vec![]), "{later} ms later, at {wait}");
             assert_eq!(entries(&world, task, TraceLabel::Fault).len(), faults);
             assert_eq!(sent(&world).len(), 1, "one call is sent, and paid once");
+            assert_eq!(sent(&world), [bodies[2].clone()], "the third call");
         }
+    }
+
+    #[test]
+    fn a_sent_call_whose_request_is_stamped_one_tick_behind_its_hold_is_charged_at_the_bound() {
+        let name =
+            "a_sent_call_whose_request_is_stamped_one_tick_behind_its_hold_is_charged_at_the_bound";
+        let policy = provider_policy(&mut Stream::new(tod_seed(), name));
+        let world = World::new();
+        world.set_cap(ROOMY);
+        let task = world.task("stamped behind");
+        let mut first = started(&world, &policy, &[vec![b'a'; 100]]);
+        let (run, clock) = (run_of(&world, task), world.rig.worker_store());
+        first.store.record_commits(move |commit| {
+            if matches!(commit.puts()[0].record(), Record::Spend(_)) {
+                clock.set(Timestamp::from_millis(START + 1));
+            }
+        });
+        refuse_two_commits(&mut first, 3, 228_000);
+        let stamps = entries(&world, task, TraceLabel::Request);
+        let stamps: Vec<_> = stamps
+            .iter()
+            .map(|entry| entry.created_at.as_millis())
+            .collect();
+        assert_eq!(stamps, [START + 1]);
+        let hold = (356_000, START, Some((run, 0)));
+        assert_eq!(spent(&world), (0, vec![hold]));
+        assert_eq!(sent(&world).len(), 1, "the call was sent");
+
+        world.at(START + 60_000);
+        let _next = started(&world, &policy, &[]);
+        assert_eq!(spent(&world), (356_000, vec![]));
+        assert_eq!(entries(&world, task, TraceLabel::Fault).len(), 1);
     }
 
     #[test]
@@ -2794,10 +2836,14 @@ mod dead_holds {
         moved.scope = other;
         world.rig.put(Record::Task(moved));
         let left = spent(&world);
+        let attempts = first.store.commit_attempts().len();
         let refused = turn(first.did(), RequestKind::ProviderCall).refused;
         assert_eq!(refused, Some(KernelError::Unavailable));
         assert_eq!(spent(&world), left);
         assert_eq!(sent(&world), [] as [Vec<u8>; 0]);
+        assert_eq!(first.store.commit_attempts().len(), attempts);
+        let row = world.rig.worker_store().get(&Key::Spend(other));
+        assert_eq!(row, Ok(None), "the other scope");
     }
 
     #[test]
@@ -11556,10 +11602,14 @@ mod acceptance {
                     "fault" => fail(entry(TraceLabel::Fault)),
                     "late-output" => fail(entry(TraceLabel::LateOutput)),
                     "lease" => {
-                        let (store, key) = (store.clone(), Key::Task(task));
+                        let mut unarmed = Some(store.clone());
+                        let label = TraceLabel::Checkpoint.kind();
                         second.store.record_commits(move |commit| {
-                            if let Record::TraceEntry(_) = commit.puts()[0].record() {
-                                store.fail_get_of(key.clone(), PortErrorKind::Unavailable);
+                            let begins = commit.puts().iter().any(|put| {
+                                matches!(put.record(), Record::TraceEntry(entry) if entry.task == task && entry.kind == label)
+                            });
+                            if let Some(store) = unarmed.take_if(|_| begins) {
+                                store.fail_get_of(Key::Task(task), PortErrorKind::Unavailable);
                             }
                         });
                     }

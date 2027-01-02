@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tod_core::predicates::ExpectedWork;
-use tod_core::records::SourceId;
+use tod_core::records::{Cost, SourceId};
 use tod_sim::faults::Profile;
 use tod_sim::ports::Verb;
 use tod_sim::report::{Case, Failure};
@@ -68,6 +68,7 @@ pub(crate) fn nested_panic() -> Scenario {
             sources: vec![FixtureSource {
                 source,
                 stale_after_ms: 60_000,
+                cap: Cost::from_billionths(0),
             }],
             destinations: vec![],
             subjects: 1,
