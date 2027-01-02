@@ -4486,6 +4486,8 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         (looped, status)
     }
 
+    // The six steps of this case and of the next: `Claimed`, `Ended(NotStarted)` and four `Idle`. `payloads_stand`
+    // fails on an absent payload and on one that holds other bytes, so `prepare` ends both starts ahead of a session.
     #[test]
     fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
         let sql = "DELETE FROM blob WHERE instr(CAST(data AS TEXT), '\"feed\"') > 0";
