@@ -22,6 +22,8 @@ sends events to one. One file holds one procedure:
 - `a-deploy-of-a-new-build.md`: the unit serves a root by one build of `tod` and is to serve the same root by another. Or
   the unit was changed to the new build, and the earlier one is to serve again: set the names there and go to its point 9.
   Or a kill of the service fell into a provider call: read its point 7.
+- `a-simulation-failure-as-a-stored-event.md`: one failing run of the simulation is to be shown as one stored event on a
+  made root of each region.
 - `a-copy-of-the-data-directory.md`: a whole copy of `<data>` is to be taken.
 - `the-senders-records.md`: the compare of what each sender posted with a stopped root. No procedure begins there: its callers are point
   4 of `a-copy-of-the-data-directory.md`, step 6 of `a-start-refused-by-the-word-rows.md`, point 7 of
