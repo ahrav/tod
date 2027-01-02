@@ -16,12 +16,14 @@ use tod::stores::{self, Scratch};
 const ROLE: &str = "TOD_HOLDERS_ROLE";
 const TOD: &str = env!("CARGO_BIN_EXE_tod");
 
-const CASES: [(&str, fn()); 5] = [
+const CASES: [(&str, fn()); 7] = [
     ("a_second_thread_is_named_behind_its_first_ones_end", thread),
     ("each_use_alone_reads_somebody_or_nobody", alone),
     ("two_holders_stand_in_one_answer", two),
     ("an_open_behind_the_first_lease_is_told", behind),
     ("what_the_word_cannot_judge_reads_unread", unjudged),
+    ("each_lease_is_read_back_while_both_locks_stand", each),
+    ("what_the_word_cannot_finish_ends_at_status_3", unfinished),
 ];
 
 pub fn main() {
@@ -285,6 +287,53 @@ fn behind() {
     };
     let answer = heard(&data, &fns, &table(&above, &[]));
     assert_eq!(answer, unseen(0, &data.join("a")));
+    fs::remove_dir_all(above).unwrap();
+}
+
+/// `run` reads back the lease of each file at every depth while it holds both locks.
+fn each() {
+    let (above, data) = root("holders-each");
+    fs::create_dir(data.join("sub/two")).unwrap();
+    fs::write(data.join("sub/two/f"), "x").unwrap();
+    let mut fns = HostFns::system();
+    fns.leased = |lease| {
+        let path = fs::read_link(stores::path_of(lease))?;
+        let dirs = path.ancestors().skip_while(|dir| !dir.ends_with("data"));
+        assert!(dirs.take(2).all(|dir| stores::lock(dir).is_err()));
+        Ok(!path.ends_with("two/f"))
+    };
+    let answer = heard(&data, &fns, &table(&above, &[]));
+    assert_eq!(answer, unseen(0, &data.join("sub/two/f")));
+    fs::remove_dir_all(above).unwrap();
+}
+
+/// `tod holders` ends at status 3 for a socket, a mount of the root's device, a failed second listing or failed output.
+fn unfinished() {
+    let (above, data) = root("holders-unfinished");
+    let [sub, odd, own] = ["data/sub", "data/odd", "own"].map(|name| above.join(name));
+    let (dir, mut fns) = (File::open(&data).unwrap(), HostFns::system());
+    std::os::unix::net::UnixListener::bind(stores::path_of(&dir).join("odd")).unwrap();
+    let kind = "it is neither a file nor a directory";
+    assert_eq!(word(&data), unread(&odd, kind));
+    fs::remove_file(&odd).unwrap();
+    let dev = std::os::unix::fs::MetadataExt::dev(&dir.metadata().unwrap());
+    let (dev, minor) = (libc::major(dev), libc::minor(dev));
+    let line = format!("9 1 {dev}:{minor} / {} rw - xfs x rw\n", sub.display());
+    fs::create_dir_all(own.join("self")).unwrap();
+    fs::write(own.join("self/mountinfo"), line).unwrap();
+    let mount = "a mount stands there";
+    assert_eq!(heard(&data, &fns, &own), unread(&sub, mount));
+    fns.leased = |lease| {
+        let sub = fs::read_link(stores::path_of(lease))?.with_file_name("sub");
+        let _ = fs::set_permissions(sub, fs::Permissions::from_mode(0o0));
+        Ok(true)
+    };
+    let answer = heard(&data, &fns, Path::new("/proc"));
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(answer, unread(&sub, "Permission denied (os error 13)"));
+    let (full, mut word) = (File::create("/dev/full"), Command::new(TOD));
+    word.arg("holders").arg(&data).stdout(full.unwrap());
+    assert_eq!(word.output().unwrap().status.code(), Some(3));
     fs::remove_dir_all(above).unwrap();
 }
 
