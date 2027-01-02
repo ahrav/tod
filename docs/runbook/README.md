@@ -53,6 +53,17 @@ sends events to one. One file holds one procedure:
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` and
   `the shares sum to more than TOD_SPEND_CAP` lead there too, and no way back is owed. Each of the three goes ahead of the
   entries above. The page reads the stored caps ahead of any setting.
+- No page holds this state: a line of the service ends with `the service paused itself, and tod resume ends the pause`. An
+  answer was billed above the quote of its call, and the line gives its input tokens, the bytes of the body, and the price
+  and the quote in billionths of a dollar. `tod status` reads `paused=yes` and the health document `"paused":true`, as
+  at every pause: no session starts, no call is made, and posts are taken in. Write the line into the deployment's record,
+  and say `tod resume` on the word of whoever owns the deployment alone, since a resume alone brings the next such call
+  again and its bill can pass the cap. A build raises the allowance (`TOKENS_A_BYTE`, `crates/tod-model-cli/src/lib.rs`).
+  A price is raised by its setting and a start, and a higher `TOD_PRICE_IN` raises the price of such an answer too.
+- `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the service ends with
+  `no result: failed program=exit-<status>`, `program=signal-<number>` or `program=killed`. The line says how a session's
+  program ended, and the point names the file that holds its last words and what a kill at the memory limit of the session's
+  unit leaves.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses (`events` in `the-carry-word.md`, which works on no root; for

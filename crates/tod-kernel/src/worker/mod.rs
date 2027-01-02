@@ -89,7 +89,9 @@ pub enum PassKind {
     /// The runner accepted the run.
     Started,
     /// The phase stays as it was. A running pass whose `renewal_due` is still true after its renewal check also
-    /// returns `Quiet` when it leaves a polled `RunRequest::ProviderCall` or `RunRequest::ModelCall` unanswered.
+    /// returns `Quiet` when it leaves a polled `RunRequest::ProviderCall` or `RunRequest::ModelCall` unanswered, and so
+    /// does a running pass that leaves a polled `RunRequest::ProviderCall` unanswered until `Worker::with_room`'s look
+    /// has room.
     Quiet,
     Relayed(Turn),
     /// The run or the wake ended, and the next pass seeks.
@@ -177,6 +179,12 @@ enum Phase {
     },
 }
 
+/// Answers whether a provider call whose body has the given length has no room now. Ahead of a claim the second
+/// argument is `None`, and a length above what an empty window holds counts as that one. At a call the argument holds
+/// the end of the call's wait, which the first answer `true` sets. At that end, and for a call that no window holds, it
+/// reads `false`.
+pub type Look = Arc<dyn Fn(u64, Option<&mut Option<u64>>) -> bool + Send + Sync>;
+
 pub struct Worker {
     kernel: Kernel,
     runner: Arc<dyn Runner>,
@@ -207,6 +215,8 @@ pub struct Worker {
     lost: Vec<Key>,
     limits: RunLimits,
     policy: Option<Arc<relay::Policy>>,
+    /// The greatest length of a run's first provider call that `run` has polled.
+    first_call: u64,
     phase: Phase,
     held: Cell<Option<(CorrelationId, TaskId)>>,
 }
@@ -266,6 +276,7 @@ impl Worker {
             lost: Vec::new(),
             limits,
             policy: None,
+            first_call: 0,
             phase: Phase::Seeking,
             held: Cell::new(None),
         })
@@ -282,12 +293,21 @@ impl Worker {
         self
     }
 
-    /// `with_provider` replaces any policy already set on the worker.
+    /// `with_provider` replaces any policy already set on the worker, and the look that came with it.
     #[must_use]
-    pub fn with_provider(mut self, policy: ProviderPolicy, wait_budget: Cost) -> Self {
+    pub fn with_provider(self, policy: ProviderPolicy, wait_budget: Cost) -> Self {
+        self.with_room(policy, wait_budget, None)
+    }
+
+    /// `with_room` sets the policy as `with_provider` does. While `room` answers true, a pass claims nothing, and a
+    /// provider call of a run that is prepared behind this call stays pending where no check ahead of the call's first
+    /// id refuses it. Ahead of a claim, `seek` asks for the longest first call of a run so far.
+    #[must_use]
+    pub fn with_room(mut self, policy: ProviderPolicy, budget: Cost, room: Option<Look>) -> Self {
         self.policy = Some(Arc::new(relay::Policy::Provider {
             policy,
-            wait_budget,
+            wait_budget: budget,
+            room,
         }));
         self
     }
@@ -391,7 +411,9 @@ impl Worker {
         let mut done = TakeIn::default();
         self.take_chunks(&mut open, &mut done);
         let mut all_read = self.take(Ahead::Chunks, &mut done);
-        if let Some(ended) = self.claim(now) {
+        let room = self.policy.as_deref().and_then(relay::Policy::room);
+        let full = room.is_some_and(|full| full(self.first_call, None));
+        if !full && let Some(ended) = self.claim(now) {
             return ended;
         }
         let acts = |done: &TakeIn| done.bound + done.settled + done.retired;
@@ -406,14 +428,15 @@ impl Worker {
             if done.stored > stored || done.lost.iter().any(|key| matches!(key, Key::Event(_))) {
                 all_read &= self.take(Ahead::LaterChunks, &mut done);
             }
-            if (acts(&done) > acted || self.claim_after.is_some())
+            if !full
+                && (acts(&done) > acted || self.claim_after.is_some())
                 && let Some(ended) = self.claim(at)
             {
                 return ended;
             }
         }
-        let between =
-            self.claim_after.is_some() || self.sources.iter().any(|(_, scan)| scan.is_some());
+        let between = (self.claim_after.is_some() && !full)
+            || self.sources.iter().any(|(_, scan)| scan.is_some());
         if all_read && between && before < MIDWAY_PASSES {
             self.midway_passes = before + 1;
         }
@@ -589,9 +612,10 @@ impl Worker {
     }
 
     /// If `renewal_due(now, lease)` is true and `seq` is at most `self.limits.turns`, `run` leaves a
-    /// `RunRequest::ProviderCall` or a `RunRequest::ModelCall` pending and returns `Ok(PassKind::Quiet)`.
+    /// `RunRequest::ProviderCall` or a `RunRequest::ModelCall` pending and returns `Ok(PassKind::Quiet)`. It does the
+    /// same with a request for which `relay` returns `Ok(None)`.
     fn run(
-        &self,
+        &mut self,
         now: Timestamp,
         lease: &Lease,
         run: CorrelationId,
@@ -608,6 +632,11 @@ impl Worker {
             }
             Ok(RunPoll::Idle) | Err(_) => return Ok(PassKind::Quiet),
         };
+        if let RunRequest::ProviderCall(body) = &request
+            && !std::mem::replace(&mut rule.called, true)
+        {
+            self.first_call = self.first_call.max(body.len() as u64);
+        }
         if seq > u64::from(self.limits.turns) {
             return Err(EndCause::TurnCap);
         }
@@ -618,7 +647,10 @@ impl Worker {
         {
             return Ok(PassKind::Quiet);
         }
-        let relay::Answer { reply, turn, then } = relay::relay(&self.kernel, lease, request, rule)?;
+        let Some(answer) = relay::relay(&self.kernel, lease, request, rule)? else {
+            return Ok(PassKind::Quiet);
+        };
+        let relay::Answer { reply, turn, then } = answer;
         let answered = self.runner.answer(run, lease.task, seq, reply);
         if let Some(cause @ (EndCause::Parked | EndCause::Finished)) = then {
             return Err(cause);

@@ -12,12 +12,12 @@ use tod_core::records::{CompartmentId, Key, Position, Scope, SourceId, Timestamp
 use tod_core::verbs::ProviderPolicy;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
-    Kernel, KernelError, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
+    Kernel, KernelError, Look, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
 };
 use tod_store_sqlite::SqliteStore;
 
 use super::Stops;
-use super::agent::UnitDirectory;
+use super::agent::{OnExcess, UnitDirectory};
 use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
 use super::layout::{SANDBOX, SPOOL};
 use super::projects;
@@ -72,6 +72,7 @@ pub struct Stepper {
     seeking: bool,
     passes: u64,
     pass_held: Vec<CompartmentId>,
+    on_excess: Option<(OnExcess, Ports)>,
     pub(super) jobs: Option<Arc<UnitDirectory>>,
 }
 
@@ -97,6 +98,7 @@ impl Stepper {
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
     ) -> Result<Self, KernelError> {
+        let policy = policy.map(|policy| (policy, None));
         Self::for_projects(ports, runner, policy, Vec::new())
     }
 
@@ -105,7 +107,7 @@ impl Stepper {
     pub fn for_projects(
         ports: Ports,
         runner: Arc<dyn Runner>,
-        policy: Option<ProviderPolicy>,
+        policy: Option<(ProviderPolicy, Option<(Look, OnExcess)>)>,
         mut projects: Vec<SourceId>,
     ) -> Result<Self, KernelError> {
         projects.sort_unstable();
@@ -114,8 +116,11 @@ impl Stepper {
         let sources: Vec<_> = triage.into_iter().chain([Source::Held]).collect();
         let worker_sources: Vec<_> = [sources[0].id()].into_iter().chain(projects).collect();
         let mut worker = Worker::new(ports.clone(), runner, worker_sources.clone(), LIMITS)?;
-        if let Some(policy) = policy {
-            worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
+        let mut on_excess = None;
+        if let Some((policy, own)) = policy {
+            let (room, excess) = own.unzip();
+            on_excess = excess.map(|excess| (excess, ports.clone()));
+            worker = worker.with_room(policy, super::agent::WAIT_BUDGET, room);
         }
         Ok(Self {
             worker,
@@ -129,11 +134,20 @@ impl Stepper {
             seeking: true,
             passes: 0,
             pass_held: Vec::new(),
+            on_excess,
             jobs: None,
         })
     }
 
     pub fn step(&mut self) -> Stepped {
+        let stepped = self.stepped();
+        if let Some((excess, ports)) = &self.on_excess {
+            excess(ports);
+        }
+        stepped
+    }
+
+    fn stepped(&mut self) -> Stepped {
         self.passes = self.passes.saturating_add(1);
         self.took = false;
         for held in &self.sources[1..] {

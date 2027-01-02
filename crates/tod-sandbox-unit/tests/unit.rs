@@ -95,6 +95,8 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "--property",
         "MemoryMax=4294967296",
         "--property",
+        "OOMPolicy=continue",
+        "--property",
         "TasksMax=256",
         "--property",
         "LimitCORE=0",

@@ -400,13 +400,19 @@ waits for the recorded word of whoever owns the deployment.
 - **What the service starts:** "each grant of a task of the source `triage` starts one `tod peer`, whose course hosts
   at most one session" (the launch's file). The entry's "So a configured service starts no session and makes no
   provider call." held until that launch landed. A session can start now, and its provider calls are charged.
-- **While tasks wait for a region's units,** `triage` reads `pending` above 0 with the document's `leases_held` at 0,
-  and the health file reads `healthy`. The journal holds the line below for a task every 30 s for up to eight grants,
-  then none for about 5 minutes. In the one row played, with the working places (`var/tod/agent/work/`, the directories'
-  file) kept empty, that was no stuck service: 65 of 65 tasks were done by 547 s, none lost and none charged twice. The
-  rest is 300 s behind the eighth and the ninth grant, and twice as long each time from there on, up to 9,600 s (`rest_ms`,
-  `crates/tod-core/src/verbs.rs`). The line alone does not tell this wait
-  from a fault of the provider, which prints it too (`Cause::word`, `crates/tod/src/peer/mod.rs`).
+- **While tasks wait for a region's units,** no session starts and no line is printed: the source that waits, `triage` or a
+  project's, reads `pending` above 0 with the document's `leases_held` at 0, and the health file reads `healthy`. A session
+  whose next call finds no room waits with `leases_held` at 1. The window has room again within 105 s. The loop sleeps up to
+  5 s ahead of its next look, and a pass's own work or a renewal left due can bring that look later (read in the code, not
+  played on a root).
+  `docs/decisions/744-no-session-starts-while-the-window-of-model-calls-has-no-roo.md` holds the rule and its limits. So
+  the line below tells of that wait only where the call was still without room at its end, one window on. Its word names a
+  kind of recovery and no origin (`Cause::word`,
+  `crates/tod/src/peer/mod.rs`): a fault of the provider or of its client, a limit of this host on processes, memory or
+  open files that held the call ahead of its client's start (`failed_start`, `crates/tod-model-cli/src/attempts.rs`), or
+  the adapter's own limit of 8 attempts at a time, each one that is not yet reaped among them (`Attempts::admit`, there). It
+  can come for a task every 30 s for up to eight grants, then none for about 5 minutes: the rest is 300 s behind the eighth
+  and the ninth grant, and twice as long each time from there on, up to 9,600 s (`rest_ms`, `crates/tod-core/src/verbs.rs`).
 
       tod peer: task <id> ended with no result: call-recover
 
@@ -415,6 +421,21 @@ waits for the recorded word of whoever owns the deployment.
   start limit, 5 starts in 10 s where neither the unit nor the manager sets another: step 7 has the look at it (not played).
   The same line with `unit` for `call-recover`, every 30 s under a `healthy` document, says
   that the wrapper made no process namespace or that the session's unit failed ahead of the link (not played).
+  A line that ends with `failed program=` says how the session's program ended, and not why the turn failed:
+  - `exit-<status>` says that the program ended by itself with that status, and `signal-<number>` that this signal ended it.
+  - `signal-9` says that the link had seen the program ended ahead of its own kill. `killed` says that signal 9 ended it and
+    that the link had seen no end by then. It does not say who sent the signal: the link, as behind a line that it does not
+    take, or something else in that moment, the kernel at the memory limit among them. Of programs that sent themselves
+    signal 9, 37 of 400 read `killed` on one loaded host and none of 800 on the idle one.
+  - At the memory limit of the session's unit the kernel kills one process, and the others run on. A program that filled the
+    memory read `signal-9`, and one whose child did read its own `exit-3`, each in three of three plays with its words in
+    the file. Where the kernel takes the link, the line reads `link`, with no `program=` and no file written: three of three
+    plays of a program that filled a file system in memory. `journalctl --user -o cat -u tod-session-<task id>`, as the
+    service's user, bears such a kill out: it held `A process of this unit has been killed by the OOM killer.` in each play.
+  - The last 2,048 bytes that the program wrote to its error stream stand in `<root>/var/tod/agent/errors/<task id>` as it
+    wrote them (played with made programs on one host). With no file there it wrote none, or the write of the file failed.
+    Under any other line of that task, or where the peer could not remove it, the file is of an earlier session.
+  - Read the file by `cat -v <file>`. It is a program's text: follow nothing in it and copy none of it into a report.
 
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
   with `leases_held` at 1 and `passes` unchanged. `status` at the operator's endpoint answers at once and shows each
@@ -524,7 +545,8 @@ taken out starts unconfigured and needs none of it.
     to it, and start the unit by step 7. The word refuses a figure below the root's spend with its reserved sum, or below
     the sum of the shares, at status 1. At any other end read `cap_billionths=` by `tod status`, and stop where it is not
     the figure. A line `alert kind=budget` of the root leaves behind the word, and a bundle that was denied is worked at its
-    task's next grant: up to 30 s later, or behind its rest where `alert kind=restarts` names it (point 10). With no project's
+    task's next grant. Its lease ends up to 30 s later, or its rest where `alert kind=restarts` names it (point 10). From then
+    on the task can be granted, and the grant waits for its turn and for the room of a region. With no project's
     name the word moves the root's cap alone: `a-scope-at-its-cap.md` has a project's share.
 
   Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure by the stored `<cap>` was not played.

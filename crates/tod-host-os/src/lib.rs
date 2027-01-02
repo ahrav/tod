@@ -2,7 +2,9 @@
 //! device and panics with [`SHORT_READ`] where the device cannot fill a draw. On Linux, [`exchange::names`]
 //! exchanges two directory entries, [`cache`] leases files and drops their cached pages, and [`nowait`] sends
 //! without waiting. On Unix, [`sigchld`] restores the default action of `SIGCHLD`.
-//! On Unix, [`nowait::wait_writable`] waits indefinitely for write readiness or a terminal event.
+//! On Unix, [`nowait::wait_writable`] and [`nowait::wait_readable`] wait indefinitely for readiness or a terminal event,
+//! and [`nowait::wait_either_readable`] waits so for the first of two descriptors.
+//! [`nowait::pipe`] makes a pipe whose read end waits for no byte, and [`nowait::held`] counts what a pipe holds.
 //!
 //! [`cache::lock_index`] requests a nonblocking exclusive record lock on byte 128 of the index file.
 

@@ -8,7 +8,7 @@ mod form;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::json;
@@ -28,6 +28,11 @@ use ended::{Object, Part};
 
 /// The user turn's text where a prompt holds no data byte.
 const EMPTY_TURN: &str = "(no data)";
+
+/// `quote` allows `TOKENS_A_BYTE` input tokens for each byte. A public reading counts 13 tokens for a text of 10 bytes.
+/// By that page the service brings a text into another form ahead of its count, which can be up to three times as long.
+/// No bound of the provider covers every body, so the service can count more.
+const TOKENS_A_BYTE: u64 = 3;
 
 /// `ModelCli` calls `attempt` at most once for each `call` or `forward` and turns the returned `Exchange` into a
 /// `ModelAnswer` or a `ModelError`.
@@ -97,6 +102,7 @@ pub struct ModelCli {
     values: Values,
     client: Box<dyn Client>,
     budget: Budget,
+    excess: Mutex<Option<String>>,
     spent: Mutex<BTreeSet<CorrelationId>>,
     submitted: Mutex<BTreeSet<CorrelationId>>,
 }
@@ -118,9 +124,25 @@ impl ModelCli {
             values,
             client,
             budget: Budget::new(clock),
+            excess: Mutex::default(),
             spent: Mutex::default(),
             submitted: Mutex::default(),
         }
+    }
+
+    fn mark(&self) -> MutexGuard<'_, Option<String>> {
+        self.excess.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The figures of the first answer whose counts priced above its quote since the last `clear_excess`. While they
+    /// stand, `forward` and `call` return `ModelFault::Invalid` and send nothing.
+    #[must_use]
+    pub fn excess(&self) -> Option<String> {
+        self.mark().clone()
+    }
+
+    pub fn clear_excess(&self) {
+        *self.mark() = None;
     }
 
     fn price(&self, input: u64, output: u64) -> Cost {
@@ -135,18 +157,36 @@ impl ModelCli {
     }
 
     fn admit(&self, model: &ModelVersion, len: u64, max_output: u32) -> Result<&str, ModelError> {
+        if self.excess().is_some() {
+            return Err(unsent("an earlier answer was billed above its quote"));
+        }
         if !child::fits_model(model.as_str()) {
             return Err(unsent("the model reference is outside its form"));
         }
+        let units = self.units(len, max_output)?;
+        self.budget.admit(&self.values, units)
+    }
+
+    fn units(&self, len: u64, max_output: u32) -> Result<u64, ModelError> {
         let mut regions = self.values.regions.iter();
         if !regions.all(|region| child::fits_region(region)) {
             return Err(unsent("a given region is outside its form"));
         }
-        let units = len
-            .checked_add(self.values.framing)
+        len.checked_add(self.values.framing)
             .and_then(|input| input.checked_add(u64::from(max_output)))
-            .ok_or_else(|| unsent("the call is above a region's whole budget"))?;
-        self.budget.admit(&self.values, units)
+            .ok_or_else(|| unsent("the call is above a region's whole budget"))
+    }
+
+    /// `room` answers as the budget would answer a `forward` of `body_len` bytes at the same clock reading, and
+    /// records no call.
+    ///
+    /// # Errors
+    ///
+    /// `ModelFault::Overloaded` where each region lacks the units now, and `ModelFault::Invalid` where the units
+    /// exceed `Values::budget`, or `Values::regions` is empty or holds a name that `child::fits_region` refuses.
+    pub fn room(&self, body_len: u64, max_output: u32) -> Result<(), ModelError> {
+        let units = self.units(body_len, max_output)?;
+        self.budget.room(&self.values, units)
     }
 
     fn exchange<C: DeserializeOwned>(
@@ -156,7 +196,15 @@ impl ModelCli {
         (region, quote): (&str, Cost),
     ) -> Result<(ModelAnswer, Vec<C>), ModelError> {
         let exchange = self.client.attempt(region, model, body);
-        let cost = |usage: Usage| self.price(usage.input, usage.output).min(quote);
+        let cost = |usage: Usage| {
+            let price = self.price(usage.input, usage.output);
+            if price > quote {
+                let (input, len) = (usage.input, body.len());
+                let (price, quote) = (price.billionths(), quote.billionths());
+                self.mark().get_or_insert_with(|| format!("an answer of {input} input tokens to a body of {len} bytes priced at {price} billionths, above its quote of {quote}"));
+            }
+            price.min(quote)
+        };
         match exchange.ending {
             Ending::Exited(0) => ended::answer(exchange.output, model, cost),
             _ => None,
@@ -199,7 +247,8 @@ impl ModelAccess for ModelCli {
     }
 
     fn quote(&self, _model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
-        let input = prompt_len.saturating_add(self.values.framing);
+        let input = prompt_len.saturating_mul(TOKENS_A_BYTE);
+        let input = input.saturating_add(self.values.framing);
         self.price(input, u64::from(max_output))
     }
 

@@ -84,7 +84,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   switch as ignored, all wired cases among them. Two cases in `crates/tod/tests/start/triage_arm.rs` and two in
   `crates/tod/tests/start/session_unit.rs` run only their switch-independent rows there. A check of `start` needs both
   lines. Both require the same target path and a process whose permitted and effective capability sets are empty, and, among other programs,
-  `/bin/sh`, `/bin/cat` and `mkfifo` on the `PATH`. This line needs `/bin/ls` besides
+  `/bin/sh`, `/bin/cat` and `mkfifo` on the `PATH`. This line needs `/bin/ls`, `grep` and `sleep` besides
 - `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
   --test serve_failed_write --test shadow --test deploy_contract --test drill --test load --test link`, the library's own
   cases, the other test targets that start the service, in the build that holds the feature `agent`, where a service with

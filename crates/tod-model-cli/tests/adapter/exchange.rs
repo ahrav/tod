@@ -205,7 +205,7 @@ fn an_answer_counts_every_input_and_costs_at_most_its_quote() {
         cached: 0,
         output: 5,
     };
-    let quote = 15_000 * (NEEDED.len() as u64 + 64) + 75_000 * u64::from(LIMIT);
+    let quote = 15_000 * (3 * NEEDED.len() as u64 + 64) + 75_000 * u64::from(LIMIT);
     assert_eq!((read.usage, read.cost.billionths()), (usage, quote));
     let quoted = adapter(&Scripted::new(), &REGIONS).quote(&model(), NEEDED.len() as u64, LIMIT);
     assert_eq!(quoted.billionths(), quote);
@@ -233,11 +233,52 @@ fn an_answer_counts_every_input_and_costs_at_most_its_quote() {
 }
 
 #[test]
+fn an_answer_at_its_quote_sets_no_mark_and_one_above_it_refuses_each_call_until_the_mark_leaves() {
+    let client = Scripted::new();
+    let adapter = adapter(&client, &REGIONS);
+    let send = |draw| forward(&adapter, draw, NEEDED.as_bytes());
+    let counts = |read: u64| {
+        let input = format!(r#""input_tokens":0,"cache_read_input_tokens":{read}"#);
+        let rest = r#""cache_creation_input_tokens":1,"output_tokens":16"#;
+        client.ends(answer("end_turn", "", &format!("{input},{rest}")));
+    };
+    let input = 3 * NEEDED.len() as u64 + 64;
+    let quote = 15_000 * input + 75_000 * u64::from(LIMIT);
+    counts(input - 1);
+    assert_eq!(send(1).unwrap().cost.billionths(), quote);
+    assert_eq!(adapter.excess(), None);
+    counts(input);
+    assert_eq!(send(2).unwrap().cost.billionths(), quote, "a call is made");
+    let over = format!(
+        "an answer of {} input tokens to a body of {} bytes priced at {} billionths, above its quote of {quote}",
+        input + 1,
+        NEEDED.len(),
+        quote + 15_000
+    );
+    for refused in [send(3), called(&adapter, 4, b"", &[])] {
+        let error = refused.expect_err("no call");
+        let detail = "an earlier answer was billed above its quote";
+        assert_eq!(
+            (error.fault(), error.detail()),
+            (ModelFault::Invalid, detail)
+        );
+    }
+    assert_eq!(client.sent().len(), 2);
+    assert_eq!(adapter.excess(), Some(over));
+    adapter.clear_excess();
+    let cost = called(&adapter, 5, b"", &[]).unwrap().cost;
+    let empty = adapter.quote(&model(), 0, LIMIT);
+    assert_eq!(cost, empty, "a call above its quote is held to it too");
+    assert!(adapter.excess().is_some());
+}
+
+#[test]
 fn a_quote_saturates() {
     let adapter = adapter(&Scripted::new(), &REGIONS);
     let quote = |len, limit| adapter.quote(&model(), len, limit).billionths();
     assert_eq!(quote(0, 0), 960_000);
     assert_eq!(quote(u64::MAX, 0), u64::MAX);
+    assert_eq!(quote(u64::MAX / 3 + 1, 0), u64::MAX);
     assert_eq!(quote(u64::MAX / 15_000 - 64, u32::MAX), u64::MAX);
 }
 
@@ -336,8 +377,7 @@ fn an_answer_at_the_bound_is_returned_and_one_byte_more_is_not() {
 #[test]
 fn a_call_sends_its_instructions_as_system_and_the_rest_as_one_turn() {
     let client = Scripted::new();
-    let text = r#"{"content":[{"type":"text","text":"one "},{"type":"thinking","thinking":"no","text":"no"},{"type":"text","text":"two"}],"stop_reason":"end_turn","usage":{"input_tokens":9999999,"output_tokens":1}}"#;
-    client.ends(answered(text));
+    let text = r#"{"content":[{"type":"text","text":"one "},{"type":"thinking","thinking":"no","text":"no"},{"type":"text","text":"two"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":16}}"#;
     let adapter = adapter(&client, &REGIONS);
     let shapes: [(&str, &[u64], Option<&str>, &str); 12] = [
         ("say \"é\"", &[], None, "say \"é\""),
@@ -355,9 +395,11 @@ fn a_call_sends_its_instructions_as_system_and_the_rest_as_one_turn() {
     ];
     for (draw, (prompt, breakpoints, system, turn)) in (1..).zip(shapes) {
         let shown = format!("{prompt:?} {breakpoints:?}");
+        let input = format!("\"input_tokens\":{}", 3 * prompt.len() + 64);
+        client.ends(answered(text.replace(r#""input_tokens":1"#, &input)));
         let read = called(&adapter, draw, prompt.as_bytes(), breakpoints).expect(&shown);
         assert_eq!(read.output, b"one two", "{shown}");
-        let quote = 15_000 * (prompt.len() as u64 + 64) + 75_000 * u64::from(LIMIT);
+        let quote = 15_000 * (3 * prompt.len() as u64 + 64) + 75_000 * u64::from(LIMIT);
         assert_eq!(read.cost.billionths(), quote, "{shown}");
         let mut want = json!({
             "anthropic_version": "bedrock-2023-05-31",
@@ -666,7 +708,7 @@ fn an_id_is_spent_while_the_exchange_of_its_call_runs() {
 
 #[test]
 fn each_count_stays_as_given_where_the_cost_is_held_and_no_sum_or_price_wraps() {
-    let quote = 15_000 * (NEEDED.len() as u64 + 64) + 75_000 * u64::from(LIMIT);
+    let quote = 15_000 * (3 * NEEDED.len() as u64 + 64) + 75_000 * u64::from(LIMIT);
     let below = forwarded(answer(
         "end_turn",
         "",

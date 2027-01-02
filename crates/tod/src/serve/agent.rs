@@ -3,8 +3,10 @@ use std::sync::Arc;
 
 use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::runner::Runner;
+use tod_core::ports::wiring::Ports;
 use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion};
 use tod_core::verbs::{LEASE_TERM_MS, ProviderPolicy};
+use tod_kernel::Look;
 
 use super::run::Wake;
 #[cfg(feature = "agent")]
@@ -37,6 +39,9 @@ const _: () = assert!(super::run::LIMITS.turns > TRIAGE_REQUESTS);
 /// `output`, `projects`.
 pub type Names = [Option<OsString>; 10];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
+/// `Stepper::step` calls `OnExcess` behind its pass with the worker's `Ports`. Where `ModelCli::excess` stands, the call
+/// pauses the store by `operator::pause`. Once that pause has committed it clears the excess and says the line.
+pub type OnExcess = Arc<dyn Fn(&Ports) + Send + Sync>;
 
 #[cfg(not(feature = "agent"))]
 pub use std::convert::{Infallible as Launch, Infallible as UnitDirectory, Infallible as Values};
@@ -54,6 +59,9 @@ pub struct Agent {
 pub struct Made {
     pub runner: Arc<dyn Runner>,
     pub policy: ProviderPolicy,
+    /// The look that `Worker::with_room` takes beside `policy`.
+    pub room: Look,
+    pub on_excess: OnExcess,
     pub model_access: Arc<dyn ModelAccess>,
     pub on_ready: Box<dyn FnOnce(Wake) + Send>,
     pub jobs: Option<Arc<UnitDirectory>>,
@@ -82,12 +90,14 @@ mod configured {
 
     use tod_core::port_error::PortError;
     use tod_core::ports::clock::Clock;
+    use tod_core::ports::model_access::ModelFault;
     use tod_core::records::TaskId;
     use tod_model_cli::{Attempts, ChildClient, ModelCli, fits_model, fits_region};
 
     use super::super::launch::hosted;
     use super::*;
     use crate::descriptors::{Refusal, child_runner};
+    use crate::operator;
     use crate::triage::session::GOAL;
 
     const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";
@@ -180,10 +190,36 @@ mod configured {
                 attempts: Attempts::default(),
             });
             let version = version(GOAL, MAX_OUTPUT);
+            let (account, window) = (clock.clone(), self.values.window_ms.get());
+            let model = Arc::new(ModelCli::new(self.values.clone(), client, clock));
+            let own = Arc::clone(&model);
+            let most = self.values.budget.saturating_sub(self.values.framing);
+            let most = most.saturating_sub(MAX_OUTPUT.into());
+            let room = move |len: u64, end: Option<&mut Option<u64>>| {
+                let len = if end.is_some() { len } else { len.min(most) };
+                let look = own.room(len, MAX_OUTPUT);
+                let full = look.is_err_and(|error| error.fault() == ModelFault::Overloaded);
+                let now = account.now().as_millis();
+                full && end.is_none_or(|end| now < *end.get_or_insert(now.saturating_add(window)))
+            };
+            let marked = Arc::clone(&model);
+            let on_excess = move |ports: &Ports| {
+                let paused = marked.excess().filter(|_| operator::pause(ports).is_ok());
+                if paused.is_some() {
+                    marked.clear_excess();
+                }
+                #[cfg(feature = "listener-https")]
+                if let Some(over) = paused {
+                    let ends = "the service paused itself, and tod resume ends the pause";
+                    super::super::said(format!("{over}: {ends}"));
+                }
+            };
             Ok(Made {
                 runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
-                model_access: Arc::new(ModelCli::new(self.values.clone(), client, clock)),
+                room: Arc::new(room),
+                on_excess: Arc::new(on_excess),
+                model_access: model,
                 on_ready: Box::new(move |wake| hooked.on_ready(move || wake())),
                 jobs: None,
             })

@@ -474,9 +474,9 @@ fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
     case.finish();
 }
 
-type Sent = (&'static str, &'static str);
+pub type Sent = (&'static str, &'static str);
 
-fn sent(spool: &IntakeSpool, rows: &[Sent]) {
+pub fn sent(spool: &IntakeSpool, rows: &[Sent]) {
     for (source, id) in rows {
         let source = SourceId::new(source).expect("a source");
         let appended = spool.append(&source, &support::arrival(id));
@@ -495,11 +495,14 @@ fn notes_at_waits(
     notes_with(name, &[], ahead, then, late)
 }
 
-fn gained(records: &dyn RecordStore, project: &str) {
+pub fn gained(records: &dyn RecordStore, project: &str, draw: u128) {
     let (mut cursor, mut scope) = configured::registered(records, "triage");
-    let id = ScopeId::mint(Timestamp::from_millis(START), 1).expect("an id");
+    let id = ScopeId::mint(Timestamp::from_millis(START), draw).expect("an id");
     (scope.parent, scope.id, scope.scope) = (Some(scope.id), id, id);
     scope.name = ScopeName::new(project).expect("a scope's name");
+    let alias = tod_core::records::Alias::new(["acme/alpha", "acme/beta"][draw as usize - 1]);
+    let aliases = tod_core::records::AliasSet::new([alias.expect("an alias")]);
+    scope.aliases = aliases.expect("one alias");
     cursor.source = SourceId::new(project).expect("a source");
     (cursor.scope, cursor.position) = (id, Position::START);
     let rows = Transaction::new()
@@ -519,8 +522,8 @@ fn notes_with(
     let case = Case::new(name);
     let wired = configured::wired(&case, configured::names(), configured::child("fixed"));
     let mut wired = wired.expect("the configured root wires");
-    for project in projects {
-        gained(&*wired.opened.records, project);
+    for (draw, project) in (1..).zip(projects) {
+        gained(&*wired.opened.records, project, draw);
     }
     sent(&wired.producer, ahead);
     let settled = wired.health.write(Status::Healthy);
@@ -529,7 +532,7 @@ fn notes_with(
     let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
     let made = wired.agent.as_ref().expect("the site's three values");
     let runner = wired.fixed.runner.clone();
-    let policy = Some(made.policy.clone());
+    let policy = Some((made.policy.clone(), None));
     let listed = projects
         .iter()
         .map(|one| SourceId::new(one).expect("a source"));

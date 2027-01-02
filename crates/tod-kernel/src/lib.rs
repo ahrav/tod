@@ -65,7 +65,7 @@ mod worker;
 pub use connectors::{Connectors, Consulted, HostRefusal, Kept, Need, Reading, Reuse};
 pub use spend::CALL_BOUND_MS;
 pub use worker::{
-    EndCause, PassKind, RequestKind, RunLimits, TAKE_IN_MS, TakeIn, Turn, Worker, WorkerPass,
+    EndCause, Look, PassKind, RequestKind, RunLimits, TAKE_IN_MS, TakeIn, Turn, Worker, WorkerPass,
 };
 
 pub use intake::{FRESH_SHARE, INTAKE_CONNECTION, intake_connection};

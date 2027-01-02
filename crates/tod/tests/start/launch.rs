@@ -451,6 +451,8 @@ fn words(service: &Service, program: &str, show: &str) -> Vec<OsString> {
     let data = service.0.root().join("var/tod/data");
     let mut words: Vec<OsString> = vec!["peer".into(), session.into(), work.into()];
     words.extend(["--inputs".into(), inputs.into()]);
+    let errors = service.agent().join("errors").join(task().to_string());
+    words.extend(["--errors".into(), errors.into()]);
     words.extend(["--wrap", "/usr/bin/wrap", "--wrap", "--user"].map(OsString::from));
     words.extend(["--hide".into(), data.into()]);
     words.extend(["--cover".into(), service.agent().into()]);
@@ -713,8 +715,8 @@ fn a_configured_start_alone_makes_the_agent_s_directories_and_judges_each_as_its
     let start = |names| configured::wired(&case, names, configured::child("fixed"));
     assert!(start(configured::names()).is_some(), "a first start");
     let agent = case.root().join("var/tod/agent");
-    assert_eq!(names(&agent), ["inputs", "sessions", "work"]);
-    for dir in ["", "inputs", "sessions", "work"].map(|part| agent.join(part)) {
+    assert_eq!(names(&agent), ["errors", "inputs", "sessions", "work"]);
+    for dir in ["", "errors", "inputs", "sessions", "work"].map(|part| agent.join(part)) {
         assert_eq!(mode(&dir), 0o700, "{}", dir.display());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("a wider mode");
         assert!(
@@ -960,7 +962,7 @@ fn a_configured_start_that_another_cap_ends_makes_no_directory_of_the_agent() {
     let start = |names| configured::wired(&case, names, configured::child("fixed"));
     assert!(start(configured::names()).is_some(), "a first start");
     let agent = case.root().join("var/tod/agent");
-    for part in ["inputs", "sessions", "work", ""] {
+    for part in ["errors", "inputs", "sessions", "work", ""] {
         fs::remove_dir(agent.join(part)).expect("an empty directory of the agent");
     }
     let mut other = configured::names();
@@ -968,7 +970,7 @@ fn a_configured_start_that_another_cap_ends_makes_no_directory_of_the_agent() {
     assert!(start(other).is_none(), "another cap than the stored one");
     assert!(!agent.exists(), "the start that the cap ends makes nothing");
     assert!(start(configured::names()).is_some(), "the stored cap");
-    assert_eq!(names(&agent), ["inputs", "sessions", "work"]);
+    assert_eq!(names(&agent), ["errors", "inputs", "sessions", "work"]);
     case.finish();
 }
 
@@ -980,7 +982,7 @@ fn a_link_in_the_place_of_a_directory_of_the_agent_ends_a_configured_start() {
     assert!(start(configured::names()).is_some(), "a first start");
     let agent = case.root().join("var/tod/agent");
     let aside = case.root().join("aside");
-    for dir in ["", "inputs", "sessions", "work"].map(|part| agent.join(part)) {
+    for dir in ["", "errors", "inputs", "sessions", "work"].map(|part| agent.join(part)) {
         let dir: PathBuf = dir.components().collect();
         fs::rename(&dir, &aside).expect("the directory leaves");
         symlink(&aside, &dir).expect("a link in the directory's place");
