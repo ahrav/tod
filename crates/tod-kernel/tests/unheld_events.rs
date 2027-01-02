@@ -715,3 +715,23 @@ fn a_loss_holds_its_wait_while_the_wait_is_open_and_the_bytes_are_gone() {
         assert_eq!(answer, Err(KernelError::Unavailable), "{key:?}");
     }
 }
+
+/// A lost completion dates from its event, and a failed read of its wait's row answers an error.
+#[test]
+fn a_lost_completion_dates_from_its_event_and_an_unread_wait_answers_an_error() {
+    let stage = Stage::new();
+    let (task, scope, job) = (stage.task(), stage.rig.scope, stage.rig.correlation());
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let (at, home) = (stage.rig.at(), stage.home);
+    let wait = Wait::new(job, task, trigger, at, rule, scope, home, at);
+    stage.rig.put(Record::Wait(wait));
+    stage.rig.observer().advance(1);
+    let event = stage.event(task, GONE[0], Some(job));
+    stage.lose(&GONE);
+    let (key, since) = (Key::Event(event), stage.rig.event(event).created_at);
+    assert_eq!(stage.kernel.held_by_loss(&key), Ok(Some((task, since))));
+    let (row, failed) = (Key::Wait(job), PortErrorKind::Unavailable);
+    stage.store.fail_get_of(row, failed);
+    let answer = stage.kernel.held_by_loss(&key);
+    assert_eq!(answer, Err(KernelError::Unavailable));
+}
