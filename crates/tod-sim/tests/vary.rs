@@ -162,7 +162,7 @@ fn each_axis_alone_changes_the_cases_that_the_kept_file_names() {
                 order[at].1 > Some(0),
                 held.2 != new.2,
             ];
-            changed.extend(Some(id).filter(|_| other[axis as usize]));
+            changed.extend(other[axis as usize].then_some(id));
             let (build, renamed, print) = (held.build(), new.build(), new.print());
             assert_eq!(
                 [build.is_empty(), renamed.is_empty()],
