@@ -3091,6 +3091,10 @@ mod dead_holds {
             (price(&bodies[0]), vec![]),
             "the charge once and no hold"
         );
+        assert_eq!(
+            world.rig.runs_traced(task, &[]).join(" "),
+            "checkpoint input late-output request"
+        );
     }
 
     /// Each stored entry but those of kind `bind` and `checkpoint`, which a new task and a start add.
@@ -3187,6 +3191,41 @@ mod dead_holds {
         assert_eq!(spent(&world), (hold, vec![]));
         let after = of_calls(&world).len();
         assert_eq!(after, 2, "a later start writes no second entry");
+    }
+
+    #[test]
+    fn a_dead_call_of_an_older_build_gains_a_traced_fault_and_keeps_its_request() {
+        use tod_core::records::Cause;
+        let name = "a_dead_call_of_an_older_build_gains_a_traced_fault_and_keeps_its_request";
+        let mut draws = Stream::new(tod_seed(), name);
+        for cause in [Cause::Unrecorded, Cause::Legacy] {
+            let policy = provider_policy(&mut draws);
+            let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
+            let world = World::new();
+            world.set_cap(quote(&bodies[0]) + quote(&bodies[1]));
+            let task = world.task("older");
+            let mut first = started(&world, &policy, &bodies[..1]);
+            dies_in_its_call(&mut first, 3);
+            let mut request = entries(&world, task, TraceLabel::Request).remove(0);
+            request.cause = cause.clone();
+            let (old, key) = (request.id, Key::TraceEntry(request.id));
+            world.rig.put(Record::TraceEntry(request));
+            let held = world.rig.row(&key);
+
+            world.at(START + 60_000);
+            let mut second = started(&world, &policy, &bodies[1..]);
+            answers(&mut second, 1);
+            let stands = world.rig.row(&key);
+            assert_eq!(encode(stands.record()), encode(held.record()), "{cause:?}");
+            assert_eq!(stands.version(), held.version(), "{cause:?}");
+            let fault = entries(&world, task, TraceLabel::Fault).remove(0);
+            assert_eq!(fault.inputs, [key], "{cause:?}");
+            assert_eq!(
+                world.rig.runs_traced(task, &[old]).join(" "),
+                "checkpoint checkpoint fault output request",
+                "{cause:?}: the new entries of both runs"
+            );
+        }
     }
 
     #[test]

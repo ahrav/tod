@@ -14,8 +14,8 @@ use tod_core::records::{
     Authority, Budget, CancelRule, Cause, CompartmentId, Connection, ConnectionId, ConnectionState,
     ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryKey, DestinationId,
     Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId, Outcome,
-    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, Trigger,
-    Wait, WorkerId,
+    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, TraceId,
+    Trigger, Wait, WorkerId,
 };
 use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
@@ -314,6 +314,31 @@ impl Rig {
             "one {kind} entry of {task:?} over {inputs:?}: {found:?}"
         );
         found.remove(0)
+    }
+
+    /// Each trace entry of `task` with no `outcome`, apart from those in `old`, must cite the task's `bind` entry,
+    /// whose cause is a stored event of `task`. `runs_traced` returns the sorted labels of the entries it checks.
+    #[track_caller]
+    pub fn runs_traced(&self, task: TaskId, old: &[TraceId]) -> Vec<String> {
+        let bind = self.entry(task, "bind", &[]);
+        let Cause::By(event @ Key::Event(_)) = &bind.cause else {
+            panic!("the first entry cites no event: {bind:?}")
+        };
+        let Record::Event(event) = self.row(event).into_record() else {
+            panic!("an event under {event:?}")
+        };
+        assert_eq!(event.task, Some(task), "the event that started the task");
+        let first = Cause::By(Key::TraceEntry(bind.id));
+        let mut entries = self.trace_entries();
+        entries.retain(|entry| entry.task == task && entry.outcome.is_none());
+        entries.retain(|entry| !old.contains(&entry.id));
+        let labels = entries.iter().map(|entry| {
+            assert_eq!(entry.cause, first, "the cause of {entry:?}");
+            String::from(entry.kind.as_str())
+        });
+        let mut labels: Vec<String> = labels.collect();
+        labels.sort();
+        labels
     }
 
     /// Each trace entry with `operation`'s key among its inputs must belong to the operation's task, hold that

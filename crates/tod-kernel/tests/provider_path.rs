@@ -371,6 +371,10 @@ fn a_call_behind_a_fault_takes_the_next_position() {
     assert_eq!(relay.relayed(), (first, refused));
     relay.answered(0);
     relay.holds(&[0, 1, 2].map(body));
+    assert_eq!(
+        relay.rig.runs_traced(relay.task, &[]).join(" "),
+        "checkpoint fault output output request request request"
+    );
 }
 
 #[test]

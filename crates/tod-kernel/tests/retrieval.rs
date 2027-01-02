@@ -848,10 +848,11 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
         entry.cost.billionths(),
         &entry.cause,
     );
-    assert_eq!(
-        context,
-        (task.scope, task.compartment, 0, &Cause::Unrecorded)
-    );
+    let first = world.rig.entry(task.id, "bind", &[]);
+    let first = Cause::By(Key::TraceEntry(first.id));
+    assert_eq!(context, (task.scope, task.compartment, 0, &first));
+    let traced = world.rig.runs_traced(task.id, &[]);
+    assert_eq!(traced.join(" "), "checkpoint retrieval-gap");
 }
 
 #[test]
@@ -920,6 +921,8 @@ fn a_caller_requires_a_whole_result_before_calling_the_model_and_sending() {
         } else {
             assert_eq!(step, Ok(OperationState::Confirmed));
             assert_eq!((models, spend.len(), operations.len(), sends), (1, 1, 1, 1));
+            let traced = rig.runs_traced(world.lease.task, &[]);
+            assert_eq!(traced.join(" "), "checkpoint input output request");
             assert!(
                 matches!(spend[0].record(), Record::Spend(row) if row.settled.billionths() > 0)
             );

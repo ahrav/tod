@@ -4,12 +4,13 @@
 use tod_core::ports::model_access::ModelFault;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, PayloadRef, RunId, Scope,
-    ScopeId, Settle, Spend, Task, TaskId, TaskState, TraceEntry, TraceId,
+    Admit, Alert, Cause, CompartmentId, CorrelationId, Cost, Hold, Key, Note, PayloadRef, RunId,
+    Scope, ScopeId, Settle, Spend, Task, TaskId, TaskState, TraceEntry, TraceId,
 };
 use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::Lease;
 
+use crate::entries::first_key;
 use crate::gate::is_canonical_store;
 use crate::model::ENDS;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
@@ -277,8 +278,8 @@ impl Kernel {
     }
 
     /// `settle_unended` commits the settlement of `hold` at `hold.amount` and the `ModelFault::Unknown` trace entry for
-    /// `request` atomically. The entry's one input is `Key::TraceEntry(request.id)`. Where `settled_row` returns `None`,
-    /// `settle_unended` returns `Ok(())` and skips the commit. See
+    /// `request` atomically. The entry's one input is `Key::TraceEntry(request.id)`, and its cause is the first entry of
+    /// `request.task`. Where `settled_row` returns `None`, `settle_unended` returns `Ok(())` and skips the commit. See
     /// `docs/decisions/665-tod-status-prints-each-scope-s-spend-and-a-dead-call-s-charg.md`.
     fn settle_unended(
         &self,
@@ -300,6 +301,7 @@ impl Kernel {
                 kind: TraceLabel::Fault.kind(),
                 payload_ref: PayloadRef::Stored(stored),
                 cost: hold.amount,
+                cause: Cause::By(first_key(request.task)),
                 inputs: vec![Key::TraceEntry(request.id)],
                 created_at: self.now()?,
                 ..request.clone()
