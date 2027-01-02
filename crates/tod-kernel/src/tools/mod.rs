@@ -5,8 +5,8 @@ use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
 use tod_core::records::{
-    CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, ScopeId, Task,
-    TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, PayloadRef, ScopeId,
+    Task, TaskId, TaskState, Timestamp, TraceEntry, Trigger, Wait, WaitState,
 };
 use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::verbs::{
@@ -14,6 +14,7 @@ use tod_core::verbs::{
     ToolRequest, call_note_id,
 };
 
+use crate::entries::{Asked, asked, host_run};
 use crate::gate::chain_reads;
 use crate::leases::guarded;
 use crate::tasks::Reach;
@@ -50,6 +51,18 @@ fn open_wait(task: &Task, correlation: CorrelationId, deadline: Timestamp, now: 
         task.compartment,
         now,
     )
+}
+
+fn call_entry(
+    request: Asked,
+    task: &Task,
+    (job, body): (CorrelationId, ContentHash),
+    at: Timestamp,
+) -> TraceEntry {
+    let mut entry = asked(task, host_run(task.id), request, at);
+    entry.payload_ref = PayloadRef::Stored(body);
+    entry.inputs = vec![Key::Wait(job)];
+    entry
 }
 
 fn sandbox_error(kind: PortErrorKind) -> KernelError {
@@ -121,9 +134,11 @@ impl Kernel {
             let wait = open_wait(&task, correlation, instance.until, now);
             let note = call_note(id, &wait, body);
             task.exposed = true;
+            let entry = call_entry(("tool", correlation), &task, (correlation, body), now);
             let transaction = Transaction::new()
                 .fence(lease.task, lease.token)
                 .check(Key::Scope(ScopeId::STORE), store)
+                .put(Record::TraceEntry(entry), Expect::Absent)
                 .put(Record::Task(task), Expect::Version(version))
                 .put(Record::Wait(wait), Expect::Absent)
                 .put(Record::Note(note), Expect::Absent);
@@ -218,7 +233,7 @@ impl Kernel {
         }
         self.lease_held(lease)?;
         for report in jobs {
-            self.serve_call(owner, report, |_| {
+            self.serve_call(owner, report, Some(lease), |_| {
                 if !is_clear() {
                     return Ok(());
                 }
@@ -240,7 +255,7 @@ impl Kernel {
         let Some(report) = self.job_report(wait)? else {
             return Ok(());
         };
-        self.serve_call(&owner, &report, |judged| {
+        self.serve_call(&owner, &report, None, |judged| {
             if deferred(judged) {
                 return Ok(());
             }
@@ -258,6 +273,7 @@ impl Kernel {
         &self,
         owner: &Task,
         report: &JobReport,
+        lease: Option<&Lease>,
         cancel: impl FnOnce(&Wait) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
         if report.presence != Presence::Gone {
@@ -268,7 +284,7 @@ impl Kernel {
         let placed = |(wait, _): &(Wait, u64)| {
             (wait.state, wait.task, wait.compartment) == stands && wait.deadline > wait.created_at
         };
-        let Some((wait, _)) = open.filter(placed) else {
+        let Some((wait, opened)) = open.filter(placed) else {
             return Ok(());
         };
         let Some(live) = self.instance_of(&wait)? else {
@@ -301,6 +317,17 @@ impl Kernel {
             BoundedBlob::Absent => return Ok(()),
             _ => return Err(KernelError::Unavailable),
         };
+        let at = self.now()?;
+        if live.until <= at {
+            return Ok(());
+        }
+        let rows = [&grants[..], &[(Key::Wait(report.job), Some(opened))]].concat();
+        let id = self.mint(CorrelationId::mint)?;
+        let entry = call_entry(("tool-again", id), &task, (report.job, report.command), at);
+        match self.record_asked(lease, &rows, entry) {
+            Err(KernelError::Contended) => return Ok(()),
+            stored => stored?,
+        }
         if live.until <= self.now()? {
             return Ok(());
         }
@@ -376,8 +403,10 @@ impl Kernel {
             };
             let wait = open_wait(&task, correlation, deadline, now);
             let note = call_note(id, &wait, body);
+            let entry = call_entry(("question", correlation), &task, (correlation, body), now);
             let transaction = Transaction::new()
                 .fence(lease.task, lease.token)
+                .put(Record::TraceEntry(entry), Expect::Absent)
                 .put(Record::Task(task), Expect::Version(version))
                 .put(Record::Wait(wait), Expect::Absent)
                 .put(Record::Note(note), Expect::Absent);

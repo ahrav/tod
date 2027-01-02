@@ -6,13 +6,19 @@
 //! `docs/decisions/205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md` specifies the id framing
 //! and its known answers. `docs/decisions/205-each-error-a-verb-records-on-an-operation-has-a-class-and-a.md`
 //! specifies the table of recorded errors.
+//! `docs/decisions/808-a-request-of-a-run-for-work-has-a-trace-entry-ahead-of-it.md` specifies the entries that
+//! `asked` builds.
 
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
-    Cause, CompartmentId, ContentHash, ContentHasher, Cost, EventId, FaultClass, FaultCode, Key,
-    OperationId, Outcome, PayloadRef, RunId, ScopeId, TaskId, Timestamp, TraceEntry, TraceId,
-    TraceKind,
+    Cause, CompartmentId, ContentHash, ContentHasher, CorrelationId, Cost, EventId, FaultClass,
+    FaultCode, Key, OperationId, Outcome, PayloadRef, RunId, ScopeId, Task, TaskId, Timestamp,
+    TraceEntry, TraceId, TraceKind,
 };
+use tod_core::verbs::Lease;
+
+use crate::gate::expect_of;
+use crate::{Kernel, KernelError, commit_error};
 
 /// The version byte that opens the digest input of every id this module derives. A stored entry's key follows
 /// from this byte, the role texts and the framing of [`derive`], so a build that changes one of them derives
@@ -170,7 +176,7 @@ pub(crate) fn first_key(task: TaskId) -> Key {
     Key::TraceEntry(entry_id(Role::First, task, None))
 }
 
-fn host_run(task: TaskId) -> RunId {
+pub(crate) fn host_run(task: TaskId) -> RunId {
     derive(RunId::mint, HOST_RUN, task, &[])
 }
 
@@ -249,6 +255,42 @@ pub(crate) fn put_outcome(
         transaction
     };
     put(transaction, place, fact, at)
+}
+
+pub(crate) type Asked = (&'static str, CorrelationId);
+
+/// `asked` derives the entry's id from `label`, the id of `task` and `request`, and sets its `cause` to the key
+/// that `first_key` returns. Its payload is the hash of no bytes, and its `inputs` are empty.
+pub(crate) fn asked(task: &Task, run: RunId, (label, request): Asked, at: Timestamp) -> TraceEntry {
+    let id = derive(TraceId::mint, label, task.id, &request.to_bytes());
+    let (payload, kind) = (PayloadRef::Stored(ContentHash::of(&[])), kind(label));
+    let (task, scope, home) = (task.id, task.scope, task.compartment);
+    let cost = Cost::from_billionths(0);
+    let mut entry = TraceEntry::new(id, task, run, kind, payload, cost, scope, home, at);
+    entry.cause = Cause::By(first_key(task));
+    entry
+}
+
+impl Kernel {
+    /// `record_asked` commits `entry` with the fence of `lease` and a check of each version in `rows`. Each caller
+    /// sends its request after `record_asked` returns `Ok(())`.
+    pub(crate) fn record_asked(
+        &self,
+        lease: Option<&Lease>,
+        rows: &[(Key, Option<u64>)],
+        entry: TraceEntry,
+    ) -> Result<(), KernelError> {
+        let task = entry.task;
+        let fence = lease.map(|lease| Transaction::new().fence(lease.task, lease.token));
+        let held =
+            |tx: Transaction, (key, version): &(Key, _)| tx.check(key.clone(), expect_of(*version));
+        let guards = rows.iter().fold(fence.unwrap_or_default(), held);
+        let put = guards.put(Record::TraceEntry(entry), Expect::Absent);
+        match self.ports.record_store.commit(put).map_err(commit_error) {
+            Err(KernelError::LeaseLost) if self.cancelled(task) => Err(KernelError::TaskCancelled),
+            stored => stored,
+        }
+    }
 }
 
 #[cfg(test)]

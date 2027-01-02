@@ -10,6 +10,7 @@ use tod_core::ports::record_store::{
     Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
+use tod_core::predicates::{Root, Snapshot, causal_root};
 use tod_core::records::{
     Authority, Budget, CancelRule, Cause, CompartmentId, Connection, ConnectionId, ConnectionState,
     ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryKey, DestinationId,
@@ -22,6 +23,7 @@ use tod_kernel::Kernel;
 
 use super::blobs::BlobLog;
 use super::destination::Scripted;
+use super::refusal::snapshot;
 use super::store::{Hooked, NoScan};
 
 pub const START: u64 = 1_000_000;
@@ -316,6 +318,30 @@ impl Rig {
         found.remove(0)
     }
 
+    /// Each trace entry of `task` under `kind` must hold `inputs` and no outcome, cite the task's `bind` entry and
+    /// lead to the event that `bind` cites.
+    #[track_caller]
+    pub fn asked(&self, task: TaskId, kind: &str, inputs: &[Key]) -> Vec<TraceEntry> {
+        let bind = self.entry(task, "bind", &[]);
+        let Cause::By(event @ Key::Event(_)) = &bind.cause else {
+            panic!("the first entry cites no event: {bind:?}")
+        };
+        let (rows, first) = (
+            snapshot(self.observer()),
+            Cause::By(Key::TraceEntry(bind.id)),
+        );
+        let state = Snapshot::new(self.at(), rows, [], []);
+        let mut entries = self.trace_entries();
+        entries.retain(|entry| entry.task == task && entry.kind.as_str() == kind);
+        for entry in &entries {
+            let held = (&entry.inputs[..], &entry.cause, &entry.outcome);
+            assert_eq!(held, (inputs, &first, &None), "{entry:?}");
+            let root = causal_root(&state, entry.id);
+            assert_eq!(root, Ok(Root::Record(event.clone())), "{entry:?}");
+        }
+        entries
+    }
+
     /// Each trace entry of `task` with no `outcome`, apart from those in `old`, must cite the task's `bind` entry,
     /// whose cause is a stored event of `task`. `runs_traced` returns the sorted labels of the entries it checks.
     #[track_caller]
@@ -388,6 +414,21 @@ impl Rig {
             }
         }
     }
+}
+
+/// The id of the entry ahead of the request `id` of `task`, by the framing of
+/// `docs/decisions/205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md`.
+pub fn asked_id(kind: &str, task: TaskId, id: CorrelationId) -> TraceId {
+    let (task, mut input) = (task.to_bytes(), vec![1]);
+    for field in [kind.as_bytes(), &task, &id.to_bytes()] {
+        input.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        input.extend_from_slice(field);
+    }
+    let (mut draw, mut millis) = ([0; 16], [0; 8]);
+    draw.copy_from_slice(&ContentHash::of(&input).as_bytes()[..16]);
+    millis[2..].copy_from_slice(&task[..6]);
+    let at = Timestamp::from_millis(u64::from_be_bytes(millis));
+    TraceId::mint(at, u128::from_be_bytes(draw)).unwrap()
 }
 
 /// `entry_set` sorts `entries` for comparison with `Rig::outcome_entries`.

@@ -1,8 +1,10 @@
 use std::collections::BTreeSet;
 
-use tod_core::ports::record_store::Record;
-use tod_core::ports::retrieval::{Fault, Hit, Logged, MemoryKey, Refusal, Retrieval, Revision};
-use tod_core::records::{Cause, Key};
+use tod_core::ports::record_store::{CommitError, Record};
+use tod_core::ports::retrieval::{
+    Content, Entry, Fault, Hit, Logged, MemoryKey, Provenance, Refusal, Retrieval, Revision,
+};
+use tod_core::records::{Cause, ContentHash, Key, PayloadRef, TraceEntry};
 use tod_kernel::{Gap, GapKind, GatherQuery, Gathered, Item, KernelError, Reason, Retention};
 
 #[path = "support/retrieval.rs"]
@@ -852,7 +854,11 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
     let first = Cause::By(Key::TraceEntry(first.id));
     assert_eq!(context, (task.scope, task.compartment, 0, &first));
     let traced = world.rig.runs_traced(task.id, &[]);
-    assert_eq!(traced.join(" "), "checkpoint retrieval-gap");
+    let requests = "retrieval-bind retrieval-find";
+    assert_eq!(
+        traced.join(" "),
+        format!("checkpoint {requests} retrieval-gap retrieval-read")
+    );
 }
 
 #[test]
@@ -922,7 +928,11 @@ fn a_caller_requires_a_whole_result_before_calling_the_model_and_sending() {
             assert_eq!(step, Ok(OperationState::Confirmed));
             assert_eq!((models, spend.len(), operations.len(), sends), (1, 1, 1, 1));
             let traced = rig.runs_traced(world.lease.task, &[]);
-            assert_eq!(traced.join(" "), "checkpoint input output request");
+            let asked = "retrieval-bind retrieval-find retrieval-read retrieval-read";
+            assert_eq!(
+                traced.join(" "),
+                format!("checkpoint input output request {asked}")
+            );
             assert!(
                 matches!(spend[0].record(), Record::Spend(row) if row.settled.billionths() > 0)
             );
@@ -1710,12 +1720,20 @@ fn a_mint_that_gives_no_id_sends_no_request_and_each_source_the_call_reached_is_
         };
         let retriever = world.on();
         let query = world.query(&["memo", "notes", "temp"]);
-        support::assert_refused(
-            world.rig.observer(),
-            world.store.records(),
-            &world.rig.destination,
-            KernelError::Trace(TraceError::IdUnavailable),
-            || retriever.gather(&world.kernel, &world.lease, world.run, &query),
+        let (before, sends) = (world.untraced(), world.rig.destination.log());
+        let traces = world.rig.trace_entries().len();
+        let refused = retriever.gather(&world.kernel, &world.lease, world.run, &query);
+        let want = KernelError::Trace(TraceError::IdUnavailable);
+        assert_eq!(refused, Err(want), "{place}");
+        assert_eq!(
+            (world.untraced(), world.rig.destination.log()),
+            (before, sends),
+            "{place}: a refused call writes the entries of its requests alone"
+        );
+        assert_eq!(
+            world.rig.trace_entries().len(),
+            traces + sent.len(),
+            "{place}"
         );
         assert_eq!(world.logged(), sent, "no request leaves {place}");
         if let Some(ran) = ran {
@@ -1964,8 +1982,8 @@ fn a_disable_inside_a_call_answers_ahead_of_a_clock_fault() {
         );
         assert_eq!(
             world.rig.trace_entries().len(),
-            entries,
-            "{operation}: no entry"
+            entries + logged.len(),
+            "{operation}: no entry beside those of the requests"
         );
     }
 }
@@ -2155,5 +2173,98 @@ fn a_kind_judged_behind_the_bind_stands_on_the_sources_of_the_bind_alone() {
             [format!("retrieval-gap 1\n{}{lines}", bind_line(&world))],
             "{words}"
         );
+    }
+}
+
+/// The first Read of a gathering over `refreshed` changes the key that the second Read names.
+fn refreshed() -> World {
+    let world = World::new();
+    for key in ["key-1", "key-2"] {
+        let _ = world.record("memo", key, TOKEN);
+    }
+    let (provider, reader) = (world.provider.clone(), world.identity);
+    world.on_call("read", move || {
+        let Some(Logged::Read(read)) = provider.requests().pop() else {
+            panic!("the hook runs inside a Read")
+        };
+        for key in ["key-1", "key-2"].map(|key| MemoryKey::new(key).unwrap()) {
+            if key != read.key {
+                drop(provider.record(Entry {
+                    workspace: reader.workspace(),
+                    source: name("memo"),
+                    key,
+                    content: Content::new(b"qzvkt later".to_vec()),
+                    readers: BTreeSet::from([reader.principal()]),
+                    provenance: Provenance::new("/srv/notes").unwrap(),
+                }));
+            }
+        }
+    });
+    world
+}
+
+#[test]
+fn each_request_of_a_gathering_leaves_behind_its_entry_and_none_behind_a_failed_one() {
+    let logged = ["bind", "find", "read", "read", "read"];
+    let world = refreshed();
+    let called = world.call(&world.on(), &world.query(&["memo"]));
+    assert!(matches!(called.result, Ok(Gathered::Whole { .. })));
+    assert_eq!(world.logged(), logged, "two Reads and one refresh");
+    let empty = PayloadRef::Stored(ContentHash::of(&[]));
+    for (kind, count) in [("bind", 1), ("find", 1), ("read", 3)] {
+        let kind = format!("retrieval-{kind}");
+        let entries = world.rig.asked(world.lease.task, &kind, &[]);
+        assert_eq!(entries.len(), count, "{kind}");
+        let own = |entry: &TraceEntry| (entry.run, &entry.payload_ref) == (world.run, &empty);
+        assert!(entries.iter().all(own), "{kind}: {entries:?}");
+    }
+    for (at, lost) in (0..5).flat_map(|at| [(at, false), (at, true)]) {
+        let world = refreshed();
+        let made = world.store.commit_attempts().len();
+        match lost {
+            true => world.store.lose_commit_reply_after(at),
+            false => (world.store).refuse_attempt_after(made + at, CommitError::Unavailable),
+        }
+        let traces = world.rig.trace_entries().len();
+        let (on, query) = (world.on(), world.query(&["memo"]));
+        let ended = on.gather(&world.kernel, &world.lease, world.run, &query);
+        assert_eq!(ended, Err(KernelError::Unavailable), "{at}, lost {lost}");
+        assert_eq!(world.logged(), logged[..at], "{at}, lost {lost}");
+        let stored = world.rig.trace_entries().len() - traces;
+        assert_eq!(stored, at + usize::from(lost), "{at}, lost {lost}");
+    }
+}
+
+/// Each step runs inside the commit of the entry of the request at `at`, behind the checks that the host made.
+#[test]
+fn a_row_the_switch_or_the_deadline_moved_at_an_entry_s_commit_sends_no_request() {
+    let each = (0..5).flat_map(|at| ["scope", "task", "switch"].map(|cut| (at, cut)));
+    for (at, cut) in each.chain([(1, "claim"), (1, "deadline")]) {
+        let world = refreshed();
+        let rig = &world.rig;
+        let (claim, _) = world.claim(retrieval::subject(), TOKEN, rig.scope);
+        let (apart, mut task) = (world.scope_id(), rig.task(world.lease.task).0);
+        world.put(Record::Scope(rig.scope_record(apart, None, &[rig.scope])));
+        task.scope = apart;
+        let retriever = std::sync::Arc::new(tod_listed(&world, true));
+        retriever.enable();
+        let (held, clock) = (retriever.clone(), rig.worker_store());
+        let again = |key: &Key| support::peer_put(rig, rig.row(key).into_record());
+        let step: support::Hook = match cut {
+            "scope" => Box::new(again(&Key::Scope(rig.scope))),
+            "task" => Box::new(support::peer_put(rig, Record::Task(task))),
+            "claim" => Box::new(again(&claim)),
+            "switch" => Box::new(move || held.disable()),
+            _ => Box::new(move || clock.advance(DEADLINE_MS + 1)),
+        };
+        world.store.before_commit(step);
+        (0..at).for_each(|_| world.store.before_commit(|| ()));
+        let query = world.about(retrieval::subject(), &["memo"], 8);
+        let ended = retriever.gather(&world.kernel, &world.lease, world.run, &query);
+        match ended {
+            Ok(Gathered::Partial { .. }) => assert!(["switch", "deadline"].contains(&cut)),
+            ended => assert_eq!(ended, Err(KernelError::Contended), "{at}, {cut}"),
+        }
+        assert_eq!(world.logged().len(), at, "{at}, {cut}");
     }
 }
