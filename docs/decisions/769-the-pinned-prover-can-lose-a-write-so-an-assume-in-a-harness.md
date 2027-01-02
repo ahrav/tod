@@ -82,8 +82,8 @@ prints `0 of 1 cover properties satisfied (1 unreachable)` and still ends with s
 into an assertion of the same condition, and no `assert!(false)`, the prover refutes the assertion. So a lost write
 gives a false pass behind an assume and a false alarm under an assertion.
 
-**What this does not tell.** The cause is unknown, and so is a bound of the forms that lose a write: near neighbours
-of each source are refuted as they should be. This limit touches no promise. The trusted base of
+**What this does not tell.** The cause is unknown, and so is a bound of the forms that lose a write: of 17 near
+neighbours of the sources 11 are refuted and 6 lose the write too. This limit touches no promise. The trusted base of
 `verification/project.yaml` names the prover, and each row speaks of its own harness.
 
 ## Why the three harnesses keep their word
@@ -93,8 +93,9 @@ invariants 3 and 6 write to no array and hold no assume. The one of invariant 2 
 its first write, and it writes each piece of an encoding into an array of 74 bytes. In scratch copies it fails at `i2:
 distinct action keys have distinct encodings` where every write is removed, where the one write of the tagged id is
 removed, and where each piece is written at the array's start. It passes with an assertion behind each write that the
-piece stands at its place, and with assertions that read both whole streams back field by field. A lost write would
-make such an assertion fail.
+piece stands at its place, and with assertions that read both whole streams back field by field. A read back that is
+reached finds a byte of another value and passes over a lost write of the value that stood there. This limit touches no
+promise.
 
 ## The rule
 
@@ -110,25 +111,33 @@ It is a precaution and no guarantee.
 
 - **The task edge.** `taskEdge` of `quint/tod_kernel.qnt`, and its copy in the row `model-i6`, now admits `Done` from
   `Running` only where no wait is open, as `machines::task` does. This replaces the item "The task edge stays" of
-  `98-the-receipt-row-four-more-witnesses-and-whole-stored-states.md`. What that
-  file and `98-each-check-of-the-records-ticket-has-a-witness-and-a-control.md` say of one difference in 91 inputs is
-  true of the model ahead of this ticket. The reachable states stay 5,690,695, since `finish` asked for no open wait
-  already.
+  `98-the-receipt-row-four-more-witnesses-and-whole-stored-states.md`. What that file and
+  `98-each-check-of-the-records-ticket-has-a-witness-and-a-control.md` say of one difference in 91 inputs is true of
+  the model ahead of this ticket. The reachable states stay 5,690,695, since `finish` asked for no open wait already.
 - **The three relations.** `crates/xtask/tests/edges.rs` holds `waitEdge`, `opEdge` and `taskEdge` against the core for
   all 16, 25 and 50 inputs in the ordinary checks. It says nothing about the model's actions, their guards or the order
   of steps, and it does not stand in the place of the row `model-code-link`.
-- **The reads of the model.** The claim and the settlement alone have a read that stands apart from its commit. Two
-  sentences said more, and both now say this. The limit touches no promise, since decision 8 of specification 75 states
-  it as the model's assumption. The same sentence in `96-the-model-is-checked-by-tlc-on-one-finite-instance.md` and the
-  three callers in `95-results-of-the-four-kani-rows.md` read from now on as the sheets have them: five places of the
-  kernel call `machines::wait`.
+- **The reads of the model.** The claim and the settlement alone have a read that stands apart from its commit. The
+  second assumption of `model-i2` says this now, and the limit touches the sentence of `model-i3` below. Where
+  `96-the-model-is-checked-by-tlc-on-one-finite-instance.md` has that sentence, the line behind it holds too. For the
+  three callers in `95-results-of-the-four-kani-rows.md` read five places of the kernel that call `machines::wait`.
+- **The renewal.** The header of the model says that the kernel does not hold `renew` yet, which was so when the model
+  was written on 11 December 2026 and ended with the kernel's `renew` of 12 December.
+- **The inputs of `i2-operation-identity`.** "No two different inputs share an encoding" speaks of the fields that the
+  action key encodes: the scope, the goal's task or the finding's subject, the kind and the destination. This limit
+  touches no promise: the row's sheet cites beside it that two tasks that serve one finding keep one id.
 
-**Three promises are not kept.** Their old words keep every byte in `verification/statements.md`, and one line behind
+**Four promises are not kept.** Their old words keep every byte in `verification/statements.md`, and one line behind
 each gives the reason:
 
+- This does not keep "Only commits are atomic; the interval between a read and its commit is explored", of the limit of
+  `model-i3`. "Not kept: the interval between a read and its commit is explored for the claim and for the settlement
+  alone; every other commit of the model reads and puts in one step." The old words came back since two of three readers
+  saw a promise taken away where the words had changed alone, and a reader has to see what is still owed.
 - This does not keep "An actual kernel transaction also guards the task version", of the limit of `model-i6`. "Not
-  kept: not each transaction that changes a task guards its version. A late event of a settled wait, the cancel of
-  open waits and the settlement of a dead call's spend guard other rows."
+  kept: not each transaction of the kernel guards a task's version. A late event of a settled wait, the cancel of open
+  waits and the settlement of a dead call's spend guard other rows. Each transaction that puts a task guards that
+  task's row."
 - This does not keep "`checked_sub(1)` (successor)", a red run that the sheet of `i6-fencing` owes. "Not kept:
   `checked_sub(1)` does not build, since a constant of the core evaluates `INITIAL.successor()`, and a build that fails
   is no red run. The runs that stand in its place are `wrapping_add(1)`, red at the greatest value alone, and an
