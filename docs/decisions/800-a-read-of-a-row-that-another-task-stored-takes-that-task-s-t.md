@@ -24,21 +24,21 @@ decision 13 in this one point. Its ground is rule 9 of the source, which the fir
 operation one task stores is served to another task of its compartment with no fact" ends; its words on a child task and
 on a taken-over intent stand. `81-a-task-s-facts-do-not-follow-the-rows-it-writes-in-package-5.md` loses its title's
 rule, the bytes of its first condition, which now come with the facts, and its sentence that the wait and the note of
-`run_tool` and `ask_person` carry no fact of their task. Its words on a request that names a correlation id, the first
-limit below, and on `jobs`, an inventory of the host, stand. The ruling on OQ-B3 in
-`522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md` loses the same rule and keeps its three host
-reads. Where a changed chain denies the read of a confirmed report, a request for `new` is now answered `Denied`, and no
-longer with that report, as `522-a-held-report-ends-its-finding-s-later-tasks-as-repeat.md` has it. Row 1.8 of
-`751-sharing-revocation-and-the-life-of-a-workspace-are-three-con.md`, on a closure that stands in the reader's own
-compartment, holds where no row of it names another task that holds `read_private`.
+`run_tool` and `ask_person` carry no fact of their task. Its words on a request that names a correlation id and on the
+host's `jobs` stand. The ruling on OQ-B3 in `522-host-code-reads-the-task-s-one-delivery-and-a-session-is-han.md` loses
+the same rule and keeps its three host reads. Where a changed chain denies the read of a confirmed report, a request for
+`new` is now answered `Denied`, no longer with that report as
+`522-a-held-report-ends-its-finding-s-later-tasks-as-repeat.md` has it. Row 1.8 of
+`751-sharing-revocation-and-the-life-of-a-workspace-are-three-con.md`, on a closure in the reader's own compartment,
+holds where no row of it names another task with `read_private`.
 
 **Limits.**
-
-- A second task still observes three things with no fact: whether a row stands under an id that it names, by `WrongTask`
-  for a wait and by `Denied(Read)` for an absent row; the sum of a scope's spend and the amounts of its holds; and the
-  hash of an answer that a connector's note keeps, since that note cites its connection alone. For these this does not
-  keep "a run that reads untrusted content gets either private data or an outbound channel". A grant to publish waits
-  for a ruling on them.
+- A second task still observes three things with no fact. The first is what an answer tells of an id: `WrongTask` a wait
+  of another task, `Denied(Read)` an absent row, `Unproven(Evidence)` at a finish an effect that is absent or that
+  another task has not confirmed, and its own wake context, by a missing row, an intent that another task took over. The
+  second is the sum of a scope's spend with the amounts of its holds. The third is the hash of an answer that a
+  connector's note keeps, since that note cites its connection alone. For these this does not keep "a run that reads
+  untrusted content gets either private data or an outbound channel". A grant to publish waits for a ruling on them.
 - These three touch no promise. No verb makes a child task, a claim, a subject or a link, and the first one that does
   carries the facts of the task that made it. A task that reads a row of a held task is held from then on, also by a row
   stored ahead of the other's private read. Nothing releases a held send: a restored grant lifts a block and never a
