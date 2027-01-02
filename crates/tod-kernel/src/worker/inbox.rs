@@ -8,7 +8,7 @@ use tod_core::records::{
     CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, Task, TaskId, TaskState,
     Timestamp, Wait,
 };
-use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
+use tod_core::verbs::{IntakeOutcome, LEASE_TERM_MS, SANDBOX_TERM_MS, SettleOutcome, Settlement};
 
 use super::{NOTED_WAITS, READ_ON_PAGES, TakeIn, WALK_PERIOD_MS, Worker};
 use crate::intake::Taking;
@@ -250,9 +250,12 @@ impl Worker {
     /// `settle_due_page` attempts timeout settlement for a due, unmatched wait only when each noted source present in
     /// `reached` has reached or passed the position that `reached_note` noted for the wait. When `last_positions` returns
     /// `Err`, `settle_due_page` skips timeout settlement for that call. At each due row, `settle_due_page` first removes a
-    /// note whose `due` differs from the wait's `deadline`, so `reached_note` notes the wait's sources anew. See
-    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` and
-    /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
+    /// note whose `due` differs from the wait's `deadline`, so `reached_note` notes the wait's sources anew. While
+    /// `every_source_read` returns `false`, `settle_due_page` attempts timeout settlement only when `now` is at or past
+    /// `deadline` plus `LEASE_TERM_MS`, or at the last millisecond of a `Timestamp` where that sum passes it. See
+    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`,
+    /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md` and
+    /// `docs/decisions/771-a-due-wait-beside-an-unread-source-stays-open-for-one-lease.md`.
     fn settle_due_page(
         &mut self,
         deferred: &[PendingEvent],
@@ -261,7 +264,8 @@ impl Worker {
     ) -> Result<(), KernelError> {
         let page = self.limits.page;
         let index = DueIndex::OpenWaitDeadline;
-        let rows = due_page(&self.kernel, index, self.due_after.as_ref(), page)?;
+        let now = self.kernel.now()?;
+        let rows = rows_due(&self.kernel, index, now, self.due_after.as_ref(), page)?;
         let last = rows.len() < page.get();
         let mut asked = None;
         for row in rows {
@@ -291,9 +295,11 @@ impl Worker {
                             result,
                             None | Some(Err(NotFound(_) | NotCorrelated | WrongTask))
                         );
+                        let end = wait.deadline.as_millis().saturating_add(LEASE_TERM_MS);
                         if unmatched
                             && !skip
                             && self.reached_note(id, &mut asked)
+                            && (self.every_source_read() || now.as_millis() >= end)
                             && settle(&self.kernel, id, Settlement::Timeout, done).is_ok()
                         {
                             self.noted.remove(&id);

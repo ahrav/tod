@@ -8752,22 +8752,27 @@ mod acceptance {
                         fx.did();
                         assert_eq!(fx.rig.wait(awaited).state, WaitState::Open, "{what}");
                     }
-                    let (source, spool) = (&fx.rig.source, fx.rig.ports.intake());
-                    match end {
-                        "a failed read" => spool.fail_next_reads(source, 1),
-                        "a refused head" => {
-                            spool.push(source, oversized(&fx, "refused"));
+                    let due = fx.now() - START;
+                    for (past, state) in [(29_999, WaitState::Open), (30_000, WaitState::TimedOut)]
+                    {
+                        fx.at(due + past);
+                        let (source, spool) = (&fx.rig.source, fx.rig.ports.intake());
+                        match end {
+                            "a failed read" => spool.fail_next_reads(source, 1),
+                            "a refused head" => {
+                                spool.push(source, oversized(&fx, "refused"));
+                            }
+                            "an invalid commit" => {
+                                fx.clocked.refuse_commit.store(true, Ordering::SeqCst);
+                            }
+                            other => panic!("no plant stands for {other}"),
                         }
-                        "an invalid commit" => {
-                            fx.clocked.refuse_commit.store(true, Ordering::SeqCst);
-                        }
-                        other => panic!("no plant stands for {other}"),
+                        super::arrive(&fx, "answer", awaited);
+                        fx.did();
+                        let asked = intake.lasts.load(Ordering::SeqCst);
+                        let read = (fx.rig.wait(awaited).state, asked);
+                        assert_eq!(read, (state, usize::from(noted)), "{what}, {past} ms past");
                     }
-                    super::arrive(&fx, "answer", awaited);
-                    fx.did();
-                    let asked = intake.lasts.load(Ordering::SeqCst);
-                    let read = (fx.rig.wait(awaited).state, asked);
-                    assert_eq!(read, (WaitState::TimedOut, usize::from(noted)), "{what}");
                 }
             }
 
@@ -10002,6 +10007,9 @@ mod acceptance {
                 let awaited = due_wait(&fx);
                 push(&fx, "seen", 100);
                 super::arrive(&fx, "answer", awaited);
+                // `settle_due_page` attempts this wait's timeout beside the failed read only from `LEASE_TERM_MS` past its
+                // deadline on, and the conflicts of `contend` refuse that attempt.
+                fx.at(fx.now() - START + LEASE_TERM_MS);
                 fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
                 super::contend(&fx, fx.rig.wait(awaited).task);
                 let mut read = Vec::new();
@@ -10054,6 +10062,91 @@ mod acceptance {
                             assert_eq!(state, *expected, "{what} {late:?}, pass {pass}");
                         }
                     }
+                }
+            }
+
+            #[test]
+            fn an_answer_pushed_ahead_of_the_deadline_outlasts_one_failed_read() {
+                let read = [false, true].map(|noted| {
+                    let (mut fx, _) = counted();
+                    handled(&mut fx, "seen");
+                    let (_, awaited) = waiting(&fx, "parked", 1_000);
+                    push(&fx, "seen", 64 * usize::from(noted));
+                    super::arrive(&fx, "answer", awaited);
+                    fx.at(fx.now() - START + 1_000);
+                    let held = states(&mut fx, awaited, usize::from(noted));
+                    assert!(held.iter().all(|state| *state == WaitState::Open));
+                    fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+                    states(&mut fx, awaited, 2)
+                });
+                let expected = [WaitState::Open, WaitState::Completed];
+                assert_eq!(read, [expected; 2], "first due there, noted ahead");
+            }
+
+            #[test]
+            fn a_wait_beside_an_unread_source_is_timed_out_by_the_note_of_the_read_one() {
+                use WaitState::{Open, TimedOut};
+                for (backlog, at_the_end) in [(30, TimedOut), (200, Open)] {
+                    let (mut fx, _) = counted_over(&["side"]);
+                    let side = SourceId::new("side").unwrap();
+                    handled(&mut fx, "seen");
+                    let awaited = due_wait(&fx);
+                    let due = fx.now() - START;
+                    push(&fx, "seen", backlog);
+                    let pasts = [1, LEASE_TERM_MS - 1, LEASE_TERM_MS, LEASE_TERM_MS + 1];
+                    let read = pasts.map(|past| {
+                        fx.at(due + past);
+                        fx.rig.ports.intake().fail_next_reads(&side, 1);
+                        fx.did();
+                        push(&fx, "seen", 200);
+                        fx.rig.wait(awaited).state
+                    });
+                    let expected = [Open, Open, at_the_end, TimedOut];
+                    assert_eq!(read, expected, "{backlog} unread at the first due sight");
+                }
+            }
+
+            #[test]
+            fn a_stored_completion_settles_its_wait_behind_a_row_that_an_unread_source_bars() {
+                let (mut fx, _) = counted();
+                let (_, barred) = waiting(&fx, "barred", 1_000);
+                let (_, answered) = waiting(&fx, "answered", 1_001);
+                let side = SourceId::new("side").unwrap();
+                let (compartment, at) = (CompartmentId::of(fx.rig.scope), fx.rig.at());
+                let cursor =
+                    SourceCursor::new(side.clone(), STALE_AFTER_MS, fx.rig.scope, compartment, at);
+                fx.rig.put(Record::SourceCursor(cursor));
+                let done = arrival("done").with_correlation_id(answered);
+                fx.rig.ports.intake().push(&side, done);
+                assert_eq!(fx.rig.kernel.intake(&side, 8).unwrap().stored.len(), 1);
+                fx.at(fx.now() - START + 1_001);
+                fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+                fx.did();
+                let read = [barred, answered].map(|awaited| fx.rig.wait(awaited).state);
+                assert_eq!(read, [WaitState::Open, WaitState::Completed]);
+            }
+
+            #[test]
+            fn the_bar_ends_by_the_due_page_s_one_reading_and_inside_the_range_of_a_time() {
+                let last = u64::MAX - START;
+                for (deadline, end) in [(1_000, 1_000 + LEASE_TERM_MS), (last - 1, last)] {
+                    let (mut fx, _) = counted();
+                    let (_, awaited) = waiting(&fx, "parked", deadline);
+                    let read = [end - 1, end].map(|now| {
+                        fx.at(now);
+                        fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+                        let (records, end) = (fx.rig.worker_store(), START + end);
+                        let pass = move || records.set(Timestamp::from_millis(end));
+                        let [first, second] = [(); 2].map(|()| fx.store.clone());
+                        let behind_due_page = move || second.after_read(pass);
+                        fx.store
+                            .after_read(move || first.after_read(behind_due_page));
+                        fx.worker.take_in();
+                        assert_eq!(fx.now(), end, "the clock passes the end in each take-in");
+                        fx.rig.wait(awaited).state
+                    });
+                    let expected = [WaitState::Open, WaitState::TimedOut];
+                    assert_eq!(read, expected, "a deadline {deadline} ms on");
                 }
             }
 
@@ -10136,7 +10229,7 @@ mod acceptance {
                         held += usize::from(asked && !unread && due && state == WaitState::Open);
                         if state == WaitState::TimedOut {
                             wait.early = false;
-                            lost.extend((!unread).then_some((seed, wait.awaited)));
+                            lost.push((seed, wait.awaited));
                         }
                     }
                     idle = if at_rest { idle + 1 } else { 0 };
