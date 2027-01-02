@@ -79,22 +79,31 @@ mod records {
     ];
 
     fn core_sources() -> Vec<(PathBuf, String)> {
-        fn walk(dir: &Path, found: &mut Vec<(PathBuf, String)>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    walk(&path, found);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    found.push((path, text));
+        let mut found = Vec::new();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut waiting = vec![src.clone()];
+        while let Some(path) = waiting.pop() {
+            let kind = std::fs::symlink_metadata(&path)
+                .unwrap_or_else(|error| panic!("the kind of {path:?} is not read: {error}"))
+                .file_type();
+            assert!(
+                kind.is_dir() || (kind.is_file() && path != src),
+                "{path:?} is neither a directory nor a file below src/: {kind:?}"
+            );
+            if kind.is_dir() {
+                let entries = std::fs::read_dir(&path)
+                    .unwrap_or_else(|error| panic!("{path:?} is not listed: {error}"));
+                for entry in entries {
+                    let entry =
+                        entry.unwrap_or_else(|error| panic!("{path:?} is not listed: {error}"));
+                    waiting.push(entry.path());
                 }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|error| panic!("{path:?} is not read: {error}"));
+                found.push((path, text));
             }
         }
-        let mut found = Vec::new();
-        walk(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut found,
-        );
         found
     }
 
@@ -112,8 +121,7 @@ mod records {
                 for forbidden in FORBIDDEN {
                     assert!(
                         !line.contains(forbidden),
-                        "{}:{} spells {forbidden}",
-                        path.display(),
+                        "{path:?}:{} spells {forbidden}",
                         number + 1
                     );
                 }
@@ -125,6 +133,13 @@ mod records {
     fn nine_records_keep_the_plain_form() {
         let sources = core_sources();
         let source = include_str!("../src/records/day_one.rs");
+        let day_one = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/records/day_one.rs");
+        assert!(
+            sources
+                .iter()
+                .any(|(path, text)| *path == day_one && text == source),
+            "the walk reads the embedded text at {day_one:?}"
+        );
         let common = "scope: ScopeId; compartment: CompartmentId; created_at: Timestamp; schema_version: SchemaVersion";
         for (name, own) in DAY_ONE_FIELDS {
             let declaration = format!("pub struct {name}");
@@ -145,7 +160,7 @@ mod records {
                 declarations, 1,
                 "{name} is declared once in the core's src/"
             );
-            let head = format!("#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
+            let head = format!("\n#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
             let start = source.find(&head).expect("derive line above a plain head") + head.len();
             let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
             let later = LATER_FIELDS

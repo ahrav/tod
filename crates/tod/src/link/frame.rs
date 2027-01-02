@@ -1,16 +1,34 @@
 use std::io::{self, Read, Write};
 use std::ops::RangeInclusive;
 
-use super::TurnEnd;
+use super::{ProgramEnd, TurnEnd};
 
 pub const BODY_MAX: usize = tod_core::run::MAX_FRAME_BODY_LEN - 4;
 pub const DOCUMENT_MAX: usize = 65_536;
+/// The most bytes of the program's error stream that a failed turn's frame holds.
+pub const WORDS_MAX: usize = 2_048;
 const NAMES_MAX: usize = 256;
 
 const CALL: u8 = 1;
 const END: u8 = 2;
 const ANSWER: u8 = 3;
 const NAMES: u8 = 4;
+const FAILED: u8 = 5;
+
+/// The bytes of a failed turn's body ahead of its words: the kind of end, then the status or the signal.
+const ENDED: usize = 5;
+
+/// The highest signal that ends a process: Linux numbers 127 of them on MIPS, where a wait tells no end by the last.
+const SIGNAL_MAX: i32 = if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6"
+)) {
+    126
+} else {
+    64
+};
 
 const ENDS: [TurnEnd; 6] = [
     TurnEnd::Failed,
@@ -25,6 +43,7 @@ const ENDS: [TurnEnd; 6] = [
 pub enum LinkFrame {
     Call(Vec<u8>),
     End(TurnEnd, Vec<u8>),
+    Failed { ended: ProgramEnd, words: Vec<u8> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +51,10 @@ pub enum FrameFault {
     Kind,
     Bound,
     Cut,
+    /// An end byte that is none of the six, or a kind and number of a program's end that no child can have.
     End,
+    /// A frame of kind `FAILED` whose length or body ends early or does not read.
+    FailedCut,
 }
 
 pub fn write_call(output: &mut impl Write, body: &[u8]) -> io::Result<()> {
@@ -54,26 +76,20 @@ fn end_header(end: TurnEnd, document: &[u8]) -> io::Result<[u8; 6]> {
     Ok([kind, a, b, c, d, end as u8])
 }
 
-#[cfg(all(
-    feature = "intake-spool",
-    feature = "host-os",
-    feature = "destination-file",
-    feature = "listener-https"
-))]
-pub(super) fn write_end_prefix(
-    output: &mut impl Write,
-    end: TurnEnd,
-    document: &[u8],
-) -> io::Result<u8> {
-    let head = end_header(end, document)?;
-    if let Some((&last, prefix)) = document.split_last() {
-        output.write_all(&head)?;
-        output.write_all(prefix)?;
-        Ok(last)
-    } else {
-        output.write_all(&head[..5])?;
-        Ok(end as u8)
+pub fn write_failed(output: &mut impl Write, ended: ProgramEnd, words: &[u8]) -> io::Result<()> {
+    let (kind, number) = match ended {
+        ProgramEnd::Exit(status) => (0, status),
+        ProgramEnd::Signal(signal) => (1, signal),
+        ProgramEnd::Killed => (2, 0),
+    };
+    if words.len() > WORDS_MAX {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
+    output.write_all(&header(FAILED, (ENDED + words.len()) as u32))?;
+    output.write_all(&[kind])?;
+    output.write_all(&number.to_le_bytes())?;
+    output.write_all(words)?;
+    output.flush()
 }
 
 pub fn write_answer(output: &mut impl Write, body: &[u8]) -> io::Result<()> {
@@ -93,10 +109,14 @@ pub fn read_link(input: &mut impl Read) -> Result<LinkFrame, FrameFault> {
     let (kind, body) = read(input, |kind| match kind {
         CALL => Some(1..=BODY_MAX),
         END => Some(1..=DOCUMENT_MAX + 1),
+        FAILED => Some(ENDED..=ENDED + WORDS_MAX),
         _ => None,
     })?;
     if kind == CALL {
         return Ok(LinkFrame::Call(body));
+    }
+    if kind == FAILED {
+        return failed(&body);
     }
     let (first, document) = body.split_first().ok_or(FrameFault::Bound)?;
     let end = ENDS.into_iter().find(|end| *end as u8 == *first);
@@ -104,6 +124,19 @@ pub fn read_link(input: &mut impl Read) -> Result<LinkFrame, FrameFault> {
         end.ok_or(FrameFault::End)?,
         document.to_vec(),
     ))
+}
+
+fn failed(body: &[u8]) -> Result<LinkFrame, FrameFault> {
+    let (&[kind, ref number @ ..], words) =
+        body.split_first_chunk::<ENDED>().ok_or(FrameFault::Bound)?;
+    let ended = match (kind, i32::from_le_bytes(*number)) {
+        (0, status @ 0..=255) => ProgramEnd::Exit(status),
+        (1, signal @ 1..=SIGNAL_MAX) => ProgramEnd::Signal(signal),
+        (2, 0) => ProgramEnd::Killed,
+        _ => return Err(FrameFault::End),
+    };
+    let words = words.to_vec();
+    Ok(LinkFrame::Failed { ended, words })
 }
 
 pub fn read_answer(input: &mut impl Read) -> Result<Vec<u8>, FrameFault> {
@@ -127,14 +160,19 @@ fn read(
     input: &mut impl Read,
     bounds: impl Fn(u8) -> Option<RangeInclusive<usize>>,
 ) -> Result<(u8, Vec<u8>), FrameFault> {
-    let mut header = [0; 5];
-    input.read_exact(&mut header).map_err(|_| FrameFault::Cut)?;
-    let [kind, length @ ..] = header;
+    let (mut kind, mut length) = ([0], [0; 4]);
+    input.read_exact(&mut kind).map_err(|_| FrameFault::Cut)?;
+    let [kind] = kind;
+    let cut = |_| match kind {
+        FAILED => FrameFault::FailedCut,
+        _ => FrameFault::Cut,
+    };
+    input.read_exact(&mut length).map_err(cut)?;
     let bounds = bounds(kind).ok_or(FrameFault::Kind)?;
     let length = usize::try_from(u32::from_le_bytes(length)).ok();
     let length = length.filter(|length| bounds.contains(length));
     let mut body = vec![0; length.ok_or(FrameFault::Bound)?];
-    input.read_exact(&mut body).map_err(|_| FrameFault::Cut)?;
+    input.read_exact(&mut body).map_err(cut)?;
     Ok((kind, body))
 }
 
@@ -177,6 +215,8 @@ mod tests {
             (CALL, BODY_MAX + 1),
             (END, 0),
             (END, DOCUMENT_MAX + 2),
+            (FAILED, ENDED - 1),
+            (FAILED, ENDED + WORDS_MAX + 1),
         ] {
             let read = link(&alone(kind, length));
             assert_eq!(read, Err(FrameFault::Bound), "kind {kind}, {length}");
@@ -215,5 +255,48 @@ mod tests {
         }
         let seventh = [&header(END, 1)[..], &[6]].concat();
         assert_eq!(read_link(&mut &*seventh), Err(FrameFault::End));
+    }
+
+    #[test]
+    fn each_of_the_three_ends_of_a_program_reads_as_itself_and_a_fourth_is_refused() {
+        for (body, ended) in [
+            ([0, 0, 0, 0, 0], ProgramEnd::Exit(0)),
+            ([0, 255, 0, 0, 0], ProgramEnd::Exit(255)),
+            ([1, 1, 0, 0, 0], ProgramEnd::Signal(1)),
+            (
+                [1, SIGNAL_MAX as u8, 0, 0, 0],
+                ProgramEnd::Signal(SIGNAL_MAX),
+            ),
+            ([2, 0, 0, 0, 0], ProgramEnd::Killed),
+        ] {
+            let mut frame = Vec::new();
+            write_failed(&mut frame, ended, b"\xff").expect("a failed frame");
+            assert_eq!(frame, [&[5, 6, 0, 0, 0][..], &body, b"\xff"].concat());
+            let words = b"\xff".to_vec();
+            let expected = LinkFrame::Failed { ended, words };
+            assert_eq!(read_link(&mut &*frame), Ok(expected));
+        }
+        let mut most = Vec::new();
+        write_failed(&mut most, ProgramEnd::Killed, &[7; WORDS_MAX]).expect("a failed frame");
+        assert!(read_link(&mut &*most).is_ok(), "words at the bound");
+        let mut past = Vec::new();
+        let written = write_failed(&mut past, ProgramEnd::Killed, &[7; WORDS_MAX + 1]);
+        assert!(written.is_err() && past.is_empty(), "words past the bound");
+        for length in 1..12 {
+            let read = read_link(&mut &most[..length]);
+            assert_eq!(read, Err(FrameFault::FailedCut), "{length} bytes");
+        }
+        for (kind, number) in [
+            (3, 0),
+            (2, 1),
+            (0, -1),
+            (0, 256),
+            (1, 0),
+            (1, SIGNAL_MAX + 1),
+        ] {
+            let frame = [&header(FAILED, 5)[..], &[kind], &i32::to_le_bytes(number)].concat();
+            let read = read_link(&mut &*frame);
+            assert_eq!(read, Err(FrameFault::End), "{kind} {number}");
+        }
     }
 }
