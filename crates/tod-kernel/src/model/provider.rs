@@ -93,6 +93,9 @@ impl Kernel {
     /// `provider_call` commits a `TraceLabel::Request` entry. `model_call` returns `KernelError::Contended` when its
     /// selected position for the same `task` and `run` holds that `TraceLabel::Request` entry.
     ///
+    /// `provider_call` returns `KernelError::Contended` ahead of the quote where the scope or the compartment of the task
+    /// differs from that of the run's checkpoint.
+    ///
     /// Commit order and refusals:
     /// `docs/decisions/241-provider-call-is-a-second-caller-of-the-model-access-port.md`.
     ///
