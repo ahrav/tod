@@ -1,7 +1,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use tod::link::{BODY_MAX, DOCUMENT_MAX, FrameFault, read_answer, read_link};
+use tod::link::{
+    BODY_MAX, DOCUMENT_MAX, FrameFault, ProgramEnd, WORDS_MAX, read_answer, read_link, write_failed,
+};
 
 thread_local! {
     static LARGEST: Cell<Option<usize>> = const { Cell::new(None) };
@@ -29,6 +31,14 @@ unsafe impl GlobalAlloc for AllocationProbe {
 
 #[global_allocator]
 static ALLOCATOR: AllocationProbe = AllocationProbe;
+
+#[test]
+fn a_failed_frame_is_written_with_no_allocation_on_the_heap() {
+    LARGEST.set(Some(0));
+    let written = write_failed(&mut std::io::sink(), ProgramEnd::Killed, &[0; WORDS_MAX]);
+    assert_eq!(LARGEST.replace(None), Some(0));
+    written.expect("a failed frame");
+}
 
 #[test]
 fn rejected_headers_allocate_no_body() {
