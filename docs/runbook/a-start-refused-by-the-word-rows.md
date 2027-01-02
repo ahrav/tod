@@ -944,7 +944,8 @@ with `-o short-iso` in place of `-o cat`, as in step 2. Count only lines attribu
 that its restart policy launched. If you cannot attribute a line that would change the decision, stop. Among those lines
 the refusal is the newest that opens with `tod serve: ` and is neither a start line, `tod serve: started on <address>`,
 nor a line of a running service. Such a line opens with `tod serve: the store's time stands ` (`Board::tell`,
-`crates/tod/src/serve/run.rs`; `README.md` has its row), or with `tod serve: blobs: compartment ` (`turned`,
+`crates/tod/src/serve/run.rs`; `README.md` has its row), with `tod serve: records: task ` (the same function), with
+`tod serve: blobs: compartment ` (`turned`,
 `crates/tod/src/serve/run.rs`), or opens with `tod serve: task ` and holds `: no session is launched: ` (`wire`,
 `crates/tod/src/serve/wire.rs`), or is that of a sweep that failed, `tod serve: stores: <data>/sandbox: <error>`: behind
 it, read the next older one. The last form can end the process too: it is the refusal where the manager says of that
@@ -1091,8 +1092,8 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   `docs/decisions/670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md` on, as read in the code and in none
   of these rows, a hold of the log of a compartment of the blob store at its bound, 256 MiB, or 448 MiB where the first use
   left a long log and its rounds have not caught up yet, shows in the document, whose
-  `status` reads `degraded` with the `reason` `log_pass_held` while a listed source or project has a delivery unread or an
-  `unread` that did not read, and
+  `status` reads `degraded` with the `reason` `log_pass_held` while a listed source or project has a delivery unread or, from
+  the build that holds decision file 784 on, an `unread` that did not read, and
   in a line of standard error that opens with `tod serve: blobs: compartment ` and names the compartment, and both can
   come again behind the end of the hold until that compartment's next commit (`HealthFile::listing`,
   `crates/tod/src/serve/health.rs`; `turned`, `crates/tod/src/serve/run.rs`). By later outside runs, each on one host, at commits not recorded here: the first such
