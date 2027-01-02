@@ -3365,8 +3365,9 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             .expect("the damaged row");
     }
 
-    fn quarantine(store: &dyn RecordStore) {
+    fn quarantine(store: &tod_store_sqlite::Store<tod_store_sqlite::Sole>) {
         assert!(store.get(&damaged()).is_err(), "the read meets the damage");
+        assert!(store.fault().is_some(), "the handle is quarantined");
     }
 
     /// Wires the case's root, plants one fault, and runs the loop with a wait that answers `Again` three times.
