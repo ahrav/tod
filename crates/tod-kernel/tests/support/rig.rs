@@ -1,7 +1,8 @@
 //! The base fixture: one scope that reads its own compartment and publishes to `tracker`, one registered
 //! source, a kernel over the store a case passes in, and an observer handle that no case kills.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tod_core::ports::destination::Destination;
@@ -10,18 +11,20 @@ use tod_core::ports::record_store::{
     Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
+use tod_core::predicates::{Root, Snapshot, causal_root};
 use tod_core::records::{
     Authority, Budget, CancelRule, Cause, CompartmentId, Connection, ConnectionId, ConnectionState,
     ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryKey, DestinationId,
     Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId, Outcome,
-    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, Trigger,
-    Wait, WorkerId,
+    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, TraceId,
+    Trigger, Wait, WorkerId,
 };
 use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
 
 use super::blobs::BlobLog;
 use super::destination::Scripted;
+use super::refusal::snapshot;
 use super::store::{Hooked, NoScan};
 
 pub const START: u64 = 1_000_000;
@@ -46,6 +49,7 @@ pub struct Rig {
     pub scope: ScopeId,
     pub source: SourceId,
     draws: Cell<u128>,
+    opened: RefCell<BTreeMap<TaskId, EventId>>,
 }
 
 pub fn arrival(key: &str) -> Arrival {
@@ -100,6 +104,7 @@ impl Rig {
             scope,
             source,
             draws: Cell::new(3),
+            opened: RefCell::default(),
         };
         rig.put(Record::Scope(rig.scope_record(scope, None, &[scope])));
         let compartment = CompartmentId::of(scope);
@@ -149,6 +154,23 @@ impl Rig {
         assert_eq!(store.commit(Transaction::new().put(record, expect)), Ok(()));
     }
 
+    /// Puts `count` new scopes between `leaf` and its parent.
+    pub fn deepen(&self, leaf: ScopeId, count: usize) {
+        let Record::Scope(mut row) = self.row(&Key::Scope(leaf)).into_record() else {
+            panic!("a scope row")
+        };
+        for _ in 0..count {
+            let next = ScopeId::mint(self.at(), self.draw()).unwrap();
+            self.put(Record::Scope(self.scope_record(
+                next,
+                row.parent,
+                &[self.scope],
+            )));
+            row.parent = Some(next);
+        }
+        self.put(Record::Scope(row));
+    }
+
     pub fn store_scope(&self, paused_at: Option<Timestamp>) -> Record {
         let mut store = Scope::store(self.at());
         store.paused_at = paused_at;
@@ -189,9 +211,14 @@ impl Rig {
 
     /// A task that `bind` makes for a new goal event, leased by the rig's kernel.
     pub fn leased_task(&self, key: &str) -> Lease {
+        self.kernel.claim(self.new_task(key)).unwrap()
+    }
+
+    pub fn new_task(&self, key: &str) -> TaskId {
         let event = self.take_in(arrival(key));
         let task = self.kernel.bind(event).unwrap().expect("a new task");
-        self.kernel.claim(task).unwrap()
+        self.opened.borrow_mut().insert(task, event);
+        task
     }
 
     /// `leased_apart` stores a task in the rig's home compartment under a new child scope, so the task's
@@ -316,6 +343,59 @@ impl Rig {
         found.remove(0)
     }
 
+    /// Each trace entry of a run of `task` whose key is outside `old` cites the task's first entry and has stored
+    /// inputs. The first entry is a `bind` entry with an `outcome`; it cites the event that `new_task` bound.
+    /// `runs_traced` returns the run entries' labels, sorted.
+    #[track_caller]
+    pub fn runs_traced(&self, task: TaskId, old: &[Key]) -> Vec<String> {
+        let event = self.opened.borrow()[&task];
+        assert_eq!(self.event(event).task, Some(task), "the event's task");
+        let mut entries = self.trace_entries();
+        entries.retain(|e| e.task == task && !old.contains(&Key::TraceEntry(e.id)));
+        let is_first = |e: &TraceEntry| e.kind.as_str() == "bind" && e.outcome.is_some();
+        let bind = entries.iter().position(is_first).expect("a first entry");
+        let bind = entries.remove(bind);
+        assert_eq!(bind.cause, Cause::By(Key::Event(event)), "the bound event");
+        let first = Cause::By(Key::TraceEntry(bind.id));
+        let own = |key: &Key| matches!(key, Key::Operation(id) if self.operation(*id).task == task);
+        let failed = |e: &TraceEntry| matches!(e.outcome, Some(Outcome::Failed { .. }));
+        let fact = |e: &TraceEntry| failed(e) || e.kind.as_str() == "receipt";
+        entries.retain(|e| !(fact(e) && e.inputs.iter().any(own)));
+        let labels = entries.iter().map(|entry| {
+            assert_eq!(entry.cause, first, "the cause of {entry:?}");
+            let stored = |key| self.observer().get(key).unwrap().is_some();
+            assert!(entry.inputs.iter().all(stored), "the inputs of {entry:?}");
+            String::from(entry.kind.as_str())
+        });
+        let mut labels: Vec<String> = labels.collect();
+        labels.sort();
+        labels
+    }
+
+    /// Each trace entry of `task` under `kind` must hold `inputs` and no outcome, cite the task's `bind` entry and
+    /// lead to the event that `bind` cites.
+    #[track_caller]
+    pub fn asked(&self, task: TaskId, kind: &str, inputs: &[Key]) -> Vec<TraceEntry> {
+        let bind = self.entry(task, "bind", &[]);
+        let Cause::By(event @ Key::Event(_)) = &bind.cause else {
+            panic!("the first entry cites no event: {bind:?}")
+        };
+        let (rows, first) = (
+            snapshot(self.observer()),
+            Cause::By(Key::TraceEntry(bind.id)),
+        );
+        let state = Snapshot::new(self.at(), rows, [], []);
+        let mut entries = self.trace_entries();
+        entries.retain(|entry| entry.task == task && entry.kind.as_str() == kind);
+        for entry in &entries {
+            let held = (&entry.inputs[..], &entry.cause, &entry.outcome);
+            assert_eq!(held, (inputs, &first, &None), "{entry:?}");
+            let root = causal_root(&state, entry.id);
+            assert_eq!(root, Ok(Root::Record(event.clone())), "{entry:?}");
+        }
+        entries
+    }
+
     /// Each trace entry with `operation`'s key among its inputs must belong to the operation's task, hold that
     /// key as its sole input and cite the task's `bind` entry. `outcome_entries` returns sorted
     /// `"<kind> <outcome>"` strings.
@@ -363,6 +443,21 @@ impl Rig {
             }
         }
     }
+}
+
+/// The id of the entry ahead of the request `id` of `task`, by the framing of
+/// `docs/decisions/205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md`.
+pub fn asked_id(kind: &str, task: TaskId, id: CorrelationId) -> TraceId {
+    let (task, mut input) = (task.to_bytes(), vec![1]);
+    for field in [kind.as_bytes(), &task, &id.to_bytes()] {
+        input.extend_from_slice(&(field.len() as u64).to_le_bytes());
+        input.extend_from_slice(field);
+    }
+    let (mut draw, mut millis) = ([0; 16], [0; 8]);
+    draw.copy_from_slice(&ContentHash::of(&input).as_bytes()[..16]);
+    millis[2..].copy_from_slice(&task[..6]);
+    let at = Timestamp::from_millis(u64::from_be_bytes(millis));
+    TraceId::mint(at, u128::from_be_bytes(draw)).unwrap()
 }
 
 /// `entry_set` sorts `entries` for comparison with `Rig::outcome_entries`.

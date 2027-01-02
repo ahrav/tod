@@ -19,6 +19,7 @@ use tod_core::records::{
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload, run_entry_id};
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelOutcome, ModelPolicy};
 
+use crate::entries::{Asked, asked};
 use crate::gate::chain_reads;
 use crate::{DenialKind, Kernel, KernelError, Plan};
 
@@ -277,8 +278,8 @@ impl Retriever {
         };
         let deadline = kernel.now()?.as_millis().checked_add(query.deadline_ms);
         let deadline = Timestamp::from_millis(deadline.ok_or(KernelError::OutOfRange)?);
-        self.provider_part(kernel, lease, deadline, query, &kept, &mut out)?;
-        let mut items = self.reads(kernel, lease, deadline, &mut out)?;
+        self.provider_part(kernel, (lease, run), deadline, query, &kept, &mut out)?;
+        let mut items = self.reads(kernel, (lease, run), deadline, &mut out)?;
         let hits = std::mem::take(&mut out.hits);
         let ranked = hits.iter().enumerate().filter_map(|(at, hit)| match hit {
             Hit::Record(key, _) => kept.iter().find(|kept| kept.key == *key).map(|c| (at, c)),
@@ -320,7 +321,7 @@ impl Retriever {
     fn provider_part(
         &self,
         kernel: &Kernel,
-        lease: &Lease,
+        (lease, run): (&Lease, RunId),
         deadline: Timestamp,
         query: &GatherQuery,
         kept: &[Candidate],
@@ -380,7 +381,6 @@ impl Retriever {
             session: query.session.clone(),
             versions: BTreeSet::from([VERSION]),
         };
-        out.bound = Some(identity);
         let judged = |rows: &mut Vec<(Key, Option<u64>)>| -> Result<Result<Timestamp, GapKind>, KernelError> {
             let (_, version) = kernel.running(lease)?;
             if !enabled() {
@@ -396,6 +396,12 @@ impl Retriever {
             Ok(Ok(now))
         };
         let dropped = |_| GapKind::Unavailable(Reason::Dropped);
+        let home = (!bind.sources.is_empty()).then_some(identity);
+        ahead(kernel, (lease, run), ("retrieval-bind", id), home, &rows)?;
+        if !enabled() {
+            return out.put(&reach, OFF);
+        }
+        out.bound = Some(identity);
         let reply = provider.bind(&bind);
         let offer = match judged(&mut rows)?
             .and_then(|now| reply.accept(&bind.call, now).map_err(dropped))
@@ -454,6 +460,15 @@ impl Retriever {
             if kernel.now()? > deadline {
                 return out.put(after(), DROPPED);
             }
+        }
+        let mut held = rows.clone();
+        held.extend(candidates.iter().map(|c| (c.key.clone(), Some(c.version))));
+        ahead(kernel, (lease, run), ("retrieval-find", id), home, &held)?;
+        if !enabled() {
+            return out.put(after(), OFF);
+        }
+        if sent && kernel.now()? > deadline {
+            return out.put(after(), DROPPED);
         }
         let find = FindRequest {
             call: Call { id, deadline },
@@ -524,7 +539,7 @@ impl Retriever {
     fn reads(
         &self,
         kernel: &Kernel,
-        lease: &Lease,
+        asker: (&Lease, RunId),
         deadline: Timestamp,
         out: &mut Out,
     ) -> Result<Vec<(usize, Item)>, KernelError> {
@@ -556,7 +571,7 @@ impl Retriever {
                 key,
                 expected,
             };
-            let kind = match self.read(kernel, lease, &binding, request, generation, &mut rows)? {
+            let kind = match self.read(kernel, asker, &binding, request, generation, &mut rows)? {
                 Ok(item) => {
                     gave = true;
                     items.push((at, item));
@@ -585,7 +600,7 @@ impl Retriever {
             out.put([&source], kind)?;
         }
         let at_home = Some((binding.identity(), true));
-        if gave && home_identity(kernel, lease.task, &mut rows)? != at_home {
+        if gave && home_identity(kernel, asker.0.task, &mut rows)? != at_home {
             items.clear();
             out.put(binding.sources(), GapKind::Denied)?;
         }
@@ -595,7 +610,7 @@ impl Retriever {
     fn read(
         &self,
         kernel: &Kernel,
-        lease: &Lease,
+        (lease, run): (&Lease, RunId),
         binding: &Binding,
         mut request: ReadRequest,
         generation: u64,
@@ -615,6 +630,12 @@ impl Retriever {
                     return Ok(Err(Halt::Source(GapKind::Rejected)));
                 };
                 request.call.id = id;
+            }
+            let asked = ("retrieval-read", request.call.id);
+            let home = Some(binding.identity());
+            ahead(kernel, (lease, run), asked, home, rows)?;
+            if self.generation.load(SeqCst) != generation {
+                return Ok(Err(Halt::Call(OFF)));
             }
             let reply = provider.read(&request);
             kernel.running(lease)?;
@@ -659,6 +680,27 @@ impl Retriever {
         }
         unreachable!("the refresh returns")
     }
+}
+
+/// `ahead` commits the entry of `request` with the fence of `lease`. It then returns `Contended` if a row behind the
+/// first in `rows` moved, if `held.scope` differs from the scope of the second row, or if `held.compartment` differs
+/// from the compartment of the workspace in `home`.
+fn ahead(
+    kernel: &Kernel,
+    (lease, run): (&Lease, RunId),
+    request: Asked,
+    home: Option<Identity>,
+    rows: &[(Key, Option<u64>)],
+) -> Result<(), KernelError> {
+    let (task, _) = kernel.running(lease)?;
+    let entry = asked(&task, run, request, kernel.now()?);
+    kernel.record_asked(Some(lease), &[], entry)?;
+    let stands = kernel.unchanged(&rows[1..])?;
+    let (held, _) = kernel.running(lease)?;
+    let leaf = Key::Scope(held.scope);
+    let at = |it: Identity| held.compartment == CompartmentId::of(it.workspace().scope());
+    let stays = stands && rows.get(1).is_some_and(|row| row.0 == leaf) && home.is_none_or(at);
+    stays.then_some(()).ok_or(KernelError::Contended)
 }
 
 fn candidates(

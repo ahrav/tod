@@ -12,7 +12,7 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::record_store::{
-    Expect, InMemoryRecordStore, Record, RecordStore, Transaction, Versioned,
+    Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::retrieval::{
     BindAnswer, BindRequest, Binding, BindingId, Candidate, Content, Cover, Entry, FindAnswer,
@@ -22,13 +22,14 @@ use tod_core::ports::retrieval::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, Key, PayloadRef, RunId,
-    ScopeId, Serves, Statement, SubjectId, Task, TaskId, Timestamp, TraceEntry, WorkerId,
+    Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost, Key,
+    PayloadRef, RunId, ScopeId, Serves, Statement, SubjectId, Task, TaskId, Timestamp, TraceEntry,
+    WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::{GatherQuery, Gathered, Item, Kernel, KernelError, Retention, Retriever};
 
-use super::support::{Hooked, Rig, START, locked, snapshot};
+use super::support::{Hooked, Rig, START, asked_id, locked, snapshot};
 
 pub struct Blobs {
     inner: Arc<dyn BlobStore>,
@@ -89,10 +90,25 @@ struct Held {
 
 pub struct Wrapper {
     pub inner: Arc<InMemoryRetrieval>,
-    held: Mutex<Held>,
+    held: Arc<Mutex<Held>>,
+    store: InMemoryRecordStore,
 }
 
 impl Wrapper {
+    /// The entry of a request reads as stored for a task of the store that asks, at the provider's call.
+    fn judge(&self, request: &Logged) {
+        let (kind, call) = asked(request);
+        let own = |row: Versioned| match row.record() {
+            Record::Task(task) => {
+                let entry = Key::TraceEntry(asked_id(kind, task.id, call));
+                self.store.get(&entry).unwrap().is_some()
+            }
+            other => panic!("{other:?} among the tasks"),
+        };
+        let mut tasks = self.store.scan(RecordKind::Task).unwrap().into_iter();
+        assert!(tasks.any(own), "the {kind} leaves behind its entry");
+    }
+
     pub fn twist(&self, twist: Twist) {
         locked(&self.held).twist = Some(twist);
     }
@@ -137,6 +153,7 @@ fn offer(request: &BindRequest, identity: Identity, version: u32) -> Offer {
 
 impl Retrieval for Wrapper {
     fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+        self.judge(&Logged::Bind(request.clone()));
         let reply = self.inner.bind(request);
         let answer = reply.clone().accept(&request.call, request.call.deadline);
         let binding = match answer {
@@ -186,6 +203,7 @@ impl Retrieval for Wrapper {
     }
 
     fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
+        self.judge(&Logged::Find(request.clone()));
         let mut reply = self.inner.find(request);
         let (earlier, table) = {
             let mut held = locked(&self.held);
@@ -247,6 +265,7 @@ impl Retrieval for Wrapper {
     }
 
     fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
+        self.judge(&Logged::Read(request.clone()));
         let reply = self.inner.read(request);
         let Some(twist) = self.take("read") else {
             return reply;
@@ -362,15 +381,15 @@ fn logged_worker(rig: &Rig, shared: &Ports, commits: &Arc<Mutex<Vec<Record>>>) -
 
 impl World {
     pub fn new() -> Self {
-        let provider = Arc::new(InMemoryRetrieval::default());
-        let held = Mutex::default();
-        Self::sharing(&Arc::new(Wrapper {
-            inner: provider,
-            held,
-        }))
+        Self::over(Arc::default(), Arc::default())
     }
 
-    pub fn sharing(wrapper: &Arc<Wrapper>) -> Self {
+    /// A world over a store of its own that shares the provider and the kept replies of `wrapper`.
+    pub fn sharing(wrapper: &Wrapper) -> Self {
+        Self::over(wrapper.inner.clone(), wrapper.held.clone())
+    }
+
+    fn over(provider: Arc<InMemoryRetrieval>, held: Arc<Mutex<Held>>) -> Self {
         let commits = Arc::default();
         let (rig, store) = Rig::over(|records| logged_store(records, &commits));
         let fixture_store = logged_store(rig.worker_store(), &commits);
@@ -393,7 +412,11 @@ impl World {
         let run = RunId::mint(rig.at(), rig.draw()).unwrap();
         rig.kernel.begin_run(&lease, run, &[]).unwrap();
         let identity = kernel.identity(lease.task).unwrap();
-        let (provider, wrapper) = (wrapper.inner.clone(), wrapper.clone());
+        let wrapper = Arc::new(Wrapper {
+            inner: provider.clone(),
+            held,
+            store: rig.worker_store(),
+        });
         let (started, handed) = (Arc::default(), Arc::default());
         let read = kernel.read(lease.task, &Key::Scope(rig.scope));
         Self {
@@ -472,8 +495,17 @@ fn word(logged: &Logged) -> &'static str {
     }
 }
 
+/// The kind of the entry ahead of `request`, and the request's own id.
+pub fn asked(request: &Logged) -> (&'static str, CorrelationId) {
+    match request {
+        Logged::Bind(request) => ("retrieval-bind", request.call.id),
+        Logged::Find(request) => ("retrieval-find", request.call.id),
+        Logged::Read(request) => ("retrieval-read", request.call.id),
+    }
+}
+
 #[track_caller]
-fn added_traces(before: &[Versioned], after: &[Versioned]) -> Vec<TraceEntry> {
+pub fn added_traces(before: &[Versioned], after: &[Versioned]) -> Vec<TraceEntry> {
     for old in before
         .iter()
         .filter(|row| matches!(row.record(), Record::TraceEntry(_)))
@@ -490,6 +522,11 @@ fn added_traces(before: &[Versioned], after: &[Versioned]) -> Vec<TraceEntry> {
             _ => None,
         })
         .collect()
+}
+
+fn untraced(mut rows: Vec<Versioned>) -> Vec<Versioned> {
+    rows.retain(|row| !matches!(row.record(), Record::TraceEntry(_)));
+    rows
 }
 
 fn old_trace() -> Versioned {
@@ -584,6 +621,10 @@ impl World {
         move || *locked(&handed) = Some(snapshot(&store))
     }
 
+    pub fn untraced(&self) -> Vec<Versioned> {
+        untraced(snapshot(self.rig.observer()))
+    }
+
     #[track_caller]
     pub fn call(&self, retriever: &Retriever, query: &GatherQuery) -> Called {
         self.call_as(retriever, &self.lease, self.run, query)
@@ -599,18 +640,21 @@ impl World {
     ) -> Called {
         let task = Key::Task(lease.task);
         let apart = |rows: &[Versioned]| {
-            let kept = rows.iter().filter(|row| {
-                !matches!(row.record(), Record::TraceEntry(_)) && row.record().key() != task
-            });
-            kept.cloned().collect::<Vec<_>>()
+            let mut kept = untraced(rows.to_vec());
+            kept.retain(|row| row.record().key() != task);
+            kept
         };
         let before = snapshot(self.rig.observer());
         let from = locked(&self.blobs.puts).len();
         let (models, sends) = (self.models(), self.rig.destination.log());
+        let sent = self.provider.requests().len();
         let result = retriever.gather(&self.kernel, lease, run, query);
         let after = snapshot(self.rig.observer());
+        let mut entries = Vec::new();
         if let Some(started) = locked(&self.started).take() {
-            assert_eq!(started, before, "the call writes nothing ahead of the hook");
+            entries = added_traces(&before, &started);
+            let rule = "the call writes the entries of its requests alone ahead of the hook";
+            assert_eq!(untraced(started), untraced(before.clone()), "{rule}");
         }
         let before = locked(&self.handed).take().unwrap_or(before);
         let rule = "a call writes trace entries alone";
@@ -645,7 +689,14 @@ impl World {
             (models, sends),
             "{rule}"
         );
-        let entries = added_traces(&before, &after);
+        entries.extend(added_traces(&before, &after));
+        for request in &self.provider.requests()[sent..] {
+            let (kind, call) = asked(request);
+            let id = asked_id(kind, lease.task, call);
+            let at = entries.iter().position(|entry| entry.id == id);
+            let entry = entries.remove(at.expect("one entry for each request that left"));
+            assert_eq!((entry.kind.as_str(), entry.run), (kind, run));
+        }
         let partial = matches!(result, Ok(Gathered::Partial { .. }));
         assert_eq!(
             entries.len(),

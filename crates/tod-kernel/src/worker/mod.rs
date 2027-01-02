@@ -567,12 +567,13 @@ impl Worker {
         let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
-        let mut jobs = self.kernel.jobs(lease.task)?;
+        let mut jobs = self.kernel.judged_jobs(lease.task)?;
         let is_clear = || self.is_clear(&self.last_positions());
         if self.kernel.serve_gone(lease, &owner, &jobs, is_clear)? {
-            jobs = self.kernel.jobs(lease.task)?;
+            jobs = self.kernel.judged_jobs(lease.task)?;
         }
-        let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
+        let pairs = jobs.iter().map(|(job, _)| (job.job, job.presence));
+        let pairs: Vec<_> = pairs.collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         let _ = self.kernel.clear_dead_holds(lease, run_id);
         Ok((run, relay::Rule::new(run_id, self.policy.clone())))

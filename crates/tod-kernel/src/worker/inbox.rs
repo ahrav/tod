@@ -185,7 +185,8 @@ impl Worker {
         let rows = rows_due(&self.kernel, index, self.walk_through, after, page)?;
         let last = rows.len() < page.get();
         for row in rows {
-            let (wait, _) = unpack::<Wait>(row)?;
+            let held = unpack::<Wait>(row)?;
+            let wait = &held.0;
             let id = wait.correlation_id;
             let is_kept = self.noted.get(&id).is_some_and(|note| note.by_walk);
             let unread = Cell::new(None);
@@ -206,7 +207,7 @@ impl Worker {
                 }
                 !clear
             };
-            serve(&self.kernel, &wait, holds, done);
+            serve(&self.kernel, &held, holds, done);
             if let Some(lasts) = unread.take() {
                 self.noted.remove(&id);
                 self.reached_note(id, &mut Some(Ok(lasts)));
@@ -240,8 +241,8 @@ impl Worker {
                 && let Ok(row) = self.kernel.load::<Wait>(&Key::Wait(id))
             {
                 self.noted.remove(&id);
-                if let Some((wait, _)) = row {
-                    serve(&self.kernel, &wait, &seen, done);
+                if let Some(held) = row {
+                    serve(&self.kernel, &held, &seen, done);
                 }
             }
         }
@@ -503,9 +504,9 @@ fn take_event(kernel: &Kernel, event: &PendingEvent, done: &mut TakeIn) -> Optio
     matches!(answer, Err(Contended | Unavailable | PayloadMissing)).then_some(id)
 }
 
-fn serve(kernel: &Kernel, wait: &Wait, holds: impl Fn(&Wait) -> bool, done: &mut TakeIn) {
+fn serve(kernel: &Kernel, wait: &(Wait, u64), holds: impl Fn(&Wait) -> bool, done: &mut TakeIn) {
     if kernel.serve_parked(wait, holds) == Err(PayloadMissing) {
-        lose(done, Key::Wait(wait.correlation_id));
+        lose(done, Key::Wait(wait.0.correlation_id));
     }
 }
 

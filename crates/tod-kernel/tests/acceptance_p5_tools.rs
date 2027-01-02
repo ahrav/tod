@@ -1444,12 +1444,17 @@ fn assert_one_call_commit(
     };
     let created = world.rig.wait(call).created_at;
     let note = call_note_id(kind, call, created).expect("a note id");
+    let label = match kind {
+        CallKind::Tool => "tool",
+        CallKind::Question => "question",
+    };
+    let entry = Key::TraceEntry(asked_id(label, task, call));
     let keys: BTreeSet<Key> = rows.iter().map(Record::key).collect();
-    let want = BTreeSet::from([Key::Task(task), Key::Wait(call), Key::Note(note)]);
+    let want = BTreeSet::from([Key::Task(task), Key::Wait(call), Key::Note(note), entry]);
     assert_eq!(
         (rows.len(), keys),
-        (3, want),
-        "one transaction puts the task, the wait and the note"
+        (4, want),
+        "one transaction puts the task, the wait, the note and the call's entry"
     );
 }
 

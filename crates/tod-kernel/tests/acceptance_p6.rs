@@ -893,7 +893,7 @@ const PUT_KINDS: [RecordKind; 5] = [
 /// The kind a verb may put beside `PUT_KINDS`, one row of it in a commit, except the `TraceEntry` rows of `bind`
 /// and of `OUTCOME_VERBS`: a commit of `bind` holds exactly one `TraceEntry` where it puts a `Task` and none where
 /// it puts none, and a commit of an outcome verb holds at most two, and an `Operation` where it holds any.
-const VERB_PUTS: [(&str, RecordKind); 16] = [
+const VERB_PUTS: [(&str, RecordKind); 18] = [
     ("reserve_spend", RecordKind::Spend),
     ("settle_spend", RecordKind::Spend),
     ("begin_run", RecordKind::TraceEntry),
@@ -904,7 +904,9 @@ const VERB_PUTS: [(&str, RecordKind); 16] = [
     ("provider_call", RecordKind::TraceEntry),
     ("provider_call", RecordKind::Note),
     ("run_tool", RecordKind::Note),
+    ("run_tool", RecordKind::TraceEntry),
     ("ask_person", RecordKind::Note),
+    ("ask_person", RecordKind::TraceEntry),
     ("bind", RecordKind::TraceEntry),
     ("dispatch", RecordKind::TraceEntry),
     ("reconcile", RecordKind::TraceEntry),
@@ -976,7 +978,7 @@ fn run_puts(verb: &str, kind: RecordKind) -> usize {
     match (verb, kind) {
         ("reserve_spend" | "settle_spend", RecordKind::Spend) => 1,
         ("model_call", RecordKind::Spend) => 2,
-        ("begin_run" | "bind", RecordKind::TraceEntry) => 1,
+        ("begin_run" | "bind" | "run_tool" | "ask_person", RecordKind::TraceEntry) => 1,
         ("model_call", RecordKind::TraceEntry) => 3,
         ("provider_call", RecordKind::Spend | RecordKind::TraceEntry) => 2,
         _ => 0,
@@ -3377,9 +3379,16 @@ mod acceptance {
             for answer in &answers {
                 let verb = answer.verb;
                 let own = applied.by_ref().take(answer.commits as usize);
-                let own: Vec<&RecordKind> = own.flat_map(|(_, kinds)| kinds).collect();
+                let own: Vec<&Commit> = own.collect();
                 if ["run_tool", "ask_person"].contains(&verb) {
-                    assert!(own.contains(&&RecordKind::Note), "{verb} puts its note");
+                    let call = [RecordKind::Note, RecordKind::TraceEntry];
+                    let beside =
+                        |(_, kinds): &&Commit| call.iter().all(|kind| kinds.contains(kind));
+                    assert_eq!(own.len(), 1);
+                    assert!(
+                        own.iter().any(beside),
+                        "{verb} puts its note and its entry in one commit"
+                    );
                 }
             }
             for verb in ["bind"].into_iter().chain(OUTCOME_VERBS) {

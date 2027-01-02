@@ -14,12 +14,12 @@ use tod_core::ports::connector::Window;
 use tod_core::ports::connector::{Cover, Freshness, Read, Revision};
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{ConnectionId, ConnectionState, Key, Locator, Note, NoteId, Task, TaskId};
-use tod_core::records::{Cost, RunId, Timestamp, TraceId, TraceKind};
+use tod_core::records::{CorrelationId, Cost, RunId, Timestamp, TraceId, TraceKind};
 use tod_core::retention::{HeldAnswer, Registered, Retention, Use, Withheld};
 use tod_core::trace::{TraceContext, TracePayload};
 use tod_core::verbs::Lease;
 
-use crate::entries::derive;
+use crate::entries::{asked, derive};
 use crate::trace::kind_only;
 use crate::{DenialKind, Kernel, KernelError, commit_error, unavailable};
 
@@ -252,7 +252,7 @@ impl Kernel {
                     let mut read = need.read.clone();
                     read.window = part;
                     let reading =
-                        self.read_connector(connectors, lease, &need.connection, &read)?;
+                        self.read_connector(connectors, lease, run, &need.connection, &read)?;
                     consult.call(reading, part)?;
                 }
             }
@@ -292,11 +292,14 @@ impl Kernel {
     /// # Errors
     ///
     /// If `task.exposed` is false, `read_connector` returns `Err(KernelError::Unavailable)` before `admitted_entry`.
-    /// `commit_error` maps `Fenced` to `LeaseLost` and `Conflict` to `Contended`.
+    /// `commit_error` maps `Fenced` to `LeaseLost` and `Conflict` to `Contended`. After `record_asked`, `read_connector`
+    /// returns `Err(KernelError::Unavailable)` if `held.exposed` is false and `Err(KernelError::Contended)` if
+    /// `held.scope` or `held.compartment` differs from the value in `task`.
     pub fn read_connector(
         &self,
         connectors: &Connectors,
         lease: &Lease,
+        run: RunId,
         connection: &ConnectionId,
         read: &Read,
     ) -> Result<Reading, KernelError> {
@@ -304,7 +307,22 @@ impl Kernel {
         if !task.exposed {
             return Err(KernelError::Unavailable);
         }
-        let registered = match self.admitted_entry(connectors, task.id, connection)? {
+        let admitted = || self.admitted_entry(connectors, task.id, connection);
+        if let Err(refusal) = admitted()? {
+            return Ok(Reading::Refused(refusal));
+        }
+        let request = self.mint(CorrelationId::mint)?;
+        let mut entry = asked(&task, run, ("source-read", request), self.now()?);
+        entry.inputs = vec![Key::Connection(connection.clone())];
+        self.record_asked(Some(lease), &[], entry)?;
+        let (held, _) = self.running(lease)?;
+        if !held.exposed {
+            return Err(KernelError::Unavailable);
+        }
+        if (held.scope, held.compartment) != (task.scope, task.compartment) {
+            return Err(KernelError::Contended);
+        }
+        let registered = match admitted()? {
             Ok(registered) => registered,
             Err(refusal) => return Ok(Reading::Refused(refusal)),
         };
