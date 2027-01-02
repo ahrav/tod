@@ -24,7 +24,7 @@ use tod_core::predicates::{
 };
 use tod_core::records::{
     CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId,
-    SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    SourceId, TaskId, TaskState, Timestamp, TraceId, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     IntakeHealth, LEASE_TERM_MS, Lease, REST_CEILING_TERMS, RESTART_BOUND, StepEnd, rest_ms,
@@ -181,6 +181,8 @@ struct StaleWatch {
 }
 
 type Roles = Vec<ManuallyDrop<Box<dyn Role>>>;
+
+type Made = BTreeMap<TaskId, Option<TraceId>>;
 
 /// The count of changes outside the slot, `Core.changes` less `Passes.own`, and the phase at a pass mark.
 type Pair = (u64, Phase);
@@ -1477,7 +1479,7 @@ impl Run {
         }
     }
 
-    /// Builds the snapshot of a change, takes it as the run's last, and judges it through `evaluate`.
+    /// Builds the snapshot of a change, takes it as the run's last, and judges it by `point_tally` and its own rules.
     fn judge(&self, fence: Option<(TaskId, FencingToken)>, rules: Rules) {
         #[cfg(test)]
         if let Some(judged) = &self.hooks.judged {
@@ -2111,6 +2113,7 @@ impl Engine for Run {
         } else {
             Vec::new()
         };
+        let made = self.made(if applied { puts } else { &[] });
         let verb = mark.as_ref().map(|mark| &mark.verb);
         let intake = matches!(verb, Some(Verb::Intake(_))) && applied;
         let (early, late) = if intake {
@@ -2256,7 +2259,7 @@ impl Engine for Run {
             Self::watch_stale(&mut core, slot, call, outcome);
             let Some(flight) = core.flights.get_mut(&slot) else {
                 for (task, event) in starts {
-                    self.began(&mut core, puts, task, event);
+                    Self::began(&mut core, &made, task, event);
                 }
                 let opened = core.passes.get(&slot).and_then(|passes| passes.current.at);
                 drop(core);
@@ -2295,7 +2298,7 @@ impl Engine for Run {
                 Verb::Bind(event) if applied => {
                     for key in puts {
                         if let Key::Task(task) = key {
-                            self.began(&mut core, puts, *task, *event);
+                            Self::began(&mut core, &made, *task, *event);
                         }
                     }
                 }
@@ -2688,8 +2691,6 @@ impl Run {
         }
     }
 
-    /// Each task that the commit of `puts` created, at version 1, beside the one event of `puts` that is bound to it. A
-    /// task of an earlier commit, and one with no such event or with two, gives no pair.
     fn starts(&self, puts: &[Key]) -> Vec<(TaskId, EventId)> {
         if !puts.iter().any(|key| matches!(key, Key::Task(_))) {
             return Vec::new();
@@ -2704,7 +2705,6 @@ impl Run {
         let bound: Vec<_> = puts.iter().filter_map(bound).collect();
         let start = |key: &Key| {
             let Key::Task(task) = key else { return None };
-            self.world.stored(key).filter(|row| row.version() == 1)?;
             let mut events = bound.iter().filter(|(of, _)| of == task);
             let start = *events.next()?;
             events.next().is_none().then_some(start)
@@ -2712,18 +2712,32 @@ impl Run {
         puts.iter().filter_map(start).collect()
     }
 
-    /// `began` maps `task` to `event` and to the one trace entry of `task` that the commit of `puts` stored. It reads
-    /// that entry from the store, and a `task` already in `starts` keeps both values.
-    fn began(&self, core: &mut Core, puts: &[Key], task: TaskId, event: EventId) {
-        if let btree_map::Entry::Vacant(start) = core.paths.starts.entry(task) {
-            start.insert(event);
-            let mut own = puts.iter().filter_map(|key| match self.world.read(key)? {
-                Record::TraceEntry(entry) if entry.task == task => Some(entry.id),
-                _ => None,
-            });
-            if let (Some(first), None) = (own.next(), own.next()) {
-                core.paths.firsts.insert(task, first);
+    /// Each task that the applied commit of `puts` created, with its trace entry where the commit stored one alone.
+    fn made(&self, puts: &[Key]) -> Made {
+        let task = |key: &Key| match key {
+            Key::Task(task) => self.created(key).map(|_| (*task, None)),
+            _ => None,
+        };
+        let mut made: Made = puts.iter().filter_map(task).collect();
+        let (any, mut seen) = (!made.is_empty(), BTreeSet::new());
+        for key in puts.iter().filter(|_| any) {
+            if let Key::TraceEntry(id) = key
+                && let Some(Record::TraceEntry(entry)) = self.world.read(key)
+                && let Some(first) = made.get_mut(&entry.task)
+            {
+                *first = seen.insert(entry.task).then_some(*id);
             }
+        }
+        made
+    }
+
+    /// `began` maps a `task` of `made` to `event` and to its entry. A `task` already in `starts` keeps both values.
+    fn began(core: &mut Core, made: &Made, task: TaskId, event: EventId) {
+        if let Some(first) = made.get(&task)
+            && let btree_map::Entry::Vacant(start) = core.paths.starts.entry(task)
+        {
+            start.insert(event);
+            core.paths.firsts.extend(first.map(|first| (task, first)));
         }
     }
 
@@ -2778,7 +2792,8 @@ pub enum Point<'a> {
     },
 }
 
-/// The oracle's one evaluation entry. A change runs the four state functions on `after`; where a stored record
+/// `evaluate` judges `point` by `point_tally`. `Run::judge` calls `point_tally` too, and joins rules of its own.
+/// A change runs the four state functions on `after`; where a stored record
 /// or its version differs from `before`, the four step functions and, where `fence` is `Some`, `i6_c`; then the
 /// call rules it carries and, with its `paths`, `fact_paths`, `run_paths` and `effect_entries`. A probe runs `i5_e`,
 /// and the end the four end conditions. `evaluate` adds the counts to `report` and keeps the first violation across evaluations as the

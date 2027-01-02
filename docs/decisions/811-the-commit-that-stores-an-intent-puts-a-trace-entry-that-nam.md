@@ -25,8 +25,7 @@ below name the operations and the tasks for which that does not hold.
 - **The rule of the rig.** `effect_entries` stands beside `run_paths`, over the same snapshot and the same map. Each stored
   operation of a task that the map holds, in every state, is named by an `effect` entry of the same task. It fails as `I11.W8` at
   the operation, and an operation of a task outside the map counts nothing. This clause is the rig's own and no form of the
-  convention W8 of file 205. `I11.W2` judges the path of the entry. In a pass with no verb mark the engine maps a task only from
-  the commit that creates its row.
+  convention W8 of file 205. `I11.W2` judges the path of the entry.
 - **The two controls.** A writer that records no cause stops at its first intent by `I11.W2`. A second one leaves the cause out of
   the entries of receipts and errors alone and stops by `I11.W7`. The edited-value case holds 19 edits.
 
@@ -51,7 +50,7 @@ Limits.
 - **An operation of an earlier build** that no later commit puts as `Intended` again has no entry of its intent. For such a row
   this does not keep "each effect has a trace entry".
 - **A task with no first entry,** which no verb made or which a build ahead of issue 205 made, still gets the entry of its
-  intent. Its cause is a key that is not stored, and the walk answers a dangling cause, as file 803 says of a run's entry. For
-  such a task this does not keep "a trace entry with a complete path".
+  intent. Its cause is a derived key. Where no row stands there, the walk answers a dangling cause, as file 803 says of a run's
+  entry. For such a task this does not keep "a trace entry with a complete path".
 - **The host's decisions** have no entry of their own yet. For them this does not keep the same words.
 - A step holds one new effect less. It touches no promise.

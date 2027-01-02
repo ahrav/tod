@@ -376,10 +376,11 @@ fn a_call_behind_a_fault_takes_the_next_position() {
     );
 }
 
-/// A request, a pointer and an entry labelled `bind` that the host records for a run cite its task's first entry.
+/// A request, a pointer and an entry under each label of a host cite the first entry of their run's task.
 #[test]
 fn a_request_and_a_pointer_of_the_host_cite_the_first_entry_of_their_task() {
-    use tod_core::records::Locator;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use tod_core::records::{Cause, Locator, Outcome, TraceKind};
     use tod_core::trace::{TraceContext, TracePayload};
     let rig = Rig::new();
     let task = rig.leased_task("host").task;
@@ -393,12 +394,20 @@ fn a_request_and_a_pointer_of_the_host_cite_the_first_entry_of_their_task() {
     let empty = Manifest::new(vec![], vec![], 0, hash).unwrap();
     rig.kernel.record_model_request(&context, &empty).unwrap();
     assert_eq!(rig.runs_traced(task, &[]), ["output", "request"]);
-    let (bind, none) = (
-        rig.entry(task, "bind", &[]).kind,
-        TracePayload::Bytes(vec![]),
-    );
-    rig.kernel.record_trace(&context, bind, none).unwrap();
-    assert_eq!(rig.runs_traced(task, &[]), ["bind", "output", "request"]);
+    for label in ["bind", "receipt", "send"] {
+        let (kind, none) = (TraceKind::new(label).unwrap(), TracePayload::Bytes(vec![]));
+        rig.kernel.record_trace(&context, kind, none).unwrap();
+    }
+    let labels = rig.runs_traced(task, &[]).join(" ");
+    assert_eq!(labels, "bind output receipt request send");
+    let refuses = |look: &dyn Fn()| catch_unwind(AssertUnwindSafe(look)).is_err();
+    let twice = || drop(rig.entry(task, "bind", &[]));
+    assert!(refuses(&twice), "two `bind` entries, one with no outcome");
+    let mut sent = rig.entry(task, "send", &[]);
+    (sent.outcome, sent.cause) = (Some(Outcome::Completed), Cause::Unrecorded);
+    rig.put(Record::TraceEntry(sent));
+    let passed = || drop(rig.runs_traced(task, &[]));
+    assert!(refuses(&passed), "a completed `send` of no operation");
 }
 
 #[test]
