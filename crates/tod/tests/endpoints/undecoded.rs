@@ -1,7 +1,9 @@
 use super::*;
 use task_cells::{FORMS, lay, row};
 use tod::serve::run::{ALERTS_MS, Told};
-use tod_core::records::{Event, Scope, Serves, Task, TaskState, WorkerId};
+use tod_core::records::{
+    CancelRule, Event, Scope, ScopeId, Serves, Task, TaskState, Trigger, Wait, WorkerId,
+};
 use tod_core::verbs::RESTART_BOUND;
 
 #[path = "../../../tod-store-sqlite/tests/support/task_cells.rs"]
@@ -9,6 +11,10 @@ mod task_cells;
 
 fn id(n: u64) -> TaskId {
     TaskId::mint(Timestamp::from_millis(START - n), u128::from(n)).expect("a task id")
+}
+
+fn open(case: &Case, clock: &StoreClock) -> tod::stores::Stores {
+    tod::stores::open_on(case.layout().data(), clock.host()).expect("the stores")
 }
 
 fn cut(case: &Case, task: TaskId) {
@@ -19,7 +25,7 @@ fn cut(case: &Case, task: TaskId) {
 fn planted(name: &str, tasks: u64, resting: u64) -> (Case, StoreClock) {
     let (case, clock) = (Case::new(name), StoreClock::at(START));
     settle(&case);
-    let stores = tod::stores::open_on(case.layout().data(), clock.host()).expect("the stores");
+    let stores = open(&case, &clock);
     let scope = Key::Scope(support::registered(&stores.records));
     let scope = stores.records.get(&scope).expect("a read").expect("a row");
     let Record::Scope(Scope { id: own, .. }) = *scope.record() else {
@@ -49,10 +55,17 @@ fn planted(name: &str, tasks: u64, resting: u64) -> (Case, StoreClock) {
     (case, clock)
 }
 
-fn check(case: &Case) -> (Option<i32>, String, String) {
+type Said = (Option<i32>, String, String);
+
+fn check(case: &Case) -> Said {
+    word(case, "check", None)
+}
+
+fn word(case: &Case, word: &str, task: Option<TaskId>) -> Said {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
-    command.arg("check").arg(case.layout().data());
-    let ran = support::ran(command, "check");
+    command.arg(word).arg(case.layout().data());
+    command.args(task.map(|task| task.to_string()));
+    let ran = support::ran(command, word);
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     (ran.status.code(), text(&ran.stdout), text(&ran.stderr))
 }
@@ -235,39 +248,133 @@ fn a_line_that_a_full_standard_error_holds_back_is_written_at_the_next_period() 
     case.finish();
 }
 
+/// The task and the event of `id(1)`.
+fn first(case: &Case, clock: &StoreClock) -> (Task, Event) {
+    let stores = open(case, clock);
+    let held = |kind| support::rows(&stores.records, kind).pop();
+    match (held(RecordKind::Task), held(RecordKind::Event)) {
+        (Some(Record::Task(task)), Some(Record::Event(event))) => (task, event),
+        rows => panic!("a task and its event: {rows:?}"),
+    }
+}
+
+/// Commits `record` as a new row or over the row of its key.
+fn put(case: &Case, clock: &StoreClock, record: Record) {
+    let records = open(case, clock).records;
+    let row = records.get(&record.key()).expect("a read");
+    let expect = row.map_or(Expect::Absent, |row| Expect::Version(row.version()));
+    let row = records.commit(Transaction::new().put(record, expect));
+    row.expect("a row of the case");
+}
+
+/// Runs `sql` on the record store with no check of a cell.
+fn run_sql(case: &Case, sql: &str) {
+    let sql = format!("PRAGMA ignore_check_constraints = ON; {sql}");
+    let engine = task_cells::engine(&case.layout().data().join("records"));
+    engine.execute_batch(&sql).expect("the case's statement");
+}
+
+fn wait(n: u128, task: &Task) -> Wait {
+    let (made, due) = (task.created_at, Timestamp::from_millis(2 * START));
+    let (own, home) = (task.scope, task.compartment);
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let id = CorrelationId::mint(made, n).expect("a wait's id");
+    Wait::new(id, task.id, trigger, due, rule, own, home, made)
+}
+
 /// A pending completion waits on the task that its open wait names, so the word refuses the root as for a bound event.
 #[test]
 fn a_pending_completion_of_a_parked_task_that_does_not_decode_refuses_the_root() {
-    use tod_core::records::{CancelRule, Trigger, Wait};
     let (case, clock) = planted("undecoded-completion", 1, 0);
-    let stores = tod::stores::open_on(case.layout().data(), clock.host()).expect("the stores");
-    let held = |kind| support::rows(&stores.records, kind).remove(0);
-    let (task, event) = (held(RecordKind::Task), held(RecordKind::Event));
-    let (Record::Task(mut task), Record::Event(mut event)) = (task, event) else {
-        panic!("a task and its event");
-    };
-    let made = task.created_at;
-    let (wait, due) = (
-        CorrelationId::mint(made, 5),
-        Timestamp::from_millis(2 * START),
-    );
-    let (wait, own, home) = (wait.expect("a wait's id"), task.scope, task.compartment);
-    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
-    let wait = Wait::new(wait, task.id, trigger, due, rule, own, home, made);
-    (event.task, event.correlation_id) = (None, Some(wait.correlation_id));
+    let (mut task, mut event) = first(&case, &clock);
+    let own = wait(5, &task);
+    let elsewhere = ScopeId::mint(task.created_at, 9).expect("a scope's id");
+    let (home, elsewhere) = (task.compartment, CompartmentId::of(elsewhere));
+    (event.task, event.correlation_id) = (None, Some(own.correlation_id));
     task.state = TaskState::Waiting;
-    let rows = Transaction::new()
-        .put(Record::Task(task), Expect::Version(1))
-        .put(Record::Event(event), Expect::Version(1))
-        .put(Record::Wait(wait), Expect::Absent);
-    stores
-        .records
-        .commit(rows)
-        .expect("a parked task and its completion");
-    drop(stores);
+    put(&case, &clock, Record::Task(task));
+    put(&case, &clock, Record::Wait(own));
     cut(&case, id(1));
-    let (status, out, err) = check(&case);
-    let line = format!("check task={} undecoded pending=yes\n", id(1));
-    assert_eq!((status, out), (Some(1), line), "{err}");
+    let counted = |pending: &str| {
+        let (status, out, err) = check(&case);
+        let line = format!("check task={} undecoded pending={pending}\n", id(1));
+        assert!(out.starts_with(&line), "{pending}: {out}{err}");
+        let class = format!(" class=task task={}\n", id(1));
+        assert_eq!(err.ends_with(&class), pending == "yes", "{err}");
+        let alone = (status, out) == (Some(1), line);
+        assert!(alone || pending == "no", "{err}");
+    };
+    // The kernel takes no event of another compartment or of another task for the wait.
+    for (task, compartment, pending) in [
+        (Some(id(1)), home, "yes"),
+        (None, elsewhere, "no"),
+        (Some(id(9)), home, "no"),
+        (None, home, "yes"),
+    ] {
+        (event.task, event.compartment) = (task, compartment);
+        put(&case, &clock, Record::Event(event.clone()));
+        counted(pending);
+    }
+    // A wait's row under another key, or at no version, is no evidence of the wait that its body names.
+    for (cell, pending) in [
+        (
+            "key = CAST(substr(key, 2) || substr(key, 1, 1) AS BLOB)",
+            "no",
+        ),
+        (
+            "key = CAST(substr(key, 16) || substr(key, 1, 15) AS BLOB)",
+            "yes",
+        ),
+        ("version = 0", "no"),
+        ("version = 1", "yes"),
+    ] {
+        let kind = RecordKind::Wait.code();
+        let sql = format!("UPDATE record SET {cell} WHERE kind = {kind}");
+        run_sql(&case, &sql);
+        counted(pending);
+    }
+    case.finish();
+}
+
+/// The root stands as one that a build from before the event's level made, and no start of this build has raised it.
+#[test]
+fn a_cancel_below_the_form_level_of_an_event_changes_no_row_until_the_root_is_raised() {
+    let (case, clock) = planted("undecoded-level", 1, 0);
+    let (task, _) = first(&case, &clock);
+    let mut waiting = task.clone();
+    waiting.id = id(2);
+    for record in [wait(1, &task), wait(2, &waiting)].map(Record::Wait) {
+        put(&case, &clock, record);
+    }
+    put(&case, &clock, Record::Task(waiting));
+    (1..=2).for_each(|n| cut(&case, id(n)));
+    run_sql(&case, "UPDATE meta SET form_level = 1");
+    // The form level, and the cells of each row or the versions of the event and of the two waits.
+    let read = |cells: &str| {
+        let rows = format!("(SELECT * FROM record WHERE {cells} IS NOT NULL ORDER BY kind, key)");
+        let sql = format!("SELECT form_level || ':' || group_concat({cells}) FROM meta, {rows}");
+        let engine = task_cells::engine(&case.layout().data().join("records"));
+        let text = engine.query_one(&sql, [], |row| row.get::<_, String>(0));
+        text.expect("the rows")
+    };
+    let rows = || read("kind || hex(key) || version || hex(body)");
+    let (own, other) = (RecordKind::Event.code(), RecordKind::Wait.code());
+    let versions = format!("CASE WHEN kind IN ({own}, {other}) THEN version END");
+    let cancel = |n| word(&case, "cancel", Some(id(n)));
+    let aside = |n| format!("task id={} state=undecoded\n", id(n));
+    let kept = rows();
+    assert_eq!(read(&versions), "1:1,1,1");
+    let line = "the root's form level takes no event, and nothing is changed: start the service once, then say this again";
+    let line = format!("tod cancel: {}: {line}\n", id(1));
+    for _ in 0..2 {
+        assert_eq!(cancel(1), (Some(1), String::new(), line.clone()));
+        assert_eq!(rows(), kept, "no wait and no event");
+    }
+    assert_eq!(cancel(2), (Some(0), aside(2), String::new()));
+    assert_eq!(read(&versions), "1:1,1,2", "open waits alone");
+    // An open of the service raises the level.
+    drop(open(&case, &clock));
+    assert_eq!(cancel(1), (Some(0), aside(1), String::new()));
+    assert_eq!(read(&versions), "3:2,2,2");
     case.finish();
 }

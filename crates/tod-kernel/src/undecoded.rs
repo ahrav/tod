@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{MutexGuard, PoisonError};
 
 use tod_core::ports::record_store::{
-    Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, TaskRow, Transaction,
+    Expect, IndexEntry, PageLimit, Record, RecordKind, TRANSACTION_BOUND, TaskRow, Transaction,
 };
 use tod_core::records::{Event, EventStatus, Key, Task, TaskId, Wait, WaitState};
 
@@ -19,8 +19,17 @@ pub(crate) fn decoded(row: TaskRow) -> Result<Option<(Task, u64)>, KernelError> 
     }
 }
 
+/// The tasks whose bodies `note_undecoded` met undecoded.
+#[derive(Debug, Default)]
+pub(crate) struct Noted {
+    /// `true` once `undecoded` found work that waits on the task.
+    marks: BTreeMap<TaskId, bool>,
+    /// The id that `undecoded` looked at last.
+    last: Option<TaskId>,
+}
+
 impl Kernel {
-    fn noted(&self) -> MutexGuard<'_, BTreeMap<TaskId, bool>> {
+    fn noted(&self) -> MutexGuard<'_, Noted> {
         let noted = self.undecoded.lock();
         noted.unwrap_or_else(PoisonError::into_inner)
     }
@@ -28,7 +37,7 @@ impl Kernel {
     pub(crate) fn note_undecoded<'a>(&self, rows: impl IntoIterator<Item = &'a TaskRow>) {
         for row in rows {
             if let TaskRow::Undecoded { id, .. } = row {
-                self.noted().entry(*id).or_default();
+                self.noted().marks.entry(*id).or_default();
             }
         }
     }
@@ -50,24 +59,37 @@ impl Kernel {
         matches!(self.task_row(task), Ok(Some(TaskRow::Undecoded { .. })))
     }
 
-    /// `undecoded` looks again at each task whose stored body a read of this kernel met undecoded, and returns those with
-    /// work that waits. It lets an id go at `Ok(false)` of `holds_work`. An `Err` leaves the id and its mark as they stand.
+    /// `undecoded` looks again at the tasks whose stored bodies a read of this kernel met undecoded, and returns each that is
+    /// marked as holding work. It looks at one id at least and ends its looks once `ended` answers `true`. The next call
+    /// begins behind the last id looked at, round the set. An id goes at `Ok(false)` of `holds_work`. An `Err`, and an id
+    /// that this call did not reach, leave the mark as it stands.
     #[must_use]
-    pub fn undecoded(&self) -> BTreeSet<TaskId> {
-        let noted: Vec<_> = self.noted().keys().copied().collect();
-        for task in noted {
-            match self.holds_work(task) {
-                Ok(true) => drop(self.noted().insert(task, true)),
-                Ok(false) => drop(self.noted().remove(&task)),
+    pub fn undecoded(&self, ended: impl Fn() -> bool) -> BTreeSet<TaskId> {
+        let noted = self.noted();
+        let ids = noted.marks.keys().copied();
+        let (behind, ahead): (Vec<_>, Vec<_>) = ids.partition(|id| Some(*id) <= noted.last);
+        drop(noted);
+        for task in ahead.into_iter().chain(behind) {
+            let work = self.holds_work(task);
+            let mut noted = self.noted();
+            noted.last = Some(task);
+            match work {
+                Ok(true) => drop(noted.marks.insert(task, true)),
+                Ok(false) => drop(noted.marks.remove(&task)),
                 Err(_) => {}
+            }
+            drop(noted);
+            if ended() {
+                break;
             }
         }
         let noted = self.noted();
-        let held = noted.iter().filter(|(_, held)| **held);
+        let held = noted.marks.iter().filter(|(_, held)| **held);
         held.map(|(task, _)| *task).collect()
     }
 
-    /// `holds_work` returns whether an open wait or a pending event names `task` while its row, read last, does not decode.
+    /// `holds_work` returns whether an open wait or a pending event names `task` while its row, read last, is absent or does
+    /// not decode. It makes at most three reads: an open wait leaves out the read of the events.
     fn holds_work(&self, task: TaskId) -> Result<bool, KernelError> {
         let (store, entry) = (&self.ports.record_store, IndexEntry::PendingEventTask(task));
         let waits = store.open_waits_of_task(task, None, ONE);
@@ -79,13 +101,20 @@ impl Kernel {
 
     /// Plans one group of the act that sets `task` aside: the cancel of its open waits, and behind the last of them the
     /// move of its bound pending events to `Handled`. Each group checks that the row stands undecoded at `version`, and
-    /// the last plan reads it again.
+    /// the last plan reads it again. A pending event of `task` is `FormLevel`, ahead of any commit, where the store takes no
+    /// put of an event.
     pub(crate) fn aside(&self, task: TaskId, version: u64) -> Result<Plan<End>, KernelError> {
+        let (store, entry) = (&self.ports.record_store, IndexEntry::PendingEventTask(task));
+        if !store.takes(RecordKind::Event) {
+            let pending = store.records_with(&entry, None, ONE);
+            if !pending.map_err(unavailable)?.is_empty() {
+                return Err(KernelError::FormLevel);
+            }
+        }
         let read = || Transaction::new().check(Key::Task(task), Expect::Undecoded(version));
         if let Plan::Commit(waits, _) = self.cancel_open_waits(read(), task)? {
             return Ok(Plan::Commit(waits, End::InPart));
         }
-        let (store, entry) = (&self.ports.record_store, IndexEntry::PendingEventTask(task));
         let (mut group, mut after, mut last, mut left) = (read(), None, false, false);
         while !last && group.puts().is_empty() {
             let page = store.records_with(&entry, after.as_ref(), GROUP);
@@ -114,6 +143,6 @@ impl Kernel {
             return Ok(Plan::Retry);
         }
         let whole = (!left).then_some(Plan::Done(End::SetAside));
-        whole.ok_or(KernelError::NotCorrelated)
+        whole.ok_or(KernelError::WaitUnsettled)
     }
 }

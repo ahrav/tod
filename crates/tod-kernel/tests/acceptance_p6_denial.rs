@@ -36,7 +36,7 @@ fn destination(name: &str) -> DestinationId {
     DestinationId::new(name).unwrap()
 }
 
-/// A kernel on which a denial read fails its row under `GETS_ALONE` at any call but `store`'s `get`.
+/// A kernel on which a denial read fails its row under `GETS_ALONE` at any call but `store`'s `get` and `task_row`.
 fn reader_over(rig: &Rig, store: Arc<Hooked>) -> Kernel {
     let ports = uncalled::ports(GETS_ALONE, uncalled::GetOnly::over(GETS_ALONE, store));
     Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap())

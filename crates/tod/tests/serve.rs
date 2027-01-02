@@ -16313,18 +16313,41 @@ mod the_status_judges_a_root_as_a_start_does {
                 let rest = format!("events=7 {HELD} cursors=1 apart=0 {UNSENT}");
                 let first = format!("class=task task={} task={}", task(1), task(3));
                 let line = format!("{rest} operations_unheld=0 traces_unheld=0 {counts} {first}");
+                // The bodies of these two decode.
+                for draw in [8, 9] {
+                    let sound = Task::new(task(draw), Serves::Goal, scope, own, at);
+                    root.commit(Record::Task(sound));
+                }
                 assert_eq!(read(), told(&line));
-                let sound = bytes_under(&root.data);
-                for cell in [
-                    "version = 0",
-                    "claimable_from = X'00'",
-                    "at_restart_bound = X'00'",
-                    "key = X'01'",
+                let (sound, kind) = (bytes_under(&root.data), RecordKind::Task.code());
+                let other = format!("FROM record WHERE kind = {kind} AND key = X'{}'", task(9));
+                let other = format!("body = (SELECT body {other})");
+                let any = "PRAGMA writable_schema = ON; UPDATE sqlite_schema \
+                           SET sql = replace(sql, 'body BLOB', 'body ANY') WHERE name = 'record'";
+                for (draw, cell) in [
+                    (4, "version = 0"),
+                    (4, "claimable_from = X'00'"),
+                    (4, "at_restart_bound = X'00'"),
+                    (4, "key = X'01'"),
+                    (4, "body = 0"),
+                    (8, "version = 0"),
+                    (8, "claimable_from = NULL"),
+                    (8, "at_restart_bound = claimable_from"),
+                    (8, &other),
                 ] {
-                    set(4, cell);
-                    assert_eq!(read(), refusal("not judged: a stored body"), "{cell}");
+                    if cell == "body = 0" {
+                        change(&root.main, any);
+                    }
+                    set(draw, cell);
+                    let body = refusal("not judged: a stored body");
+                    assert_eq!(read(), body, "{draw}: {cell}");
                     root.lay("", &sound);
                 }
+                root.entry(7, own, PayloadRef::Stored(ContentHash::of(b"absent")));
+                root.undecode(RecordKind::TraceEntry);
+                let body = told("not judged: a stored body");
+                assert_eq!(read(), body, "the lines stand beside it");
+                root.lay("", &sound);
                 root.commit(Record::Operation(root.naming(5, own, b"absent")));
                 let line = format!("{rest} operations_unheld=1 traces_unheld=0 {counts} {first}");
                 assert_eq!(read(), told(&line));
@@ -17065,7 +17088,9 @@ mod the_status_judges_a_root_as_a_start_does {
                         "UPDATE delivery SET key = zeroblob(600), payload = zeroblob(7550)";
                     let page = root_page(&root.spooled(), "delivery");
                     let page = format!("spool: page {page}");
-                    let rows: [(&str, &str, &dyn Fn()); 20] = [
+                    // The rows at which a task's row is not that of its body, which the word refuses with no record too.
+                    let apart = 10..14;
+                    let rows: [(&str, &str, &dyn Fn()); 21] = [
                         ("a stored body", "waits", &|| {
                             laid(RecordKind::Scope, &format!("= {store}"), "key", "X'01'");
                         }),
@@ -17118,6 +17143,14 @@ mod the_status_judges_a_root_as_a_start_does {
                             laid(RecordKind::Task, &key, "claimable_from", "NULL");
                         }),
                         ("a stored body", "named", &|| {
+                            let (kind, open) =
+                                (RecordKind::Task.code(), "ignore_check_constraints");
+                            let sql = format!(
+                                "PRAGMA {open} = ON; UPDATE record SET version = 0 WHERE kind = {kind} AND key {done_task}"
+                            );
+                            change(&root.main, &sql);
+                        }),
+                        ("a stored body", "named", &|| {
                             let task = format!("X'{done}'");
                             laid(
                                 RecordKind::Operation,
@@ -17155,9 +17188,13 @@ mod the_status_judges_a_root_as_a_start_does {
                             (id("waits"), "halted"),
                         ]);
                         unjudge();
-                        assert_eq!(said(&root.case, &root.data).0, Some(0), "{row}: no record");
                         let record = [id("nothing"), id(named)].join("\n");
                         let line = refusal(&format!("not judged: {reason}"));
+                        let alone = said(&root.case, &root.data);
+                        match apart.contains(&at) {
+                            true => assert_eq!(alone, line, "{row}: no record"),
+                            false => assert_eq!(alone.0, Some(0), "{row}: no record"),
+                        }
                         assert_eq!(root.told(record), line, "{row}");
                     }
                     root.lay("", &sound);
@@ -17212,8 +17249,8 @@ mod the_status_judges_a_root_as_a_start_does {
                         (2, bound, "ANY", "CAST(claimable_from AS TEXT)"),
                     ];
                     let unjudged = |at: usize, row: &str| {
-                        assert_eq!(said(&root.case, &root.data).0, Some(0), "{row}: no record");
                         let line = refusal("not judged: a stored body");
+                        assert_eq!(said(&root.case, &root.data), line, "{row}: no record");
                         assert_eq!(root.told(&sound[at].0), line, "{row}");
                     };
                     root.accounts(&sound);
@@ -17455,6 +17492,16 @@ mod the_status_judges_a_root_as_a_start_does {
                     );
                     change(&root.main, &apart);
                     let body = refusal("not judged: a stored body");
+                    assert_eq!(said(&root.case, &root.data), body, "with no record");
+                    assert_eq!(root.told(id("a")), body, "the control");
+                    root.lay("", &sound);
+                    // The account alone reads the store's scope, and a pause makes that row.
+                    word("pause", &root.data, None);
+                    let store = RecordKind::Scope.code();
+                    let store = format!("kind = {store} AND key = X'{}'", "f".repeat(32));
+                    let scope = format!("UPDATE record SET body = X'00' WHERE {store}");
+                    change(&root.main, &scope);
+                    assert_eq!(said(&root.case, &root.data).0, Some(0), "with no record");
                     assert_eq!(root.told(id("a")), body, "the control");
                     assert_eq!(entry(), refused);
                     assert_eq!(root.told(id("a")), refused, "ahead of the account's reason");

@@ -523,9 +523,11 @@ impl Worker {
             .due_tasks(index, self.kernel.now()?, after, page)
     }
 
-    /// `shares` gives `reader` the set that this worker's loads note in. `reader` keeps a worker id of its own.
+    /// `reader` makes a kernel over the ports of this worker under the worker id `id`. It shares the set that this worker's
+    /// loads note in.
     #[must_use]
-    pub fn shares(&self, mut reader: Kernel) -> Kernel {
+    pub fn reader(&self, id: WorkerId) -> Kernel {
+        let mut reader = Kernel::new(self.kernel.ports.clone(), id);
         reader.undecoded = Arc::clone(&self.kernel.undecoded);
         reader
     }

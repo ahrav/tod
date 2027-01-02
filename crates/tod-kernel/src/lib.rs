@@ -29,7 +29,6 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Borrow;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -41,7 +40,7 @@ use tod_core::ports::record_store::{
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, TaskId, Timestamp,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp,
     TraceEntry, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
@@ -67,6 +66,8 @@ mod trace;
 mod undecoded;
 mod worker;
 
+use undecoded::Noted;
+
 pub use connectors::{Connectors, Consulted, HostRefusal, Kept, Need, Reading, Reuse};
 pub use spend::CALL_BOUND_MS;
 pub use tasks::CancelOutcome;
@@ -90,8 +91,8 @@ const ATTEMPTS: usize = 8;
 pub struct Kernel {
     ports: Ports,
     worker: WorkerId,
-    /// Each task whose body `note_undecoded` met undecoded, with `true` once `undecoded` found work that waits on it.
-    undecoded: Arc<Mutex<BTreeMap<TaskId, bool>>>,
+    /// It is shared with each reader that `Worker::reader` makes.
+    undecoded: Arc<Mutex<Noted>>,
 }
 
 impl Kernel {
@@ -150,6 +151,10 @@ pub enum KernelError {
     WrongTask,
     /// A completion event lacks the wait's correlation id, or stands in a compartment other than the wait's.
     NotCorrelated,
+    /// A cancel of a task whose body does not decode left a pending event whose correlation id names an open wait or none.
+    WaitUnsettled,
+    /// The record store takes no put of a kind that the call has to write, and the call wrote nothing.
+    FormLevel,
     /// The blob store reports the payload an operation names as absent, or `payload_stands` reports the
     /// payload of a `Pending` event as absent or as bytes whose hash differs from `event.payload_hash`, or
     /// `get_within` reports a parked task's stored command `report.command` as `BoundedBlob::Absent`.
@@ -225,6 +230,8 @@ impl fmt::Display for KernelError {
             Self::IllegalTransition => f.write_str("the record's state refuses the move"),
             Self::WrongTask => f.write_str("the record is not bound to the call's task"),
             Self::NotCorrelated => f.write_str("the event lacks the wait's correlation id"),
+            Self::WaitUnsettled => f.write_str("an event's wait is not settled"),
+            Self::FormLevel => f.write_str("the store's form level takes no such record"),
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
             Self::TooLarge => f.write_str(
                 "the commit exceeds the transaction bound or a record's stored body exceeds its bound",

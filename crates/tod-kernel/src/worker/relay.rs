@@ -531,6 +531,8 @@ const fn map(
         | KernelError::NotDue
         | KernelError::IllegalTransition
         | KernelError::NotCorrelated
+        | KernelError::WaitUnsettled
+        | KernelError::FormLevel
         | KernelError::PayloadMissing
         | KernelError::TooLarge
         | KernelError::OutOfRange

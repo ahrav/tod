@@ -30,6 +30,8 @@ use crate::triage::route::Source;
 
 pub const IDLE: Duration = Duration::from_millis(5_000);
 pub const ALERTS_MS: u64 = 30_000;
+/// How long a period of the alerts starts further looks at the undecoded tasks.
+const LOOKS: Duration = Duration::from_millis(1_000);
 pub const PAGE: PageLimit = PageLimit::new(64).expect("64 lies inside the page bound");
 pub const LIMITS: RunLimits = RunLimits::new(200, 600_000, PAGE);
 const UNREAD: usize = 8;
@@ -120,7 +122,7 @@ impl Stepper {
             worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
         }
         Ok(Self {
-            reader: worker.shares(operator::kernel(&ports)),
+            reader: worker.reader(operator::reader()),
             worker,
             store: ports.record_store,
             sources,
@@ -303,7 +305,7 @@ pub struct GateCounts {
 
 pub type Refused = Box<dyn Fn() -> GateCounts + Send>;
 
-/// The compartments that the last document covered, and the tasks whose last line said that they began.
+/// The compartments and the tasks whose last written line said that they began.
 pub type Told = (Vec<CompartmentId>, BTreeSet<TaskId>);
 
 /// `Board` holds what the loop builds the health document from after each pass, and the slot it shows it in.
@@ -350,9 +352,9 @@ impl Board {
         covered
     }
 
-    /// In a pass that ends a period of the alerts, `tell` reads the undecoded tasks again. It shows the document ahead of
-    /// the first line, and hands `say` one deadline for every line of the call. A task whose line `say` answers with
-    /// `false` is told at the next period that finds it changed, and a compartment's line is said once.
+    /// In a pass that ends a period of the alerts, `tell` looks at the undecoded tasks again for `LOOKS`. It shows the document
+    /// ahead of the first line, and hands `say` one deadline for every line of the call. Where `say` answers a line with
+    /// `false`, a compartment is told at the next call that finds it changed, and a task at the next such period.
     pub fn tell(
         &self,
         stepper: &Stepper,
@@ -362,14 +364,12 @@ impl Board {
         say: &mut dyn FnMut(String, Instant) -> bool,
     ) {
         if period {
-            health.undecoded = stepper.reader.undecoded();
+            let until = Instant::now() + LOOKS;
+            health.undecoded = stepper.reader.undecoded(|| Instant::now() >= until);
         }
         let held = self.post(stepper, health);
         let until = Instant::now() + IDLE;
-        for line in turned(passes, held) {
-            say(line, until);
-        }
-        *passes = held.to_vec();
+        turned(passes, held, &mut |line| say(line, until));
         let changed = period.then(|| &*tasks ^ &health.undecoded);
         for task in changed.iter().flatten() {
             let ended = ": the service no longer reports it as undecoded";
@@ -594,14 +594,21 @@ pub fn run(
     }
 }
 
-fn turned(told: &[CompartmentId], now: &[CompartmentId]) -> Vec<String> {
+/// `told` takes the begin or the end of a compartment only where `say` answers its line with `true`.
+fn turned(
+    told: &mut Vec<CompartmentId>,
+    now: &[CompartmentId],
+    say: &mut dyn FnMut(String) -> bool,
+) {
     let begun = "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands";
     let ended = "the service no longer reports a held pass";
     let line = |at: &CompartmentId, text| format!("{BLOBS}: compartment {}: {text}", at.scope());
-    let begins = now.iter().filter(|at| !told.contains(at));
-    let ends = told.iter().filter(|at| !now.contains(at));
-    let begins = begins.map(|at| line(at, begun));
-    begins.chain(ends.map(|at| line(at, ended))).collect()
+    for at in now {
+        if !told.contains(at) && say(line(at, begun)) {
+            told.push(*at);
+        }
+    }
+    told.retain(|at| now.contains(at) || !say(line(at, ended)));
 }
 
 #[cfg(feature = "agent")]
@@ -784,8 +791,11 @@ mod tests {
         };
         let mut told = Vec::new();
         let mut pass = |now: &[CompartmentId]| {
-            let lines = turned(&told, now);
-            told = now.to_vec();
+            let mut lines = Vec::new();
+            turned(&mut told, now, &mut |line| {
+                lines.push(line);
+                true
+            });
             lines
         };
         let none = Vec::<String>::new();
@@ -800,5 +810,23 @@ mod tests {
         assert_eq!(pass(&[b]), [ended('a')]);
         assert_eq!(pass(&[a]), [begun('a'), ended('b')]);
         assert_eq!(pass(&[a, b]), [begun('b')], "one joins the other");
+        // Of each pass: the compartments, how many of its lines are written, and each line that it says.
+        told.clear();
+        for (now, written, said) in [
+            (&[a, b][..], 1, vec![begun('a'), begun('b')]),
+            (&[a, b], 0, vec![begun('b')]),
+            (&[a, b], 1, vec![begun('b')]),
+            (&[], 1, vec![ended('a'), ended('b')]),
+            (&[], 1, vec![ended('b')]),
+            (&[a], 0, vec![begun('a')]),
+            (&[], 1, vec![]),
+        ] {
+            let mut lines = Vec::new();
+            turned(&mut told, now, &mut |line| {
+                lines.push(line);
+                lines.len() <= written
+            });
+            assert_eq!(lines, said, "{written} written");
+        }
     }
 }

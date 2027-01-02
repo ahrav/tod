@@ -114,12 +114,36 @@ fn a_bad_cell_is_damage_on_both_reads_also_beside_a_body_that_does_not_decode() 
 }
 
 #[test]
-fn a_check_of_an_undecoded_row_finds_a_bad_cell_as_damage() {
-    let root = Root::new("task-rows-check");
-    lay(&root.dir, task(2).id, "body = X'00', version = 0");
-    let (store, key) = (root.open(), Key::Task(task(2).id));
-    let check = Transaction::new().check(key, Expect::Undecoded(1));
-    assert_eq!(store.commit(check), Err(CommitError::Unavailable));
+fn a_check_of_an_undecoded_row_holds_for_a_task_s_key_at_its_version_alone() {
+    let root = Root::new("task-rows-guard");
+    let id = task(2).id;
+    lay(&root.dir, id, "body = X'00', version = 7");
+    let (store, new) = (root.open(), Key::Task(task(9).id));
+    // An event's row with the 16 bytes of the task's id, at the version of its row.
+    let key = Key::from_bytes(RecordKind::Event, &id.to_bytes()).expect("a key");
+    let (own, kind) = (RecordKind::Task.code(), RecordKind::Event.code());
+    let twin = format!(
+        "PRAGMA ignore_check_constraints = ON; INSERT INTO record (kind, key, version, body) \
+         SELECT {kind}, key, version, body FROM record WHERE kind = {own} AND version = 7"
+    );
+    let twin = task_cells::engine(&root.dir).execute_batch(&twin);
+    twin.expect("the event's row");
+    let guarded = |key: &Key, version| {
+        let check = Transaction::new().check(key.clone(), Expect::Undecoded(version));
+        store.commit(check.put(Record::Task(task(9)), Expect::Absent))
+    };
+    let task = Key::Task(id);
+    for (key, version) in [(&key, 7), (&task, 6), (&task, 8)] {
+        let refused = Err(CommitError::Conflict(key.clone()));
+        assert_eq!(guarded(key, version), refused, "{key:?} at {version}");
+        assert_eq!(store.get(&new), Ok(None), "{key:?} at {version}: no put");
+    }
+    assert_eq!(guarded(&task, 7), Ok(()));
+    lay(&root.dir, id, "version = 0");
+    let damaged = guarded(&task, 7);
+    assert_eq!(damaged, Err(CommitError::Unavailable), "a bad cell");
+    let fault = store.fault().map(|fault| (fault.phase(), fault.class()));
+    assert_eq!(fault, Some((Phase::Guard, ErrorClass::Corrupt)));
     drop(store);
     root.scratch.remove();
 }
