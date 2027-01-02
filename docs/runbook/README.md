@@ -51,16 +51,23 @@ sends events to one. One file holds one procedure:
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` and
   `the shares sum to more than TOD_SPEND_CAP` lead there too, and no way back is owed. Each of the three goes ahead of the
   entries above. The page reads the stored caps ahead of any setting.
-- No page holds this state: a line of the service ends with `the service paused itself, and tod resume ends the pause`. An
-  answer was billed above the quote of its call, and the line gives its input tokens, the bytes of the body, and the price
-  and the quote in billionths of a dollar. `tod status` reads `paused=yes` and the health document `"paused":true`, as
-  at every pause: no session starts, no call is made, and posts are taken in. The pause is committed ahead of the answer's
-  settling, so a restart or a death of the service behind it leaves the store paused. Where the death came ahead of the
-  line, the pause stands with no line. A death inside a call ahead of the pause brings neither, since nobody has the answer:
-  the call's whole reservation is charged. Write the line into the deployment's record, and say `tod resume` on the word of
-  whoever owns the deployment alone, since a resume alone brings the next such call again and its bill can pass the cap. A
-  build raises the allowance (`TOKENS_A_BYTE`, `crates/tod-model-cli/src/lib.rs`).
-  A price is raised by its setting and a start, and a higher `TOD_PRICE_IN` raises the price of such an answer too.
+- No page holds this state: a line of `tod status`, and one of the service behind `tod serve: `, opens with
+  `alert kind=pause subject=<name>` and holds `reason=billed_above_its_quote`. An answer was billed above the quote of its call,
+  and the service paused the scope of that call: the project `<name>`, or the triage root where it reads `triage`. Every other
+  project is served, unless it reads `triage`, which is above them all. The line gives the time, the task, the input tokens, the
+  bytes of the body, and the price and the quote in billionths of a dollar. `tod status` reads `paused=no` and the source
+  `state=paused`, and so does the health document. Posts are taken in. A session of that scope can start, and it ends at its
+  first call with no charge, so `alert kind=restarts` can name the task too. The pause is in the commit that settles the answer,
+  so it outlasts a restart and a death. A death inside the call, or a settle that does not commit, brings none. First look at
+  the delivery whose body was billed above its allowance: `<root>/var/tod/agent/sessions/<task id>/bundle.json` holds what the
+  sessions of the line's task are handed of it (`handed_over`, `crates/tod/src/serve/launch.rs`; read in the code). Write the
+  line into the deployment's record. Then `tod resume "${data:?}" <name>` ends this pause alone, beside a running service
+  through the front ("The front's names" of `a-deploy-of-a-new-build.md`). Say it on the word of whoever owns the deployment: a
+  resume alone brings the next such call again, and its bill can pass the cap. Good end: status 0 with `paused=no`. A task that
+  `kind=restarts` names rests first, up to 160 minutes. The bare `tod resume` ends the store's pause and leaves this one. With
+  `the root holds no project of that name`, take the name from the line. A build raises the allowance (`TOKENS_A_BYTE`,
+  `crates/tod-model-cli/src/lib.rs`). A price is raised by its setting and a start, and a higher `TOD_PRICE_IN` raises the
+  price of such an answer too.
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the service ends with
   `no result: failed program=exit-<status>`, `program=signal-<number>` or `program=killed`. The line says how a session's
   program ended, and the point names the file that holds its last words and what a kill at the memory limit of the session's

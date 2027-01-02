@@ -199,7 +199,7 @@ record of the work since the copy: hand its path over, and remove it on a record
   more: at 50, five deaths in three orders cost five of the fifty, and no reservation was charged twice (outside plays).
   A reservation is `TOD_PRICE_IN` for each of three tokens a byte of the request's body and 1,024 tokens more, and
   `TOD_PRICE_OUT` for each of 2,000 tokens: the most that one call is charged (`quote`, `crates/tod-model-cli/src/lib.rs`;
-  read in the code). An answer that is billed above it pauses the service (`README.md`). A share
+  read in the code). An answer that is billed above it pauses its project (`README.md`). A share
   with room for one reservation beside its expected spend denies each later call once a cut call has cost that one (point 7
   of `a-deploy-of-a-new-build.md`), until `tod spend cap` raises it. *What a kill left* of `a-scope-at-its-cap.md` says what a kill leaves there, until when.
 - **The room for a log.** Every project writes into the one compartment of the triage root. So the room that decision file 682
@@ -232,8 +232,9 @@ record of the work since the copy: hand its path over, and remove it on a record
   first. That sum reaches the `spend` line with the project's next run, a minute or more behind the call, and no report names it: the
   project's reports add up to less than that line. The task's bundle stands in no report, and the
   project's `accepted` counts it all the same: name the bundle to the project by the deployment's own means.
-- **A pause** is of the store and of no project: under it each project's bundle is answered 202, is taken in and stands
-  pending under its own project, and no word pauses one project (an outside play).
+- **A pause** by the word `tod pause` is of the store and of no project: under it each project's bundle is answered 202, is
+  taken in and stands pending under its own project, and no word pauses one project (an outside play). The service itself
+  pauses one project behind an answer that is billed above its reservation, and a word ends that (`README.md`).
 
 ## What was measured
 
