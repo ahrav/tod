@@ -11,7 +11,7 @@ tried passes the measure gate's band, so the ledger at the head is the ledger at
 ## How it was read
 
 The span is the driver's: 6 pages of due tasks, and for each of 384 items one claim, one `wake_context` and one parking
-step. Every time below was read on 2 January 2027 on one quiet host of the hardware class at `1fd68c28`. The whole
+step. Every time below was read on 2 January 2027 on a quiet host of the hardware class at `1fd68c28`. The whole
 comes from the plain bench, built as the gate builds it. The parts come from a scratch build of the same tree, in runs
 that alternate with the plain ones. It marks each entry to and exit from a phase and each sync on one monotonic clock,
 gives each moment to the innermost phase, and reads the thread's processor time at the same marks; the rest of the wall
@@ -54,20 +54,25 @@ The rows sum to 2,374.7 (2,365.4 to 2,383.0). The plain bench reads 2,344.7 micr
   that token, given under `ask:c24-fencing-token-restart`.
 - **RT6, one durable write at a time, is the largest term.** One overwritten 4 KiB block with its `fdatasync` waits
   0.897 ms at the mean on the same volume (median 0.907, 192 syncs between writes of other sizes). Two such waits are
-  1.79 ms of an item, 76 percent of it. The specification's rung 3 read 0.334 ms for that write and put the term at a
-  factor of 1.035 over the provisioned rate; this volume stands at a factor of 2.7. The wait is one call of the engine
-  on one block, so no change of the workspace's code is known that removes it. The factor of 1.035 reads `infeasible`
-  as before. Why one such write takes 0.33 ms on one day and 0.9 ms on another is question Q1 of the specification, and
-  the bench's reading now moves with it, which is the condition under which that question is taken up.
-- **RT2, many pages for few bytes, is 0.38 ms of an item:** what the two commits' waits hold above two waits of one
-  block. Over the 768 commits of a run the wait grows by about 45 microseconds for each frame of 4 KiB. An item writes
-  57,970 bytes to the log in 14.07 frames, 2.87 in its claim and 11.20 in its step. The least claim writes 2 frames and
-  the least step 10, and by the pages' owners behind the last three items each of those holds one row or one index entry
-  that the commit changes: in the claim the task and its `claimable_from`; in the step the event, the task, the wait and
-  the wait's entry in the key index, the two index entries that the event leaves, the one that the task leaves and the
-  three that the wait gains. The rest are pages that split, merge or pass an entry to a neighbour. So no put writes an
-  unchanged index entry here, and the part of the term that entry 225 gave to such a put is empty. The term reads
-  `owed` and waits on the page size of new record stores (Q15).
+  1.79 ms of an item, 76 percent of it, and a factor of 2.7 over the provisioned rate. Unbroken runs of 2,000 syncs on a
+  second host of the class read 0.871 ms at the median, and 0.870 to 0.881 with the same block again, with half a block
+  or with a pause of up to 1 ms between two syncs. The wait is one call of the engine on one block, so no change of the
+  workspace's code is known that removes it.
+- **The split between RT6 and RT2 rests on question Q1 of the specification, which stays open.** Its rungs read one
+  4 KiB write at 0.334 and 0.355 ms on the bench's volume and at 0.860 on a spare one, and it put RT6 at a factor of
+  1.035 from the first, which reads `infeasible` as before. Longer writes read alike on both days, at the median: 16
+  KiB at 0.962 ms then and 0.990 now, 64 KiB at 1.373 and 1.331 (direct writes then, overwrites with `fdatasync` now).
+  A claim's commit touches 3 blocks or more and a step's 11 or more, so the gap of one block need not show in their
+  waits. It moves their split: with 0.334 ms for one block the same waits would give RT6 0.67 ms and RT2 1.50.
+- **RT2, many pages for few bytes, is 0.38 ms of an item at today's wait of one block:** what the two commits' waits
+  hold above two such waits. Over the 768 commits of a run the wait grows by about 45 microseconds for each frame of
+  4 KiB. An item writes 57,970 bytes to the log in 14.07 frames, 2.87 in its claim and 11.20 in its step. The least
+  claim writes 2 frames and the least step 10, and by the pages' owners behind the last three items each of those holds
+  one row or one index entry that the commit changes: in the claim the task and its `claimable_from`; in the step the
+  event, the task, the wait and the wait's entry in the key index, the two index entries that the event leaves, the one
+  that the task leaves and the three that the wait gains. The rest are pages that split, merge or pass an entry to a
+  neighbour. So no put writes an unchanged index entry here, and the part of the term that entry 225 gave to such a put
+  is empty. The term reads `owed` and waits on the page size of new record stores (Q15).
 - **RT4, checkpoints inside the span, is 0.05 ms of an item:** the checkpoint's row, and 5 header syncs of a restarted
   log, 0.009 ms. Ruling 7 of the specification keeps it, and it reads `owed`.
 - **RT5, the processor's share, is 0.15 ms of an item,** 6 percent of it, with 36 statements and 10 decoded rows. Each
@@ -75,19 +80,23 @@ The rows sum to 2,374.7 (2,365.4 to 2,383.0). The plain bench reads 2,344.7 micr
 
 ## The candidates of RT5, tried and not kept
 
-Seven candidates ran in one scratch build, each behind a switch of its own and then all at once. The count of each moved
-as its change says. The times wait for a run on a host of the hardware class and are added here when it stands.
+Seven candidates ran in one scratch build, each behind a switch of its own and then all at once, in nine rounds on the
+same host. A round ran each switch and none. The saving is the processor's time an item with none less that with the
+switch, in microseconds: the median of the nine paired rounds, with the least and the greatest.
 
-| Candidate | What an item makes less of |
-|---|---|
-| The clock mark's raise, left out where the `meta` row that the same transaction has read holds the mark | 36.1 statements become 34.1 |
-| The count of the log's frames behind a commit, by a kept statement | 2 compiles become 0 |
-| `BEGIN IMMEDIATE` and `COMMIT`, by kept statements | 4 compiles become 0 |
-| The values of a put, bound by place and not by name | 84 look-ups of a name become 0 |
-| One read transaction for a verb's reads ahead of its look, and one for the look | 44.2 lock calls become 22.2, and 10 statements that open and end the transactions come in |
-| The statement of an indexed read, from a fixed text and not built at each call | 3 texts built become 0 |
-| The look behind a context, by the rows' versions with no body read | 10.0 decoded rows become 8.0 |
-| All seven at once | each count above, together |
+| Candidate | The count of an item that moved | Saving |
+|---|---|---|
+| The clock mark's raise, left out where the `meta` row that the same transaction has read holds the mark | statements, 36.1 to 34.1 | 1.0 (-1.7 to 2.4) |
+| The count of the log's frames behind a commit, by a kept statement | its compiles, 2 to 0 | -1.4 (-2.4 to 1.2) |
+| `BEGIN IMMEDIATE` and `COMMIT`, by kept statements | their compiles, 4 to 0 | 1.1 (-3.7 to 2.5) |
+| The values of a put, bound by place and not by name | look-ups of a name, 84 to 0 | 1.6 (-1.7 to 3.3) |
+| One read transaction for a verb's reads ahead of its look, and one for the look | lock calls, 44.2 to 22.2; statements, 36.1 to 46.1 | 1.9 (1.6 to 4.9) |
+| The statement of an indexed read, from a fixed text and not built at each call | texts built, 3 to 0 | 0.3 (-2.4 to 2.5) |
+| The look behind a context, by the rows' versions with no body read | decoded rows, 10.0 to 8.0 | 0.9 (-5.6 to 3.6) |
+| All seven at once | each count above | 6.7 (6.5 to 7.9) |
+
+All seven together are worth 0.3 percent of an item, and the wall time shows none of it: its paired saving at the median
+is 9.9, from -9.2 to 17.1. The compiles, the look-ups and the texts are counted in the code; the other counts were read.
 
 The gate's band of 2.0 percent is 47 microseconds of an item. The reads of a claim, a context and a step together take
 45.3 on the processor, so even a build that made none of them would read inside the band. Each row that a verb decodes a
@@ -103,9 +112,9 @@ claim's sync the drain would still stand 4.38 times under the limit.
 
 ## The limits of this evidence
 
-The times are one day's on one host and one volume of the hardware class. The mean of a one-block write comes from a
-program of its own behind the runs, in one file, so the split of a wait between RT2 and RT6 holds the spread of both
-readings. A line fitted over the 768 commits puts a commit of one frame at 0.82 ms, which would give RT2 0.54 ms and
-RT6 1.64. Whether the wait follows the place of a file on the volume is unread. The owners of the pages were read
-behind the drain. No service run stands here: no change was kept, so nothing was to be judged by one. A store on a
-moving clock writes its `meta` page too, in each commit that raises the clock mark, which the bench does once.
+The times are one day's on one host and one volume of the hardware class, RT6's second host apart. The mean of a
+one-block write comes from a program of its own behind the runs, in one file, so the split of a wait between RT2 and
+RT6 holds the spread of both readings. A line fitted over the 768 commits puts a commit of one frame at 0.82 ms, which
+would give RT2 0.54 ms and RT6 1.64. Whether the wait follows the place of a file on the volume is unread. The owners of
+the pages were read behind the drain. No service run stands here: no change was kept, so nothing was to be judged by
+one. A store on a moving clock writes its `meta` page too, in each commit that raises the mark; the bench does so once.
