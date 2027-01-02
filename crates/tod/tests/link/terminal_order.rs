@@ -7,17 +7,17 @@ use super::*;
     target_arch = "x86",
     target_arch = "x86_64"
 ))]
-/// The numbers of `wait4` and `waitid`.
-const WAITS: (u32, u32) = if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")) {
-    (260, 95)
+/// The numbers of `wait4`, of `waitid` and of the call behind `poll`.
+const WAITS: (u32, u32, u32) = if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")) {
+    (260, 95, 73)
 } else if cfg!(all(target_arch = "x86_64", target_pointer_width = "32")) {
-    (0x4000_0000 + 61, 0x4000_0000 + 529)
+    (0x4000_0000 + 61, 0x4000_0000 + 529, 0x4000_0000 + 7)
 } else if cfg!(target_arch = "x86_64") {
-    (61, 247)
+    (61, 247, 7)
 } else if cfg!(target_arch = "arm") {
-    (114, 280)
+    (114, 280, 168)
 } else {
-    (114, 284)
+    (114, 284, 168)
 };
 
 #[cfg(any(
@@ -88,8 +88,8 @@ fn closing_input_immediately_after_the_end_preserves_status_zero() {
     target_arch = "x86",
     target_arch = "x86_64"
 ))]
-/// The link's status probe answers `errno`, and 0 reads as a program that still runs.
-fn answer_status_probe(link: &mut Command, errno: u32) {
+/// The link's `call` answers `errno`. A status probe that answers 0 reads as a program that still runs.
+fn answer(link: &mut Command, call: u32, errno: u32) {
     #[repr(C)]
     struct Step(u16, u8, u8, u32);
     #[repr(C)]
@@ -100,7 +100,7 @@ fn answer_status_probe(link: &mut Command, errno: u32) {
     let install = move || {
         let steps = [
             Step(0x20, 0, 0, 0),
-            Step(0x15, 0, 1, WAITS.1),
+            Step(0x15, 0, 1, call),
             Step(0x06, 0, 0, 0x0005_0000 | errno),
             Step(0x06, 0, 0, 0x7fff_0000),
         ];
@@ -134,7 +134,7 @@ fn a_refused_kill_behind_a_refused_status_probe_awaits_no_program_that_still_run
     ];
     let mut link = session(&case, &acts);
     refuse_kill(&mut link, KILL.unwrap());
-    answer_status_probe(&mut link, 1);
+    answer(&mut link, WAITS.1, 1);
     let linked = Linked::of(case, link);
     let fifo = guarded("the program's start", &linked.fifo);
     released(&linked.case);
@@ -163,7 +163,7 @@ fn a_status_that_the_wait_alone_reads_says_how_the_program_ended() {
     ] {
         let case = Case::new("link-status-of-the-wait");
         let mut link = word(&case);
-        answer_status_probe(&mut link, errno);
+        answer(&mut link, WAITS.1, errno);
         let (given, _input) = io::pipe().expect("a pipe");
         let (mut frames, output) = io::pipe().expect("a pipe");
         link.args(["/bin/sh", "-c", script]).env(VARIABLE, "1");
@@ -230,6 +230,29 @@ fn a_refused_wait_for_the_error_stream_ends_the_turn_of_a_program_that_writes_on
     refuse_waits(&acts, FrameFault::FailedCut);
 }
 
+/// Each `poll` of the link answers `EINVAL`, the first one too, and the program's answer waits at a gate that stays shut.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "riscv64",
+    target_arch = "x86",
+    target_arch = "x86_64"
+))]
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_refused_first_wait_for_the_error_stream_ends_the_turn_ahead_of_the_programs_answer() {
+    const EINVAL: u32 = 22;
+    let case = Case::new("link-first-poll-refused");
+    let acts = [Act::Wait, Act::End("end_turn".to_owned())];
+    let mut link = session(&case, &acts);
+    answer(&mut link, WAITS.2, EINVAL);
+    let linked = Linked::of(case, link);
+    let end = guarded("the failed turn's end", &linked.frames);
+    assert_eq!(end, Err(FrameFault::FailedCut), "a failed frame, cut");
+    assert_eq!(linked.child.ended().status.code(), Some(1));
+    linked.case.finish();
+}
+
 /// A process that the program left behind holds its output open and writes nothing.
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
@@ -246,7 +269,8 @@ fn refuse_waits(acts: &[Act], cut: FrameFault) {
     let fifo = guarded("the program's start", &linked.fifo);
     assert_eq!(linked.frame(), LinkFrame::Call(b"b".to_vec()));
     let link = i32::try_from(linked.child.id()).expect("a process id");
-    // A wait that stands is not refused. `poll` and `ppoll` have the count of descriptors as their second argument.
+    // A wait that stands is not refused. `poll` and `ppoll` have the count of descriptors as their second argument. The case
+    // `a_refused_first_wait_for_the_error_stream_ends_the_turn_ahead_of_the_programs_answer` holds a refused first wait.
     let polls = started(move || {
         let call = |task: &Path| fs::read_to_string(task.join("syscall")).unwrap_or_default();
         let polls = |task: PathBuf| call(&task).split(' ').nth(2) == Some("0x1");
