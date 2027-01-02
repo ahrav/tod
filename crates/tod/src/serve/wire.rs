@@ -176,7 +176,8 @@ pub fn wire(
             let made = args.agent.as_ref().map(|(agent, on_launch)| {
                 let tod = layout.tod().display();
                 let (records, blobs) = (opened.records.clone(), opened.blobs.clone());
-                let launcher = Launcher::new(agent, &layout, records, blobs);
+                let sink = opened.sink_identity;
+                let launcher = Launcher::new(agent, &layout, records, blobs, sink);
                 let launcher = launcher.map_err(refused(Reason::Stores, tod))?;
                 let on_launch = on_launch.clone();
                 let launch = move |task| {

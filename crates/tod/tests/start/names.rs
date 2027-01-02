@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, Cursor, ErrorKind, Write};
+use std::os::unix::fs::MetadataExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,8 +15,8 @@ use crate::agent::Act;
 use crate::peer::{guarded, task};
 use crate::peer_loop::{QUIET, Sessions};
 
-const OWN: &str = "user:[4026531837]\nmnt:[4026531841]\nnet:[4026531840]\npid:[4026531836]\n";
-const LINK: &str = "user:[4026532705]\nmnt:[4026532706]\nnet:[4026532709]\npid:[4026532711]\n";
+const OWN: &str = "user:[4026531837]\nmnt:[4026531841]\nnet:[4026531840]\npid:[4026531836]\nroot:[66305:135778856]\n";
+const LINK: &str = "user:[4026532705]\nmnt:[4026532706]\nnet:[4026532709]\npid:[4026532711]\nroot:[66305:135778856]\n";
 const OUT_OF_FORM: [(usize, &str); 6] = [
     (1, "\n"),
     (0, "user:[]\n"),
@@ -224,10 +225,12 @@ fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
     let mut refused: Vec<String> = (0..4).map(|at| with(at, own[at])).collect();
     refused.extend(OUT_OF_FORM.map(|(at, line)| with(at, line)));
     refused.extend([
-        [lines[1], lines[0], lines[2], lines[3]].concat(),
+        [lines[1], lines[0], lines[2], lines[3], lines[4]].concat(),
         [LINK, "uts:[9]\n"].concat(),
         [LINK, "\n"].concat(),
         lines[..3].concat(),
+        lines[..4].concat(),
+        [LINK, lines[4]].concat(),
         LINK.trim_end().to_owned(),
         with(0, "user:[04026531837]\n"),
         with(0, "cgroup:[4026532705]\n"),
@@ -240,6 +243,27 @@ fn an_equal_name_and_a_text_out_of_its_form_each_end_the_link_with_no_answer() {
     for own in [None, Some(""), Some("user:[1]\nmnt:[2]\nnet:[3]\n")] {
         let frames = [names(LINK), session()].concat();
         assert_eq!(hosted(own, Some(frames)), ended, "the peer's own: {own:?}");
+    }
+}
+
+#[test]
+fn a_link_on_another_root_than_the_expected_one_reads_no_answer() {
+    let names: String = LINK.split_inclusive('\n').take(4).collect();
+    let on = |device: u64, inode: u64| {
+        let link = format!("{names}root:[{device}:{inode}]\n");
+        hosted(Some(OWN), Some([self::names(&link), session()].concat())).0
+    };
+    assert_eq!(on(66_305, 135_778_856), Ended::Stepped, "the expected one");
+    let own = std::fs::metadata("/").expect("the peer's own `/`");
+    for (device, inode) in [
+        (own.dev(), own.ino()),
+        (66_305, 135_778_857),
+        (66_306, 135_778_856),
+        (135_778_856, 66_305),
+        (7, 9),
+    ] {
+        let ended = unfinished(Cause::Unit);
+        assert_eq!(on(device, inode), ended, "{device}:{inode}");
     }
 }
 
@@ -264,7 +288,7 @@ fn a_course_hears_one_failed_turn_for_a_session_refused_at_its_names_and_none_fo
 
     let lines: Vec<&str> = LINK.split_inclusive('\n').collect();
     let own: Vec<&str> = OWN.split_inclusive('\n').collect();
-    let equal = [lines[0], lines[1], lines[2], own[3]].concat();
+    let equal = [lines[0], lines[1], lines[2], own[3], lines[4]].concat();
     let equal = Some([names(&equal), session()].concat());
     let other = || Some([names(LINK), session()].concat());
     let RunReply::WakeContext(woken) = context() else {
@@ -326,7 +350,7 @@ fn a_cap_counts_the_calls_behind_the_names_alone_and_cuts_no_session_ahead_of_th
 
     let lines: Vec<&str> = LINK.split_inclusive('\n').collect();
     let own: Vec<&str> = OWN.split_inclusive('\n').collect();
-    let equal = [lines[0], lines[1], lines[2], own[3]].concat();
+    let equal = [lines[0], lines[1], lines[2], own[3], lines[4]].concat();
     let calls = |count: usize| frame(|frame| write_call(frame, b"body")).repeat(count);
     let served = |turns: usize| {
         let written = |answer: &[u8]| Entry::Wrote(frame(|frame| write_answer(frame, answer)));
@@ -405,13 +429,16 @@ impl Hosting for LiveLink {
 }
 
 #[test]
-fn the_built_link_runs_its_session_only_under_a_peer_with_four_other_names() {
+fn the_built_link_runs_its_session_only_under_a_peer_with_four_other_names_that_names_its_root() {
     let shared = tod::link::names::own().expect("the names of this process");
+    let made = std::fs::metadata("/").expect("the link's own `/`");
+    let other = |inode: u64| {
+        let names = "user:[1]\nmnt:[2]\nnet:[3]\npid:[4]";
+        format!("{names}\nroot:[{}:{inode}]\n", made.dev()).into_bytes()
+    };
     for (own, ended) in [
-        (
-            b"user:[1]\nmnt:[2]\nnet:[3]\npid:[4]\n".to_vec(),
-            Ended::Stepped,
-        ),
+        (other(made.ino()), Ended::Stepped),
+        (other(made.ino() + 1), unfinished(Cause::Unit)),
         (shared, unfinished(Cause::Unit)),
     ] {
         let acts = [Act::Result(QUIET.into()), Act::End("end_turn".into())];
@@ -473,7 +500,7 @@ fn a_byte_behind_a_names_bracket_and_a_number_out_of_its_form_end_the_link_on_ea
         lines[at] = form;
         lines.concat()
     };
-    for at in 0..4 {
+    for at in 0..5 {
         for form in forms(lines[at]) {
             if OUT_OF_FORM.contains(&(at, &*form)) {
                 continue;

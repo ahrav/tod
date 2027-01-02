@@ -288,6 +288,14 @@ of the stop the senders hold, and the deployment's owner records what becomes of
 4. Take acts 1 to 3 of point 6, with the earlier build's numbers. At a bad end there stop.
 5. Take the front back last, where point 1 was taken: an earlier front before the new host drops a reader's query.
 6. Behind a way back at a mistyped entry no deploy was made: with the file mended, take it up at "The unit" of point 2, anew.
+7. Where the new build launched an investigation, the earlier one can print this line at each grant of that task (read in
+   the code, not played): `tod serve: task <task id>: no session is launched: Files(DirectoryNotEmpty)`. A build ahead of
+   issue 843's change clears two names of a session's directory, and `evidence.txt` and `known.json` stand beside them. Take
+   step 1, run this for each task that such a line names, and start the unit by step 7:
+
+       s="${data:?}/../agent/sessions/<task id>" && rm "$s/evidence.txt" "$s/known.json"
+
+   Good end: status 0 with no line. Where the line comes again behind it, another entry stands there: stop.
 
 ## Cleanup
 

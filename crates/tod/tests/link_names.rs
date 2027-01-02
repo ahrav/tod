@@ -1,7 +1,7 @@
 use tod::link::names::{no_capability, own_table};
 use tod::link::{FrameFault, read_names, write_answer, write_call, write_names};
 
-const NAMES: &[u8] = b"user:[1]\nmnt:[2]\nnet:[3]\npid:[4]\n";
+const NAMES: &[u8] = b"user:[1]\nmnt:[2]\nnet:[3]\npid:[4]\nroot:[1:2]\n";
 
 #[test]
 fn a_process_table_is_the_readers_own_where_its_line_of_group_ids_holds_one_value() {
@@ -76,7 +76,7 @@ fn a_link_holds_no_capability_where_both_of_its_sets_read_as_one_hexadecimal_zer
 fn a_names_frame_reads_back_whole_inside_its_bound_and_from_the_link_alone() {
     let mut frame = Vec::new();
     write_names(&mut frame, NAMES).expect("a names frame");
-    assert_eq!(frame, [b"\x04\x21\x00\x00\x00", NAMES].concat());
+    assert_eq!(frame, [b"\x04\x2c\x00\x00\x00", NAMES].concat());
     assert_eq!(read_names(&mut &*frame), Ok(NAMES.to_vec()));
     for (length, admitted) in [(0, false), (1, true), (256, true), (257, false)] {
         let (names, mut frame) = (vec![b'n'; length], Vec::new());

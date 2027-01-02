@@ -3,12 +3,14 @@ use std::ffi::OsString;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::RecordStore;
-use tod_core::records::TaskId;
+use tod_core::records::{ContentHash, TaskId};
 
-use super::inputs::{Snapshot, snapshot};
+use super::hands::Hands;
+use super::inputs::{Delivered, Laid, Snapshot, snapshot};
 use crate::session::{self, Settings};
 
 pub const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
+pub const INVESTIGATION: &[u8] = include_bytes!("../../goal/investigation.md");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unlaunched {
@@ -22,7 +24,7 @@ pub fn launch(
     blobs: &dyn BlobStore,
     task: TaskId,
 ) -> Result<(Vec<OsString>, Snapshot), Unlaunched> {
-    launch_with(session::launch, settings, (records, blobs), task)
+    launch_with(session::launch, settings, (records, blobs), task, None)
 }
 
 pub fn launch_with(
@@ -30,9 +32,23 @@ pub fn launch_with(
     settings: &Settings,
     (records, blobs): (&dyn RecordStore, &dyn BlobStore),
     task: TaskId,
+    hands: Option<&Hands>,
 ) -> Result<(Vec<OsString>, Snapshot), Unlaunched> {
-    let inputs = snapshot(records, blobs, task).map_err(Unlaunched::Read)?;
-    let words = launch(settings, task, GOAL).map_err(Unlaunched::Session)?;
+    let mut inputs = snapshot(records, blobs, task).map_err(Unlaunched::Read)?;
+    let mut goal = GOAL;
+    if let Some(Hands { found, known, .. }) = hands {
+        goal = INVESTIGATION;
+        inputs.delivered = Some(Delivered {
+            delivery: found.delivery.clone(),
+            bundle: Some(found.bundle.clone()),
+        });
+        inputs.laid = Some(Laid {
+            binary: found.binary.clone(),
+            evidence: ContentHash::of(found.evidence.as_bytes()),
+            known: ContentHash::of(known),
+        });
+    }
+    let words = launch(settings, task, goal).map_err(Unlaunched::Session)?;
     Ok((words, inputs))
 }
 
@@ -72,7 +88,7 @@ mod tests {
             program: Vec::new(),
         };
         let starts = |_: &Settings, _, _: &[u8]| -> crate::session::Launched { unreachable!() };
-        let launched = launch_with(starts, &settings, (&records, &blobs), id);
+        let launched = launch_with(starts, &settings, (&records, &blobs), id, None);
         assert!(matches!(launched, Err(Unlaunched::Read(_))), "{launched:?}");
     }
 

@@ -47,7 +47,7 @@ extern "C" fn become_tod() {
 }
 
 fn strip_unit(words: &mut Vec<OsString>) {
-    let unit = ["--wrap", "--hide", "--cover", "--show"].map(OsString::from);
+    let unit = ["--wrap", "--cover", "--show"].map(OsString::from);
     while words.len() > 8 && unit.contains(&words[7]) {
         words.drain(7..9);
     }
@@ -71,7 +71,7 @@ fn the_stand_in_hands_the_built_peer_a_units_option_that_no_value_follows() {
         "/e/0123456789abcdef0123456789abcdef",
     ];
     let mut words = prefix.map(OsString::from).to_vec();
-    words.extend(["--hide", "/h", "--wrap"].map(OsString::from));
+    words.extend(["--cover", "/c", "--wrap"].map(OsString::from));
     strip_unit(&mut words);
     assert_eq!(words, [&prefix[..], &["--wrap"]].concat());
 }
@@ -99,7 +99,7 @@ fn arm_under(sessions: &Sessions, variable: Option<&str>) -> Child {
     let unit: &[&str] = if cfg!(feature = "test-no-unit") && variable == Some("1") {
         &[]
     } else {
-        &["--wrap", "/w", "--hide", "/h", "--cover", "/c"]
+        &["--wrap", "/w", "--cover", "/c"]
     };
     let own = unit.iter().map(OsString::from);
     let own = own.chain(["--inputs".into(), file(sessions).into()]);

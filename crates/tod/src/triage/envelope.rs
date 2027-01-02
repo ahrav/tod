@@ -1,12 +1,15 @@
 //! `decode` types the bytes of a stored delivery by the members `v`, `feed` and `body` of the feed's envelope.
 
 use std::fmt;
+use std::marker::PhantomData;
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeOwned, Error, MapAccess, SeqAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use tod_core::ports::failure_bundles::{MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN};
 use tod_core::records::Locator;
+
+use super::hands::{EVIDENCE_MAX, digits};
 
 /// The feed word of failure bundles.
 const FEED: &str = "dst";
@@ -41,6 +44,39 @@ pub fn decode(payload: &[u8]) -> Typed {
         },
         _ => Typed::Neither,
     }
+}
+
+#[derive(Deserialize)]
+struct Holding<T> {
+    body: T,
+}
+
+/// `evidence` gives the failed run's print from a payload that `decode` types as a bundle.
+#[must_use]
+pub fn evidence(payload: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Evidence {
+        evidence: String,
+    }
+    let text = held::<Evidence>(payload)?.evidence;
+    (1..=EVIDENCE_MAX).contains(&text.len()).then_some(text)
+}
+
+/// `binary` gives the hash of the simulation's binary that failed, from a payload that `decode` types as a bundle.
+#[must_use]
+pub fn binary(payload: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Binary {
+        binary: String,
+    }
+    let text = held::<Binary>(payload)?.binary;
+    digits(&text).then_some(text)
+}
+
+fn held<T: DeserializeOwned>(payload: &[u8]) -> Option<T> {
+    let bundle = matches!(decode(payload), Typed::Bundle { .. });
+    let held = bundle.then(|| object::<Holding<T>>(payload))?;
+    held.map(|held| held.body)
 }
 
 pub(crate) fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
@@ -82,13 +118,14 @@ impl Body {
     }
 }
 
-/// `NullOrObject` accepts only `null` or an object because the derived `Body` deserializer also accepts arrays by
-/// field position.
-fn null_or_object<'de, D: Deserializer<'de>>(body: D) -> Result<Option<Body>, D::Error> {
-    struct NullOrObject;
+/// `NullOrObject` accepts only `null` or an object because a derived deserializer also accepts arrays by field position.
+pub(super) fn null_or_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    member: D,
+) -> Result<Option<T>, D::Error> {
+    struct NullOrObject<T>(PhantomData<T>);
 
-    impl<'de> Visitor<'de> for NullOrObject {
-        type Value = Option<Body>;
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for NullOrObject<T> {
+        type Value = Option<T>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("null or an object")
@@ -99,11 +136,11 @@ fn null_or_object<'de, D: Deserializer<'de>>(body: D) -> Result<Option<Body>, D:
         }
 
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            Body::deserialize(MapAccessDeserializer::new(map)).map(Some)
+            T::deserialize(MapAccessDeserializer::new(map)).map(Some)
         }
     }
 
-    body.deserialize_any(NullOrObject)
+    member.deserialize_any(NullOrObject(PhantomData))
 }
 
 fn seed<'de, D: Deserializer<'de>>(seed: D) -> Result<u64, D::Error> {
@@ -163,7 +200,7 @@ mod tests {
     use tod_core::ports::failure_bundles::{MAX_ARTIFACTS, MAX_BUILD_LEN, MAX_INVARIANT_LEN};
     use tod_core::records::Locator;
 
-    use super::{Envelope, Typed, artifacts as read_artifacts, decode};
+    use super::{Envelope, Typed, artifacts as read_artifacts, binary, decode, evidence};
 
     const SEED: u64 = 9_007_199_254_740_993;
     const FIELDS: [(&str, &str); 4] = [
@@ -514,6 +551,47 @@ mod tests {
     fn a_seed_text_of_digits_with_leading_zeros_is_taken() {
         for seed in [r#""0300""#, r#""00000000000000000000300""#] {
             types(&with("seed", seed), &invented(300));
+        }
+    }
+
+    #[test]
+    fn the_print_and_the_binary_are_each_read_from_one_member_that_changes_no_bundle() {
+        let whole = |members: &[(&str, &str)]| {
+            let payload = envelope("dst", &object(&[&FIELDS[..], members].concat()));
+            types(&payload, &invented(SEED));
+            payload
+        };
+        let quoted = |text: &str| format!(r#""{text}""#);
+        let text = |len: usize| quoted(&"x".repeat(len));
+        let print = |members: &[(&str, &str)]| evidence(whole(members).as_bytes());
+        for len in [1, 65_536] {
+            assert_eq!(print(&[("evidence", &text(len))]), Some("x".repeat(len)));
+        }
+        let escaped = print(&[("evidence", r#""a\n\u00e9 b""#)]);
+        assert_eq!(escaped.as_deref(), Some("a\n\u{e9} b"));
+        let wide = quoted(&"\u{e9}".repeat(32_769));
+        for none in ["null", r#""""#, "7", r#"["x"]"#, &text(65_537), &wide] {
+            assert_eq!(print(&[("evidence", none)]), None, "{none:.20}");
+        }
+        assert_eq!(print(&[]), None, "an absent print");
+        assert_eq!(print(&[("evidence", r#""x""#); 2]), None, "a repeated one");
+        let digits = "0123456789abcdef".repeat(4);
+        let named = |members: &[(&str, &str)]| binary(whole(members).as_bytes());
+        let held = &*quoted(&digits);
+        assert_eq!(named(&[("binary", held)]), Some(digits.clone()));
+        for none in [
+            &digits[1..],
+            &format!("{digits}0"),
+            &digits.replacen('a', "A", 1),
+            &digits.replacen('f', "g", 1),
+        ] {
+            assert_eq!(named(&[("binary", &quoted(none))]), None, "{none}");
+        }
+        assert_eq!(named(&[("binary", &"7".repeat(64))]), None, "a number");
+        assert_eq!(named(&[("binary", held); 2]), None, "a repeated one");
+        let other = object(&[&FIELDS[..], &[("binary", held)]].concat());
+        for payload in [envelope("dst", "null"), envelope("issue", &other)] {
+            assert_eq!(binary(payload.as_bytes()), None, "no bundle: {payload}");
         }
     }
 }

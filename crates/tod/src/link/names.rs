@@ -1,25 +1,48 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::num::NonZeroU32;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 const KINDS: [&str; 4] = ["user", "mnt", "net", "pid"];
 
-/// The calling process's own four namespace names, one a line, in the form of `/proc/self/ns`.
+/// The calling process's own four namespace names in the form of `/proc/self/ns`, and `root:[<device>:<inode>]` of its
+/// own `/`, one a line.
 pub fn own() -> io::Result<Vec<u8>> {
+    over(figures("/".as_ref())?)
+}
+
+/// The lines of `own` with the figures of `root` in the last one. `expected` fails where `root` is the caller's own `/`.
+pub fn expected(root: &Path) -> io::Result<Vec<u8>> {
+    let found = figures(root)?;
+    if found == figures("/".as_ref())? {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    over(found)
+}
+
+fn figures(dir: &Path) -> io::Result<[u64; 2]> {
+    fs::metadata(dir).map(|found| [found.dev(), found.ino()])
+}
+
+fn over([device, inode]: [u64; 2]) -> io::Result<Vec<u8>> {
     let mut names = Vec::new();
     for kind in KINDS {
         let name = fs::read_link(format!("/proc/self/ns/{kind}"))?;
         writeln!(names, "{}", name.display())?;
     }
+    writeln!(names, "root:[{device}:{inode}]")?;
     Ok(names)
 }
 
-/// `all_differ` returns `true` where both texts hold the four names in their form and the two names of each kind
-/// differ.
+/// `admits` returns `true` where both texts hold the four names in their form, the two names of each kind differ and the
+/// fifth and last line of both is one text.
 #[must_use]
-pub fn all_differ(own: &[u8], other: &[u8]) -> bool {
-    let pairs = numbers(own).zip(numbers(other));
-    pairs.is_some_and(|(own, other)| own.iter().zip(other).all(|(own, other)| *own != other))
+pub fn admits(expected: &[u8], link: &[u8]) -> bool {
+    let pairs = read(expected).zip(read(link));
+    pairs.is_some_and(|((own, root), (link, stands))| {
+        root == stands && own.iter().zip(link).all(|(own, link)| *own != link)
+    })
 }
 
 /// In `/proc/self/status` the `NStgid` line holds the reader's process id in each process namespace from that of the
@@ -44,7 +67,7 @@ pub fn no_capability(status: &str) -> bool {
     })
 }
 
-fn numbers(names: &[u8]) -> Option<[u64; 4]> {
+fn read(names: &[u8]) -> Option<([u64; 4], &str)> {
     let mut lines = std::str::from_utf8(names).ok()?.split_inclusive('\n');
     let mut numbers = [0; 4];
     for (kind, number) in KINDS.iter().zip(&mut numbers) {
@@ -57,5 +80,6 @@ fn numbers(names: &[u8]) -> Option<[u64; 4]> {
             return None;
         }
     }
-    lines.next().is_none().then_some(numbers)
+    let root = lines.next()?;
+    lines.next().is_none().then_some((numbers, root))
 }

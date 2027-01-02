@@ -319,7 +319,7 @@ fn a_build_with_no_runner_refuses_the_word_peer_by_its_fixed_line() {
 fn a_build_with_no_runner_answers_unit_settings_and_an_inputs_file_by_the_same_fixed_line() {
     use std::process::Command;
 
-    let unit = ["--wrap", "/w", "--hide", "/h", "--cover", "/c"];
+    let unit = ["--wrap", "/w", "--cover", "/c"];
     let inputs = ["--inputs", "/i/0123456789abcdef0123456789abcdef"];
     for options in [&unit[..], &inputs, &[&inputs[..], &unit].concat()] {
         for value in [None, Some("1")] {

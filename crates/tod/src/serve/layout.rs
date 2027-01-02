@@ -3,9 +3,11 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::stores;
+use crate::triage::hands::BUILDS;
 
 pub const HEALTH: &str = "health.json";
 pub const TOD: &str = "var/tod";
@@ -18,6 +20,7 @@ pub const SESSIONS: &str = "sessions";
 pub const WORK: &str = "work";
 pub const INPUTS: &str = "inputs";
 pub const ERRORS: &str = "errors";
+pub const ROOT: &str = "root";
 pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const SANDBOX: &str = "sandbox";
@@ -122,15 +125,17 @@ impl Layout {
 
     pub fn make_agent(&self) -> Result<(), (PathBuf, io::Error)> {
         let agent = self.tod.join(AGENT);
-        let parts = [SESSIONS, WORK, INPUTS, ERRORS].map(|part| agent.join(part));
+        let root = agent.join(ROOT);
+        let parts = [SESSIONS, WORK, INPUTS, ERRORS, ROOT].map(|part| agent.join(part));
         for dir in [agent].into_iter().chain(parts) {
             stores::make_owned_dir(&dir, self.user).map_err(|error| (dir, error))?;
         }
-        Ok(())
+        bare(root, self.user)
     }
 
     fn keeps(&self, name: &OsStr) -> bool {
-        let configured = self.triage_cap.is_some() && name == AGENT;
+        let configured =
+            self.triage_cap.is_some() && [AGENT, BUILDS].iter().any(|own| name == *own);
         configured || KEPT.iter().any(|kept| name == *kept)
     }
 
@@ -179,6 +184,28 @@ impl Layout {
     }
 }
 
+/// `bare` takes a tree of directories and files of 0 bytes, each of `user`: the mount points that a manager leaves. It
+/// returns the path of the first other entry with the refusal.
+fn bare(root: PathBuf, user: u32) -> Result<(), (PathBuf, io::Error)> {
+    let mut left = vec![root];
+    while let Some(dir) = left.pop() {
+        for entry in fs::read_dir(&dir).map_err(|error| (dir.clone(), error))? {
+            let path = entry.map_err(|error| (dir.clone(), error))?.path();
+            let found = fs::symlink_metadata(&path).map_err(|error| (path.clone(), error))?;
+            let below = found.is_dir();
+            let empty = below || (found.is_file() && found.len() == 0);
+            if found.uid() != user || !empty {
+                let refused = "no empty mount point of the service's user";
+                return Err((path, io::Error::new(io::ErrorKind::InvalidData, refused)));
+            }
+            if below {
+                left.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct Unread(io::Error);
 
@@ -205,10 +232,12 @@ fn staging(name: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AGENT, ERRORS, INPUTS, Layout, SESSIONS, WORK, staging};
+    use super::{AGENT, ERRORS, INPUTS, Layout, ROOT, SESSIONS, WORK, bare, staging};
     use crate::stores::Scratch;
     use std::ffi::OsStr;
+    use std::fs;
     use std::io::ErrorKind;
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn a_directory_of_the_agent_of_another_owner_than_the_layout_s_user_is_refused() {
@@ -226,11 +255,38 @@ mod tests {
         assert_eq!(refused, Err((agent.clone(), ErrorKind::PermissionDenied)));
         layout.user -= 1;
         layout.make_agent().expect("the directories of its user");
-        let parts = [SESSIONS, WORK, INPUTS, ERRORS].map(|part| agent.join(part));
+        let parts = [SESSIONS, WORK, INPUTS, ERRORS, ROOT].map(|part| agent.join(part));
         let above = [&agent, layout.tod(), &case.path().join("var"), case.path()];
         let dirs = parts.into_iter().chain(above.map(Into::into));
         case.remove(&[], &dirs.collect::<Vec<_>>())
             .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_sessions_root_holds_the_mount_points_of_its_user_alone_and_a_start_clears_nothing() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let place = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(place, "layout-root").expect("a new scratch directory");
+        let layout = Layout::new(case.path()).expect("the run's user");
+        layout.make().expect("the service's directories");
+        layout.make_agent().expect("an empty root");
+        let root = layout.tod().join(AGENT).join(ROOT);
+        fs::create_dir_all(root.join("home/svc/tod")).expect("a mount point");
+        fs::write(root.join("home/held"), "").expect("a mount point of a file");
+        layout.make_agent().expect("a manager's mount points");
+        let refused = |user| bare(root.clone(), user).map_err(|(path, error)| (path, error.kind()));
+        let named = |name: &str| Err((root.join(name), ErrorKind::InvalidData));
+        assert_eq!(refused(layout.user + 1), named("home"), "another user");
+        let (byte, link) = (root.join("home/svc/tod/byte"), root.join("home/svc/link"));
+        fs::write(&byte, "1").expect("a file of one byte");
+        assert_eq!(refused(layout.user), named("home/svc/tod/byte"));
+        assert_eq!(fs::read(&byte).expect("the file stands"), b"1");
+        fs::remove_file(&byte).expect("the file is removed");
+        symlink("/", &link).expect("a link");
+        assert_eq!(refused(layout.user), named("home/svc/link"));
+        fs::remove_file(&link).expect("the link is removed");
+        assert_eq!(refused(layout.user), Ok(()));
+        fs::remove_dir_all(case.path()).expect("the case's names are removed");
     }
 
     #[test]

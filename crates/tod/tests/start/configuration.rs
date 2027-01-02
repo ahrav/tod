@@ -16,7 +16,7 @@ use tod_model_cli::{REAP_MS, Values};
 use crate::configured::{self, CAP, MODEL, PRICE_IN, PRICE_OUT, UNITS};
 use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
 
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 11] = [
     "TOD_AGENT",
     "TOD_AGENT_ENV",
     "TOD_UNIT_WRAP",
@@ -26,6 +26,8 @@ const KEYS: [&str; 9] = [
     "TOD_REGION_UNITS",
     "TOD_PRICE_IN",
     "TOD_PRICE_OUT",
+    "TOD_PROJECTS",
+    "TOD_AGENT_SHOW",
 ];
 
 fn refused(values: &Names, key: &str, found: &str) {
@@ -49,20 +51,28 @@ fn refused(values: &Names, key: &str, found: &str) {
 
 #[test]
 fn a_needed_name_that_is_absent_beside_a_set_one_ends_the_start_with_its_line() {
-    for (at, key) in KEYS.into_iter().enumerate().filter(|(at, _)| *at != 1) {
+    for (at, key) in KEYS
+        .into_iter()
+        .enumerate()
+        .take(9)
+        .filter(|(at, _)| *at != 1)
+    {
         let mut values = configured::names();
         values[at] = None;
         refused(&values, key, "absent");
     }
-    let mut alone = Names::default();
-    alone[1] = Some("LANG=C".into());
-    refused(&alone, "TOD_AGENT", "absent");
+    for (at, value) in [(1, "LANG=C"), (10, "/usr/bin")] {
+        let mut alone = Names::default();
+        alone[at] = Some(value.into());
+        refused(&alone, "TOD_AGENT", "absent");
+    }
 }
 
 #[test]
 fn a_value_outside_its_form_ends_the_start_with_its_line() {
     let above = "18446744073709551616";
-    let rows: [(usize, &[&str]); 9] = [
+    let nine = ["/usr/bin"; 9].join(" ");
+    let rows: [(usize, &[&str]); 10] = [
         (0, &["", "agent", "/opt/agent  run", "/opt/agent "]),
         (1, &["", "LANG", "=C", "LANG=C  A=b"]),
         (2, &["", "wrap", "/usr/bin/wrap  --user"]),
@@ -81,6 +91,17 @@ fn a_value_outside_its_form_ends_the_start_with_its_line() {
         (6, &["", "0", "+5", "3024", above]),
         (7, &["0", "0.5", above]),
         (8, &["0", "0.5", above]),
+        (
+            10,
+            &[
+                "",
+                "usr",
+                "/usr/bin  /usr/lib",
+                "/usr/bin ",
+                "/usr/bin lib",
+                &nine,
+            ],
+        ),
     ];
     for (at, texts) in rows {
         for text in texts {
@@ -108,6 +129,7 @@ fn the_names_give_the_values_that_the_site_takes_unchanged_and_none_of_them_conf
         program: words("/opt/agent run --port {port}"),
         pairs: [("LANG", "C"), ("PORT", "{port}")].map(pair).into(),
         wrap: words("/usr/bin/wrap --user"),
+        show: vec![],
         model: ModelVersion::new(MODEL).expect("a model"),
         cap: Cost::from_billionths(CAP),
         values: Values {
@@ -123,6 +145,11 @@ fn the_names_give_the_values_that_the_site_takes_unchanged_and_none_of_them_conf
     let mut fewer = configured::names();
     fewer[1] = None;
     assert!(judged(fewer).is_some(), "the program's pairs are optional");
+    let mut shown = configured::names();
+    let eight = ["/usr/bin"; 8].join(" ");
+    shown[10] = Some((&eight).into());
+    let shown = judged(shown).expect("a configured service");
+    assert_eq!(shown.show, words(&eight), "the most paths in form");
     let mut least = configured::names();
     least[6] = Some("3025".into());
     let least = judged(least).expect("a configured service");
@@ -146,8 +173,12 @@ fn a_configured_start_holds_the_child_runner_the_policy_and_the_adapter_and_anot
     let wiring = wired(&case, configured::names()).expect("the root wires");
     let made = wiring.agent.as_ref().expect("the site's three values");
     let model = ModelVersion::new(MODEL).expect("a model");
-    let goal = include_bytes!("../../goal/triage.md");
-    let version = agent::version(goal, 2_000);
+    let goals: [&[u8]; 2] = [
+        include_bytes!("../../goal/triage.md"),
+        include_bytes!("../../goal/investigation.md"),
+    ];
+    let version = agent::version(&goals.concat(), 2_000);
+    assert_ne!(version, agent::version(goals[0], 2_000), "both files");
     let policy = ProviderPolicy::new(model.clone(), version, 2_000);
     assert_eq!(made.policy, policy);
     let quote = made.model_access.quote(&model, 10, 2_000);
@@ -208,12 +239,12 @@ fn the_deadline_with_the_client_s_start_and_reap_stands_under_the_kernel_s_bound
 
 #[test]
 fn of_several_names_absent_or_outside_their_form_the_line_names_the_first_of_the_nine() {
-    for at in 2..KEYS.len() {
+    for at in 2..9 {
         let mut values = configured::names();
         values[at..].fill(None);
         refused(&values, KEYS[at], "absent");
     }
-    for at in 0..KEYS.len() {
+    for at in (0..9).chain([10]) {
         let mut values = configured::names();
         values[at..].fill(Some(OsString::new()));
         refused(&values, KEYS[at], "outside its form");
