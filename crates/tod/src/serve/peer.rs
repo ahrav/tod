@@ -64,9 +64,8 @@ impl ScriptedPeer for RulePeer {
             Some(RunReply::WakeContext(context)) => Event::Context(context.clone()),
             Some(reply) => Event::Reply(reply.clone()),
         };
-        if event == Event::Reply(RunReply::Stepped) {
-            self.line = None;
-        }
+        self.line
+            .take_if(|_| event == Event::Reply(RunReply::Stepped));
         let mut step = course.next(event);
         if step == Move::Session {
             step = course.next(Event::Ended(TurnEnd::EndTurn, NEW.to_vec()));
@@ -101,21 +100,13 @@ pub fn by_rule(
     };
     let runner = InMemoryRunner::dropping_ended_logs();
     runner.on_submit(Box::new(move |task| {
-        let (course, line) = match read(task) {
-            Ok(inputs) => (
-                Some(Triage::by_rule(sink(), inputs, rule.clone())),
-                format!("task {task} ended with no result: host"),
-            ),
-            Err(found) => (
-                None,
-                format!("task {task}: no session is launched: {found:?}"),
-            ),
+        let read = read(task).map(|inputs| Triage::by_rule(sink(), inputs, rule.clone()));
+        let line = match &read {
+            Ok(_) => format!("task {task} ended with no result: host"),
+            Err(found) => format!("task {task}: no session is launched: {found:?}"),
         };
-        Box::new(RulePeer {
-            course,
-            line: Some(line),
-            tell: Arc::clone(&tell),
-        })
+        let (course, line, tell) = (read.ok(), Some(line), Arc::clone(&tell));
+        Box::new(RulePeer { course, line, tell })
     }));
     runner
 }

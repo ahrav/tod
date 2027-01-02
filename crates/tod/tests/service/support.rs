@@ -327,6 +327,63 @@ pub fn by_rule(projects: Option<&str>, replay: Option<&str>) -> tod::serve::agen
     names
 }
 
+pub const NAMES: [&str; 12] = [
+    "TOD_AGENT",
+    "TOD_AGENT_ENV",
+    "TOD_UNIT_WRAP",
+    "TOD_MODEL",
+    "TOD_SPEND_CAP",
+    "TOD_MODEL_REGIONS",
+    "TOD_REGION_UNITS",
+    "TOD_PRICE_IN",
+    "TOD_PRICE_OUT",
+    "TOD_PROJECTS",
+    "TOD_TRIAGE",
+    "TOD_REPLAY",
+];
+
+/// `name` sets each of `NAMES` that `values` holds in the environment of `command` and takes the others out.
+pub fn name(command: &mut Command, values: &tod::serve::agent::Names) {
+    for (key, value) in NAMES.into_iter().zip(values) {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+}
+
+/// The built binary under `values` ends at status 1 with the one line `found` and makes no path.
+pub fn refused_start(values: &tod::serve::agent::Names, found: &str) {
+    let case = Case::new("start-refused");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg("serve").args(LINE).current_dir(case.root());
+    name(&mut command, values);
+    let ran = ran_with(command, "tod", "");
+    let line = format!("tod serve: agent: {found}\n");
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    assert_eq!(listing(case.root()), [], "{found}");
+    case.finish();
+}
+
+/// Each entry pairs an operation's id with its judgment, in the sink's order.
+pub fn lines(layout: &Layout) -> Vec<(String, String)> {
+    let sink = layout.data().join(tod::serve::layout::SINK);
+    let text = fs::read_to_string(sink).expect("the sink's lines");
+    let read = |line: &str| {
+        let line: serde_json::Value = serde_json::from_str(line).expect("a line of the sink");
+        let [key, digits] = ["key", "payload"].map(|name| line[name].as_str().expect("a text"));
+        let byte = |at| u8::from_str_radix(&digits[at..at + 2], 16).expect("a byte");
+        let bytes = (0..digits.len()).step_by(2).map(byte).collect();
+        (
+            key.to_owned(),
+            String::from_utf8(bytes).expect("a judgment"),
+        )
+    };
+    text.lines().map(read).collect()
+}
+
 pub fn pause(layout: &Layout, clock: &StoreClock) {
     operator::pause(&operator_ports(layout, clock)).expect("the pause commits");
 }
@@ -1404,5 +1461,7 @@ pub fn scanned_beside(
     Ok(held)
 }
 
+#[path = "twelve.rs"]
+pub mod twelve;
 #[path = "watch.rs"]
 pub mod watch;

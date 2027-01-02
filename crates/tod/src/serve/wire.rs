@@ -237,15 +237,13 @@ pub fn wire(
 
 #[cfg(feature = "listener-https")]
 fn fixed(args: &Args, opened: &Opened) -> Fixed {
-    let Some((_, rule)) = &args.rule else {
-        return Fixed::default();
-    };
-    let stores = (opened.records.clone() as _, opened.blobs.clone() as _);
-    let tell = |line| _ = super::said(line);
-    Fixed {
-        runner: Arc::new(peer::by_rule(stores, rule.clone(), Arc::new(tell))),
-        ..Fixed::default()
+    let mut fixed = Fixed::default();
+    if let Some((_, rule)) = &args.rule {
+        let stores = (opened.records.clone() as _, opened.blobs.clone() as _);
+        let tell = Arc::new(|line| _ = super::said(line));
+        fixed.runner = Arc::new(peer::by_rule(stores, rule.clone(), tell));
     }
+    fixed
 }
 
 #[cfg(all(feature = "listener-https", feature = "agent"))]
@@ -356,6 +354,10 @@ fn open(
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
     let steps = setup::set_up_held(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
     let (data, records) = (layout.data(), &steps.stores.records);
+    if args.rule.is_some() {
+        capped(layout, records)?;
+        waited(records).map_err(|found| at_records(data, found))?;
+    }
     let spool = data.join(SPOOL);
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
@@ -366,7 +368,6 @@ fn open(
     capped(layout, records)?;
     let compared = |_| projects::compared(records, &args.projects).err();
     let differs = layout.triage_cap.and_then(compared);
-    let differs = differs.or_else(|| args.rule.as_ref().and_then(|_| waited(records)));
     if differs.is_some() {
         let destination = steps.sink(data, |_| Ok(()))?;
         return Ok((steps.opened(destination), entropy, producer, differs));
@@ -397,17 +398,17 @@ fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
 }
 
 #[cfg(feature = "listener-https")]
-fn waited(records: &SqliteStore) -> Option<String> {
+fn waited(records: &SqliteStore) -> Result<(), String> {
     const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
     let through = Timestamp::from_millis(u64::MAX);
     let open = records.records_due(DueIndex::OpenWaitDeadline, through, None, ONE);
     match open.map(|open| open.into_iter().next().map(Versioned::into_record)) {
-        Ok(None) => None,
-        Ok(Some(Record::Wait(wait))) => Some(format!(
+        Ok(None) => Ok(()),
+        Ok(Some(Record::Wait(wait))) => Err(format!(
             "task {} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended",
             wait.task
         )),
-        _ => Some("the open waits did not read".to_owned()),
+        _ => Err("the open waits did not read".to_owned()),
     }
 }
 

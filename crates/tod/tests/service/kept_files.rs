@@ -94,6 +94,18 @@ pub fn run_keeping(main: &Path, sql: &str) -> usize {
     store.execute(sql, []).expect("the statement runs")
 }
 
+/// Takes the fourth layout step back.
+pub fn step_back(main: &Path) {
+    for sql in [
+        "DROP INDEX record_at_restart_bound",
+        "ALTER TABLE record DROP COLUMN at_restart_bound",
+        "PRAGMA user_version = 3",
+        "UPDATE meta SET layout = 3",
+    ] {
+        run_keeping(main, sql);
+    }
+}
+
 pub struct Laid {
     data: PathBuf,
     files: Files,

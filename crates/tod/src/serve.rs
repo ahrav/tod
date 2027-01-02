@@ -44,8 +44,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-use tod_core::records::Cost;
 #[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
@@ -62,8 +60,6 @@ use self::{
     host::HostFns,
     run::{StopAsked, Wait, Wake},
 };
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-use crate::triage::judgment::Rule;
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 
@@ -323,7 +319,7 @@ pub fn entry(
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 type Configured = (
     Option<agent::Agent>,
-    Option<(Cost, Rule)>,
+    Option<agent::Ruled>,
     Vec<projects::Project>,
 );
 

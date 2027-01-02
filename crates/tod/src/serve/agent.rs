@@ -39,6 +39,7 @@ const _: () = assert!(super::run::LIMITS.turns > TRIAGE_REQUESTS);
 /// `output`, `projects`, `triage`, `replay`.
 pub type Names = [Option<OsString>; 12];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
+pub type Ruled = (Cost, Rule);
 
 #[cfg(not(feature = "agent"))]
 pub use std::convert::{Infallible as Launch, Infallible as UnitDirectory, Infallible as Values};
@@ -93,13 +94,11 @@ const NINE: [&str; 9] = [
 
 /// `ruled` returns `Ok(None)` where `triage` and `replay` are both `None`. With `triage` set it takes `cap` and `replay`,
 /// and refuses each other name of `NINE`.
-pub fn ruled(names: &Names) -> Result<Option<(Cost, Rule)>, String> {
+pub fn ruled(names: &Names) -> Result<Option<Ruled>, String> {
     let [.., triage, replay] = names;
     if triage.is_none() {
-        return match replay {
-            Some(_) => Err("agent: TOD_REPLAY: without TOD_TRIAGE".to_owned()),
-            None => Ok(None),
-        };
+        let alone = || "agent: TOD_REPLAY: without TOD_TRIAGE".to_owned();
+        return replay.as_ref().map_or(Ok(None), |_| Err(alone()));
     }
     needed("TOD_TRIAGE", triage, |text| (text == "rule").then_some(()))?;
     let mut set = NINE.iter().zip(names).filter(|(_, value)| value.is_some());
@@ -107,7 +106,8 @@ pub fn ruled(names: &Names) -> Result<Option<(Cost, Rule)>, String> {
         return Err(format!("agent: TOD_TRIAGE: beside {name}"));
     }
     let cap = needed(CAP, &names[4], count)?;
-    let line = |_| needed("TOD_REPLAY", replay, template);
+    let line = |own: &OsString| own.to_str().and_then(template);
+    let line = |own| line(own).ok_or_else(|| unformed("TOD_REPLAY"));
     let replay = replay.as_ref().map(line).transpose()?;
     Ok(Some((Cost::from_billionths(cap.get()), Rule { replay })))
 }
@@ -127,7 +127,11 @@ fn needed<T>(name: &str, value: &Option<OsString>, form: Form<T>) -> Result<T, S
     let value = value.as_ref().ok_or_else(absent)?;
     let admitted = |text: &&str| !text.contains('\0') && !text.contains(NO_UNIT);
     let formed = value.to_str().filter(admitted).and_then(form);
-    formed.ok_or_else(|| format!("agent: {name}: outside its form"))
+    formed.ok_or_else(|| unformed(name))
+}
+
+fn unformed(name: &str) -> String {
+    format!("agent: {name}: outside its form")
 }
 
 fn count(text: &str) -> Option<NonZeroU64> {

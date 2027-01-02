@@ -1,338 +1,240 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::Path;
-use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::{collections::BTreeMap, fs, net::SocketAddr, process::Stdio, time::Instant};
+use std::{path::Path, process::Command};
 
-use serde_json::Value;
 use tod::serve::agent::{Names, ruled};
-use tod::serve::layout::{AGENT, Layout, SINK};
-use tod::serve::run::Woke;
-use tod::serve::stop::Stop;
-use tod::serve::{Host, Stops};
-use tod_core::ports::failure_bundles::finding;
-use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
-use tod_core::records::{
-    CancelRule, CorrelationId, Event, Scope, Serves, Task, TaskId, Timestamp, Trigger, Wait,
-    WaitState,
-};
-use tod_core::trace::TraceLabel;
+use tod::serve::layout::SINK;
+use tod_core::ports::{failure_bundles::finding, record_store::*};
+use tod_core::records::*;
 
-use super::support::{self, Case, Keys, LINE, START, StandIn, StoreClock, by_rule};
+use super::service::kept_files::{Laid, close_keeping, run_keeping, step_back};
+use super::support::{twelve::*, *};
 
-const SHOWN: &str = "cargo run --release --locked --bin tod-sim -- --seed {seed}";
-const EMPTY: &str = r#"{"v":1,"feed":"dst","id":"empty","body":null}"#;
-const NAMES: &str = "TOD_AGENT TOD_AGENT_ENV TOD_UNIT_WRAP TOD_MODEL TOD_SPEND_CAP \
-    TOD_MODEL_REGIONS TOD_REGION_UNITS TOD_PRICE_IN TOD_PRICE_OUT TOD_PROJECTS TOD_TRIAGE TOD_REPLAY";
+/// `SHOWN` holds the seed's place twice, two words that stand in a bundle and a name that the agent's values may not hold.
+const SHOWN: &str = "env -u TOD_SESSION_TEST_NO_UNIT run {build} --seed {seed} {invariant} {seed}";
 
-fn bundle(id: &str, seed: u64) -> String {
-    let body = format!(r#"{{"build":"b;ls","seed":{seed},"invariant":"i","artifacts":[]}}"#);
-    format!(r#"{{"v":1,"feed":"dst","id":"{id}","body":{body}}}"#)
+/// The first report of the delivery `key` in the form of `judgments`, with `replay` behind the member `by`.
+fn report(key: &str, of: Of, replay: &str) -> String {
+    let payload = hex(ContentHash::of(bundle(key, of).as_bytes()).as_bytes());
+    let (build, seed, invariant) = of;
+    let own = finding(build, seed, invariant).expect("a finding");
+    format!(
+        r#"{{"verdict":"new","v":1,"delivery":{{"key":"{key}","event":"","payload":"{payload}"}},"finding":"{own}","observed":{{"build":"{build}","seed":{seed},"invariant":"{invariant}"}},"reproduction":null,"suspected_cause":null,"by":"rule"{replay}}}"#
+    )
 }
 
-fn keys() -> &'static Keys {
-    static KEYS: OnceLock<Keys> = OnceLock::new();
-    KEYS.get_or_init(support::keys)
+/// `built` is `tod serve` of the built binary under `names`, in a mount namespace of its own where the stand-in lies at
+/// the path of the platform's client.
+fn built(root: &Path, stand_in: &StandIn, names: &Names) -> Command {
+    const MOUNTED: &str = r#"mount -n --bind "$0" /usr/bin/aws && echo mounted && exec "$@""#;
+    let mut start = Command::new("unshare");
+    start.args(["--user", "--map-root-user", "--mount", "sh", "-c", MOUNTED]);
+    start.arg(stand_in.program()).arg(env!("CARGO_BIN_EXE_tod"));
+    start.arg("serve").args(LINE).current_dir(root);
+    let tls = ["TOD_TLS_KEY", "TOD_TLS_CERT", "TOD_FRONT_CERT"].into_iter();
+    start.envs(tls.zip([KEY, CHAIN, ANCHOR]));
+    name(&mut start, names);
+    start
 }
 
-fn posts(bodies: &[String]) {
-    let client = support::client(keys(), true);
-    for body in bodies {
-        let post = support::post("/v1/intake", body.as_bytes());
-        let answer = support::exchange(support::listeners()[0].into(), &client, &post);
-        assert_eq!(support::parts(&answer).0, "HTTP/1.1 202 Accepted");
-    }
-}
+struct Up(Child, SocketAddr, Keys, StandIn);
 
-fn host(mut phases: Vec<Vec<String>>, stops: Stops) -> Host {
-    let wait = Box::new(move |_| match phases.pop() {
-        Some(bodies) => {
-            posts(&bodies);
-            Woke::Again
+impl Up {
+    fn start(case: &Case, names: &Names) -> Option<Self> {
+        let (keys, mut stand_in) = (keys(), StandIn::new());
+        stand_in.serve(&keys);
+        let mut start = built(case.root(), &stand_in, names);
+        start.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = Child::start(start, "built");
+        if child.read_line(OUT, "mounted").is_err() {
+            waived("client-mount", "no stand-in mounts at the client's path");
+            return None;
         }
-        None => Woke::Done,
-    });
-    support::host(&StoreClock::at(START), wait, stops)
-}
+        let address = child.address().expect("the start line");
+        Some(Self(child, address, keys, stand_in))
+    }
 
-fn entry(root: &Path, host: Host, names: Names) -> u8 {
-    let (stand_in, references) = (StandIn::serving(keys()), support::references());
-    let client = stand_in.program();
-    tod::serve::entry(support::line(), root, host, references, client, names)
-}
-
-/// Each entry pairs an operation's id with its judgment, in the sink's order.
-fn lines(layout: &Layout) -> Vec<(String, String)> {
-    let sink = fs::read_to_string(layout.data().join(SINK)).expect("the sink's lines");
-    let read = |line: &str| {
-        let line: Value = serde_json::from_str(line).expect("a line of the sink");
-        let [key, digits] = ["key", "payload"].map(|name| line[name].as_str().expect("a text"));
-        let byte = |at| u8::from_str_radix(&digits[at..at + 2], 16).expect("two digits");
-        let bytes = (0..digits.len()).step_by(2).map(byte).collect();
-        (key.to_owned(), String::from_utf8(bytes).expect("UTF-8"))
-    };
-    sink.lines().map(read).collect()
-}
-
-/// The children of this process's threads, and the minor faults of the children that it waited for.
-fn children() -> String {
-    let threads = fs::read_dir("/proc/self/task").expect("the threads");
-    let of = |thread: std::io::Result<fs::DirEntry>| thread.expect("a thread").path();
-    let live = threads.map(|thread| fs::read_to_string(of(thread).join("children")));
-    let live: String = live.map(Result::unwrap_or_default).collect();
-    let stat = fs::read_to_string("/proc/self/stat").expect("the process's stat");
-    let fields = stat.rsplit_once(')').expect("the command's end").1;
-    let waited = fields.split_ascii_whitespace().nth(8);
-    format!("{live}waited {}", waited.expect("cminflt"))
-}
-
-#[test]
-fn the_rule_reports_each_key_once_and_starts_nothing() {
-    for replay in [Some(SHOWN), None] {
-        let case = Case::new("rule-alone");
-        let first = (1..=5).map(|seed| bundle(&format!("new-{seed}"), seed));
-        let again = (1..=6).map(|at| bundle(&format!("again-{at}"), at % 5 + 1));
-        let phases = vec![again.chain([EMPTY.to_owned()]).collect(), first.collect()];
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let passes = Arc::clone(&seen);
-        let stops = support::stops(move |stop| {
-            if let Stop::Stepped(_) = stop {
-                passes.lock().expect("the readings").push(children());
-            }
+    /// Posts `bodies` and returns once the sink holds `count` lines and no delivery is pending.
+    fn judges(&mut self, case: &Case, bodies: impl Iterator<Item = String>, count: usize) {
+        let (at, client) = (self.1, client(&self.2, true));
+        for body in bodies {
+            let answer = exchange(at, &client, &post("/v1/intake", body.as_bytes()));
+            assert_eq!(parts(&answer).0, "HTTP/1.1 202 Accepted");
+        }
+        let sink = case.layout().data().join(SINK);
+        self.0.until("the last task's end", || {
+            let text = fs::read_to_string(&sink).expect("the sink");
+            let health = document(&exchange(at, &client, &admitted()));
+            let rests = health["sources"][0]["pending"] == 0 && health["leases_held"] == 0;
+            text.matches('\n').count() == count && rests
         });
-        let names = by_rule(None, replay);
-        assert_eq!(entry(case.root(), host(phases, stops), names), 0);
-        let seen = seen.lock().expect("the readings").clone();
-        assert!(seen.iter().all(|one| *one == seen[0]), "{seen:?}");
-        let own = std::env::current_exe().expect("the test binary");
-        let listed = Command::new(own).arg("--list").output();
-        assert!(listed.expect("a child").status.success());
-        assert_ne!(children(), seen[0], "the control");
+    }
 
-        let layout = case.layout();
-        assert!(!layout.tod().join(AGENT).exists());
-        let records = support::open_records(&layout, &StoreClock::at(START));
-        support::ended(&records, 12);
-        assert_eq!(support::rows(&records, RecordKind::Spend), []);
-        let asks = |row: &Record| matches!(row, Record::TraceEntry(one) if one.kind == TraceLabel::Request.kind());
-        let trace = support::rows(&records, RecordKind::TraceEntry);
-        assert!(!trace.iter().any(asks), "a provider call");
-        let named = |event: Event| (event.delivery_id.key().as_str().to_owned(), event);
-        let events = support::events(&records).into_iter().map(named);
-        let events: BTreeMap<_, _> = events.collect();
-        let (mut reports, mut judged) = (BTreeMap::new(), BTreeSet::new());
-        for (operation, line) in lines(&layout) {
-            let read: Value = serde_json::from_str(&line).expect("a judgment");
-            let key = read["delivery"]["key"].as_str().expect("a key");
-            assert_eq!(events[key].delivery_id.source().as_str(), "triage");
-            assert!(judged.insert(key.to_owned()), "two lines of {key}");
-            if let Some(seed) = key.strip_prefix("new-") {
-                let own = finding("b;ls", seed.parse().expect("a seed"), "i").expect("a finding");
-                let payload = support::hex(events[key].payload_hash.as_bytes());
-                let shown =
-                    replay.map(|line| format!(r#","replay":"{}""#, line.replace("{seed}", seed)));
-                let expected = format!(
-                    r#"{{"verdict":"new","v":1,"delivery":{{"key":"{key}","event":"{}","payload":"{payload}"}},"finding":"{own}","observed":{{"build":"b;ls","seed":{seed},"invariant":"i"}},"reproduction":null,"suspected_cause":null,"by":"rule"{}}}"#,
-                    events[key].id,
-                    shown.unwrap_or_default()
-                );
-                assert_eq!(line, expected);
-                reports.insert(own.to_string(), operation);
-                continue;
-            }
-            assert_eq!((read.get("by"), read.get("replay")), (None, None), "{line}");
-            if key == "empty" {
-                assert_eq!([&read["verdict"], &read["ground"]], ["quiet", "empty"]);
-            } else {
-                let own = &reports[read["finding"].as_str().expect("a finding")];
-                let cited = &read["repeats"]["operation"];
-                assert_eq!([&read["verdict"], cited], ["repeat", own]);
-            }
-        }
-        assert!(judged.iter().eq(events.keys()), "{judged:?}");
-        assert_eq!(reports.len(), 5);
-        drop(records);
-        case.finish();
+    /// The live children of the process, a space and the minor faults of the children that it waited for.
+    fn children(&self) -> String {
+        let of = Path::new("/proc").join(self.0.id().to_string());
+        let threads = fs::read_dir(of.join("task")).expect("the threads");
+        let own = threads.map(|thread| fs::read_to_string(thread?.path().join("children")));
+        let live: String = own.collect::<Result<_, _>>().expect("the children");
+        let stat = fs::read_to_string(of.join("stat")).expect("the process's stat");
+        let (_, fields) = stat.rsplit_once(')').expect("the command's end");
+        let waited = fields.split_whitespace().nth(8).expect("cminflt");
+        format!("{live} {waited}")
+    }
+
+    /// The service ends at status 0 behind a stop signal, and its client was started for the three references alone.
+    fn stop(mut self) -> Ran {
+        assert!(self.0.signal(SIGTERM));
+        let ran = self.0.ended();
+        assert!(ran.status.success(), "{ran:?}");
+        assert_eq!(self.3.order(), [KEY, CHAIN, ANCHOR]);
+        ran
     }
 }
 
 #[test]
-fn a_setting_that_the_rule_does_not_take_ends_the_start_with_one_line_ahead_of_any_path() {
-    let keys: Vec<_> = NAMES.split(' ').collect();
-    let with = |changes: &[(usize, Option<&str>)]| {
-        let mut names = by_rule(None, None);
-        for (at, value) in changes {
-            names[*at] = value.map(Into::into);
-        }
-        names
+fn the_built_binary_reports_each_key_once_and_starts_nothing() {
+    let (case, names) = (Case::new("rule-built"), by_rule(None, Some(SHOWN)));
+    let Some(mut up) = Up::start(&case, &names) else {
+        return case.finish();
     };
-    let form = |at: usize| format!("{}: outside its form", keys[at]);
-    let long = format!("{{seed}}{}", "x".repeat(507));
-    let forms = [
-        (10, "agent"),
-        (10, ""),
-        (4, "0"),
-        (9, "acme"),
-        (11, "run --seed 7"),
-    ];
-    let lines = [(11, "{seed}\n"), (11, "{seed} \u{e9}"), (11, &long)];
-    let forms = forms.into_iter().chain(lines);
-    let mut rows: Vec<_> = forms
-        .map(|(at, text)| (with(&[(at, Some(text))]), form(at)))
-        .collect();
-    for at in (0..9).filter(|at| *at != 4) {
-        let found = format!("TOD_TRIAGE: beside {}", keys[at]);
-        rows.push((with(&[(at, Some(""))]), found));
+    let (begun, sent) = (up.children(), twelve([""; 2]));
+    assert!(begun.starts_with(' ') && begun != " 0", "{begun}");
+    for (part, count) in [(&sent[..5], 5), (&sent[5..], 12)] {
+        up.judges(&case, part.iter().map(|(_, body)| body.clone()), count);
     }
-    let alone = with(&[(4, None), (10, None), (11, Some(SHOWN))]);
-    rows.push((alone, "TOD_REPLAY: without TOD_TRIAGE".to_owned()));
-    rows.push((with(&[(4, None)]), "TOD_SPEND_CAP: absent".to_owned()));
-    for (names, found) in rows {
-        let case = Case::new("rule-setting");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
-        command.arg("serve").args(LINE).current_dir(case.root());
-        command.envs(
-            keys.iter()
-                .zip(names)
-                .filter_map(|(name, value)| Some((name, value?))),
-        );
-        let ran = support::ran_with(command, "tod", "");
-        let line = format!("tod serve: agent: {found}\n");
-        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-        assert_eq!(support::listing(case.root()), [], "{found}");
-        case.finish();
+    assert_eq!(up.children(), begun, "no child behind the start");
+    assert!(up.stop().stderr.is_empty());
+    let (layout, clock) = (case.layout(), StoreClock::at(START));
+    let records = open_records(&layout, &clock);
+    ended(&records, 12);
+    unstarted(&records, &layout);
+    let judged = judgments(&records, &layout);
+    stands(&judged);
+    for (at, of) in KEYS.into_iter().enumerate() {
+        let line = SHOWN.replace("{seed}", &of.1.to_string());
+        let own = report(&at.to_string(), of, &format!(r#","replay":"{line}""#));
+        assert_eq!(judged[&at.to_string()], own);
     }
-    assert!(ruled(&with(&[(11, Some(&long[..512]))])).is_ok());
-}
-
-const REFUSED: &str =
-    "rule::a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_unchanged";
-
-#[test]
-fn a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_unchanged() {
-    let started = |root: &Path, cap: &str, projects| {
-        let mut names = by_rule(projects, None);
-        names[4] = Some(cap.into());
-        entry(root, host(Vec::new(), support::no_stops()), names)
-    };
-    if let Some((cap, projects)) = support::role() {
-        let root = std::env::current_dir().expect("the case's root");
-        let projects = projects.first().and_then(|word| word.to_str());
-        std::process::exit(started(&root, &cap, projects).into());
-    }
-    let (case, project) = (Case::new("rule-refused"), "acme/alpha:5");
-    assert_eq!(started(case.root(), "9", Some(project)), 0);
-    let layout = case.layout();
-    let opened = || support::open_records(&layout, &StoreClock::at(START));
-    let refused = |cap, projects: &[&str], found: &str| {
-        let before = support::versioned(&opened());
-        let ran = support::ran_with(support::rerun(REFUSED, cap, case.root(), projects), cap, "");
-        let records = layout.data().join("records");
-        let line = format!("tod serve: stores: {}: {found}\n", records.display());
-        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-        assert_eq!(ran.status.code(), Some(1));
-        assert_eq!(support::versioned(&opened()), before);
-    };
-    refused(
-        "8",
-        &[project],
-        "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9",
-    );
-    refused(
-        "9",
-        &[],
-        "TOD_PROJECTS lacks acme/alpha:5, which the root holds",
-    );
-
-    let scopes = support::rows(&opened(), RecordKind::Scope).into_iter();
-    let child = |row| match row {
-        Record::Scope(scope) => Some(scope).filter(|scope: &Scope| scope.parent.is_some()),
-        _ => None,
-    };
-    let own = scopes
-        .filter_map(child)
-        .next()
-        .expect("the project's scope");
-    let (home, at) = (own.compartment, Timestamp::from_millis(START));
-    let (task, job) = (
-        TaskId::mint(at, 7).expect("an id"),
-        CorrelationId::mint(at, 8),
-    );
-    let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
-    let job = job.expect("an id");
-    let mut wait = Wait::new(
-        job,
-        task,
-        on,
-        Timestamp::from_millis(START + 9),
-        rule,
-        own.id,
-        home,
-        at,
-    );
-    let row = Task::new(task, Serves::Goal, own.id, home, at);
-    let held = Transaction::new().put(Record::Task(row), Expect::Absent);
-    let held = held.put(Record::Wait(wait.clone()), Expect::Absent);
-    opened().commit(held).expect("a task behind an open wait");
-    refused(
-        "9",
-        &[project],
-        &format!(
-            "task {task} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended"
-        ),
-    );
-    wait.state = WaitState::Cancelled;
-    let ended = Transaction::new().put(Record::Wait(wait), Expect::Version(1));
-    opened().commit(ended).expect("the wait's end");
-    assert_eq!(started(case.root(), "9", Some(project)), 0);
+    drop(records);
     case.finish();
 }
 
 #[test]
 fn each_of_86_bundles_posted_with_no_wait_for_a_judgment_is_reported() {
-    let case = Case::new("rule-burst");
-    let bodies = (0..86).map(|seed| bundle(&seed.to_string(), seed));
-    let mut host = host(vec![bodies.collect()], support::no_stops());
-    let reads = Arc::new(Mutex::new([None; 2]));
-    let clock = Arc::clone(&reads);
-    host.stops = support::stops(move |stop| {
-        let [first, last] = &mut *clock.lock().expect("the readings");
-        match stop {
-            Stop::Appended => _ = first.get_or_insert_with(Instant::now),
-            Stop::Stepped(stepped) if !stepped.idle() => *last = Some(Instant::now()),
-            _ => {}
-        }
-    });
-    assert_eq!(entry(case.root(), host, by_rule(None, Some(SHOWN))), 0);
-    let [first, last] = reads
-        .lock()
-        .expect("the readings")
-        .map(|at| at.expect("a reading"));
-    println!(
-        "{:?} from the first post to the last report's end",
-        last - first
-    );
-    let judged = lines(&case.layout());
-    assert!(
-        judged
-            .iter()
-            .all(|(_, line)| line.starts_with(r#"{"verdict":"new""#))
-    );
-    let keys: BTreeSet<_> = judged.iter().map(|(key, _)| key).collect();
-    assert_eq!((judged.len(), keys.len()), (86, 86), "one report a key");
+    let (case, names) = (Case::new("rule-burst"), by_rule(None, None));
+    let Some(mut up) = Up::start(&case, &names) else {
+        return case.finish();
+    };
+    let own = |seed: u64| (seed.to_string(), ("b", seed, "i"));
+    let (bodies, begun) = ((0..86).map(own), Instant::now());
+    up.judges(&case, bodies.map(|(key, of)| bundle(&key, of)), 86);
+    println!("{:?} from the first post to the last end", begun.elapsed());
+    up.stop();
+    let records = open_records(&case.layout(), &StoreClock::at(START));
+    let told = |(key, of): (String, Of)| (key.clone(), report(&key, of, ""));
+    let expected: BTreeMap<_, _> = (0..86).map(own).map(told).collect();
+    assert_eq!(judgments(&records, &case.layout()), expected);
+    drop(records);
     case.finish();
 }
 
-/// `Rule::line` writes the digits of `seed` at each `{seed}`, and the bundle's other words stay out of `replay`.
 #[test]
-fn a_line_takes_the_digits_of_the_seed_at_each_place_and_no_word_of_the_sender() {
-    let (case, line) = (Case::new("rule-line"), "{seed} {build} {invariant} {seed}");
-    let host = host(vec![vec![bundle("new", u64::MAX)]], support::no_stops());
-    assert_eq!(entry(case.root(), host, by_rule(None, Some(line))), 0);
-    let judged = &lines(&case.layout())[0].1;
-    let shown = line.replace("{seed}", "18446744073709551615");
-    assert!(judged.ends_with(&format!(r#""replay":"{shown}"}}"#)));
+fn a_setting_that_the_rule_does_not_take_ends_the_start_with_one_line_ahead_of_any_path() {
+    let with = |at: usize, value: Option<&str>| {
+        let mut names = by_rule(None, None);
+        names[at] = value.map(Into::into);
+        names
+    };
+    let long = format!("{{seed}}{}", "x".repeat(507));
+    let lines = ["run --seed 7", "{seed}\n", "{seed} \u{e9}", &long];
+    let forms = [(10, "agent"), (10, ""), (4, "0"), (9, "acme")].into_iter();
+    for (at, text) in forms.chain(lines.map(|line| (11, line))) {
+        let found = format!("{}: outside its form", NAMES[at]);
+        refused_start(&with(at, Some(text)), &found);
+    }
+    for at in (0..9).filter(|at| *at != 4) {
+        let found = format!("TOD_TRIAGE: beside {}", NAMES[at]);
+        refused_start(&with(at, Some("")), &found);
+        refused_start(&with(at, Some("set")), &found);
+    }
+    let mut alone = Names::default();
+    alone[11] = Some(SHOWN.into());
+    refused_start(&alone, "TOD_REPLAY: without TOD_TRIAGE");
+    refused_start(&with(4, None), "TOD_SPEND_CAP: absent");
+    assert!(ruled(&with(11, Some(&long[..512]))).is_ok());
+}
+
+/// The sink holds a part line and the record store's log holds frames at each refused start. A start over an open wait
+/// has no key reference.
+#[test]
+fn a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_each_file_kept() {
+    let (case, project) = (Case::new("rule-refused"), Some("acme/alpha:5"));
+    let (layout, clock) = (case.layout(), StoreClock::at(START));
+    let records = layout.data().join(tod::stores::RECORDS);
+    let main = records.join(tod_store_sqlite::FILE_NAME);
+    let refused = |names: &Names, key: bool, found: &str| {
+        run_keeping(&main, "UPDATE meta SET id = id");
+        let line = format!("stores: {}: {found}", records.display());
+        Laid::of(&case).refuses_two_starts(&case, &line, || {
+            let stand_in = StandIn::serving(&keys());
+            let mut start = built(case.root(), &stand_in, names);
+            if !key {
+                start.env_remove("TOD_TLS_KEY");
+            }
+            ran_with(start, "refused", "")
+        });
+    };
+    let Some(up) = Up::start(&case, &by_rule(project, None)) else {
+        return case.finish();
+    };
+    up.stop();
+    fs::write(layout.data().join(SINK), br#"{"key":"torn"#).expect("a part line");
+    let mut other = by_rule(project, None);
+    other[4] = Some("8".into());
+    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
+    refused(&other, true, found);
+    let found = "TOD_PROJECTS lacks acme/alpha:5, which the root holds";
+    refused(&by_rule(None, None), true, found);
+
+    let store = open_records(&layout, &clock);
+    let own = rows(&store, RecordKind::Scope).into_iter();
+    let mut own = own.filter_map(|row| match row {
+        Record::Scope(scope) => scope.parent.map(|_| (scope.id, scope.compartment)),
+        _ => None,
+    });
+    let (own, home) = own.next().expect("the project's scope");
+    let at = Timestamp::from_millis(START);
+    let task = TaskId::mint(at, 7).expect("an id");
+    let job = CorrelationId::mint(at, 8).expect("an id");
+    let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let mut wait = Wait::new(job, task, on, at, rule, own, home, at);
+    let row = Record::Task(Task::new(task, Serves::Goal, own, home, at));
+    let held = Transaction::new().put(row, Expect::Absent);
+    let held = held.put(Record::Wait(wait.clone()), Expect::Absent);
+    store.commit(held).expect("a task behind an open wait");
+    close_keeping(&records, store);
+    fs::remove_dir_all(layout.client()).expect("the client's home goes");
+    let more = by_rule(Some("acme/alpha:5 acme/beta:1:second"), None);
+    let (stood, kind) = (Laid::of(&case), RecordKind::Wait.code());
+    let damage = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
+    assert_eq!(run_keeping(&main, &damage), 1);
+    refused(&more, false, "the open waits did not read");
+    stood.lay();
+    let found = format!(
+        "task {task} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended"
+    );
+    refused(&more, false, &found);
+    step_back(&main);
+    refused(&more, false, &found);
+    assert!(!layout.client().exists());
+
+    wait.state = WaitState::Cancelled;
+    let ended = Transaction::new().put(Record::Wait(wait), Expect::Version(1));
+    let ended = open_records(&layout, &clock).commit(ended);
+    ended.expect("the wait's end");
+    let mut up = Up::start(&case, &by_rule(project, None)).expect("a root that serves");
+    let line = format!("tod serve: task {task} ended with no result: host");
+    up.0.line(ERR, &line);
+    up.stop();
     case.finish();
 }

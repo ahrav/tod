@@ -18,7 +18,8 @@ use tod_intake_spool::{IntakeSpool, LOCK_FILE};
 use tod_store_sqlite::SqliteStore;
 
 use super::kept_files::{
-    Laid, age, close_keeping, files, is_aged, killed_at_its_first_wait, lay, run_keeping, word,
+    Laid, age, close_keeping, files, is_aged, killed_at_its_first_wait, lay, run_keeping,
+    step_back, word,
 };
 use crate::support::{self, Case, LINE, START, StoreClock};
 
@@ -279,14 +280,7 @@ fn a_start_runs_a_pending_layout_step_ahead_of_its_refusal() {
     let case = two_lives("refused-layout", RECORDS);
     let records = data(&case).join(RECORDS);
     let main = records.join(tod_store_sqlite::FILE_NAME);
-    for sql in [
-        "DROP INDEX record_at_restart_bound",
-        "ALTER TABLE record DROP COLUMN at_restart_bound",
-        "PRAGMA user_version = 3",
-        "UPDATE meta SET layout = 3",
-    ] {
-        run_keeping(&main, sql);
-    }
+    step_back(&main);
     let start = || {
         let ran = support::spawn("child", crate::CHILD, case.root(), &LINE);
         (ran.status.code(), crate::stderr(&ran))

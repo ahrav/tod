@@ -693,6 +693,7 @@ fn guarded() {
 
 mod sv_02_args_refused_line {
     use super::*;
+    use crate::parent_arms::READS;
 
     const REQUIRED: [&str; 8] = [
         "--mode",
@@ -933,33 +934,6 @@ mod sv_02_args_refused_line {
             }
         }
     }
-
-    /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 20] = [
-        ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
-        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_REGION\")"),
-        (
-            "src/main.rs",
-            "std::env::var_os(\"TOD_SESSION_TEST_NO_UNIT\")",
-        ),
-        ("src/main.rs", "std::env::var_os(\"TOD_TLS_KEY\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_TLS_CERT\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_CERT\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_AGENT\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_AGENT_ENV\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_UNIT_WRAP\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_MODEL\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_SPEND_CAP\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_MODEL_REGIONS\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_REGION_UNITS\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_IN\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_PRICE_OUT\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_PROJECTS\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_TRIAGE\")"),
-        ("src/main.rs", "std::env::var_os(\"TOD_REPLAY\")"),
-    ];
 
     fn two_arms(text: &str) -> bool {
         crate::parent_arms::two_arms(&outside_tests(text))

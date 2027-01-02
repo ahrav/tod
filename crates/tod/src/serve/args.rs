@@ -1,11 +1,8 @@
 use std::ffi::OsString;
 use std::net::Ipv4Addr;
 
-use tod_core::records::Cost;
-
-use super::agent::{Agent, OnLaunch};
+use super::agent::{Agent, OnLaunch, Ruled};
 use super::projects::Project;
-use crate::triage::judgment::Rule;
 
 pub const USAGE: &str = "usage: tod serve --mode shadow [--bind ADDRESS] --port PORT --destination private --region REGION [--secret NAME]";
 
@@ -52,7 +49,7 @@ pub struct Args {
     region: Region,
     secret: Option<Reference>,
     pub agent: Option<(Agent, OnLaunch)>,
-    pub rule: Option<(Cost, Rule)>,
+    pub rule: Option<Ruled>,
     #[cfg_attr(
         not(all(feature = "host-os", feature = "listener-https")),
         allow(dead_code, reason = "`wire` and `served` alone read the projects")

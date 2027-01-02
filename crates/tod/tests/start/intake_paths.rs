@@ -233,10 +233,22 @@ impl Service {
         launch: fn(usize, tod::serve::agent::Launch) -> tod::serve::agent::Launch,
         phases: Vec<Phase<'static>>,
     ) -> [usize; 3] {
+        let host = |keys: &Keys| (configured::wait(keys, phases), support::no_stops());
+        self.road(false, projects, launch, host)
+    }
+
+    /// `road` is `sessions` with the host's wait and stop points, by the rule where `rule` is set.
+    fn road(
+        &self,
+        rule: bool,
+        projects: Option<&str>,
+        launch: fn(usize, tod::serve::agent::Launch) -> tod::serve::agent::Launch,
+        host: impl FnOnce(&Keys) -> (tod::serve::run::Wait, Stops),
+    ) -> [usize; 3] {
         let (keys, count) = (support::keys(), Arc::new(AtomicUsize::new(0)));
         let (client, counted) = (Client::new(&keys), Arc::clone(&count));
-        let wait = configured::wait(&keys, phases);
-        let mut host = support::host(&self.clock, wait, support::no_stops());
+        let (wait, stops) = host(&keys);
+        let mut host = support::host(&self.clock, wait, stops);
         let on_launch: OnLaunch = Arc::new(move |own| {
             launch(
                 counted.fetch_add(1, Ordering::SeqCst),
@@ -244,12 +256,16 @@ impl Service {
             )
         });
         host.on_launch = on_launch;
-        let mut names = projects.map_or_else(configured::names, names);
         let root = self.case.root();
         let _ = std::fs::remove_file(root.join("ran"));
-        names[0] = Some(program(root).into());
-        names[1] = Some(agent::pairs().join(" ").into());
-        names[6] = Some("1000000".into());
+        let agent = || projects.map_or_else(configured::names, names);
+        let ruled = rule.then(|| support::by_rule(projects, Some("run {seed}")));
+        let mut names = ruled.unwrap_or_else(agent);
+        if !rule {
+            names[0] = Some(program(root).into());
+            names[1] = Some(agent::pairs().join(" ").into());
+            names[6] = Some("1000000".into());
+        }
         assert_eq!(configured::entry(root, host, &client.program(), names), 0);
         let ran = std::fs::read_to_string(root.join("ran")).unwrap_or_default();
         let calls = client.read("calls").lines().count();
@@ -258,17 +274,8 @@ impl Service {
     }
 
     fn lines(&self) -> Vec<String> {
-        let sink = self.case.layout().data().join(tod::serve::layout::SINK);
-        let text = std::fs::read_to_string(sink).expect("the sink's lines");
-        let read = |line: &str| {
-            let line: Value = serde_json::from_str(line).expect("a line of the sink");
-            let digits = line["payload"].as_str().expect("the payload's digits");
-            let bytes = (0..digits.len()).step_by(2);
-            let byte = |at: usize| u8::from_str_radix(&digits[at..at + 2], 16);
-            let bytes: Vec<u8> = bytes.map(|at| byte(at).expect("a byte")).collect();
-            String::from_utf8(bytes).expect("a judgment")
-        };
-        text.lines().map(read).collect()
+        let lines = support::lines(&self.case.layout()).into_iter();
+        lines.map(|(_, line)| line).collect()
     }
 }
 
