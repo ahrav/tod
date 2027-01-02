@@ -347,17 +347,18 @@ The play at `6df62ae314a5` typed the word's command with `"$data"` and the start
 set both forms of the word's command run the same command, and the form with `date -u` reads the same window on a host in
 another zone too (step 7, not played at a start).
 
-**Name the root,** once it has started healthy as configured. Until then the unit sets no `TOD_ROOT`, since a start under
-that name makes no root. From then on an absent `data` says that the disk of the root is not there, and a start with no
-name makes a fresh root over an empty mount point and reads healthy. With `TOD_ROOT` set a start serves the named root
-alone. Read the name once, from this good root, with its unit stopped by step 1, by a start under 32 digits `f`, which no
-root has. Take the `tod` that this unit starts, and a shell in which none of the ten names is set:
+**Name the root** where the deployment wants each later start to serve this root or none, and only once it has started
+healthy as configured. Until then the unit sets no `TOD_ROOT`, since a start under that name makes no root. From then on an
+absent `data` says that the disk of the root is not there, and a start with no name makes a fresh root over an empty mount
+point and reads healthy. Read the name once, from this good root, with its unit stopped by step 1, by a start under 32
+digits `f`, which no root has. Take the `tod` that this unit starts, and a shell in which none of the ten names is set:
 
     : "${data:?}" && (cd "${data%/var/tod/data}" && TOD_ROOT=ffffffffffffffffffffffffffffffff tod serve --mode shadow --port 0 --destination private --region any)
 
 Good end: status 1 with `tod serve: stores: <data>/records: TOD_ROOT differs from the stored root, <id>`. It writes
 nothing. At any other end, stop. Write `<id>` into the deployment's record, off the volume that holds the root, set
-`TOD_ROOT=<id>` in the unit's lines, and start it by step 7. A whole copy of the root keeps the id, so the name does not
+`TOD_ROOT=<id>` in the unit's lines, read it back as "What a start will receive" of point 1 has it, and start the unit by
+step 7: a start passes over a misspelled name. A whole copy of the root keeps the id, so the name does not
 tell which of two copies serves, or how old one is. Two more lines are of the name, and a start that ends with one leaves
 `health.json` as the process before it wrote it: `<path>: absent, and TOD_ROOT names a root that stands`, and `root:
 TOD_ROOT: outside its form`. At the first, and at another `<id>` than the record holds, stop: the disk or the path is not

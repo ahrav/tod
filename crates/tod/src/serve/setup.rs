@@ -282,7 +282,7 @@ fn stored_root(data: &Path) -> Result<ScopeId, String> {
     Ok(root.ok_or(none)?.1.id)
 }
 
-/// `set_up_held` opens the directory whose lease `look` took, `held`, and builds none in its place.
+/// Given `held`, the lease that `look` took, `set_up_held` opens that directory alone. With none it builds an absent `data`.
 pub(super) fn set_up_held(
     layout: &Layout,
     store_clock: &HostClock,

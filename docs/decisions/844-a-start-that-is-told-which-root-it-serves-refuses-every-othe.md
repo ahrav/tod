@@ -14,7 +14,7 @@ answers posts with 202 while the real one stands untouched. A root that another 
    alone. Any other value ends the start at status 1 with `tod serve: root: TOD_ROOT: outside its form`, ahead of any path.
 3. **The look** (`look`, `crates/tod/src/serve/setup.rs`) stands ahead of every step of today's start that reaches the disk.
    `var`, `var/tod` and `data` have to stand as directories of the run's user. It takes the locks of the last two, and the
-   start keeps both to its end: it opens `data` no second time and builds none. By `Rows` of `tod-store-sqlite` it reads the
+   start keeps both to its end: it locks `data` no second time and builds none. By `Rows` of `tod-store-sqlite` it reads the
    cursor of `intake` and then its scope, from the main file and the whole commits of the log, at layouts 2, 3 and 4. It
    opens no handle of the engine. The same id goes on into today's start, which checks all that it checked before.
 4. **A refusal writes nothing:** no byte, no mode and no name. An old `health.json` keeps the word of the process before, and
@@ -39,7 +39,7 @@ intake or its scope does not read as a root scope`. A held root keeps `tod serve
 - A start with no setting still makes a fresh root over an empty mount point. This does not keep the same promise there, and
   the runbook's page of a first configured start says so.
 - An earlier build passes over the setting, so on the way back this does not keep the rule of this file's title.
-- A `var/tod` that its user cannot list ends a named start, where today's start sets its mode first. A refusal changes no
-  mode, by item 4. This touches no promise.
+- A `var` or a `var/tod` whose mode keeps its user out ends a named start, where today's start sets the mode first. A refusal
+  changes no mode, by item 4. This touches no promise.
 - Where the main file and its log are not of one life, the look answers what the engine would, and a refusal can print that
   id. Under a matching name the landed check of entry 493 judges the pair. This touches no promise.
