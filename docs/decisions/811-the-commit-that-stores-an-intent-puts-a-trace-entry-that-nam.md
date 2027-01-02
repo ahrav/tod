@@ -31,7 +31,8 @@ the commit would put. File 190: that the verbs store an entry with its level 2 f
 this kind. File 194 on the planted writer: "a run that failed with `I11.W7` passes", and the switch `no_cause`, which now has
 three values. File 205 on the verbs: "No other verb writes an entry of the causal path", for a step and `request_effect`, and
 "Every entry of this increment holds `Completed` or `Failed` in `outcome`". File 205 on the ids: the third field "here holds 32
-bytes or none". File 725: the 2 of `over_bound`, now 3. File 803: "it holds 18 edits".
+bytes or none". File 725: the 2 of `over_bound`, now 3, and the steps of 63 and 62 effects of its read credit, now 62 and 61.
+File 384: the seed 601 of the shared operation, now 921. File 803: "it holds 18 edits".
 
 Limits.
 
