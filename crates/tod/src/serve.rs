@@ -11,6 +11,7 @@ pub mod host;
 #[cfg(feature = "agent")]
 pub mod launch;
 pub mod layout;
+pub mod losses;
 pub mod peer;
 #[cfg_attr(
     not(all(feature = "host-os", feature = "listener-https")),
@@ -53,6 +54,7 @@ use self::{
     agent::Names,
     endpoints::{Endpoints, Sink},
     health::{HealthFile, Reason, Refusal, Status},
+    losses::LossLog,
     run::{Board, Faults, GateCounts, Stepper},
 };
 #[cfg(feature = "host-os")]
@@ -173,22 +175,13 @@ fn down(health: &mut HealthFile, refusal: Refusal) -> u8 {
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn said(line: impl Display) -> u8 {
-    said_by(line, std::time::Instant::now() + run::IDLE);
-    1
-}
-
-/// `said_by` returns `true` once the whole line is written. It returns `false` when a write fails or `until` passes first.
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn said_by(line: impl Display, until: std::time::Instant) -> bool {
-    if std::time::Instant::now() >= until {
-        return false;
-    }
     let line = format!("tod serve: {line}\n");
     let descriptor = std::io::stderr()
         .as_fd()
         .try_clone_to_owned()
         .map(std::fs::File::from)
         .map(Arc::new);
+    let until = std::time::Instant::now() + run::IDLE;
     let retry = || {
         let left = until.saturating_duration_since(std::time::Instant::now());
         if !left.is_zero() {
@@ -245,7 +238,7 @@ fn said_by(line: impl Display, until: std::time::Instant) -> bool {
                         Err(_) => break,
                     }
                 }
-                return bytes.is_empty();
+                return 1;
             }
         }
     }
@@ -255,31 +248,31 @@ fn said_by(line: impl Display, until: std::time::Instant) -> bool {
         .is_err()
     {
         if !retry() {
-            return false;
+            return 1;
         }
     }
     let (written, acknowledged) = mpsc::channel();
     let writer = move || {
-        let put = match descriptor {
+        let _ = match descriptor {
             Ok(mut file) => file.write_all(line.as_bytes()),
             Err(_) => std::io::stderr().write_all(line.as_bytes()),
         };
         WRITING.store(false, Ordering::Release);
-        let _ = written.send(put.is_ok());
+        let _ = written.send(());
     };
     if std::thread::Builder::new().spawn(writer).is_ok() {
-        let left = until.saturating_duration_since(std::time::Instant::now());
-        acknowledged.recv_timeout(left) == Ok(true)
+        let _ =
+            acknowledged.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
     } else {
         WRITING.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         if let Some((mut file, line)) = regular
             && host::file_limit() == Some(host::UNLIMITED)
         {
-            return file.write_all(line.as_bytes()).is_ok();
+            let _ = file.write_all(line.as_bytes());
         }
-        false
     }
+    1
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
@@ -299,7 +292,7 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::for_projects` fails, `entry` returns the
 /// status of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
 /// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup or the
-/// spawn of the writer thread fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
+/// spawn of `announce` or of `LossLog::start` fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
 /// listener's workers, and returns 1. If `projects::gain_locked` fails for a nonempty list, `entry` passes `down` a `Refusal` of
 /// `Reason::Stores` and returns the status of `down`.
 /// When `args.projects` is nonempty and `Stepper::list_projects` fails, `entry` passes the error to `down` via
@@ -307,6 +300,7 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
 /// When the loop returns 0, `entry` waits up to 100 ms for the writer's confirmation that it flushed the line
 /// and returns 1 if the confirmation is absent; otherwise `entry` returns the status of `run::run`.
+/// Behind the loop, `entry` waits for the lines of `board.log` until `run::IDLE` has passed since the loop's end.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
 pub fn entry(
@@ -403,7 +397,7 @@ fn served(
             verified: read.verified,
         }
     });
-    let board = Board::new(&stepper, &health, wired.opened.spool.clone(), refused);
+    let mut board = Board::new(&stepper, &health, wired.opened.spool.clone(), refused);
     let (clock, entropy) = (ports.clock.clone(), ports.entropy.clone());
     let settled_flag = Arc::new(AtomicBool::new(false));
     let endpoints = Endpoints {
@@ -425,6 +419,10 @@ fn served(
     };
     let announcer = match announce(address) {
         Ok(announcer) => announcer,
+        Err(error) => return listener_down(&mut health, address, error),
+    };
+    board.log = match LossLog::start() {
+        Ok(log) => Some(log),
         Err(error) => return listener_down(&mut health, address, error),
     };
     let records = &*wired.opened.records;
@@ -458,10 +456,12 @@ fn served(
         &mut health,
         &board,
     );
+    let until = std::time::Instant::now() + run::IDLE;
     if status != 0 {
         if let Some(refusal) = faults.named(wired.layout.data()) {
             said(refusal);
         }
+        board.log.map(|log| log.close(until));
         return status;
     }
     let status = if receipt.recv_timeout(Duration::from_millis(100)).is_err() {
@@ -471,6 +471,7 @@ fn served(
         status
     };
     drop(serving);
+    board.log.map(|log| log.close(until));
     if let Some(refusal) = faults.named(wired.layout.data()) {
         let status = run::unhealthy(&mut health);
         said(refusal);
@@ -530,11 +531,6 @@ mod tests {
 
     use super::{STARTED, args, start_under};
     use crate::stores::Scratch;
-
-    #[test]
-    fn a_line_at_its_deadline_starts_no_write() {
-        assert!(!super::said_by("a line", std::time::Instant::now()));
-    }
 
     const CASE: &str = "serve::tests::a_start_whose_core_dumps_cannot_be_ended_ends_at_status_1_and_touches_no_path";
     const CHILD: &str = "core-dumps-child";

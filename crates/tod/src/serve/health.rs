@@ -883,4 +883,46 @@ mod tests {
         let line = file.line(Status::Healthy, None, 1);
         assert!(line.contains(healthy), "the file's word: {line}");
     }
+
+    /// A standing loss gives each document the bytes that an unheld operation gives it.
+    #[test]
+    fn a_standing_loss_gives_each_document_the_bytes_of_an_unheld_operation() {
+        let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
+        let args = args::parse(words.map(Into::into)).expect("the words of a start");
+        let layout = Layout::new(Path::new("/")).expect("a layout");
+        let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1)));
+        let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
+        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
+        let held = [CompartmentId::of(scope)];
+        let unhealthy = Status::Unhealthy(Reason::Stores);
+        for last in [Status::Starting, Status::Healthy, unhealthy] {
+            for (append_failure_kind, unread) in [(None, 0), (None, 1), (Some("full"), 1)] {
+                let figures = Figures {
+                    at_ms: Some(1),
+                    paused: Some(false),
+                    leases_held: 0,
+                    state: "busy",
+                    accepted: Some(1),
+                    pending: Some(0),
+                    oldest_pending_age_ms: None,
+                    append_failure_kind,
+                    append_failure_age_ms: None,
+                    unread: Some(unread),
+                    pending_after_ms: Some(5),
+                    old_work: Some(false),
+                    refused_direct: 0,
+                    refused_verified: 0,
+                    passes: 1,
+                };
+                let sources = [(route::Source::Held, figures)];
+                let [lost, unheld] = [true, false].map(|lost| {
+                    (file.last, file.unheld) = (Some(last), !lost);
+                    file.lost = lost.then(|| "a line".to_owned()).into_iter().collect();
+                    let document = file.listing(&sources, &[], &held).0;
+                    String::from_utf8(document.0).expect("a text")
+                });
+                assert_eq!(lost, unheld, "{last:?}");
+            }
+        }
+    }
 }

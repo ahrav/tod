@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -21,7 +21,8 @@ use tod_core::run::RunRequest;
 use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::{CallKind, LEASE_TERM_MS, RESTART_BOUND, StepEnd, call_note_id};
 use tod_kernel::{
-    EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, StandingAlert, Turn, Worker,
+    EndCause, Kernel, KernelError, Loss, PassKind, RequestKind, RunLimits, StandingAlert, Turn,
+    Worker,
 };
 
 #[path = "support/script.rs"]
@@ -39,10 +40,12 @@ struct Lossy {
     inner: Arc<dyn BlobStore>,
     lost: Mutex<BTreeSet<(CompartmentId, ContentHash)>>,
     unread: Mutex<BTreeSet<(CompartmentId, ContentHash)>>,
+    puts: AtomicUsize,
 }
 
 impl BlobStore for Lossy {
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
         let hash = self.inner.put(compartment, bytes)?;
         locked(&self.lost).remove(&(compartment, hash));
         Ok(hash)
@@ -83,6 +86,7 @@ impl Stage {
             inner: ports.blob_store.clone(),
             lost: Mutex::default(),
             unread: Mutex::default(),
+            puts: AtomicUsize::new(0),
         });
         (ports.record_store, ports.blob_store) = (store.clone(), blobs.clone());
         (ports.destination, ports.clock) = (rig.destination.clone(), rig.ports.ports().clock);
@@ -663,7 +667,7 @@ fn a_loss_holds_its_wait_while_the_wait_is_open_and_the_bytes_are_gone() {
         let mut note = Note::new(id, body, scope, home, at);
         note.sources = vec![Key::Wait(job)];
         stage.rig.put(Record::Note(note));
-        Key::Wait(job)
+        job
     };
     let completion = |state, body| Key::Event(stage.event(task, body, Some(wait(state))));
     let handled = completion(Open, GONE[0]);
@@ -674,64 +678,62 @@ fn a_loss_holds_its_wait_while_the_wait_is_open_and_the_bytes_are_gone() {
     event.status = EventStatus::Handled;
     stage.rig.put(Record::Event(event));
     let again = call(Open, GONE[0]);
-    let Key::Wait(job) = again else {
-        panic!("{again:?}")
-    };
     let instance = stage.rig.ports.compute().provision(task, at).unwrap();
     let sandbox = stage.rig.ports.sandbox();
-    sandbox.submit(instance, job, &[COMMAND_V1]).unwrap();
-    assert_eq!(sandbox.probe(ResourceHandle::Job(job)), Presence::Live);
+    sandbox.submit(instance, again, &[COMMAND_V1]).unwrap();
+    assert_eq!(sandbox.probe(ResourceHandle::Job(again)), Presence::Live);
     stage.lose(&GONE);
-    let unread = [call(Open, b"unread"), completion(Open, b"unread")];
+    let unread = call(Open, b"unread");
+    let unread = [Key::Wait(unread), completion(Open, b"unread")];
     locked(&stage.blobs.unread).insert((home, ContentHash::of(b"unread")));
-    let (held, none) = (Ok(Some((task, at))), Ok(None));
+    let (held, mended, ended) = (Loss::Holds(task, at), Loss::Mended, Loss::Ended);
+    let stored = |state, command| Key::Wait(call(state, command));
+    let alone = Key::Event(stage.event(task, GONE[0], None));
     for (what, key, answer) in [
-        ("an absent command", call(Open, GONE[0]), &held),
-        ("of a job that runs again", again, &held),
-        ("of an ended call", call(TimedOut, GONE[0]), &none),
-        ("a command of other bytes", call(Open, GONE[1]), &none),
-        ("a whole command", call(Open, b"held"), &none),
-        (
-            "a wait with no note of a call",
-            Key::Wait(wait(Open)),
-            &none,
-        ),
-        ("an absent payload", completion(Open, GONE[0]), &held),
-        ("a payload of other bytes", completion(Open, GONE[1]), &held),
-        ("of an ended wait", completion(Completed, GONE[0]), &none),
-        ("of a handled event", handled, &none),
-        ("a whole payload", completion(Open, b"held"), &none),
-        (
-            "an event of no wait",
-            Key::Event(stage.event(task, GONE[0], None)),
-            &none,
-        ),
-        ("a task's key", Key::Task(task), &none),
+        ("an absent command", stored(Open, GONE[0]), held),
+        ("of a job that runs again", Key::Wait(again), held),
+        ("of an ended call", stored(TimedOut, GONE[0]), ended),
+        ("a command of other bytes", stored(Open, GONE[1]), mended),
+        ("a whole command", stored(Open, b"held"), mended),
+        ("a wait with no note", Key::Wait(wait(Open)), mended),
+        ("an absent payload", completion(Open, GONE[0]), held),
+        ("a payload of other bytes", completion(Open, GONE[1]), held),
+        ("of an ended wait", completion(Completed, GONE[0]), ended),
+        ("of a handled event", handled, mended),
+        ("a whole payload", completion(Open, b"held"), mended),
+        ("an event of no wait", alone, mended),
+        ("a task's key", Key::Task(task), mended),
     ] {
-        assert_eq!(stage.kernel.held_by_loss(&key), *answer, "{what}");
+        assert_eq!(stage.kernel.held_by_loss(&key), answer, "{what}");
     }
     for key in unread {
         let answer = stage.kernel.held_by_loss(&key);
-        assert_eq!(answer, Err(KernelError::Unavailable), "{key:?}");
+        assert_eq!(answer, Loss::Unread(Some(task), Some(at)), "{key:?}");
     }
-}
-
-/// A lost completion dates from its event, and a failed read of its wait's row answers an error.
-#[test]
-fn a_lost_completion_dates_from_its_event_and_an_unread_wait_answers_an_error() {
-    let stage = Stage::new();
-    let (task, scope, job) = (stage.task(), stage.rig.scope, stage.rig.correlation());
-    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
-    let (at, home) = (stage.rig.at(), stage.home);
-    let wait = Wait::new(job, task, trigger, at, rule, scope, home, at);
-    stage.rig.put(Record::Wait(wait));
+    let writes = || {
+        let puts = stage.blobs.puts.load(Ordering::SeqCst);
+        let commits = stage.store.commit_attempts().len();
+        (commits, puts, sandbox.submitted().len())
+    };
+    let (job, lost) = (wait(Open), call(Open, GONE[0]));
+    let note = Key::Note(call_note_id(CallKind::Tool, lost, at).unwrap());
     stage.rig.observer().advance(1);
-    let event = stage.event(task, GONE[0], Some(job));
-    stage.lose(&GONE);
-    let (key, since) = (Key::Event(event), stage.rig.event(event).created_at);
-    assert_eq!(stage.kernel.held_by_loss(&key), Ok(Some((task, since))));
-    let (row, failed) = (Key::Wait(job), PortErrorKind::Unavailable);
-    stage.store.fail_get_of(row, failed);
-    let answer = stage.kernel.held_by_loss(&key);
-    assert_eq!(answer, Err(KernelError::Unavailable));
+    let [bound, unbound] = [(); 2].map(|()| stage.event(task, GONE[0], Some(job)));
+    let mut row = stage.rig.event(unbound);
+    row.task = None;
+    let since = row.created_at;
+    stage.rig.put(Record::Event(row));
+    let ahead = writes();
+    assert!(since > at, "each of the two is younger than its wait");
+    for (key, unread, known, onset) in [
+        (Key::Event(bound), Key::Wait(job), Some(task), since),
+        (Key::Event(unbound), Key::Wait(job), None, since),
+        (Key::Wait(lost), note, Some(task), at),
+    ] {
+        stage.store.fail_get_of(unread, PortErrorKind::Unavailable);
+        let asked = [(); 2].map(|()| stage.kernel.held_by_loss(&key));
+        let expected = [Loss::Unread(known, Some(onset)), Loss::Holds(task, onset)];
+        assert_eq!(asked, expected, "{key:?}, unread and read");
+    }
+    assert_eq!(writes(), ahead, "the question writes and sends nothing");
 }

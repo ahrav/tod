@@ -2843,6 +2843,7 @@ mod an_effect_refused_for_a_missing_payload {
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
     use tod::serve::endpoints::{Endpoints, Sink, handler};
+    use tod::serve::losses::LossLog;
     use tod::serve::run::{Faults, Stepper};
     use tod::serve::setup::Opened;
     use tod::serve::wire::{self, Wired};
@@ -2869,9 +2870,20 @@ mod an_effect_refused_for_a_missing_payload {
         client: Arc<rustls::ClientConfig>,
         compute: Arc<dyn Compute>,
         passes: Mutex<Vec<(PassKind, Value)>>,
+        /// Each line that the writer of the lost keys wrote, in its order.
+        log: Mutex<std::sync::mpsc::Receiver<String>>,
     }
 
     impl<M> Watch<M> {
+        /// Waits for the next `count` lines of the log and returns them in the order of their text.
+        fn logged(&self, count: usize) -> Vec<String> {
+            let log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+            let next = |_| log.recv_timeout(support::DEADLINE).expect("a line");
+            let mut lines = Vec::from_iter((0..count).map(next));
+            lines.sort_unstable();
+            lines
+        }
+
         fn unheld(&self) -> Vec<StandingAlert> {
             let mut alerts = self.kernel.status().expect("the fleet's status").alerts;
             alerts.retain(|one| one.alert.kind() == AlertKind::OperationUnheld);
@@ -2970,7 +2982,13 @@ mod an_effect_refused_for_a_missing_payload {
         let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         let faults = Faults::of(&opened, &producer);
         let stepper = Stepper::new(ports.clone(), runner).expect("a worker");
-        let board = support::board(&stepper, &health, &opened.spool);
+        let mut board = support::board(&stepper, &health, &opened.spool);
+        let (line, log) = std::sync::mpsc::channel();
+        let kept = LossLog::over(move |bytes| {
+            let _ = line.send(String::from_utf8_lossy(bytes).into_owned());
+            Ok(bytes.len())
+        });
+        board.log = Some(kept.expect("the writer's thread"));
         let zero = Timestamp::from_millis(0);
         ports.clock = Arc::new(InMemoryClock::new(zero));
         let shown = board.shown.clone();
@@ -2998,6 +3016,7 @@ mod an_effect_refused_for_a_missing_payload {
             client: support::client(&keys, true),
             compute,
             passes: Mutex::default(),
+            log: Mutex::new(log),
         });
         let mut stages = stages(&watch).into_iter();
         let wait = Box::new(move |_| match stages.next() {
@@ -3018,6 +3037,8 @@ mod an_effect_refused_for_a_missing_payload {
         let (wait, stops) = support::guarded_within(spin, wait, stops);
         let status = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!(status, 0, "the loop ends at its last wait");
+        let until = std::time::Instant::now() + support::DEADLINE;
+        assert!(board.log.is_some_and(|log| log.close(until)), "each line");
         drop((serving, lock));
         watch
     }
@@ -3476,12 +3497,9 @@ mod an_effect_refused_for_a_missing_payload {
 
     mod a_loss_beside_an_open_wait {
         use super::*;
-        use tod_core::ports::intake::Arrival;
         use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-        use tod_core::records::{
-            CancelRule, CorrelationId, DeliveryId, Key, Note, Serves, Trigger, Wait, WaitState,
-        };
-        use tod_core::verbs::{CallKind, call_note_id};
+        use tod_core::records::{DeliveryId, Key, WaitState};
+        use unheld::{completion, event, job};
 
         /// These losses are calls with no stored command. Each other one is a pending completion with no stored payload.
         const CALLS: std::ops::RangeInclusive<u128> = 69..=71;
@@ -3502,49 +3520,9 @@ mod an_effect_refused_for_a_missing_payload {
             (TaskId::mint(at(0), task).expect("a task id"), at(ends))
         }
 
-        fn completion(id: &str, nth: u128) -> Arrival {
-            support::arrival(id).with_correlation_id(job(nth))
-        }
-
-        fn job(nth: u128) -> CorrelationId {
-            CorrelationId::mint(at(0), nth).expect("a job's id")
-        }
-
-        fn event(nth: u128) -> EventId {
-            EventId::mint(at(0), nth).expect("an event id")
-        }
-
         fn plant(opened: &Opened, nth: u128) {
-            let (scope, (task, until)) = (support::registered(&*opened.records), placed(nth));
-            let (home, job, now) = (CompartmentId::of(scope), job(nth), at(0));
-            let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
-            let mut wait = Wait::new(job, task, trigger, until, rule, scope, home, now);
-            if nth == ENDED {
-                wait.state = WaitState::TimedOut;
-            }
-            let arrival = completion(&nth.to_string(), nth);
-            let hash = ContentHash::of(arrival.payload());
-            let row = if CALLS.contains(&nth) {
-                let id = call_note_id(CallKind::Tool, job, now).expect("a note id");
-                let mut note = Note::new(id, hash, scope, home, now);
-                note.sources = vec![Key::Wait(job)];
-                Record::Note(note)
-            } else {
-                let delivery = DeliveryId::new(support::source(), arrival.key().clone());
-                let kind = arrival.kind().clone();
-                let mut event = Event::new(event(nth), delivery, kind, hash, scope, home, now);
-                (event.task, event.correlation_id) = (Some(task), Some(job));
-                Record::Event(event)
-            };
-            let mut parked = Task::new(task, Serves::Goal, scope, home, now);
-            parked.state = TaskState::Waiting;
-            let put = |rows: Transaction, row| rows.put(row, Expect::Absent);
-            // A further loss of a task finds the task's row.
-            let _ = opened
-                .records
-                .commit(put(Transaction::new(), Record::Task(parked)));
-            let rows = put(put(Transaction::new(), Record::Wait(wait)), row);
-            opened.records.commit(rows).expect("the rows of the loss");
+            let open = nth != ENDED;
+            unheld::lose(opened, nth, placed(nth), CALLS.contains(&nth), open);
         }
 
         fn provision(watch: &Watch<()>, nth: u128) {
@@ -3553,52 +3531,67 @@ mod an_effect_refused_for_a_missing_payload {
             let _ = made.expect("the instance of the call");
         }
 
-        fn words(nth: u128) -> [String; 3] {
-            let words = match CALLS.contains(&nth) {
-                true => ["command", "wait", &job(nth).to_string()],
-                false => ["payload", "event", &event(nth).to_string()],
+        /// What the log and what `tod status` say of loss `nth`.
+        fn words(nth: u128) -> [String; 2] {
+            let (lost, id, more) = match CALLS.contains(&nth) {
+                true => ("command", format!("wait {}", job(nth)), ""),
+                false => (
+                    "payload",
+                    format!("event {}", event(nth)),
+                    " completion=yes",
+                ),
             };
-            words.map(str::to_owned)
+            let member = id.replace(' ', "=");
+            let log = format!("{lost} missing: {id}");
+            [log, format!("{lost}_missing {member}{more}")]
         }
 
         fn read(watch: &Watch<()>) -> ([Value; 2], Vec<Value>) {
             (told(&watch.health()), unheld_lines(watch))
         }
 
+        fn line(task: TaskId, recorded: &str, reason: &str) -> Value {
+            json!(format!(
+                "alert kind=unheld subject={task} onset_ms={START} recorded={recorded} \
+                 reason={reason} cancel=tod_cancel_through_the_front_or_with_service_stopped"
+            ))
+        }
+
         fn named(losses: impl IntoIterator<Item = u128>) -> ([Value; 2], Vec<Value>) {
-            let line = |nth| {
-                let (task, [lost, kind, id]) = (placed(nth).0, words(nth));
-                json!(format!(
-                    "alert kind=unheld subject={task} onset_ms={START} recorded=no \
-                     reason={lost}_missing {kind}={id} \
-                     cancel=tod_cancel_through_the_front_or_with_service_stopped"
-                ))
-            };
+            let line = |nth| line(placed(nth).0, "no", &words(nth)[1]);
             (degraded(), losses.into_iter().map(line).collect())
+        }
+
+        /// The lines of the log for `losses` in the order of their text.
+        fn lines(case: &Case, losses: impl IntoIterator<Item = u128>) -> Vec<String> {
+            let blobs = case.layout().data().join("blobs");
+            let head = format!("tod serve: {}: ", blobs.display());
+            let line = |nth| format!("{head}{}\n", words(nth)[0]);
+            let mut lines = Vec::from_iter(losses.into_iter().map(line));
+            lines.sort();
+            lines
+        }
+
+        /// The two losses that still stand once each other one has ended, and how the waits ended.
+        fn rest(watch: &Watch<()>) {
+            use WaitState::{Cancelled, Completed, Open, TimedOut};
+            assert_eq!(read(watch), named([68, 71]));
+            let states = [1, 2, 3, 69, 70, 68].map(|nth| {
+                let row = watch.opened.records.get(&Key::Wait(job(nth)));
+                match row.expect("a read").expect("a row").into_record() {
+                    Record::Wait(wait) => wait.state,
+                    other => panic!("{other:?}"),
+                }
+            });
+            let ends = [Completed, Completed, Cancelled, Cancelled, TimedOut, Open];
+            assert_eq!(states, ends);
+            let events = support::events(&*watch.opened.records);
+            let pends = |one: &Event| one.id == event(2) && one.status == EventStatus::Pending;
+            assert!(events.iter().any(pends), "beside its ended wait");
         }
 
         #[test]
         fn each_is_named_until_it_ends_and_a_new_start_names_it_again() {
-            let name = "an_effect_refused_for_a_missing_payload::a_loss_beside_an_open_wait::each_is_named_until_it_ends_and_a_new_start_names_it_again";
-            if support::role().is_none() {
-                let case = Case::new("serve-losses-lines");
-                let child = support::rerun(name, "losses", case.root(), &LINE);
-                let ran = support::ran_with(child, "losses", "");
-                let text = stderr(&ran);
-                assert_eq!(ran.status.code(), Some(0), "{text}");
-                let said = text.lines().filter(|line| line.starts_with("tod serve: /"));
-                let said = said.filter_map(|line| line.split_once("/var/tod/data/blobs: "));
-                let line = |nth| {
-                    let [lost, kind, id] = words(nth);
-                    format!("{lost} missing: {kind} {id}")
-                };
-                let mut named = Vec::from_iter((1..=71).chain([68, 71]).map(line));
-                let mut said = Vec::from_iter(said.map(|(_, line)| line));
-                named.sort();
-                said.sort_unstable();
-                assert_eq!(said, named, "{text}");
-                return case.finish_vacant();
-            }
             let case = Case::new("serve-losses");
             let clock = StoreClock::at(START);
             let runner = InMemoryRunner::default();
@@ -3606,12 +3599,14 @@ mod an_effect_refused_for_a_missing_payload {
             let played = (Arc::new(runner), support::SPIN);
             let plants = |opened: &Opened| (1..=ENDED).for_each(|nth| plant(opened, nth));
             let blobs = case.layout().data().join("blobs");
+            let [ahead, behind] = [1..=68, 69..=71].map(|losses| lines(&case, losses));
+            let again = lines(&case, [68, 71]);
             let stages = |watch: &Arc<Watch<()>>| -> Vec<Stage> {
                 CALLS.for_each(|nth| provision(watch, nth));
                 watch.ran("pause", None);
                 let scope = support::registered(&*watch.opened.records);
                 let file = blobs.join(format!("{scope}.db"));
-                let [paused, all, next, last] = [(); 4].map(|()| Arc::clone(watch));
+                let [paused, all, next, last, later] = [(); 5].map(|()| Arc::clone(watch));
                 let hash = ContentHash::of(completion("68", 68).payload());
                 let stored = move |act| {
                     let ran = support::standing_db(&file).execute(act, [hash.as_bytes()]);
@@ -3622,10 +3617,12 @@ mod an_effect_refused_for_a_missing_payload {
                     Box::new(|| ()),
                     Box::new(move || {
                         assert_eq!(read(&paused), named(1..=68), "under a pause");
+                        assert_eq!(paused.logged(68), ahead, "under a pause");
                         paused.ran("resume", None);
                     }),
                     Box::new(move || {
                         assert_eq!(read(&all), named(1..=71));
+                        assert_eq!(all.logged(3), behind, "each call behind the pause");
                         all.ran("cancel", Some(placed(3).0));
                         let sent = [completion("1", 1), completion("whole", 2)];
                         for arrival in sent {
@@ -3641,22 +3638,20 @@ mod an_effect_refused_for_a_missing_payload {
                         stored("DELETE FROM blob WHERE hash = ?1");
                         next.clock.advance(30_000);
                     }),
-                    Box::new(move || {
-                        assert_eq!(read(&last), named([68, 71]));
-                        let events = support::events(&*last.opened.records);
-                        let second = events.iter().find(|one| one.id == event(2));
-                        let second = second.map(|one| one.status);
-                        assert_eq!(second, Some(EventStatus::Pending), "beside its ended wait");
-                    }),
+                    Box::new(move || rest(&last)),
+                    Box::new(move || rest(&later)),
                 ]
             };
-            drop(looped_over(&case, &clock, played.clone(), plants, stages));
+            let watch = looped_over(&case, &clock, played.clone(), plants, stages);
+            assert!(watch.log.lock().unwrap().try_recv().is_err(), "one a key");
+            drop(watch);
             let stages = |watch: &Arc<Watch<()>>| -> Vec<Stage> {
                 CALLS.for_each(|nth| provision(watch, nth));
                 let [first, last] = [(); 2].map(|()| Arc::clone(watch));
                 vec![
                     Box::new(move || {
                         assert_eq!(read(&first), named([68, 71]), "a new start");
+                        assert_eq!(first.logged(2), again, "a new start");
                         first.ran("cancel", Some(placed(68).0));
                         first.clock.advance(30_000);
                     }),
@@ -3664,6 +3659,99 @@ mod an_effect_refused_for_a_missing_payload {
                 ]
             };
             drop(looped_over(&case, &clock, played, |_| (), stages));
+            case.finish();
+        }
+
+        /// The task of the lost completion has a noted lost event and a later one with no note. Another has a lost operation.
+        #[test]
+        fn a_lost_completion_has_its_line_behind_the_landed_alerts_and_reads_apart_from_them() {
+            let (case, clock) = (Case::new("serve-losses-mixed"), StoreClock::at(START));
+            let (task, onset) = (placed(1).0, at(0));
+            let made = |opened: &Opened| {
+                plant(opened, 1);
+                let scope = support::registered(&*opened.records);
+                let home = CompartmentId::of(scope);
+                let noted = event(81);
+                let alert = |event| Alert::EventUnheld { task, onset, event };
+                let note = alert(noted).note(scope, home, onset).expect("a note");
+                let mut rows = Transaction::new().put(Record::Note(note), Expect::Absent);
+                for id in [noted, event(82)] {
+                    let sent = support::arrival(&id.to_string());
+                    let from = DeliveryId::new(support::source(), sent.key().clone());
+                    let (kind, hash) = (sent.kind().clone(), ContentHash::of(sent.payload()));
+                    let mut lost = Event::new(id, from, kind, hash, scope, home, onset);
+                    lost.task = Some(task);
+                    rows = rows.put(Record::Event(lost), Expect::Absent);
+                }
+                opened.records.commit(rows).expect("the lost events");
+                unheld::plant(opened)
+            };
+            let stages = |watch: &Arc<Watch>| -> Vec<Stage> {
+                let watch = Arc::clone(watch);
+                let lost = |recorded, nth| {
+                    let reason = format!("payload_missing event={}", event(nth));
+                    line(task, recorded, &reason)
+                };
+                let landed = vec![watch.made.line().into(), lost("yes", 81), lost("no", 82)];
+                let lines = [landed, named([1]).1].concat();
+                vec![Box::new(move || assert_eq!(unheld_lines(&watch), lines))]
+            };
+            drop(looped(&case, &clock, made, stages));
+            case.finish();
+        }
+
+        /// The child's standard error is full from its start until its loop is over. Its one loss ends ahead of that.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_standard_error_that_takes_no_byte_holds_no_step_and_gets_the_line_at_the_stop() {
+            let name = "an_effect_refused_for_a_missing_payload::a_loss_beside_an_open_wait::a_standard_error_that_takes_no_byte_holds_no_step_and_gets_the_line_at_the_stop";
+            let clock = StoreClock::at(START);
+            if let Some((_, words)) = support::role() {
+                let root = std::env::current_dir().expect("the child's working directory");
+                let layout = tod::serve::layout::Layout::new(&root).expect("a layout");
+                let (ticks, mut first) = (clock.clone(), true);
+                let wait = Box::new(move |_| {
+                    if std::mem::take(&mut first) {
+                        let ports = support::operator_ports(&layout, &ticks);
+                        let worker = WorkerId::mint(at(0), 2).expect("a worker id");
+                        let cancelled = Kernel::new(ports, worker).cancel_task(placed(1).0);
+                        cancelled.expect("the cancel");
+                        ticks.advance(30_000);
+                        return Woke::Again;
+                    }
+                    let own = std::fs::read_link("/proc/thread-self").expect("its thread");
+                    println!("\n@over{}", Path::new("/").join(own).display());
+                    Woke::Done
+                });
+                let host = support::host(&clock, wait, support::no_stops());
+                let (given, client) = support::given();
+                let ended =
+                    tod::serve::entry(words, &root, host, given, &client, Default::default());
+                std::process::exit(ended.into());
+            }
+            let case = Case::new("serve-losses-stalled");
+            let wired = support::wired_with(case.root(), &clock, &support::keys());
+            plant(&wired.opened, 1);
+            drop(wired);
+            let (unread, writer) = std::io::pipe().expect("a pipe");
+            let filled = support::fill(&writer);
+            let mut command = support::rerun(name, "stalled", case.root(), &LINE);
+            let stand_in = support::StandIn::serving(&support::keys());
+            support::give(&mut command, &stand_in, &support::references());
+            command.stderr(writer).stdout(std::process::Stdio::piped());
+            let mut child = support::Child::start(command, "stalled");
+            let address = child.address().expect("the start line");
+            let over = child.line(support::OUT, "@over");
+            let thread = over.rsplit_once('/').expect("a path").1.parse();
+            let thread = thread.expect("the id of the loop's thread");
+            // The stop waits for the line behind the listener's end, so the port is free as long as it does.
+            let free = || std::net::TcpListener::bind(address).is_ok();
+            let waits = || free() && support::process_state(thread) == 'S';
+            child.reached_alive(waits).expect("its stop waits");
+            child.attach(support::ERR, unread, filled + support::CAPTURE);
+            let ran = child.ended();
+            assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+            assert_eq!(stderr(&ran).trim_start(), lines(&case, [1]).concat());
             case.finish();
         }
     }
@@ -9308,6 +9396,7 @@ mod sv_27_the_listeners_rows {
         let rows = [
             ("serve-row-workers-named", 5, "Spawn(WouldBlock)"),
             ("serve-row-announcer-named", 10, again.as_str()),
+            ("serve-row-losses-named", 11, again.as_str()),
         ];
         for (name, stacks, found) in rows {
             let case = Case::new(name);

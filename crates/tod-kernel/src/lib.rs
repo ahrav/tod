@@ -64,6 +64,7 @@ mod worker;
 
 pub use connectors::{Connectors, Consulted, HostRefusal, Kept, Need, Reading, Reuse};
 pub use spend::CALL_BOUND_MS;
+pub use tools::Loss;
 pub use worker::{
     EndCause, PassKind, RequestKind, RunLimits, TAKE_IN_MS, TakeIn, Turn, Worker, WorkerPass,
 };

@@ -104,6 +104,7 @@ struct Calls {
     key: Arc<Mutex<Option<Key>>>,
     entered: Hook,
     scanned: Hook,
+    paged: Hook,
 }
 
 type Hook = Arc<Mutex<Option<CommitStop>>>;
@@ -235,7 +236,9 @@ impl RecordStore for Counted<dyn RecordStore> {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         self.calls.one();
-        self.inner.records_with(entry, after, limit)
+        let rows = self.inner.records_with(entry, after, limit);
+        run(&self.calls.paged);
+        rows
     }
 
     fn records_due(
@@ -2661,6 +2664,10 @@ mod figures_of_a_pass {
             inner: ports.record_store,
             calls: calls.clone(),
         });
+        ports.blob_store = Arc::new(Counted {
+            inner: ports.blob_store,
+            calls: calls.clone(),
+        });
         Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker")
     }
 
@@ -3726,6 +3733,63 @@ mod figures_of_a_pass {
         assert_eq!(first, "operations_unheld", "at the first pass");
         assert_eq!(second, third, "no read of the operation inside the period");
         drop(wired);
+        case.finish();
+    }
+
+    /// Each count is that of `dbef270860ce`, whose loop asks for no lost key: a pass inside a period, and one that begins a
+    /// period.
+    #[test]
+    fn a_pass_with_nothing_lost_calls_the_stores_as_often_as_a_loop_that_asks_for_no_loss() {
+        let case = Case::new("figures-nothing-lost");
+        let clock = StoreClock::at(START);
+        let mut wired = settled(&case, &clock);
+        let calls = Calls::default();
+        let stepper = stepper(&wired, &calls);
+        let faults = Faults::of(&wired.opened, &wired.producer);
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        let (seen, counts) = mpsc::channel();
+        let mut passes = 0..5;
+        let wait: Wait = Box::new(move |_| {
+            seen.send(calls.count.swap(0, Ordering::SeqCst)).unwrap();
+            clock.advance(tod::serve::run::ALERTS_MS / 2);
+            passes.next().map_or(Woke::Done, |_| Woke::Again)
+        });
+        let (wait, stops) = support::guarded(wait, support::no_stops());
+        let ended = support::looped(stepper, &faults, wait, &stops, &mut wired.health, &board);
+        assert_eq!(ended, 0, "the loop ends at its last wait");
+        let counts = Vec::from_iter(counts.try_iter().skip(1));
+        assert_eq!(counts, [25, 34, 25, 34, 25], "each pass behind the start");
+        drop(wired);
+        case.finish();
+    }
+
+    /// The loop shows its first lost key while the handler reads the source rows, so that answer has the lines of ahead.
+    #[test]
+    fn a_status_answers_the_lost_keys_that_stood_shown_ahead_of_its_reads() {
+        let case = Case::new("figures-lost-order");
+        let mut served = Served::new(&case, &StoreClock::at(START), quiet());
+        let opened = served.opened.take().expect("the stores");
+        let task = TaskId::mint(Timestamp::from_millis(START), 1).expect("an id");
+        let until = Timestamp::from_millis(START + 3_600_000);
+        unheld::lose(&opened, 1, (task, until), false, true);
+        let faults = Faults::of(&opened, &served.producer);
+        let (stepper, board, mut health) = (served.stepper, served.board, served.health);
+        let pass = move || {
+            let wait = support::done_at_first_wait();
+            let stops = support::no_stops();
+            let ended = support::looped(stepper, &faults, wait, &stops, &mut health, &board);
+            assert_eq!(ended, 0, "the loop ends at its first wait");
+        };
+        *served.calls.paged.lock().unwrap() = Some(Box::new(pass));
+        let named = || {
+            let asked = post("/v1/operator", br#"{"v":1,"command":"status"}"#);
+            let answer = support::exchange(served.address, &served.client, &asked);
+            let answer = support::document(&answer).to_string();
+            let lost = format!("event={}", unheld::event(1));
+            answer.matches(&lost).count()
+        };
+        assert_eq!([named(), named()], [0, 1]);
+        drop((served.serving, opened));
         case.finish();
     }
 }
