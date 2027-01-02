@@ -494,6 +494,7 @@ mod tests {
 
         let root = PathBuf::from("r");
         assert_eq!(line(args(&["holders", "r"])), Ok(Line::Holders(root)));
+        assert_eq!(parse(args(&["holders", "r"])), Err(Usage));
         for words in [&["holders"][..], &["holders", "r", "x"]] {
             assert_eq!(line(args(words)), Err(HOLDERS_USAGE), "{words:?}");
         }

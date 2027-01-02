@@ -1,9 +1,10 @@
 # Tod holders asks for a write lease on every file of a root at once
 Area: Operator commands
 
-`tod holders <root>` says whether a process has a file of a data directory open. `none` is the kernel's word for one
-instant on a tree that nobody changes. It is a ground to copy or to move only with the unit stopped and every launcher held
-off until the copy ends. The code is `crates/tod/src/serve/holders.rs`.
+`tod holders <root>` says whether another open or lock stands in conflict with a data directory. *Somebody* is a conflict that
+a lock or a lease met; whoever it was can be gone by then. `none` is the kernel's word for one instant on a tree that nobody
+changes. It is a ground to copy or to move only with the unit stopped and every launcher held off until the copy ends. The
+code is `crates/tod/src/serve/holders.rs`.
 
 ## Why a lease and no walk
 
@@ -19,17 +20,21 @@ that can read or write it stands, by any of these ways. So the leases prove, and
    before the root is there. It reaches the root through that locked directory and asks for its lock, each once by
    `stores::lock`. A lock that another open holds is *somebody*, and the word then asks for no lease. It holds both until every
    descriptor of the proof is closed, and lets them go ahead of the walk.
-2. **The place.** The root's own name is no link. It stands on XFS, and the mount table of the process shows no mount point at
-   or below it, ahead of the listing and again behind the leases. A root that is itself a mount point is refused by this rule
-   too. `/proc/sys/fs/leases-enable` reads 1, for an empty root too.
-3. **The leases.** It lists every entry by the bytes of its path, through the locked root. Each inode gets one lease by
-   `tod_host_os::cache::sole`, under its first name, and the opened file has to be the listed one. Where the lease is refused and
-   the name leads to another file than the listed one, the answer is *cannot tell* and not *somebody*. It keeps every lease until
-   all stand and then reads each back by `leased`. Behind that it lists again. Another entry, another inode or another time of a
-   directory, its modification or its last change, reads *cannot tell*. So does an argument that leads no more to the two
-   locked directories.
+2. **The place.** The root's own name is no link. The locked directory stands on XFS, by its own device and by its name, and
+   the mount table of the process shows no mount point at or below it, ahead of the listing and again behind the leases. A
+   line of the table that is cut short is taken for one. A root that is itself a mount point is refused by this rule too.
+   `/proc/sys/fs/leases-enable` reads 1, for an empty root too.
+3. **The leases.** It lists every entry by the bytes of its path and opens each by `openat2` from the locked root, which follows
+   no link and crosses no mount. Each inode gets one lease by `tod_host_os::cache::sole`, under its first name, which has to
+   lead to the listed inode ahead of the lease, and the opened file has to be that one. A lease that is refused or lost is
+   *somebody* where the name leads to the listed file still, else *cannot tell*. One that cannot be asked or read back is
+   *cannot tell* too. Once all stand it reads each back by `leased` and asks for each a second time: on a processor with weakly
+   ordered memory a kernel can miss a read-only open that meets an inode's first lease in the same moment. Then it lists again.
+   Another entry, another inode or another time of a directory, its modification or its last change, reads *cannot tell*. So
+   does an argument that leads no more to the two locked directories by the same mount. Last it reads each lease back again.
 4. **The names.** It compares the device and the inode of each descriptor of each thread with the listed files, or with the
-   one directory whose lock was held. A descriptor that can neither read nor write is passed by.
+   one directory whose lock was held. A descriptor that can neither read nor write is passed by, and so is one whose `fdinfo`
+   gives an inode number that is not looked for.
 
 | Answer | Status | Lines on standard output |
 |---|---|---|
@@ -46,21 +51,22 @@ the root and makes no entry there; its output goes where its caller sends it.
 - Two listings tell what differs between them. A program can set a directory's time of modification back, and no call sets
   its time of last change, so a name that came and went moves that one. On a kernel that stamps both times by its tick, a
   name can come and go inside one tick with both times equal. There the word does not keep the ticket's "a name that came or
-  went meanwhile, reads *cannot tell*". The reading on Linux 6.18 is the one measured. A mount that came and went between the
-  two reads of the table is not told. So `none` stays a word on a tree that nobody changes.
-- A descriptor that another process shares with the word itself is no other open, so no lease tells of it. The word starts no
-  process.
+  went meanwhile, reads *cannot tell*". Linux 6.18 is the one measured. So `none` stays a word on a tree that nobody changes.
+- A descriptor that another process shares with the word is no other open, so no lease tells of it. The word starts no process.
 - The lines with a process id are candidates: a process can close a descriptor and open another file under its number between
   the two reads of the walk.
 - A file that was removed or replaced while somebody had it open is no file of the root any more, and the word says nothing of
   it. A file that somebody moves into the root behind the listing was never leased.
 - A process that only stands in the root, or that has a directory open without its lock, holds no file. Where a lock was held,
   each process that has that directory open is named, also one without the lock.
-- The leases want the files' owner or root's rights and `/proc/sys/fs/leases-enable` at 1. Elsewhere, and off Linux, the word
-  cannot tell. The second listing takes one more descriptor than the leases do.
-- An open of a leased file waits until the word closes it or `/proc/sys/fs/lease-break-time` runs out, where the program
-  waits, and is refused where it does not. A start or another word that comes while the locks stand is refused.
+- The leases want the files' owner or root's rights and `/proc/sys/fs/leases-enable` at 1, and `openat2` wants Linux 5.6.
+  Elsewhere, and off Linux, the word cannot tell. Beside the leases it takes up to five descriptors of its own.
+- An open of a leased file waits until the word closes it or `/proc/sys/fs/lease-break-time` runs out, where the program waits,
+  and is refused where it does not. While the locks stand a start is refused and no other word opens the stores. The words
+  `status`, `pause`, `resume` and `cancel` still ask the front that is named for the root, where one is.
 - A program that itself holds a write lease on one of the files gets that lease's signal when the word opens the file.
-- `<n>` counts the lists of threads that the word's user may not read. Those of a running `tod serve` are among them for its own
-  user, since a start ends its dumpable flag; root's rights read them. A `/proc` mounted with `hidepid=2` hides other users'
-  processes from the count too. The walk reads the metadata of each open file, so a network filesystem that hangs can hold it.
+- `<n>` counts each list of processes, threads or descriptors that did not read, and a list of descriptors once where one of
+  them did not. What was gone by then does not count. Permission is one cause: a running `tod serve` ends its dumpable flag, so
+  its own user cannot read its lists, and root's rights can. A `/proc` of another process namespace counts as one list, since
+  its ids name other processes here. One with `hidepid=2` hides other users' processes from the count too. The walk reads the
+  metadata of a file whose inode number is a listed one, so a network filesystem that hangs can hold it there.

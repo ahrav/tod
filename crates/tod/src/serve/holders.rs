@@ -1,16 +1,19 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs::{self, File, FileType, Metadata};
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::host::{HostFns, XFS};
+use super::host::{HostFns, XFS, mount_type};
+use crate::link::names::own_table;
 use crate::stores::{self, Unlocked};
+use tod_host_os::cache;
 
 const KIND: &str = "it is neither a file nor a directory";
+const MOUNT: &str = "a mount stands there";
 const OTHER: &str = "the open met another file than the listing";
 
 /// `Id` holds the device and the inode number.
@@ -33,7 +36,12 @@ enum Met {
 }
 
 /// `run` writes the answer on `root` to `out`. It returns 0 for `none`, 1 for `held` and 3 for `unread`. `proc` names
-/// the procfs that it reads.
+/// the procfs that gives the mount table, the switch of the leases and the lists of the processes. `run` reads the
+/// type of the filesystem and its own descriptors below `/proc` whatever `proc` names.
+///
+/// `run` raises the process's soft limit of open files to the hard one and leaves it there. It opens and closes files
+/// of `root`, and such a close releases each record lock of `fcntl` that this process holds on the same inode. So a
+/// process that holds a store open asks by the command `tod holders`.
 ///
 /// # Errors
 ///
@@ -52,16 +60,20 @@ pub fn run(root: &Path, fns: &HostFns, proc: &Path, out: &mut dyn Write) -> io::
 fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result<(), Met> {
     // The locks and the mount table take descriptors too, so the limit rises ahead of them.
     tod_host_os::dumps::raise_files().map_err(unread(root))?;
-    let mut asked = stores::resolve(root).map_err(unread(root))?;
-    if asked.file_name().is_none() {
-        asked = fs::canonicalize(root).map_err(unread(root))?;
-    }
-    let parts = asked.parent().zip(asked.file_name());
+    let asked = stores::resolve(root).map_err(unread(root))?;
+    let at = match asked.file_name() {
+        Some(_) => asked.clone(),
+        None => fs::canonicalize(root).map_err(unread(root))?,
+    };
+    let parts = at.parent().zip(at.file_name());
     let (dir, name) = parts.ok_or("no parent").map_err(unread(root))?;
     let above = &fs::canonicalize(dir).map_err(unread(root))?;
     let root = &above.join(name);
     let mut lock = |at: &Path, dir: &Path| {
         let found = fs::metadata(at).map_err(unread(dir))?;
+        if wanted.contains_key(&id(&found)) {
+            return Err(unread(dir)(MOUNT));
+        }
         *wanted = Wanted::from([(id(&found), dir.into())]);
         stores::lock(at).map_err(|unlocked| match unlocked {
             Unlocked::Held => Met::Held(shown(dir)),
@@ -77,7 +89,10 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
     }
     let own = lock(&beneath, root)?;
 
-    if (fns.file_system)(&beneath).as_deref() != Some(XFS) {
+    let table = fs::read("/proc/self/mountinfo").map_err(unread(root))?;
+    let device = fs::metadata(own.path()).map_err(unread(root))?.dev();
+    let kinds = [mount_type(&table, device), (fns.file_system)(&beneath)];
+    if kinds.iter().any(|kind| kind.as_deref() != Some(XFS)) {
         return Err(unread(root)("it stands on no local XFS filesystem"));
     }
     let unmounted = || {
@@ -87,7 +102,7 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
         let lines = table.trim_ascii_end().split(|byte| *byte == b'\n');
         let mut mounts = lines.map(|line| mount_point(line).unwrap_or(here.clone()));
         let mount = mounts.find(|mount| mount.starts_with(&here));
-        mount.map_or(Ok(()), |at| Err(unread(&at)("a mount stands there")))
+        mount.map_or(Ok(()), |at| Err(unread(&at)(MOUNT)))
     };
     unmounted()?;
     let switch = proc.join("sys/fs/leases-enable");
@@ -96,9 +111,14 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
         return Err(unread(&switch)("the kernel grants no lease"));
     }
 
-    // `inside` reaches an entry through the descriptor of the locked directory.
-    let inside = |path: &Path| own.path().join(path.strip_prefix(root).unwrap_or(path));
-    let listed = entries(root, &inside)?;
+    // `pinned` holds an entry by a descriptor that no lease counts. No link leads it out of the locked directory and it
+    // crosses no mount.
+    let tree = File::open(own.path()).map_err(unread(root))?;
+    let pinned = |path: &Path| {
+        let below = Path::new(".").join(path.strip_prefix(root).unwrap_or(path));
+        cache::beneath(&tree, &below).map_err(unread(path))
+    };
+    let listed = entries(root, &pinned)?;
     wanted.clear();
     for (path, at) in &listed {
         if at.kind.is_file() {
@@ -107,36 +127,60 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
             return Err(unread(path)(KIND));
         }
     }
+    let same = |path: &OsString| {
+        let now = pinned(path.as_ref())
+            .ok()
+            .and_then(|now| now.metadata().ok());
+        now.is_some_and(|now| id(&now) == listed[path].id)
+    };
+    let refused = |path: &OsString, error: io::Error| match error.kind() {
+        ErrorKind::WouldBlock if same(path) => Met::Held(shown(path)),
+        ErrorKind::WouldBlock => unread(path)(OTHER),
+        _ => unread(path)(error),
+    };
     let mut leases: Vec<(&OsString, File)> = Vec::new();
     let first = |(path, at): &(&OsString, &Entry)| wanted.get(&at.id) == Some(*path);
     for (path, at) in listed.iter().filter(first) {
-        let open = inside(path.as_ref());
-        let lease = (fns.sole)(&open).map_err(|_| match fs::symlink_metadata(&open) {
-            Ok(now) if id(&now) == at.id => Met::Held(shown(path)),
-            _ => unread(path)(OTHER),
-        })?;
+        let file: &Path = path.as_ref();
+        let now = pinned(file)?.metadata().map_err(unread(path))?;
+        if id(&now) != at.id {
+            return Err(unread(path)(OTHER));
+        }
+        let dir = pinned(file.parent().unwrap_or(root))?;
+        let open = stores::path_of(&dir).join(file.file_name().unwrap_or_default());
+        let lease = (fns.sole)(&open).map_err(|error| refused(path, error))?;
         let lease = lease.ok_or("it took no lease").map_err(unread(path))?;
         if id(&lease.metadata().map_err(unread(path))?) != at.id {
             return Err(unread(path)(OTHER));
         }
         leases.push((path, lease));
     }
-    for (path, lease) in &leases {
-        if !(fns.leased)(lease).map_err(unread(path))? {
-            return Err(Met::Held(shown(path)));
+    let stand = || {
+        for (path, lease) in &leases {
+            if !(fns.leased)(lease).map_err(unread(path))? {
+                return Err(refused(path, ErrorKind::WouldBlock.into()));
+            }
         }
+        Ok(())
+    };
+    stand()?;
+    // A kernel can miss a read-only open that meets the first lease of an inode. The second ask meets that open.
+    for (path, lease) in &leases {
+        cache::again(lease).map_err(|error| refused(path, error))?;
     }
-    let again = entries(root, &inside)?;
+    let again = entries(root, &pinned)?;
     unmounted()?;
     // The argument still has to lead to the two locked directories.
     let locked = listed[root.as_os_str()].id;
     let named = fs::symlink_metadata(dir.join(name)).is_ok_and(|now| id(&now) == locked);
-    if again != listed || !named || !start.stands(dir) {
+    let held = fs::read_link(own.path()).map_err(unread(root))?;
+    let leads = fs::canonicalize(&asked).is_ok_and(|now| now == held);
+    if again != listed || !named || !leads || !start.stands(dir) {
         let changed = listed.iter().zip(&again).find(|(was, now)| was != now);
         let changed = changed.map_or(root.as_ref(), |(_, (path, _))| path.as_os_str());
         return Err(unread(changed)("an entry changed under the word"));
     }
-    Ok(())
+    stand()
 }
 
 fn unread<E: Display>(path: &(impl AsRef<OsStr> + ?Sized)) -> impl FnOnce(E) -> Met {
@@ -148,9 +192,11 @@ fn id(at: &Metadata) -> Id {
 }
 
 /// `mount_point` reads field 5 of a line of `mountinfo`. The kernel writes some bytes there as `\` and three octal
-/// digits.
+/// digits. A line that ends ahead of the three fields behind its `-` yields `None`.
 fn mount_point(line: &[u8]) -> Option<PathBuf> {
-    let field = line.split(|byte| *byte == b' ').nth(4)?;
+    let mut fields = line.split(|byte| *byte == b' ');
+    let field = fields.nth(4)?;
+    fields.skip_while(|field| *field != b"-").nth(3)?;
     let mut parts = field.split(|byte| *byte == b'\\');
     let mut path = parts.next()?.to_vec();
     for part in parts {
@@ -163,13 +209,14 @@ fn mount_point(line: &[u8]) -> Option<PathBuf> {
 
 fn entries(
     root: &Path,
-    inside: &dyn Fn(&Path) -> PathBuf,
+    pinned: &dyn Fn(&Path) -> Result<File, Met>,
 ) -> Result<BTreeMap<OsString, Entry>, Met> {
     let (mut found, mut left) = (BTreeMap::new(), vec![root.to_owned()]);
     while let Some(path) = left.pop() {
-        let at = fs::symlink_metadata(inside(&path)).map_err(unread(&path))?;
+        let open = pinned(&path)?;
+        let at = open.metadata().map_err(unread(&path))?;
         if at.is_dir() {
-            for name in fs::read_dir(inside(&path)).map_err(unread(&path))? {
+            for name in fs::read_dir(stores::path_of(&open)).map_err(unread(&path))? {
                 left.push(path.join(name.map_err(unread(&path))?.file_name()));
             }
         }
@@ -181,19 +228,34 @@ fn entries(
     Ok(found)
 }
 
-/// `named` reads the list of each thread. The list of a process reads empty behind the end of its first thread.
+/// `named` reads the list of each thread. The list of a process reads empty behind the end of its first thread. The ids
+/// of a procfs of another process namespace name other processes here, so that table counts as one list not read.
 fn named(proc: &Path, wanted: &Wanted) -> String {
+    let status = fs::read_to_string(proc.join("self/status"));
+    if !status.is_ok_and(|status| own_table(&status)) {
+        return "unseen: 1 lists did not read\n".to_owned();
+    }
+    let numbers: BTreeSet<u64> = wanted.keys().map(|(_, number)| *number).collect();
     let (mut found, mut unread) = (BTreeMap::new(), 0);
     for (pid, process) in numbered(proc, &mut unread) {
         for (_, thread) in numbered(&process.join("task"), &mut unread) {
             let opens = numbered(&thread.join("fd"), &mut unread);
             let whole = unread + 1;
-            for (_, open) in opens {
+            for (number, open) in opens {
+                // `fdinfo` gives the inode number, so the filesystem of a file with another number is not asked.
+                let info = fs::read_to_string(thread.join(format!("fdinfo/{number}")));
+                let info = info.unwrap_or_default();
+                let mut lines = info.lines().filter_map(|line| line.strip_prefix("ino:"));
+                let number = lines.find_map(|number| number.trim().parse().ok());
                 // The link of a descriptor from `O_PATH` holds neither its read bit nor its write bit.
                 let link = fs::symlink_metadata(&open).map(|link| link.mode() & 0o600);
-                match link.and_then(|uses| Ok((uses, id(&fs::metadata(&open)?)))) {
-                    Ok((1.., id)) if wanted.contains_key(&id) => {
-                        found.entry(pid).or_insert(shown(&wanted[&id]));
+                if matches!(link, Ok(0)) || number.is_some_and(|number| !numbers.contains(&number))
+                {
+                    continue;
+                }
+                match link.and_then(|_| Ok(id(&fs::metadata(&open)?))) {
+                    Ok(id) if wanted.contains_key(&id) => {
+                        found.entry(pid).or_insert_with(|| shown(&wanted[&id]));
                     }
                     Err(error) if !gone(&error) => unread = whole,
                     _ => {}

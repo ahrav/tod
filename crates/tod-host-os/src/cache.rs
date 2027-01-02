@@ -45,6 +45,60 @@ pub fn sole(_: &Path) -> io::Result<Option<File>> {
     Ok(None)
 }
 
+/// `again` asks for the write lease of `file` once more. `file` keeps the lease that it holds.
+///
+/// # Errors
+///
+/// `again` returns the OS error of a failed `fcntl` call, which is `EAGAIN` while another open of the file stands.
+#[cfg(target_os = "linux")]
+pub fn again(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `fcntl` with `F_SETLEASE` takes one integer argument and reads no memory of the caller; the descriptor
+    // stays open across the call, since `file` is borrowed for it.
+    match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn again(_: &File) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// `beneath` opens the entry at `path` below the directory `dir` by `O_PATH`. It opens a link at the last part of
+/// `path` itself.
+///
+/// # Errors
+///
+/// `beneath` returns `ELOOP` where an earlier part of `path` is a link, `EXDEV` where a part stands on another mount
+/// than `dir`, `ENOSYS` on a kernel without `openat2`, and the OS error of any other failed call. It returns
+/// `InvalidInput` for a path that holds a NUL byte and `Unsupported` on every target other than Linux.
+#[cfg(target_os = "linux")]
+pub fn beneath(dir: &File, path: &Path) -> io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: Each field of `open_how` is an integer, so all bits zero is a valid value.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+    let (call, fd, size) = (libc::SYS_openat2, dir.as_raw_fd(), size_of_val(&how));
+    // SAFETY: `path` ends in a zero byte, `how` is initialized and `size` bytes long, and both outlive the call, which
+    // keeps no pointer to them.
+    let opened = unsafe { libc::syscall(call, fd, path.as_ptr(), &raw const how, size) };
+    match i32::try_from(opened) {
+        // SAFETY: `opened` is a new descriptor of this process, and the returned `File` is its only owner.
+        Ok(opened @ 0..) => Ok(unsafe { File::from_raw_fd(opened) }),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn beneath(_: &File, _: &Path) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(target_os = "linux")]
 pub fn drop_cached(file: &File) -> io::Result<bool> {
     use std::os::fd::AsRawFd;

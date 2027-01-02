@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -232,9 +233,12 @@ fn main() -> ExitCode {
             }
         }
         Ok(Line::Holders(root)) => {
-            let (fns, proc) = (HostFns::system(), Path::new("/proc"));
-            let said = tod::serve::holders::run(&root, &fns, proc, &mut out);
-            return ExitCode::from(said.unwrap_or_else(|_| {
+            let (fns, proc, mut said) = (HostFns::system(), Path::new("/proc"), Vec::new());
+            let status = tod::serve::holders::run(&root, &fns, proc, &mut said);
+            // `File` returns the `EBADF` of a descriptor that takes no write, which `io::Stdout` counts as written.
+            let put = out.as_fd().try_clone_to_owned().map(File::from);
+            let put = put.and_then(|mut put| put.write_all(&said));
+            return ExitCode::from(put.and(status).unwrap_or_else(|_| {
                 let _ = writeln!(err, "tod holders: standard output failed");
                 3
             }));

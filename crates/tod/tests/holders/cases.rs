@@ -9,7 +9,7 @@ use std::os::unix::process::{CommandExt, parent_id};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use tod::serve::host::HostFns;
 use tod::stores::{self, Scratch};
@@ -22,7 +22,7 @@ const KIND: &str = "it is neither a file nor a directory";
 const OTHER: &str = "the open met another file than the listing";
 const OFF: &str = "it stands on no local XFS filesystem";
 
-const CASES: [(&str, fn()); 9] = [
+const CASES: [(&str, fn()); 10] = [
     ("a_second_thread_is_named_behind_its_first_ones_end", thread),
     ("each_use_alone_reads_somebody_or_nobody", alone),
     ("two_holders_stand_in_one_answer", two),
@@ -31,6 +31,7 @@ const CASES: [(&str, fn()); 9] = [
     ("each_lease_is_read_back_while_both_locks_stand", each),
     ("what_the_word_cannot_finish_ends_at_status_3", unfinished),
     ("what_moves_under_the_word_reads_unread", moved),
+    ("a_name_that_leads_elsewhere_is_not_opened", led),
     ("a_listing_that_fails_reads_unread", listing),
 ];
 
@@ -100,8 +101,48 @@ fn play(role: &str, path: &Path) {
             // SAFETY: `SYS_exit` takes one integer, and the thread that it ends holds no lock.
             unsafe { libc::syscall(libc::SYS_exit, 0) };
         }
+        "crosses" => {
+            let (sub, proc) = (path.join("sub"), lay(path, "8:1", "-old"));
+            bind(&sub, &sub);
+            print!("{}", heard(path, &HostFns::system(), &proc).1);
+            assert!(crossed(path.parent().unwrap()));
+            // The directory above stands again at the root.
+            bind(path.parent().unwrap(), path);
+            print!("{}", word(path).1);
+        }
+        // The argument moves from one view of `path` to another, which has a mount below the root.
+        "views" => {
+            let [one, two, alias] = ["one", "two", "alias"].map(|name| path.join(name));
+            bind(path, &one);
+            bind(path, &two);
+            bind(&path.join("data-old"), &two.join("data/sub"));
+            symlink("one", &alias).unwrap();
+            let mut fns = HostFns::system();
+            fns.file_system = |root| {
+                let alias = fs::canonicalize(root)
+                    .ok()?
+                    .parent()?
+                    .with_file_name("alias");
+                fs::remove_file(&alias).ok()?;
+                symlink("two", alias).ok()?;
+                (HostFns::system().file_system)(root)
+            };
+            print!("{}", heard(&alias.join("data"), &fns, Path::new("/proc")).1);
+        }
         other => panic!("no role is named {other}"),
     }
+}
+
+fn bind(from: &Path, to: &Path) {
+    let _ = fs::create_dir(to);
+    let bound = ran(Command::new("mount").arg("--bind").args([from, to]));
+    assert_eq!(bound.0, 0);
+}
+
+/// `apart` plays `role` in a mount namespace of its own and returns what it printed.
+fn apart(role: &str, path: &Path) -> String {
+    let (mut own, test) = (Command::new("unshare"), std::env::current_exe());
+    ran(own.arg("-rm").arg(test.unwrap()).arg(path).env(ROLE, role)).1
 }
 
 fn send(file: &File) {
@@ -158,9 +199,31 @@ fn root(name: &str) -> (PathBuf, PathBuf) {
         fs::write(above.join(file), "x").unwrap();
     }
     fs::hard_link(data.join("a"), data.join("b")).unwrap();
-    let dir = File::open(&data);
-    dir.unwrap().set_modified(UNIX_EPOCH).unwrap();
     (above, data)
+}
+
+/// `ours` resolves a path that `run` gave a hook. It fails on a path outside the data directory of a case of this
+/// process.
+fn ours(path: &Path) -> PathBuf {
+    let found = fs::read_link(path).or_else(|_| fs::canonicalize(path));
+    let (path, own) = (found.unwrap(), format!("-{}-", std::process::id()));
+    let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let below = path.strip_prefix(base).unwrap().to_str().unwrap();
+    let (case, below) = below.split_once('/').unwrap();
+    assert!(case.contains(&own), "{path:?}");
+    assert_eq!(below.split('/').next(), Some("data"), "{path:?}");
+    path
+}
+
+/// `crossed` returns true where the mount table of this process names a path below `above`.
+fn crossed(above: &Path) -> bool {
+    let (table, at) = (fs::read("/proc/self/mountinfo").unwrap(), above.as_os_str());
+    table.windows(at.len()).any(|part| part == at.as_bytes())
+}
+
+fn clean(above: &Path) {
+    assert!(!crossed(above), "a mount stands in {above:?}");
+    fs::remove_dir_all(above).unwrap();
 }
 
 /// The table lists `holders` alone, each by a link to its directory of `/proc`.
@@ -248,7 +311,7 @@ fn thread() {
     }
     drop(writer);
     assert_eq!(word(&data), none());
-    fs::remove_dir_all(above).unwrap();
+    clean(&above);
 }
 
 fn alone() {
@@ -273,7 +336,8 @@ fn alone() {
         let (mut whole, mut answer) = (word(&data), held(&[(&one, at)], at));
         if !named {
             // The binary counts the lists of every process of the host, so the number varies.
-            let (count, rest) = whole.1[8..].split_once(' ').unwrap();
+            let rest = whole.1.strip_prefix("unseen: ").unwrap();
+            let (count, rest) = rest.split_once(' ').unwrap();
             assert!(count.parse::<usize>().is_ok(), "{whole:?}");
             (whole.1, answer) = (format!("unseen: 0 {rest}"), unseen(0, at));
         }
@@ -290,7 +354,7 @@ fn alone() {
         assert_eq!(word(&data), none(), "{role}");
     }
     assert_eq!(tree(&above), before);
-    fs::remove_dir_all(above).unwrap();
+    clean(&above);
 }
 
 fn two() {
@@ -311,25 +375,56 @@ fn two() {
     for open in ["3", "4"] {
         symlink(format!("/proc/{}/fd/0", one.0.id()), listed.join(open)).unwrap();
     }
+    // The inode number of this entry's `fdinfo` is no listed one, so the file behind it is not asked.
+    symlink(&near, listed.join("5")).unwrap();
+    fs::create_dir(proc.join("1/task/1/fdinfo")).unwrap();
+    fs::write(proc.join("1/task/1/fdinfo/5"), "flags:\t0\nino:\t1\n").unwrap();
     assert_eq!(heard(&data, &HostFns::system(), &proc), unseen(3, &near));
-    fs::remove_dir_all(above).unwrap();
+    let lock = holder("locks", &data);
+    let (proc, whole) = (table(&above, &[&lock]), unseen(1, &data));
+    fs::remove_file(proc.join("self")).unwrap();
+    assert_eq!(heard(&data, &HostFns::system(), &proc), whole, "no table");
+    fs::create_dir(proc.join("self")).unwrap();
+    fs::write(proc.join("self/status"), "NStgid:\t7\t1\n").unwrap();
+    assert_eq!(heard(&data, &HostFns::system(), &proc), whole, "another's");
+    clean(&above);
+}
+
+/// The kernel refuses an open of the leased file at `path` that does not wait.
+fn meets(path: &Path) {
+    let mut options = File::options();
+    options.read(true).custom_flags(libc::O_NONBLOCK);
+    let refused = options.open(path).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::WouldBlock);
 }
 
 fn behind() {
     let (above, data) = root("holders-behind");
-    let mut fns = HostFns::system();
-    fns.sole = |path| {
+    let mut fns = [HostFns::system(); 3];
+    fns[0].sole = |path| {
         if path.ends_with("sub-d") {
-            let mut options = File::options();
-            options.read(true).custom_flags(libc::O_NONBLOCK);
-            let refused = options.open(path.with_file_name("a")).unwrap_err();
-            assert_eq!(refused.kind(), ErrorKind::WouldBlock);
+            meets(&path.with_file_name("a"));
         }
         (HostFns::system().sole)(path)
     };
-    let answer = heard(&data, &fns, &table(&above, &[]));
-    assert_eq!(answer, unseen(0, &data.join("a")));
-    fs::remove_dir_all(above).unwrap();
+    // The open comes behind the first reading back of its file.
+    fns[1].leased = |lease| {
+        let (stands, path) = ((HostFns::system().leased)(lease), stores::path_of(lease));
+        if fs::read_link(&path)?.ends_with("a") {
+            meets(&path);
+        }
+        stands
+    };
+    let proc = table(&above, &[]);
+    for fns in &fns[..2] {
+        assert_eq!(heard(&data, fns, &proc), unseen(0, &data.join("a")));
+    }
+    // The first grants miss the reader, and the second ask meets it.
+    fns[2].sole = |path| File::open(path).map(Some);
+    fns[2].leased = |_| Ok(true);
+    let _reader = File::open(data.join("a")).unwrap();
+    assert_eq!(heard(&data, &fns[2], &proc), unseen(0, &data.join("a")));
+    clean(&above);
 }
 
 /// `run` reads back the lease of each file at every depth while it holds both locks.
@@ -350,7 +445,7 @@ fn each() {
     let whole = ["a", "sub-d", "sub/c", "sub/two/f"].map(|name| data.join(name));
     assert_eq!(*READ.lock().unwrap(), whole);
     assert_eq!(answer, unseen(0, &whole[3]));
-    fs::remove_dir_all(above).unwrap();
+    clean(&above);
 }
 
 /// `tod holders` ends at status 3 for a socket, a mount of the root's device, a failed second listing or failed output.
@@ -366,17 +461,21 @@ fn unfinished() {
     let own = lay(&data, &format!("{dev}:{minor}"), "/sub");
     assert_eq!(heard(&data, &fns, &own), unread(&sub, MOUNT));
     fns.leased = |lease| {
-        let sub = fs::read_link(stores::path_of(lease))?.with_file_name("sub");
+        let sub = ours(&stores::path_of(lease)).with_file_name("sub");
         let _ = fs::set_permissions(sub, fs::Permissions::from_mode(0o0));
         Ok(true)
     };
     let answer = heard(&data, &fns, Path::new("/proc"));
     fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(answer, unread(&sub, "Permission denied (os error 13)"));
-    let (full, mut word) = (File::create("/dev/full"), Command::new(TOD));
-    word.arg("holders").arg(&data).stdout(full.unwrap());
-    assert_eq!(word.output().unwrap().status.code(), Some(3));
-    fs::remove_dir_all(above).unwrap();
+    let failed = b"tod holders: standard output failed\n";
+    for out in [File::create("/dev/full"), File::open("/dev/null")] {
+        let mut word = Command::new(TOD);
+        let said = word.arg("holders").arg(&data).stdout(out.unwrap()).output();
+        let said = said.map(|said| (said.status.code(), said.stderr));
+        assert_eq!(said.unwrap(), (Some(3), failed.to_vec()));
+    }
+    clean(&above);
 }
 
 fn unjudged() {
@@ -411,7 +510,7 @@ fn unjudged() {
         let line = format!("{closed}; ulimit {limit}; exec \"$0\" holders \"$1\"");
         ran(Command::new("/bin/sh").args(["-c", &line, TOD]).arg(&data))
     };
-    assert_eq!(limited("-n 7"), unread(&last, "it took no lease"));
+    assert_eq!(limited("-n 9"), unread(&last, "it took no lease"));
     assert_eq!(limited("-S -n 5"), none());
 
     let system = HostFns::system();
@@ -419,7 +518,12 @@ fn unjudged() {
     assert_eq!(mounted(""), unread(&data, MOUNT));
     assert_eq!(mounted(r"/m\0401"), unread(&data.join("m 1"), MOUNT));
     assert_eq!(mounted(r"\04"), unread(&data, MOUNT), "a torn line");
+    let cut = "-old rw - xfs x rw\n9 1 8:1 / /srv\n9 1 8:1 / /srv";
+    assert_eq!(mounted(cut), unread(&data, MOUNT), "a line cut short");
     assert_eq!(mounted("-old"), none());
+    let crossed = unread(&sub, "Invalid cross-device link (os error 18)");
+    let both = crossed.1 + &unread(&data, MOUNT).1;
+    assert_eq!(apart("crosses", &data), both, "no table names the first");
     let (bare, own) = (above.join("bare"), above.join("own"));
     let switch = own.join("sys/fs/leases-enable");
     fs::create_dir(&bare).unwrap();
@@ -427,20 +531,25 @@ fn unjudged() {
     let refused = unread(&switch, "the kernel grants no lease");
     assert_eq!(heard(&bare, &system, &own), refused);
 
-    let mut fns = [system; 4];
+    let mut fns = [system; 6];
     fns[0].sole = |_| Ok(None);
     fns[1].leased = |_| Err(ErrorKind::Unsupported.into());
     fns[2].sole = |path| (HostFns::system().sole)(&path.with_file_name("sub/c"));
     fns[3].file_system = |_| Some("tmpfs".to_owned());
+    fns[4].sole = |_| Err(ErrorKind::PermissionDenied.into());
+    fns[5].file_system = |_| Some("xfs".to_owned());
+    let odd = heard(&other, &fns[5], Path::new("/proc"));
+    assert_eq!(odd, unread(&other, OFF));
     for (fns, (path, why)) in fns.iter().zip([
         (&file, "it took no lease"),
         (&file, "unsupported"),
         (&file, OTHER),
         (&data, OFF),
+        (&file, "permission denied"),
     ]) {
         assert_eq!(heard(&data, fns, Path::new("/proc")), unread(path, why));
     }
-    fs::remove_dir_all(above).unwrap();
+    clean(&above);
 }
 
 /// Each hook of `fns` changes the tree or a name of it behind the two locks of `run`.
@@ -448,10 +557,10 @@ fn moved() {
     let (above, data) = root("holders-moved");
     let [file, sub] = ["a", "sub"].map(|name| data.join(name));
     let alias = above.join("alias");
-    symlink(".", &alias).unwrap();
-    let mut fns = [HostFns::system(); 6];
+    let mut fns = [HostFns::system(); 8];
     // A name comes and goes, and the directory's time of modification is set back.
     fns[0].sole = |path| {
+        let path = &ours(path);
         let dir = File::open(path.parent().unwrap())?;
         let (came, was) = (path.with_file_name("came"), dir.metadata()?);
         while stores::stamp(&dir.metadata()?) == stores::stamp(&was) {
@@ -462,6 +571,7 @@ fn moved() {
     };
     // Another file, which a reader has open, takes the listed name.
     fns[1].sole = |path| {
+        let path = &ours(path);
         let next = path.with_file_name("next");
         fs::write(&next, "x")?;
         let _reader = File::open(&next)?;
@@ -469,28 +579,36 @@ fn moved() {
         (HostFns::system().sole)(path)
     };
     fns[2].leased = |lease| {
-        let path = fs::read_link(stores::path_of(lease))?;
+        let path = ours(&stores::path_of(lease));
         let data = path.ancestors().find(|dir| dir.ends_with("data"));
         lay(data.unwrap(), "8:1", "/sub");
         Ok(true)
     };
     // The argument's own name leads to another directory.
     fns[3].file_system = |root| {
-        let alias = fs::canonicalize(root).ok()?.with_file_name("alias");
+        let alias = ours(root).with_file_name("alias");
         fs::remove_file(&alias).ok()?;
         symlink("data-old", alias).ok()?;
         (HostFns::system().file_system)(root)
     };
     // The locked data directory stands below a directory whose lock is free.
     fns[4].file_system = |root| {
-        let data = fs::canonicalize(root).ok()?;
+        let data = ours(root);
         let (above, old) = (data.parent()?, data.parent()?.with_extension("old"));
         fs::rename(above, &old).ok()?;
         fs::create_dir(above).ok()?;
         fs::rename(old.join("data"), &data).ok()?;
         (HostFns::system().file_system)(&data)
     };
-    fns[5].file_system = |root| {
+    fns[5].file_system = fns[3].file_system;
+    // The lease of a file is broken, and its name leads to another listed file.
+    fns[6].leased = |lease| {
+        let path = ours(&stores::path_of(lease));
+        fs::rename(path.with_file_name("sub-d"), path)?;
+        Ok(false)
+    };
+    fns[7].file_system = |root| {
+        let root = &ours(root);
         fs::rename(root, root.with_file_name("moved")).ok()?;
         fs::create_dir(root).ok()?;
         (HostFns::system().file_system)(root)
@@ -502,56 +620,96 @@ fn moved() {
         (&data, &sub, MOUNT),
         (&alias.join("data"), &data, changed),
         (&data, &data, changed),
+        (&alias.join("data/sub/.."), &data, changed),
+        (&data, &file, OTHER),
         (&data, &data, changed),
     ]) {
+        let _ = fs::remove_file(&alias);
+        symlink(".", &alias).unwrap();
         let proc = [Path::new("/proc"), &own][usize::from(why == MOUNT)];
         assert_eq!(heard(root, fns, proc), unread(path, why));
     }
-    fs::remove_dir_all(above.with_extension("old")).unwrap();
-    fs::remove_dir_all(above).unwrap();
+    clean(&above.with_extension("old"));
+    clean(&above);
 }
 
-/// `run` answers `unread` where the read of an open directory fails.
+/// A listed name leads to a file outside the root ahead of its lease. `run` answers `unread` and opens nothing there.
+fn led() {
+    let (above, data) = root("holders-led");
+    let changed = unread(&above.join("one/data"), "an entry changed under the word");
+    assert_eq!(apart("views", &above), changed.1);
+    let far = above.join("data-old/f");
+    fs::hard_link(&far, above.join("data-old/c")).unwrap();
+    let mut fns = [HostFns::system(); 2];
+    fns[0].sole = |path| {
+        if path.ends_with("a") {
+            let (near, far) = (ours(path).with_file_name("sub-d"), "../data-old/f");
+            fs::remove_file(&near)?;
+            fs::hard_link(near.with_file_name(far), near)?;
+        }
+        (HostFns::system().sole)(path)
+    };
+    fns[1].sole = |path| {
+        if path.ends_with("a") {
+            let sub = ours(path).with_file_name("sub");
+            fs::rename(&sub, sub.with_extension("was"))?;
+            symlink("../data-old", sub)?;
+        }
+        (HostFns::system().sole)(path)
+    };
+    let lease = (HostFns::system().sole)(&far).unwrap().unwrap();
+    let link = "Too many levels of symbolic links (os error 40)";
+    for (fns, (path, why)) in fns.iter().zip([("sub-d", OTHER), ("sub/c", link)]) {
+        let answer = heard(&data, fns, Path::new("/proc"));
+        assert_eq!(answer, unread(&data.join(path), why));
+        assert!((HostFns::system().leased)(&lease).unwrap(), "{path}");
+        let _ = fs::remove_file(data.join("sub-d"));
+    }
+    clean(&above);
+}
+
+/// `run` answers `unread` where the read of an open directory fails, and on a kernel without `openat2`.
 fn listing() {
     let (above, data) = root("holders-listing");
     let proc = table(&above, &[]);
-    let step = |code: u32, jf: u8, k: u32| libc::sock_filter {
-        code: u16::try_from(code).unwrap(),
-        jt: 0,
-        jf,
-        k,
-    };
-    let refusal = libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EIO).unwrap();
+    for (call, error, why) in [
+        (libc::SYS_getdents64, libc::EIO, "Input/output error"),
+        (libc::SYS_openat2, libc::ENOSYS, "Function not implemented"),
+    ] {
+        let said = std::thread::scope(|scope| {
+            let filtered = || {
+                refuse(call, error);
+                heard(&data, &HostFns::system(), &proc)
+            };
+            scope.spawn(filtered).join().unwrap()
+        });
+        assert_eq!(said, unread(&data, &format!("{why} (os error {error})")));
+    }
+    clean(&above);
+}
+
+/// `refuse` makes each later `call` of this thread fail with `error`.
+fn refuse(call: i64, error: i32) {
+    let refusal = libc::SECCOMP_RET_ERRNO | u32::try_from(error).unwrap();
     let filter = [
-        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
-        step(
-            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-            1,
-            u32::try_from(libc::SYS_getdents64).unwrap(),
-        ),
-        step(libc::BPF_RET | libc::BPF_K, 0, refusal),
-        step(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
-    ];
-    let said = std::thread::scope(|scope| {
-        let filtered = || {
-            let program = libc::sock_fprog {
-                len: 4,
-                filter: filter.as_ptr().cast_mut(),
-            };
-            // SAFETY: `program` names four initialized steps, and both outlive the calls.
-            let installed = unsafe {
-                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-                    && libc::prctl(
-                        libc::PR_SET_SECCOMP,
-                        libc::SECCOMP_MODE_FILTER,
-                        &raw const program,
-                    ) == 0
-            };
-            assert!(installed, "the host installs a filter");
-            heard(&data, &HostFns::system(), &proc)
-        };
-        scope.spawn(filtered).join().unwrap()
+        (libc::BPF_LD | libc::BPF_ABS, 0, 0),
+        (libc::BPF_JMP | libc::BPF_JEQ, 1, call),
+        (libc::BPF_RET, 0, refusal.into()),
+        (libc::BPF_RET, 0, libc::SECCOMP_RET_ALLOW.into()),
+    ]
+    .map(|(code, jf, k)| {
+        let (code, k) = (u16::try_from(code).unwrap(), u32::try_from(k).unwrap());
+        libc::sock_filter { code, jt: 0, jf, k }
     });
-    assert_eq!(said, unread(&data, "Input/output error (os error 5)"));
-    fs::remove_dir_all(above).unwrap();
+    let (len, filter) = (4, filter.as_ptr().cast_mut());
+    let program = libc::sock_fprog { len, filter };
+    let (on, off): (libc::c_ulong, libc::c_ulong) = (1, 0);
+    let mode = libc::c_ulong::from(libc::SECCOMP_MODE_FILTER);
+    // SAFETY: `program` names four initialized steps, and both outlive the calls. Each call passes the five words that
+    // `prctl` reads.
+    let installed = unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, off, off, off) == 0
+            && libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program, off, off) == 0
+    };
+    assert!(installed, "the host installs a filter");
 }

@@ -5989,7 +5989,7 @@ mod ep_8_the_wake_follows_each_command {
 
 mod the_word_of_the_holders {
     use super::*;
-    use support::watch::{ALL_EVENTS, Queue};
+    use support::watch::{ALL_EVENTS, ATTRIB, CLOSE_WRITE, MODIFY, NAMES, Queue};
     use tod::serve::host::HostFns;
 
     #[test]
@@ -6016,19 +6016,24 @@ mod the_word_of_the_holders {
         assert_eq!(up.exchange(&client, &post("/v1/intake", &body)), ACCEPTED);
         up.idle();
         assert_eq!(up.finish().status.code(), Some(0));
+        queue.drain();
         assert_eq!(word(), (Some(0), "tod holders: none\n".to_owned()));
+        let changes = NAMES | ATTRIB | MODIFY | CLOSE_WRITE;
+        assert!(queue.drain().iter().all(|event| event.1 & changes == 0));
         support::delivered_arrivals(&layout, &StoreClock::at(START), &[sent(&body)]);
         case.finish();
     }
 
     #[test]
     fn a_start_meets_its_locks_up_to_the_last_lease_and_a_later_start_serves() {
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let case = Case::new("holders-start");
         settle(&case);
+        ROOT.set(case.root().to_owned()).unwrap();
         let mut fns = HostFns::system();
         fns.leased = |lease| {
-            let path = std::fs::read_link(tod::stores::path_of(lease)).unwrap();
-            let root = (path.ancestors().find(|dir| dir.join("var").is_dir())).unwrap();
+            let (root, path) = (ROOT.get().unwrap(), tod::stores::path_of(lease));
+            assert!(std::fs::read_link(path).unwrap().starts_with(root));
             let health = root.join("var/tod/health.json");
             let stamp = || tod::stores::stamp(&health.metadata().unwrap());
             let before = stamp();

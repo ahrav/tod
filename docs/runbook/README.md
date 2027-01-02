@@ -112,7 +112,7 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
     the search found none: the conflict stood all the same. Without root's rights say it again with them, since `tod serve`
     hides its lists from its own user too (measured).
   - `tod holders: unread: <path>: <why>`, status 3: the word cannot tell. That is no `none`. So is status 3 with no such line,
-    where standard output failed.
+    where standard output failed. A kernel older than Linux 5.6 has no `openat2` and gives this line in the place of `none`.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text
