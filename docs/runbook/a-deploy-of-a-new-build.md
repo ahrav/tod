@@ -153,6 +153,15 @@ back at status 0 with no line, and its closing word, by `<earlier tod>`, at stat
 here, and at a bad end the deploy waits, as it says. Write beside the copy whether it holds this page's own pause, and on a
 configured root take what point 10 of the first start's page asks of it ahead of point 5.
 
+**The copy's settings.** The print of point 2 is what the next start receives, and it can name a project that the root does not
+hold yet, as ahead of a planned gain. So beside a copy of a configured root write down the `TOD_PROJECTS` and the `TOD_SPEND_CAP`
+by which the earlier build served what the copy holds, from the deployment's record of its last healthy start, and hold them
+against the `spend` lines of that closing word. Good end: one entry for each line with `project=<owner>/<name>`, with that name
+and that line's `cap_billionths=` as its share, and no entry more, so no `TOD_PROJECTS` where no line has a `project=`.
+`TOD_SPEND_CAP` is the `cap_billionths=` of the line `spend source=triage` where the earlier build prints 0 by point 9, and the sum
+of all `spend` lines where it does not. At another end, or with no such record, write beside the copy that no start is known
+for it: the way back by it waits for whoever owns the deployment.
+
 ## 5. The program and the start
 
 1. Change the unit's program to `<new tod>`. The act is the deployment's own. Then run `systemctl daemon-reload`.
@@ -276,9 +285,11 @@ the earlier build. The three numbers do not tell it, and no start tells it ahead
   same `TOD_SPEND_CAP`, and each share as it is stored.
 - *The earlier one alone prints 0:* it fits this root only where the root's own `cap_billionths=`, which act 2 reads, is the
   `TOD_SPEND_CAP` of the print of point 2, and where the deployment's record still allows that figure beside the shares. Then go on
-  below with that print set back in the unit. Say no cap word by that build: it writes the figure on the root's line beside the
+  below with that print set back in the unit, but for each entry of its `TOD_PROJECTS` whose name has no `spend` line there: take
+  it out, since that build's start would gain it. Say no cap word by that build: it writes the figure on the root's line beside the
   shares. Where the two differ, as behind a gain or a cap word of the new build, do not start the earlier build on this root. The
-  way back is the copy of point 4 alone, where its root's own line held that print, by *The copy of point 4 laid back* below.
+  way back is the copy of point 4 alone, where its root's own line held the `TOD_SPEND_CAP` of *the copy's settings*, by *The copy
+  of point 4 laid back* below.
 - *Both print 0:* go on below. The setting of both is the cap of the root's own line.
 
 *The copy of point 4 laid back.* With no copy from ahead of the gain or the word the unit serves on by the new build, or stays
@@ -288,9 +299,13 @@ stopped. Else, in this order:
   answered since the copy, and each that was sent since with no answer or is still under way, or that there is none. Its owner rules
   on each: lost, or sent again. Without a ruling on each lay no copy. The compare of the senders' records speaks of those from ahead
   of the copy.
-- **The unit.** Ahead of step 6 set its program to `<earlier tod>`, and its `TOD_PROJECTS` and `TOD_SPEND_CAP` to the print of point
-  2, by acts 1 and 2 of point 5. A start gains each project that the unit still names, a paused one too.
-- **The copy.** Take step 6 with it. Its carry reads each cap as the earlier build does. What a project that the copy lacks settled
+- **The unit.** Ahead of step 6 set its program to `<earlier tod>`, and its `TOD_PROJECTS` and `TOD_SPEND_CAP` to *the copy's
+  settings* of point 4, by acts 1 and 2 of point 5: a difference of these two from `<kept>` is right there. Set them never to the
+  print of point 2 where it is another one. A start gains each project that the unit still names, a paused one too: a root of 100
+  that was copied ahead of its first gain gains 40 for `acme/alpha` again by a unit that names it.
+- **The copy.** Take step 6 with it. Ahead of its first start hold the unit's entries against the `spend` lines of the laid root, as
+  point 4 has it: at an entry whose name has no line start nothing, and take it out. Its carry reads each cap as the earlier build
+  does. What a project that the copy lacks settled
   and reserved goes onto the root's row once, by act 3 of "The copy laid back" of the page of a gain.
 - **The end.** Keep the directory that step 6 moved aside until each ruling is carried out. The senders go back by act 6 of that
   part.

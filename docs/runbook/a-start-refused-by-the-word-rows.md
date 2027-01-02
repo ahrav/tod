@@ -457,8 +457,9 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   `a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step` (`crates/tod/tests/serve.rs`) and was
   not played on a host.
 - It holds `a root with projects serves no scope above its cap` or `with the projects' shares, `, in the line of the start that led
-  here, while this word ends at status 0: the stores are sound. Take `a-scope-at-its-cap.md` from its step 1, and leave a pause that
-  stands as it is.
+  here, while this word ends at status 0: the rows of the caps and of the spends read, and the fault that the line names is of the
+  cap. The two say nothing of the rest of the stores. Where another try, a line of the journal or the host shows damage, take the
+  next row first. Else take `a-scope-at-its-cap.md` from its step 1, and leave a pause that stands as it is.
 - Any other line: where the stores refuse a start while this word ends at status 0, run `tod check "${data:?}"` first. It
   tells a zeroed page of the index of a compartment's hashes, which the status word passes, by a line such as
   `tod check: not judged: blobs: page <n>`, and no zeroed page of the payloads (not played). Then stop.
@@ -794,13 +795,23 @@ of its first start: `env -u TOD_FRONT_FOR tod pause "${data:?}"`. (Outside plays
 start, stop, carry and resume in this order in units, on a root laid by hand and without the copy of act 2; and that copy
 apart, on a paused root.)
 
+**First the build that is to serve this root.** On a root with projects run `grep -c "with the projects' shares" "<tod>"` for it.
+Above 0 take the acts as they stand. At 0 it is a build from ahead of issue 790, and from act 1 to act 4 these words stand in
+the place of theirs (read in the code, not played):
+
+- *Act 1:* say no cap word, and say none of a later build again: behind it this build refuses the root. Hold `TOD_SPEND_CAP`
+  against the `cap_billionths=` of the line `spend source=triage` alone, and each share against its project's line. Where the
+  record names another cap for this build than its line holds, stop.
+- *Act 2:* the unit holds *the copy's settings* of point 4 of `a-deploy-of-a-new-build.md`, so no start gains a project. Hold the
+  caps as in act 1, and none against the sum of the lines. At another figure stop, and say no cap.
+- *Act 4, and a figure that was typed too high:* this build starts over a spend that stands above its cap, and the cap then
+  denies each call of that scope. Make no room, and take no step of `a-scope-at-its-cap.md`. Start the unit by step 7, still paused,
+  and name each such scope in the hand-over.
+
 1. Where the record holds a `tod spend ... cap` said since the copy, say the last one again for each scope that a `spend`
    line of this root names, by step 2 of `a-scope-at-its-cap.md`, which gives their order. On a root with projects a word with
    no name takes the whole: type the figure that was typed then, and never the `cap_billionths=` of the root's line, which is the
-   root's part. A build that prints 0 at the head of point 9 of `a-deploy-of-a-new-build.md` reads each cap otherwise. Where this
-   root is to serve by such a build, say here no cap word of a later one, and hold `TOD_SPEND_CAP` against the root's own line and each
-   share against its project's, here and in act 2. Where the record names another cap for that build than its line holds, stop.
-   Start nothing ahead of it: the
+   root's part. Start nothing ahead of it: the
    start of act 2 is refused under a `TOD_SPEND_CAP` that is not the whole that this root stores. A
    project that this root lacks takes no word here: the word would end with `the root holds no project of that name`. The start
    of act 2 gains it, with the share of its entry in `TOD_PROJECTS`. A project that `TOD_PROJECTS` no longer names takes none.
@@ -839,8 +850,9 @@ apart, on a paused root.)
    each project of act 2 that took none. The resume waits for what whoever owns the deployment rules on the spend that no
    carry holds.
 
-- **`the root holds no project of that name`:** nothing was written. Where a `spend` line of this root names the project, type
-  the name as that line has it. Else this root lacks it: go on at act 2, whose start gains it where `TOD_PROJECTS` names it.
+- **`the root holds no project of that name`:** no record and no text of a note was written. Where a `spend` line of this root names
+  the project, hold the name that you typed against that line, and type it so. Where you typed that very name, go by the row of this
+  line in `a-scope-at-its-cap.md`. Else this root lacks it: go on at act 2, whose start gains it where `TOD_PROJECTS` names it.
 - **`the store refused the commit, and nothing was written`,** where the line `store` of `tod status` reads `form_level=2`: a start
   of this build raises the store for good (`a-first-start-that-raises-the-record-store.md`). Start the unit by step 7, still paused,
   stop it by step 1, and say the same carry again: it is then written (played on a store laid at level 2). At another level, stop.
