@@ -234,7 +234,8 @@ impl Triage {
                 })
             }
             (Ok(Act::Quiet), _) => self.quiet(case, Ground::Judged),
-            (Ok(Act::Replay), Standing::Done(_) | Standing::Unavailable) | (Err(_), _) => {
+            (Ok(Act::Replay), Standing::Done(_) | Standing::Unavailable)
+            | (Ok(Act::Cause(_) | Act::Same(..) | Act::NoneFound) | Err(_), _) => {
                 (State::Over, Move::Exit)
             }
         }
@@ -1071,6 +1072,24 @@ mod tests {
             let inputs = replayed(replay);
             assert_eq!(said(inputs.clone(), &waits, REPLAY).1, Move::Exit);
             assert_eq!(said(inputs, &waits, NEW).1, reported(None), "{waits:?}");
+        }
+    }
+
+    #[test]
+    fn an_investigations_answer_ends_a_run_of_the_landed_course_with_no_step() {
+        let done = [wait(1, WaitState::Completed)];
+        let late = [wait(1, WaitState::TimedOut)];
+        for document in [
+            r#"{"act":"cause","file":"b.rs","function":"f","cause":"c","quote":"timer never advanced"}"#,
+            r#"{"act":"same","finding":"000000000005000000000000000000ab","quote":"timer never advanced"}"#,
+            r#"{"act":"none"}"#,
+        ] {
+            assert!(super::check(TurnEnd::EndTurn, document.as_bytes()).is_ok());
+            for (replay, waits) in [(None, &[][..]), (exited(1), &done), (None, &late)] {
+                let (mut course, step) = said(replayed(replay), waits, document);
+                assert_eq!(step, Move::Exit, "{document}");
+                assert_eq!(course.next(refused(RunRefusal::Denied)), Move::Exit);
+            }
         }
     }
 
