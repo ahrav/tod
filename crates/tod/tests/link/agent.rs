@@ -61,6 +61,8 @@ unsafe extern "C" {
 pub enum Act {
     Post { body: String, answer: String },
     PostBytes { body: String, answer: Vec<u8> },
+    Refused(String, String),
+    Turn(String, String, bool),
     Ask(usize),
     Withhold,
     Cut,
@@ -179,6 +181,11 @@ pub fn play() {
         match act {
             Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer.as_bytes()),
             Act::PostBytes { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
+            Act::Refused(body, document) => {
+                let response = io::read_to_string(asked_of(&body)).expect("the answer");
+                assert!(response.starts_with("HTTP/1.1 400 ") && response.ends_with(&document));
+            }
+            Act::Turn(body, answer, reversed) => turn(&body, &answer, reversed),
             Act::Ask(length) => held.push(asked_of(&"b".repeat(length))),
             Act::Withhold => {
                 let mut stream = connected();
@@ -337,6 +344,79 @@ fn answered(mut stream: TcpStream) -> Vec<u8> {
     let head = std::str::from_utf8(&answer[..end + 2]).expect("HTTP headers");
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
     answer.split_off(end + 4)
+}
+
+/// A client of the provider's event stream: `take` folds its bytes as they come, in parts of any length.
+#[derive(Default)]
+struct Fold(Vec<u8>, Value);
+
+impl Fold {
+    fn take(mut self, part: &[u8]) -> Self {
+        self.0.extend(part);
+        while let Some(end) = self.0.windows(2).position(|pair| pair == b"\n\n") {
+            let event = String::from_utf8(self.0.drain(..end + 2).collect()).expect("UTF-8");
+            let (_, data) = event.split_once("\ndata: ").expect("a line of data");
+            self.event(&serde_json::from_str(data).expect("the data is JSON"));
+        }
+        self
+    }
+
+    fn event(&mut self, event: &Value) {
+        let at = event["index"].as_u64().unwrap_or(0) as usize;
+        let (message, delta) = (&mut self.1, &event["delta"]);
+        match (&*text(&event["type"]), delta["type"].as_str()) {
+            ("message_start", _) => *message = event["message"].clone(),
+            ("content_block_start", _) => {
+                let content = message["content"].as_array_mut().expect("a list");
+                content.push(event["content_block"].clone());
+            }
+            ("message_delta", _) => {
+                message["stop_reason"] = delta["stop_reason"].clone();
+                message["usage"]["output_tokens"] = event["usage"]["output_tokens"].clone();
+            }
+            (_, Some("input_json_delta")) => {
+                let input = serde_json::from_str(&text(&delta["partial_json"]));
+                message["content"][at]["input"] = input.expect("the input is JSON");
+            }
+            (_, Some(kind)) => {
+                let name = kind.strip_suffix("_delta").expect("a delta");
+                message["content"][at][name] = delta[name].clone();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `turn` folds the answer, gives each of its calls the call's own `path` as the result and asks again.
+fn turn(body: &str, answer: &str, reversed: bool) {
+    let (mut stream, mut fold) = (asked_of(body), Fold::default());
+    let (mut received, mut part) = (Vec::new(), [0; 64]);
+    while let count @ 1.. = stream.read(&mut part).expect("a part of the stream") {
+        received.extend(&part[..count]);
+        fold = fold.take(&part[..count]);
+    }
+    let message: Value = serde_json::from_str(answer).expect("the answer is JSON");
+    assert_eq!(fold.1, message);
+    for at in 0..=received.len() {
+        let fold = Fold::default().take(&received[..at]).take(&received[at..]);
+        assert_eq!(fold.1, message, "parted at {at}");
+    }
+    let content = &fold.1["content"];
+    let mut results = Vec::new();
+    for call in content.as_array().expect("a list") {
+        if call["type"] == "tool_use" {
+            let (id, path) = (&call["id"], &call["input"]["path"]);
+            results.push(json!({"type": "tool_result", "tool_use_id": id, "content": path}));
+        }
+    }
+    if reversed {
+        results.reverse();
+    }
+    let asked = json!({"role": "assistant", "content": content});
+    let turns = [asked, json!({"role": "user", "content": results})];
+    answered(asked_of(
+        &json!({"stream": true, "messages": turns}).to_string(),
+    ));
 }
 
 /// `/proc/<pid>/stat` records the parent's id in field 4 and the start time of `pid` in field 22.

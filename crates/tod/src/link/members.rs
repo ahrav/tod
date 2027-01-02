@@ -30,9 +30,16 @@ pub(super) fn elements(text: &str) -> Option<Vec<&str>> {
     split(text, ['[', ']'], element)
 }
 
+pub(super) fn values<'a>(
+    members: &[Member<'a>],
+    name: &str,
+) -> impl DoubleEndedIterator<Item = &'a str> {
+    let named = members.iter().filter(move |member| member.key == name);
+    named.map(|member| member.value)
+}
+
 pub(super) fn value<'a>(members: &[Member<'a>], name: &str) -> Option<&'a str> {
-    let found = members.iter().rfind(|member| member.key == name);
-    found.map(|member| member.value)
+    values(members, name).next_back()
 }
 
 pub(super) fn repeats(members: &[Member<'_>], names: &[&str]) -> bool {
