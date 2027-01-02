@@ -17,25 +17,47 @@ macro_rules! states {
     }};
 }
 
-/// The text behind a definition's `=` and one input of it. A form that it does not read gives `None`.
+/// The words of a Quint text outside its comments: each a whole name, a string with its quotes or one other sign.
+fn words(mut text: &str) -> Vec<&str> {
+    let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut words = Vec::new();
+    while let Some(first) = text.chars().next() {
+        let through = |open: &str, end: &str| {
+            let at = text.strip_prefix(open)?.find(end);
+            Some(at.map_or(text.len(), |at| open.len() + at + end.len()))
+        };
+        let comment = through("//", "\n").or_else(|| through("/*", "*/"));
+        let name = text.find(|c| !in_name(c)).unwrap_or(text.len());
+        let word = through("\"", "\"").unwrap_or(name.max(first.len_utf8()));
+        if comment.is_none() && !first.is_whitespace() {
+            words.push(&text[..word]);
+        }
+        text = &text[comment.unwrap_or(word)..];
+    }
+    words
+}
+
+/// The words behind a definition's `=` and one input of it, with no `opened` where the relation has two arguments. A
+/// form that it does not read gives `None`.
 struct Reader<'a> {
-    rest: &'a str,
+    rest: &'a [&'a str],
     names: &'a [&'a str],
     src: &'a str,
     dst: &'a str,
-    opened: bool,
+    opened: Option<bool>,
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, word: &str) -> bool {
-        let rest = self.rest.trim_start().strip_prefix(word);
+    fn take(&mut self, text: &'a str) -> bool {
+        let rest = self.rest.strip_prefix(&words(text)[..]);
         self.rest = rest.unwrap_or(self.rest);
         rest.is_some()
     }
 
     fn state(&mut self) -> Option<&'a str> {
-        let (name, rest) = self.rest.trim_start().strip_prefix('"')?.split_once('"')?;
+        let (word, rest) = self.rest.split_first()?;
         self.rest = rest;
+        let name = word.strip_prefix('"')?.strip_suffix('"')?;
         self.names.contains(&name).then_some(name)
     }
 
@@ -64,7 +86,7 @@ impl<'a> Reader<'a> {
             closed = self.take(").contains(dst)");
         } else {
             closed = self.take("opened");
-            value = self.opened;
+            value = self.opened?;
         }
         closed.then_some(value)
     }
@@ -82,22 +104,23 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The inputs on which the definition of `name` and `edge` differ. `None` says that `model` holds a block comment, or
-/// no single definition of that name in the form that `Reader` reads, up to the next definition.
+/// The inputs on which the definition of `name` and `edge` differ. `None` says that `model` holds no single definition
+/// of that name in the form that `Reader` reads, up to the next definition.
 fn differences<S: Copy + PartialEq>(
     model: &str,
     name: &str,
     states: &[(S, &str)],
-    opened: &[bool],
+    opened: &[Option<bool>],
     edge: impl Fn(S, S, bool) -> Result<S, Refused<S>>,
 ) -> Option<Vec<String>> {
-    let third = if opened.len() > 1 {
-        ", opened: bool"
-    } else {
-        ""
+    let third = opened[0].map_or("", |_| ", opened: bool");
+    let header = format!("def {name}(src: str, dst: str{third}): bool =");
+    let (words, header) = (words(model), words(&header));
+    let mut places = (0..words.len()).filter(|&at| words[at..].starts_with(&["def", name]));
+    let (Some(place), None) = (places.next(), places.next()) else {
+        return None;
     };
-    let header = format!("\npure def {name}(src: str, dst: str{third}): bool =");
-    let (_, rest) = model.split_once(&header)?;
+    let rest = words[place..].strip_prefix(&header[..])?;
     let names = &states.iter().map(|(_, name)| *name).collect::<Vec<_>>();
     let mut found = Vec::new();
     for &(from, src) in states {
@@ -112,16 +135,14 @@ fn differences<S: Copy + PartialEq>(
                 };
                 let legal = reader.chain()?;
                 ["pure ", "val ", "def "].iter().find(|w| reader.take(w))?;
-                if edge(from, to, opened) != legal.then_some(to).ok_or(Refused { from, to }) {
-                    found.push(format!("{src} to {dst}, opened: {opened}"));
+                let expected = legal.then_some(to).ok_or(Refused { from, to });
+                if edge(from, to, opened == Some(true)) != expected {
+                    found.push(format!("{src} to {dst}, opened: {opened:?}"));
                 }
             }
         }
     }
-    let words = model.split_whitespace().collect::<Vec<_>>();
-    let defined = |pair: &&[&str]| pair[0].ends_with("def") && pair[1].starts_with(name);
-    let single = words.windows(2).filter(defined).count() == 1;
-    (single && !model.contains("/*")).then_some(found)
+    Some(found)
 }
 
 /// The differences of `waitEdge`, `opEdge` and `taskEdge`, in this order.
@@ -129,14 +150,15 @@ fn compared(model: &str) -> [Option<Vec<String>>; 3] {
     let waits = states!(WaitState: Open Completed TimedOut Cancelled);
     let operations = states!(OperationState: Intended Dispatched Confirmed Failed Unknown);
     let tasks = states!(TaskState: Pending Running Waiting Done Cancelled);
+    let both = [Some(false), Some(true)];
     [
-        differences(model, "waitEdge", &waits, &[false], |from, to, _| {
+        differences(model, "waitEdge", &waits, &[None], |from, to, _| {
             machines::wait(from, to)
         }),
-        differences(model, "opEdge", &operations, &[false], |from, to, _| {
+        differences(model, "opEdge", &operations, &[None], |from, to, _| {
             machines::operation(from, to)
         }),
-        differences(model, "taskEdge", &tasks, &[false, true], machines::task),
+        differences(model, "taskEdge", &tasks, &both, machines::task),
     ]
 }
 
@@ -145,24 +167,76 @@ fn the_models_three_edge_relations_are_the_cores_on_every_input() {
     assert_eq!(compared(MODEL), [const { Some(Vec::new()) }; 3]);
 }
 
-/// The control of the case above: the one input that a wider task edge admits is named, and another form is refused.
+/// The relations of the controls. Each differs from the core's on one input.
+const WAIT: &str = r#"src == "Open""#;
+const OPERATION: &str = r#"or {
+  src == "Intended" and dst == "Dispatched",
+  src == "Dispatched" and Set("Confirmed", "Failed", "Unknown").contains(dst),
+  src == "Unknown" and dst == "Confirmed",
+}"#;
+const TASK: &str = r#"or {
+  src == "Pending" and Set("Running", "Cancelled").contains(dst),
+  src == "Running" and (Set("Running", "Done", "Cancelled").contains(dst) or (dst == "Waiting" and opened)),
+  src == "Waiting" and Set("Running", "Pending", "Cancelled").contains(dst),
+}"#;
+
+fn small(wait: &str, operation: &str, task: &str) -> String {
+    format!(
+        "
+pure def waitEdge(src: str, dst: str): bool = {wait}
+pure def opEdge(src: str, dst: str): bool = {operation}
+pure def taskEdge(src: str, dst: str, opened: bool): bool = {task}
+val last = true
+"
+    )
+}
+
 #[test]
-fn a_relation_that_differs_is_named_and_another_form_is_refused() {
-    let held = r#"Set("Running", "Cancelled").contains(dst) or (dst == "Waiting" and opened) or (dst == "Done" and not(opened))"#;
-    assert_eq!(MODEL.matches(held).count(), 1);
-    let task = |text: &str| compared(&MODEL.replace(held, text))[2].clone();
-    let wider =
-        r#"Set("Running", "Done", "Cancelled").contains(dst) or (dst == "Waiting" and opened)"#;
-    let named = "Running to Done, opened: true".to_owned();
-    assert_eq!(task(wider), Some(vec![named]));
+fn each_relation_that_differs_is_named() {
+    let named = [
+        "Open to Open, opened: None",
+        "Unknown to Failed, opened: None",
+        "Running to Done, opened: Some(true)",
+    ];
+    let found = compared(&small(WAIT, OPERATION, TASK));
+    assert_eq!(found, named.map(|input| Some(vec![input.to_owned()])));
+}
+
+/// `openedor` is a name of its own, and `opened or` in its place would hold for each input.
+#[test]
+fn another_form_is_refused() {
     for other in [
+        r#"openedor (not(opened))"#,
         r#"Set("Running", "Ended").contains(dst)"#,
         r#"dst == "Running" or dst == "Waiting" and opened"#,
         r#"Set("Running").exists(s => s == dst)"#,
     ] {
-        assert_eq!(task(other), None, "{other}");
+        let task = format!(r#"src == "Running" and ({other})"#);
+        assert_eq!(compared(&small(WAIT, OPERATION, &task))[2], None, "{other}");
     }
-    for more in ["// pure def taskEdge", "pure def  taskEdge", "/* */"] {
-        assert_eq!(compared(&format!("{MODEL}{more}"))[2], None, "{more}");
-    }
+}
+
+#[test]
+fn a_relation_of_two_arguments_that_names_a_third_is_refused() {
+    let third = |edge: &str| format!("{edge} or opened");
+    let found = compared(&small(&third(WAIT), &third(OPERATION), TASK));
+    assert_eq!(found[..2], [None, None]);
+}
+
+/// The comments hold definitions in the form that `Reader` reads. The live ones have two spaces behind `def`.
+#[test]
+fn a_definition_in_a_comment_is_passed_over() {
+    let other = small(r#"dst == "Open""#, r#"dst == "Failed""#, "opened");
+    let (live, lines) = (small(WAIT, OPERATION, TASK), other.replace('\n', "\n// "));
+    let spaced = live.replace("def ", "def  ");
+    let text = format!("/*{other}*/{lines}\nval mark = \"/*\"{spaced}");
+    assert_eq!(compared(&text), compared(&live));
+    assert_eq!(compared(&format!("/*{other}*/")), [const { None }; 3]);
+}
+
+#[test]
+fn a_second_definition_is_refused() {
+    let once = small(WAIT, OPERATION, TASK);
+    let twice = once.replace("def ", "def  ") + &once;
+    assert_eq!(compared(&twice), [const { None }; 3]);
 }
