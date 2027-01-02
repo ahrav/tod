@@ -722,6 +722,25 @@ fn a_start_holds_each_path_of_the_setting_and_the_wrapper_s_first_word_against_t
     service.finish();
 }
 
+/// A start over a linked root refuses the first path of the setting where it stands below the cover the link leads to.
+#[test]
+fn a_first_path_of_the_setting_below_the_cover_of_a_linked_root_ends_the_start() {
+    let service = Service::new("start-launch-show-linked");
+    let root = fs::canonicalize(service.0.root()).expect("the case's root");
+    let (link, held) = (root.join("link"), root.join("var/tod/held"));
+    symlink(&root, &link).expect("a link to the root");
+    fs::write(&held, "").expect("a file below the cover");
+    fs::set_permissions(&held, fs::Permissions::from_mode(0o400)).expect("the file's mode");
+    let (mut names, layout) = (configured::names(), Layout::new(&link).expect("the link"));
+    names[10] = Some(held.into());
+    let (records, blobs) = stored(&["private"], EMPTY);
+    let made = launcher_on(names, &layout, (Arc::new(records), Arc::new(blobs)));
+    let found = made.err().map(|error| error.to_string());
+    let line = "TOD_AGENT_SHOW: path 1 is none that a session's unit shows";
+    assert_eq!(found.as_deref(), Some(line));
+    service.finish();
+}
+
 #[test]
 fn a_start_judges_the_program_by_the_path_that_its_name_leads_to() {
     let service = Service::new("start-launch-judged");

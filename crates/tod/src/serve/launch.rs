@@ -251,4 +251,12 @@ mod tests {
         assert!(!publishes_alone(&alone(&owner), &owner));
         assert!(publishes_alone(&alone(&sink()), &sink()));
     }
+
+    /// Each entry directly below `/home` is too broad to be shown, whoever may write it.
+    #[test]
+    fn each_entry_directly_below_home_is_broad_whoever_may_write_it() {
+        for home in std::fs::read_dir("/home").into_iter().flatten().flatten() {
+            assert!(!super::narrow(&home.path()), "{home:?}");
+        }
+    }
 }
