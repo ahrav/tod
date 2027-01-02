@@ -51,15 +51,20 @@ sends events to one. One file holds one procedure:
 - No page holds this state: the health document, not `health.json`, reads `degraded` with `store_clock_ahead`,
   `store_clock_unreadable` or `pass_standing`, or a line of a start opens with `tod serve: the store's time stands `. Take no
   silence of this root for a good one while one of these words stands (read in the code, not played).
-  - At `store_clock_ahead`, and at the line, no source turns stale and no work grows old, and that holds for 70 s behind the word's
-    end too. Read `store_ahead_ms`, by which the store's time stands ahead of the host's clock. Hold that clock against a second
-    clock ahead of any change of it. Where it is behind, have it set right, and where the two agree, change nothing: the word ends
-    by itself once 10,000 ms or less are left.
+  - At `store_clock_ahead`, and at the line, no source turns stale and no work grows old, and for up to 70 s behind the word's end a
+    source that broke under it can still read as a sound one. Read `store_ahead_ms`, by which the store's time stands ahead of the
+    host's clock. Hold that clock against a second clock ahead of any change of it. Where it is behind, have it set right, and where
+    the two agree, change nothing: the word ends by itself once 10,000 ms or less are left.
   - At `store_clock_unreadable` look at the store: read the unit's last lines by `journalctl -r -o cat -u <unit>`, and where the word
     stays, hand them over with the document.
   - At `pass_standing` no pass of the service's loop has ended for 90 s. Read `passes` twice, 10 s apart. Where it stands still, look
-    at the unit by its last lines, and start it anew by steps 1 and 7 of `a-start-refused-by-the-word-rows.md`. At `"passes":0` read
-    the entry `healthy` of that step 7 first: a start can be copying a long log, and a new start begins that copy anew.
+    for two causes ahead of any new start, which mends neither:
+    - `<data>/records/store.db-wal` stands at 256 MiB or a little above: an outside reader can hold that log. Start nothing anew, since a
+      start beside that reader is refused, and read "In the measured size-limit case" of `the-replacement-word.md`.
+    - The service was started behind a kill or a stop, and its first new delivery came since: it can be copying a long log. Read the
+      entry `healthy` of step 7 of `a-start-refused-by-the-word-rows.md`, since a new start begins that copy anew.
+
+    Where neither stands, look at the unit by its last lines, and start it anew by steps 1 and 7 of that page.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line

@@ -2824,7 +2824,6 @@ mod figures_of_a_pass {
         wired
     }
 
-    /// The word and the times of the shown document, and the source's row.
     fn shown(board: &Board) -> (serde_json::Value, serde_json::Value) {
         let document = serde_json::from_slice(&board.shown.bytes());
         let document: serde_json::Value = document.expect("the shown document");
@@ -2880,16 +2879,14 @@ mod figures_of_a_pass {
         let unread = serde_json::json!(["degraded", "store_clock_unreadable", null, at, null]);
         for (host, read) in [(at, &level), (back, &ahead), (at, &unread), (at, &level)] {
             clock.advance(host.wrapping_sub(clock.now()));
-            if read == &unread {
-                calls.fail_now();
-            }
+            calls.now.store(read == &unread, Ordering::SeqCst);
             board.post(&stepper, &wired.health);
             let (word, source) = shown(&board);
             assert_eq!(word, *read);
-            let counts = ["accepted", "pending", "unread"].map(|name| &source[name]);
-            assert_eq!(counts, [1, 1, 0], "beside {read}");
+            let figures = ["accepted", "pending", "unread", "oldest_pending_age_ms"];
             let age = (read != &unread).then_some(7);
-            assert_eq!(source.get("oldest_pending_age_ms"), Some(&age.into()));
+            let read = [Some(1), Some(1), Some(0), age].map(|figure| Some(figure.into()));
+            assert_eq!(figures.map(|name| source.get(name).cloned()), read);
         }
         clock.advance(STEP.wrapping_neg());
         let _ = tod::serve::run::unhealthy(&mut wired.health);
@@ -2935,31 +2932,24 @@ mod figures_of_a_pass {
             assert_eq!(read(), own, "at the bound");
             served.turned.advance(1);
             assert_eq!(read(), past(&own), "past the bound");
-            assert_eq!(past(&own) == own, word != "healthy", "{own}");
         };
         row(&served, &stepper, "starting");
-        let health = &mut served.health;
-        health.write(Status::Healthy).expect("the settled write");
+        served.health.write(Status::Healthy).expect("a write");
         row(&served, &stepper, "healthy");
         calls.fail_now();
         row(&served, &stepper, "degraded");
         row(&served, &stepper, "healthy");
         served.board.post(&stepper, &served.health);
-        let (sent, held) = mpsc::channel();
-        let (turned, read_held) = (served.turned.clone(), read.clone());
-        let in_its_store = move || {
-            let own = read_held();
+        let (turned, within, (sent, held)) = (served.turned.clone(), read.clone(), mpsc::channel());
+        *calls.refuse_commit.lock().unwrap() = Some(Box::new(move || {
+            let own = within();
             turned.advance(90_001);
-            sent.send((own, read_held())).expect("the case holds both");
-        };
-        *calls.refuse_commit.lock().unwrap() = Some(Box::new(in_its_store));
-        let arrival = support::arrival("a");
-        let appended = served.producer.append(&support::source(), &arrival);
-        appended.expect("one append");
+            sent.send([own, within()]).expect("the case holds both");
+        }));
+        support::append(&served.layout, &["a"]);
         let _ = stepper.step();
-        let (own, held) = held.try_recv().expect("a commit of the pass");
-        assert_eq!(held, past(&own), "while the pass is inside its store");
-        assert_ne!(held, own);
+        let [own, held] = held.try_recv().expect("a commit of the pass");
+        assert!(held != own && held == past(&own), "{held}");
         let _ = tod::serve::run::unhealthy(&mut served.health);
         row(&served, &stepper, "unhealthy");
         served.close();

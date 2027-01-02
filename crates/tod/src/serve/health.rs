@@ -569,7 +569,7 @@ impl HealthFile {
         };
         let refused = ("degraded", Some("source_refuses_posts"));
         let (word, reason) = if refuses { refused } else { (word, reason) };
-        let document = Document {
+        let mut document = Document {
             v: 1,
             status: word,
             reason,
@@ -602,42 +602,19 @@ impl HealthFile {
                 tasks: sample.map(TaskId::to_string).collect(),
             }),
         };
-        let encode = |document: &Document<'_>| {
-            serde_json::to_vec(document).expect("the document's members encode")
-        };
-        let bytes = encode(&document);
-        let standing = (word == "healthy").then(|| {
-            encode(&Document {
-                status: "degraded",
-                reason: Some("pass_standing"),
-                ..document
-            })
-        });
+        let bytes = serde_json::to_vec(&document).expect("the document's members encode");
+        (document.status, document.reason) = ("degraded", Some("pass_standing"));
+        let standing = (word == "healthy").then(|| serde_json::to_vec(&document));
+        let standing = standing.transpose();
+        let standing = standing.expect("the document's members encode");
         (HealthDocument(bytes, ahead, standing), covered)
-    }
-}
-
-/// `posted` is the reading of `Shown::clock` at the post of `bytes`, and `standing` is the third field of its
-/// `HealthDocument`.
-struct Slot {
-    posted: Instant,
-    bytes: Arc<[u8]>,
-    standing: Option<Arc<[u8]>>,
-}
-
-impl Slot {
-    fn of(document: HealthDocument, posted: Instant) -> Self {
-        Self {
-            posted,
-            bytes: Arc::from(document.0),
-            standing: document.2.map(Arc::from),
-        }
     }
 }
 
 #[derive(Clone)]
 pub struct Shown {
-    slot: Arc<std::sync::Mutex<Slot>>,
+    /// The last posted document, behind the reading of `clock` at its post.
+    slot: Arc<std::sync::Mutex<(Instant, HealthDocument)>>,
     /// `show` and `bytes` read `clock`. `new` sets it to `Instant::now`, the process's monotonic clock.
     pub clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     route: Arc<std::sync::Mutex<BTreeMap<SourceId, Route>>>,
@@ -658,7 +635,7 @@ impl Shown {
     #[must_use]
     pub fn new(first: HealthDocument) -> Self {
         Self {
-            slot: Arc::new(std::sync::Mutex::new(Slot::of(first, Instant::now()))),
+            slot: Arc::new(std::sync::Mutex::new((Instant::now(), first))),
             clock: Arc::new(Instant::now),
             route: Arc::default(),
             routed: false,
@@ -701,22 +678,23 @@ impl Shown {
     }
 
     pub fn show(&self, document: HealthDocument) {
-        *self.slot() = Slot::of(document, (self.clock)());
+        *self.slot() = ((self.clock)(), document);
     }
 
-    /// `bytes` returns the last posted document, or its `standing` encoding where it has one and its post is more than
-    /// `STANDING_MS` old.
+    /// `bytes` returns the last posted document, or the third field of its `HealthDocument` where that is `Some` and the
+    /// post is more than `STANDING_MS` old.
     #[must_use]
     pub fn bytes(&self) -> Arc<[u8]> {
         let now = (self.clock)();
         let slot = self.slot();
-        let stands = now.saturating_duration_since(slot.posted);
-        let standing = slot.standing.as_ref();
-        let standing = standing.filter(|_| stands > Duration::from_millis(STANDING_MS));
-        Arc::clone(standing.unwrap_or(&slot.bytes))
+        let (posted, HealthDocument(own, _, standing)) = &*slot;
+        let stands = now.saturating_duration_since(*posted);
+        let old = stands > Duration::from_millis(STANDING_MS);
+        let bytes = standing.as_ref().filter(|_| old).unwrap_or(own);
+        Arc::from(&bytes[..])
     }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, (Instant, HealthDocument)> {
         held(&self.slot)
     }
 }
