@@ -789,7 +789,9 @@ start, stop, carry and resume in this order in units, on a root laid by hand and
 apart, on a paused root.)
 
 1. Where the record holds a `tod spend ... cap` said since the copy, say the last one again for each scope that a `spend`
-   line of this root names, by step 2 of `a-scope-at-its-cap.md`, which gives their order. Start nothing ahead of it: the
+   line of this root names, by step 2 of `a-scope-at-its-cap.md`, which gives their order. On a root with projects a word with
+   no name takes the whole: type the figure that was typed then, and never the `cap_billionths=` of the root's line, which is the
+   root's part. Start nothing ahead of it: the
    start of act 2 is refused under a `TOD_SPEND_CAP` that is not the whole that this root stores. A
    project that this root lacks takes no word here: the word would end with `the root holds no project of that name`. The start
    of act 2 gains it, with the share of its entry in `TOD_PROJECTS`. A project that `TOD_PROJECTS` no longer names takes none.
@@ -801,8 +803,10 @@ apart, on a paused root.)
    each project of `TOD_PROJECTS` that the copy lacks, and makes no call. Then set a new `at`, and take a copy of the stopped
    root by points 1 to 3 of `a-copy-of-the-data-directory.md` to status 0 of its closing word, with `paused=yes`. The start
    named there is act 4 here: the unit stays stopped until then. Take this copy where none is absent too, since the one that
-   was laid lacks the pause and the caps of act 1. On the `spend` lines of that closing word hold each `cap_billionths=`
-   against the last cap of the record: at another one say that cap as in act 1, and take the copy anew, behind its room check.
+   was laid lacks the pause and the caps of act 1. On the `spend` lines of that closing word hold the last cap with no name of
+   the record against the sum of `cap_billionths=` of all lines, which is the root's own where it holds no project. Hold the
+   last cap with a project's name against the `cap_billionths=` of that project's line. At another figure say that cap as in act
+   1, and take the copy anew, behind its room check.
 3. Ahead of the first carry read the figure of each scope once, and write it down: `settled_billionths` with
    `reserved_billionths` of its `spend` line on the root that the laying moved aside, or of the last such line in the record.
    For the root add that of each project that act 2 counts into it, once: the sum is the root's figure at each place below.

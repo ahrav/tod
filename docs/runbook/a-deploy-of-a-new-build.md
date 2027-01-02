@@ -256,6 +256,17 @@ whose `onset_ms` is the scope's creation and not that call. The room stays spent
 
 ## 9. The way back
 
+**On a root that holds a project, first hold the two builds against issue 790,** ahead of the three numbers and of each start of
+the earlier build. The three numbers do not tell it, and no start tells it ahead of a refusal. Run
+`grep -c "with the projects' shares" "<tod>"` for each build: it prints 0 for one ahead of that issue. Such a build compares
+`TOD_SPEND_CAP` with the cap of the root's own line, and a later one with the sum of `cap_billionths` of all `spend` lines.
+
+- *Neither prints 0:* a project gained or a cap moved by the new build needs no copy. Go on below. The earlier build takes the
+  same `TOD_SPEND_CAP`, and each share as it is stored.
+- *The earlier one alone prints 0, and the new build gained a project or a word of it moved a cap or a share:* do not start the
+  earlier build on this root. The way back is the copy of point 4 alone, laid by step 6 of the first procedure.
+- *The earlier one alone prints 0, and the new build did neither,* or *both print 0:* go on below.
+
 **Where the three numbers of point 2 are equal, the record says that the blob store's layout stayed, and the root gained no
 project since the earlier build served it, or gained one and that build knows the name `TOD_PROJECTS`,** it serves the root on
 with what it holds, behind a gain by the value of act 3. A build ahead of that name, where
@@ -277,12 +288,15 @@ of the stop the senders hold, and the deployment's owner records what becomes of
    start takes those posts in. Where the earlier build prints no `spend` line, write those of this word down: a carry of the
    spend could need their figures. At any other end start no build, and read the line by "The line of a refusal" of step 5.
 3. Where the earlier build is one ahead of the pages of the reports, stop each reader that names a `limit` or a `cursor`, until
-   the front is back too. Then take acts 1 to 3 of point 5 with `<earlier tod>` in the place of `<new tod>`. On a root whose cap
-   was raised since that build served it, the unit names the cap that the root holds now, which the refusal's own line prints.
-   On a root with projects that holds where both builds are of issue 790 or later: an earlier one prints the root's part there,
-   so set no unit to it. Where the new build gained a project or moved a cap there, the way back is the copy of point 4 alone.
-   Where the line that refused the new build refuses this one too, or one on `TOD_PROJECTS` or `TOD_SPEND_CAP` does, the unit's
-   file refuses and no build does: take step 1, set the file to the print of point 2, but for that cap, and take those acts once
+   the front is back too. Then take acts 1 to 3 of point 5 with `<earlier tod>` in the place of `<new tod>`. On a root with
+   no project whose cap was moved since that build served it, the unit names the cap that the root holds now, where the
+   deployment's record names that figure too. On a root with projects the unit keeps *the owner's whole* of step 1 of
+   `a-scope-at-its-cap.md`, and takes it from no printed line.
+   **At a line on `TOD_SPEND_CAP` from a build that printed 0 at the head of this point,** on a root with projects, the unit's
+   file is right and the build does not fit: it prints the root's part. Set no unit to that figure, start that build no more,
+   and take the second case at the head of this point.
+   Where the line that refused the new build refuses this one too, or another one on `TOD_PROJECTS` or `TOD_SPEND_CAP` does, the
+   unit's file refuses and no build does: take step 1, set the file to the print of point 2, but for that cap, and take those acts once
    more. **At `TOD_PROJECTS lacks <entries>, which the root holds`** the root gained those projects, no word takes one off it,
    and that print alone is refused. Add to it each entry that the line prints, behind a space, with its share as printed and the
    path word that the new build's value gave it, such as `acme/gamma:1000:gamma`: by that value the earlier build serves the
@@ -313,4 +327,5 @@ once. The rows of point 7, the sentence behind them and the figures of point 3, 
 plays of "The room" are of a test build with a made provider and no session unit, on one host; no line here names its commit.
 
 **Not played:** what no play met of points 2 to 6, such as a `failed` unit at point 2; a word or a read through a front; points
-1, 4, 8, and a kill inside a deploy; a host restart; a real provider or agent; the system's manager; any other refused start.
+1, 4, 8, and a kill inside a deploy; the cases of issue 790 at the head of point 9; a host restart; a real provider or agent;
+the system's manager; any other refused start.

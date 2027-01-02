@@ -90,8 +90,9 @@ new unit now, also where nothing was changed, again at point 8, and on a unit be
 refusal lines". Compare each of the nine names with the record, `TOD_SPEND_CAP` digit for digit, and see that
 `TOD_PROJECTS` is absent for this first start. On a root that has served configured, keep the deployment's recorded `TOD_PROJECTS`
 and compare it too: a restart refuses a list missing a stored project or giving it another share (`projects::compared`).
-The standing unconfigured unit is to receive none of the ten. Stop where one differs. A start compares its
-cap with the root's stored one alone, and a first configured start stores it. The read says that
+The standing unconfigured unit is to receive none of the ten. Stop where one differs. On a root with no project a start
+compares its cap with the root's stored one alone, and a first configured start stores it. On a root with projects a start
+compares it with the sum of the stored caps, the root's and each project's. The read says that
 the values were equal at its time, and no more.
 
 **The host's readings.** Stop unless the deployment's record shows each of the lines DH-2 to DH-7 of issue 533 as passed

@@ -50,7 +50,8 @@ no landed line gives a command for any of them.
   none of the nine is refused (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
   The new unit has its names, with `TOD_SPEND_CAP` as the cap that the root stores: `cap_billionths=` on the line
   `spend source=triage` of `tod status`. On a root with projects that line holds the root's part alone, and the setting is the
-  whole: the sum of `cap_billionths=` of all `spend` lines.
+  whole that the deployment's record names. Hold it against the sum of `cap_billionths=` of all `spend` lines: at another sum
+  take step 3 of `a-scope-at-its-cap.md`, and copy no printed sum into the unit.
 - *The pause.* The configured root is not paused. A paused service claims no task, so point 2 would not end. Whoever set
   the pause decides on its end.
 - *What a session can read,* in these lines *the reach read.* Point 2 starts sessions. A session's unit hides

@@ -77,7 +77,8 @@ the start works the bundle again in a second session: in one outside play 17,551
 where the other project's bundle cost 82. What is left under `triage` at a first gain spends on under the root's part, so the
 root and its projects together stay inside `<cap>`
 (`docs/decisions/790-the-shares-of-the-projects-come-out-of-the-cap-of-the-triage.md`).
-Where that part is too small for a call of such a task, the call is denied until `tod spend cap` raises the whole.
+Where that part is too small for a call of such a task, the call is denied until `tod spend cap` gives the part more: a lower
+share does, and so does a higher whole.
 
 ## 4. The unit stopped, and the copy
 
@@ -114,7 +115,8 @@ In this order, at each start of this page with a changed value:
 **The refusals.** Each ends the start at status 1. Take step 1 ahead of the act, since a restart policy can start the
 unit again. The first six open with `tod serve: agent: TOD_PROJECTS: ` and come ahead of any path, so `health.json` is
 of an earlier start. The others open with `tod serve: stores: <data>/records: ` and come behind the bind of the
-listener, so `health.json` is of this start: `unhealthy` with the reason `stores`. Where this gain has no copy, take
+listener, so `health.json` is of this start: `unhealthy` with the reason `stores`. Two of them, in one row of the table, read
+what the root stores and come ahead of that bind and of each comparison with the value. Where this gain has no copy, take
 point 4 ahead of the act, with the senders stopped. At each refusal first compare the name, share and word of each
 stored project with the earlier value, since a misspelled one reads as new. Change a new entry only where all are right.
 
@@ -123,20 +125,21 @@ stored project with the earlier value, since a misspelled one reads as new. Chan
 | `outside its form` | The line names no entry. Compare each one with point 2, with no space at either end of the value. |
 | `more than 8 entries` | Take out entries that the root lacks. |
 | `one name twice` | Take out one of the two. A stored project keeps its stored share. |
-| `the shares sum to more than TOD_SPEND_CAP` | Where a word of `tod spend` moved a cap ahead of this start, lower nothing: `TOD_SPEND_CAP` takes the sum of `cap_billionths=` of all `spend` lines of `tod status`, and each stored project's entry its own. Else lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain, or lower a stored share or raise the whole by `tod spend cap` (point 2). |
+| `the shares sum to more than TOD_SPEND_CAP` | Add `cap_billionths=` of all `spend` lines of `tod status`, and hold the sum against *the owner's whole*, the figure of `TOD_SPEND_CAP` that the deployment's record holds for this root. Copy no printed sum into the unit. At another sum take steps 2 and 3 of `a-scope-at-its-cap.md` ahead of this gain: the cap word with the owner's whole comes first. At the same sum `TOD_SPEND_CAP` is that whole, and each stored project's entry takes its own stored share. Where the line comes again, lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain, or have the owner lower a stored share or raise the whole by `tod spend cap` (point 2). |
 | `two entries with no path word` | Give a word to each project that the root lacks. |
 | `one path word twice` | Give another word to a project that the root lacks. |
 | `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` | Set that entry to the printed `<share>`. |
 | `TOD_PROJECTS lacks <entries>, which the root holds` | For each printed entry: where the value names that project in other letters or another case, set the name there to the printed one. Else add the printed entry, with its word from the record. Where you cannot tell which, stop. |
 | `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <part>` | `<part>` is the root's part, and the shares are those of the projects that the root lacks. Where `<spent>` is `out of range` or reaches `<part>`, no share fits: stop this gain, or lower a stored share or raise the whole by `tod spend cap` (point 2). Else lower the shares of projects that the root lacks, until they sum to at most `<part>` less `<spent>`. |
-| `TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, ` and more, or `a root with projects serves no scope above its cap: ` and more | The first is about the whole, and the second about a spend that was carried above a cap: step 3 of `a-scope-at-its-cap.md` reads both. |
+| `TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, ` and more, or `a root with projects serves no scope above its cap: ` and more | The first is about the whole, and the second about a spend that was carried above a cap: step 3 of `a-scope-at-its-cap.md` reads both. Both are about what the root stores, so the earlier value ends at the same line. |
 | `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | With the unit stopped, run the word of point 6 first, since the root may have gained. One commit gains every entry of the value or none, also where the start is killed inside it (`gain_roster_locked`, `crates/tod/src/serve/projects.rs`; 30 of 30 kills in an outside play). Where the lines of a new project stand, all are held for good: take no copy. Where none stands and this gain has no copy, take point 4 first. Then start with the same value (played behind 48 of 48 kills). |
 
 Behind the act write the corrected value down, and take this point again. Stop at the same line and name again, at
 `the store refused the commit of the projects of TOD_PROJECTS`, and at every other line that names `TOD_PROJECTS` or a
 project. A differing share is told ahead of a missing project, and in outside plays the start changed no record of the
 stores: over four of these lines, and in 40 of 40 refused starts of a changed name, each followed by a start with the
-recorded value at status 0. Behind each line but the last the root serves on by this point with the earlier value.
+recorded value at status 0. Behind each line but the last, and but the row of the two that read what the root stores, the root
+serves on by this point with the earlier value.
 
 ## 6. What is read behind it
 
