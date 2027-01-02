@@ -75,9 +75,10 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `TOD_SESSION_TEST_NO_UNIT`, under the switch that the feature `test-no-unit` compiles in. A build without the feature
   shows those of `link` as ignored, and no build without debug assertions holds it. The line passes where the host lets a
   process with no privilege install a seccomp filter, permits `PTRACE_SEIZE` on a process of the same user and
-  `PTRACE_TRACEME` (Yama's `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in `crates/tod/tests/link.rs` the
-  cases of a refused kill start the link under such a filter, the case of a killed program under a tracer seizes that
-  program, the case of a stop that is no end starts a program that its link traces, and the case of a
+  `PTRACE_TRACEME` (Yama's `ptrace_scope` at 0 or 1) and holds the programs `/bin/cat` and `/bin/cp`: in
+  `crates/tod/tests/link.rs` the cases of a refused kill start the link under such a filter, the case of a killed program
+  under a tracer seizes that program, the case of a stop that is no end starts a program that its link traces, the case of
+  a refused wait for the program's output leaves `/bin/cat` behind, and the case of a
   literal `{port}` starts `/bin/cp`. The target's live links also need what the workspace's line states for them: no
   capability, and `unshare` or the key `link-own-procfs`
 - `cargo nextest run -p tod --features agent,test-no-unit --test start`, every case of that target, the wired cases of a

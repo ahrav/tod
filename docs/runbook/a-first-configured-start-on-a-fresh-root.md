@@ -101,10 +101,12 @@ counts, one that sets a name or the program too. Where the names stand in anothe
 `TOD_UNIT_WRAP` there as well. By the launch's file and the entry the lines are read on a scratch root of the deployment's
 host, ahead of the first configured start. No line here reads them, and a pass says what was read on that host at that
 time. A play with the repository's test agent is no deployment and stands outside this stop.
-One reading more is a precondition that none of these lines shows: no second mount holds `<new>/var/tod/agent` or a
-directory above it, since a session's unit hides that path alone. `findmnt -rn -o TARGET,SOURCE,FSROOT` lists each mount
-with its source and its directory there. Stop where a mount other than the one that holds `<new>` shows such a directory.
-The read holds for its moment, and no mount is to be added while the root serves.
+One reading more is a precondition that none of these lines shows: no second mount holds `<new>/var/tod/agent`, a directory
+above it, its directory `errors` or a file of that one, since a session's unit hides the one path alone. A session's mounts
+begin as those of the user manager of the service's user. So read them there, as that user:
+`findmnt -rn -N "$(systemctl show -p MainPID --value "user@$(id -u).service")" -o TARGET,SOURCE,FSROOT` lists each mount
+with its source and its directory or file there. Stop where a mount other than the one that holds `<new>` shows one of the
+four, and where the command prints no line. The read holds for its moment, and no mount is to be added while the root serves.
 
 **The record.** From point 3 on, a stop leaves the service down. "Where a root is to serve meanwhile" of point 7 says how
 `<root>` serves again once whoever owns the deployment says so. So read in the record now, and stop here where it does not
