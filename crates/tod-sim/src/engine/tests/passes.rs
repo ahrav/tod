@@ -1646,3 +1646,88 @@ fn the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_
         assert_eq!(judged, premises, "{row:?}");
     }
 }
+
+/// The search targets the timeout that seed 3043 exercises in `sim/seeds.txt`.
+#[test]
+fn a_due_wait_beside_an_unread_answer_behind_a_failed_read_stays_open_at_a_searched_seed() {
+    use tod_core::records::WaitState;
+    const SEARCH_BOUND: u64 = 8_192;
+    let premise = "a pass whose source read failed lists a due wait beside its unread answer";
+    let played = |seed, oracle| {
+        let (mut hooks, handle) = run_handle();
+        let (mut case, slot, stepper) = worker_s_case(seed);
+        case.slots.push(vec![Box::new(stepper)]);
+        let (unread, met) = (AtomicBool::new(false), Arc::new(AtomicBool::new(false)));
+        let seen = Arc::clone(&met);
+        hooks.grant = Some(Box::new(move |of, call, grant| {
+            if of == slot && call.method == Method::Read {
+                unread.store(grant != Grant::Proceed, Ordering::Relaxed);
+            }
+            let lists = of == slot && call.method == Method::RecordsDue;
+            if !lists || !unread.load(Ordering::Relaxed) {
+                return;
+            }
+            let run = hold(&handle, "run").upgrade().expect("a live run");
+            let view = run.world.snapshot();
+            let beside = view.waits().any(|wait| {
+                let id = wait.correlation_id;
+                let term = wait.deadline..after(wait.deadline, 30_000);
+                wait.state == WaitState::Open
+                    && term.contains(&view.at())
+                    && run.world.answered(id).is_some_and(|at| at < wait.deadline)
+                    && view.events().all(|event| event.correlation_id != Some(id))
+            });
+            seen.fetch_or(beside, Ordering::Relaxed);
+        }));
+        let (report, _) = execute(case, I6_WORKER, seed, oracle, hooks);
+        (report, met.load(Ordering::Relaxed))
+    };
+    let delays = crate::search::with_words(&[crate::report::Word::Delay], SEARCH_BOUND);
+    let reached = |seed| played(seed, Oracle::Off).1.then_some(());
+    let (seed, ()) = crate::search::first_seed(delays, premise, reached);
+    let (report, met) = played(seed, Oracle::On);
+    assert!(met, "seed {seed}: {premise}");
+    passed(&report);
+}
+
+#[test]
+fn a_timeout_that_a_pass_stores_beside_an_unread_answer_fails_the_run() {
+    use Road::{LostReply, Pass, Role};
+    #[derive(Debug, Clone, Copy)]
+    enum Road {
+        Pass,
+        LostReply,
+        Role,
+    }
+    const UNREAD: Option<&str> = Some("timeout.unread");
+    let rows = [
+        (Pass, UNREAD, Some(&1)),
+        (LostReply, UNREAD, Some(&1)),
+        (Role, None, None),
+    ];
+    for row @ (road, rule, premises) in rows {
+        let report = judged(move |stage| {
+            let push = || {
+                let answer = arrival("a0").with_correlation_id(plan_waits::correlation(0, 0));
+                stage.ctx.world().push(0, answer);
+            };
+            stage.park(0);
+            push();
+            stage.tick(1);
+            push();
+            match road {
+                Pass => stage.pass(None, &[], |_| stage.wake(0)),
+                LostReply => stage.pass(None, &[], |kernel| {
+                    stage.fault_once(Method::Commit, Grant::ApplyAndFail);
+                    let wait = plan_waits::correlation(0, 0);
+                    let settled = kernel.settle_wait(wait, Settlement::Timeout);
+                    assert_eq!(settled, Err(KernelError::Unavailable));
+                }),
+                Role => stage.wake(0),
+            }
+            stage.kernel.intake(&source(0), 2).expect("an intake");
+        });
+        ends(&report, &row, rule, &[]);
+        assert_eq!(report.premises.get("timeouts"), premises, "{row:?}");
+    }
+}

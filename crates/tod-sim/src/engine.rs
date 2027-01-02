@@ -47,7 +47,8 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, lease_floor, opens, over_bound, pass_fence, registration, rests, watched, woke,
+    found, grounds, lease_floor, opens, over_bound, pass_fence, registration, rests, timeouts,
+    watched, woke,
 };
 use crate::world::World;
 
@@ -1533,6 +1534,8 @@ impl Run {
                     *held = minted(before, &after).or(*held);
                 }
             }
+            let answered = |wait| self.world.answered(wait);
+            tally = tally.join(timeouts(rules.pass.is_some(), before, &after, answered));
         }
         if let Some(mark) = &rules.finished {
             tally = tally.join(finished(mark, window));
@@ -1694,6 +1697,7 @@ impl Run {
 /// `finished` records the finishing step's mark when `done` is true and `self.world.judged()` returns `Some`.
 /// `pass` records the slot and fence guards for an applied commit between the slot's pass marks when the slot has no
 /// `Flight`. `pass_fence` checks those guards against the slot's held lease.
+/// `timeouts` judges a change when `pass` is `Some`.
 /// `opened` records the store's time at the start mark of an applied commit's `Claim` or pass.
 #[derive(Default)]
 struct Rules {
