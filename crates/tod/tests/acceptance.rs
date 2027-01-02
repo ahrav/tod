@@ -1378,7 +1378,7 @@ mod acceptance {
             use tod_blob_fs::FsBlobStore;
             use tod_core::ports::record_store::{Record, RecordKind};
             use tod_core::ports::wiring::{InMemoryPorts, Ports};
-            use tod_core::records::{Cause, TraceEntry, decode};
+            use tod_core::records::{Cause, Key, TraceEntry, decode};
             use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
             use super::prompt_rebuilt_exactly::{context, scenario, seed};
@@ -1388,7 +1388,20 @@ mod acceptance {
             /// `Made` stores `(device, inode)` pairs for the record store file first and its directory second.
             type Made = [(u64, u64); 2];
 
-            const NEW_ENTRY_TAIL: [u8; 7] = [0, 1, 0, 0, 0, 0, 0];
+            /// `tail` holds the level 2 fields of `entry`. An entry with a model version comes from the kernel and
+            /// cites a trace entry; the entry that `record` plants has neither. The tasks of this fixture are made by
+            /// hand and have no first entry, so the cited id is read from the entry itself and not compared:
+            /// `runs_traced` of the kernel's cases and `run_paths` of the simulation hold which entry is cited.
+            fn tail(entry: &TraceEntry) -> Vec<u8> {
+                let cause = match &entry.cause {
+                    Cause::By(Key::TraceEntry(first)) if entry.model_version.is_some() => {
+                        [&[2, 5][..], &first.to_bytes()].concat()
+                    }
+                    Cause::Unrecorded if entry.model_version.is_none() => vec![1],
+                    _ => panic!("the cause of {entry:?}"),
+                };
+                [&[0][..], &cause, &[0; 5]].concat()
+            }
 
             fn identities(root: &Path) -> Made {
                 let dir = root.join(stores::RECORDS);
@@ -1462,8 +1475,9 @@ mod acceptance {
                             (Record::Event(event), Record::Event(filled), 1)
                         }
                         Record::TraceEntry(entry) => {
+                            let tail = tail(&entry);
                             assert!(
-                                body.ends_with(&NEW_ENTRY_TAIL),
+                                body.ends_with(&tail),
                                 "the entry ends in the fields of a new entry"
                             );
                             let filled = TraceEntry {
@@ -1483,7 +1497,7 @@ mod acceptance {
                             (
                                 Record::TraceEntry(stored),
                                 Record::TraceEntry(filled),
-                                NEW_ENTRY_TAIL.len(),
+                                tail.len(),
                             )
                         }
                         other => panic!("a row of {kind:?} holds {other:?}"),

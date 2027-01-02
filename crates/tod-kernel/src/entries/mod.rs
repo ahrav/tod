@@ -165,6 +165,11 @@ fn entry_id(role: Role, task: TaskId, operation: Option<OperationId>) -> TraceId
     derive(TraceId::mint, role.text(), task, operation)
 }
 
+/// `first_key` derives the key of the first entry of `task` from `task` alone.
+pub(crate) fn first_key(task: TaskId) -> Key {
+    Key::TraceEntry(entry_id(Role::First, task, None))
+}
+
 fn host_run(task: TaskId) -> RunId {
     derive(RunId::mint, HOST_RUN, task, &[])
 }
@@ -193,7 +198,7 @@ fn put(transaction: Transaction, place: Place, fact: Fact, at: Timestamp) -> Tra
         scope,
         compartment,
     } = place;
-    let first = || Key::TraceEntry(entry_id(Role::First, task, None));
+    let first = || first_key(task);
     let (role, operation, cause, outcome) = match fact {
         Fact::First(event) => (Role::First, None, Key::Event(event), Outcome::Completed),
         Fact::Receipt(operation) => (Role::Receipt, Some(operation), first(), Outcome::Completed),
