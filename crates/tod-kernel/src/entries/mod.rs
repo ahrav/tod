@@ -126,7 +126,7 @@ fn failed(error: Recorded) -> Outcome {
 /// # Panics
 ///
 /// `kind` panics if `TraceKind::new` rejects `label`.
-fn kind(label: &'static str) -> TraceKind {
+fn kind(label: &str) -> TraceKind {
     TraceKind::new(label).expect("each kind label of the verbs' entries is a valid kind label")
 }
 
@@ -179,6 +179,16 @@ pub(crate) struct Place {
     pub(crate) task: TaskId,
     pub(crate) scope: ScopeId,
     pub(crate) compartment: CompartmentId,
+}
+
+impl Place {
+    pub(crate) const fn new(task: TaskId, scope: ScopeId, compartment: CompartmentId) -> Self {
+        Self {
+            task,
+            scope,
+            compartment,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +259,39 @@ pub(crate) fn put_outcome(
         transaction
     };
     put(transaction, place, fact, at)
+}
+
+/// The class and the code of a failed outcome.
+pub(crate) type Fault = (FaultClass, &'static str);
+
+pub(crate) const fn denied(ground: &'static str) -> Fault {
+    (FaultClass::DeniedByPolicy, ground)
+}
+
+/// The entry of a decision of the host, or of an error that settles no operation. `label` is the entry's kind, and
+/// its id derives from `label`, the task and `by`. Its cause is the task's first entry.
+///
+/// # Panics
+///
+/// `decided` panics if `FaultCode::new` rejects the code of `fault`.
+pub(crate) fn decided(
+    place: Place,
+    (label, by): (&str, &[u8]),
+    inputs: Vec<Key>,
+    fault: Option<Fault>,
+    at: Timestamp,
+) -> TraceEntry {
+    let (task, scope, compartment) = (place.task, place.scope, place.compartment);
+    let (id, run) = (derive(TraceId::mint, label, task, by), host_run(task));
+    let payload = PayloadRef::Stored(ContentHash::of(&[]));
+    let (kind, cost) = (kind(label), Cost::from_billionths(0));
+    let mut entry = TraceEntry::new(id, task, run, kind, payload, cost, scope, compartment, at);
+    entry.cause = Cause::By(first_key(task));
+    entry.inputs = inputs;
+    entry.outcome = Some(fault.map_or(Outcome::Completed, |(class, code)| {
+        Outcome::failed(class, FaultCode::new(code).expect("a code label"))
+    }));
+    entry
 }
 
 #[cfg(test)]

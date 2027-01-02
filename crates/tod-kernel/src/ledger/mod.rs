@@ -3,12 +3,12 @@ use tod_core::message::{self, is_owner_bound};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
-    ContentHash, Key, Operation, OperationId, OperationState, Receipt, Scope, ScopeId, Task,
-    TaskId, TaskState,
+    ContentHash, FaultClass, Key, Operation, OperationId, OperationState, Receipt, Scope, ScopeId,
+    Task, TaskId, TaskState,
 };
 use tod_core::verbs::{EffectRequest, Lease};
 
-use crate::entries::{self, Place, Reply};
+use crate::entries::{self, Fault, Place, Reply};
 use crate::gate::{Admission, admission, expect_of};
 use crate::leases::guarded;
 use crate::{DenialKind, Kernel, KernelError, Plan, commit_error, unavailable};
@@ -21,6 +21,8 @@ const SEND_VERSIONS: u64 = 3;
 pub(crate) fn has_version_room(version: u64, needed: u64, max: u64) -> bool {
     version.checked_add(needed).is_some_and(|last| last <= max)
 }
+
+const GONE: Fault = (FaultClass::Unavailable, "destination-unavailable");
 
 /// What `dispatch` found before any destination call.
 #[expect(
@@ -313,7 +315,17 @@ impl Kernel {
         lease: &Lease,
         operation: OperationId,
     ) -> Result<OperationState, KernelError> {
-        match self.attempt(|| self.mark(lease, operation))? {
+        self.judged_dispatch(lease, operation, &mut None)
+    }
+
+    /// `dispatch`, with `why` set where the mark denied the send or the destination answered as unavailable.
+    pub(crate) fn judged_dispatch(
+        &self,
+        lease: &Lease,
+        operation: OperationId,
+        why: &mut Option<Fault>,
+    ) -> Result<OperationState, KernelError> {
+        match self.attempt(|| self.mark(lease, operation, why))? {
             Mark::Settled(state) => Ok(state),
             Mark::Held(receipt) => {
                 self.store_outcome(operation, OperationState::Confirmed, Some(receipt), None)
@@ -324,13 +336,19 @@ impl Kernel {
                 admitted,
             } => {
                 let delivered = self.ports.destination.deliver(&marked, &bytes);
-                let (state, receipt) = delivery_outcome(delivered)?;
+                let settled = delivery_outcome(delivered).inspect_err(|_| *why = Some(GONE));
+                let (state, receipt) = settled?;
                 self.store_outcome(operation, state, receipt, admitted)
             }
         }
     }
 
-    fn mark(&self, lease: &Lease, id: OperationId) -> Result<Plan<Mark>, KernelError> {
+    fn mark(
+        &self,
+        lease: &Lease,
+        id: OperationId,
+        why: &mut Option<Fault>,
+    ) -> Result<Plan<Mark>, KernelError> {
         let (task, task_version) = self.lease_held(lease)?;
         let (mut operation, version) = self.fetch::<Operation>(Key::Operation(id))?;
         if operation.task != task.id || operation.compartment != task.compartment {
@@ -356,19 +374,22 @@ impl Kernel {
         ];
         let store = self.load_store_scope()?;
         let judged = self.judged_chain(store.as_ref(), task.scope, &mut rows)?;
-        let unpaused = judged.chain.filter(|_| !judged.paused);
-        let allowed = match admission(unpaused, &task, &operation.destination) {
-            Admission::Allow(chain) => Some(chain),
-            Admission::Block | Admission::Defer => None,
+        let blocked = match &judged.chain {
+            _ if judged.paused => "paused",
+            None => "no-chain",
+            Some(_) => "publish",
         };
-        let Some(chain) = allowed else {
-            return self.denied(&rows);
+        let unpaused = judged.chain.filter(|_| !judged.paused);
+        let chain = match admission(unpaused, &task, &operation.destination) {
+            Admission::Allow(chain) => chain,
+            Admission::Block => return self.denied(&rows, blocked, why),
+            Admission::Defer => return self.denied(&rows, "held", why),
         };
         let loaded = if is_owner_bound(&operation.destination) {
             let bytes = self.payload(&operation)?;
             let header = message::read(&bytes).map(|read| (read.task, read.scope));
             if header != Some((task.id, task.scope)) {
-                return self.denied(&rows);
+                return self.denied(&rows, "envelope", why);
             }
             Some(bytes)
         } else {
@@ -381,6 +402,7 @@ impl Kernel {
                 return Ok(Plan::Retry);
             }
             let found = self.ports.destination.lookup(&operation);
+            let found = found.inspect_err(|_| *why = Some(GONE));
             if let Some(receipt) = found.map_err(unavailable)? {
                 // The confirmation takes one store version of the operation.
                 if !has_version_room(version, 1, max) {
@@ -432,10 +454,16 @@ impl Kernel {
     }
 
     /// A publish denial stands where every row the pass read held its version, and else the pass runs again.
-    fn denied<T>(&self, rows: &[(Key, Option<u64>)]) -> Result<Plan<T>, KernelError> {
+    fn denied<T>(
+        &self,
+        rows: &[(Key, Option<u64>)],
+        ground: &'static str,
+        why: &mut Option<Fault>,
+    ) -> Result<Plan<T>, KernelError> {
         if !self.unchanged(rows)? {
             return Ok(Plan::Retry);
         }
+        *why = Some(entries::denied(ground));
         Err(KernelError::Denied(DenialKind::Publish))
     }
 
@@ -552,6 +580,15 @@ impl Kernel {
     /// [`CommitError::Unavailable`](tod_core::ports::record_store::CommitError::Unavailable) leaves open whether
     /// the outcome commit applied.
     pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
+        self.reconcile_each(task, &mut None)
+    }
+
+    /// `reconcile_task`, with `met` set to the key of the operation whose reconcile failed.
+    pub(crate) fn reconcile_each(
+        &self,
+        task: TaskId,
+        met: &mut Option<Key>,
+    ) -> Result<(), KernelError> {
         let open = self.select_indexed(&IndexEntry::OperationTask(task), |row| {
             let Record::Operation(operation) = row.record() else {
                 return Err(KernelError::Unavailable);
@@ -564,7 +601,8 @@ impl Kernel {
             })
         })?;
         for id in open {
-            self.reconcile(id)?;
+            let settled = self.reconcile(id);
+            settled.inspect_err(|_| *met = Some(Key::Operation(id)))?;
         }
         Ok(())
     }

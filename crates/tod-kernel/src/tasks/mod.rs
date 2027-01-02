@@ -5,11 +5,12 @@ use tod_core::ports::record_store::{
     Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
-    ContentHash, CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task,
-    TaskId, TaskState, Wait, WaitState,
+    ContentHash, CorrelationId, Event, EventId, EventStatus, FaultClass, Key, Operation,
+    OperationState, Task, TaskId, TaskState, Wait, WaitState,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
+use crate::entries::{Place, decided};
 use crate::ledger::{has_version_room, operation_id};
 use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
@@ -701,9 +702,15 @@ impl Kernel {
                     if wait.state != WaitState::Open {
                         return Ok(Plan::Done((settled, false)));
                     }
-                    if self.now()? < wait.deadline {
+                    let now = self.now()?;
+                    if now < wait.deadline {
                         return Err(KernelError::NotDue);
                     }
+                    let place = Place::new(wait.task, wait.scope, wait.compartment);
+                    let fault = Some((FaultClass::Timeout, "timeout"));
+                    let (by, inputs) = (correlation_id.to_bytes(), vec![Key::Wait(correlation_id)]);
+                    let entry = decided(place, ("timeout", &by), inputs, fault, now);
+                    transaction = transaction.put(Record::TraceEntry(entry), Expect::Absent);
                     WaitState::TimedOut
                 }
             };
@@ -750,7 +757,12 @@ impl Kernel {
             if !visited.insert(node) {
                 continue;
             }
-            if self.attempt(|| self.cancel_node(node, root))? {
+            let ended = match self.attempt(|| self.cancel_node(node, root, true)) {
+                // A store at form level 1 refuses each trace entry, and no task of its builds has a first entry.
+                Err(KernelError::TooLarge) => self.attempt(|| self.cancel_node(node, root, false)),
+                ended => ended,
+            };
+            if ended? {
                 while self.attempt(|| self.cancel_open_waits(node))? {}
             }
             let children = self
@@ -764,7 +776,12 @@ impl Kernel {
 
     /// When a node transitions to `Cancelled`, the same commit advances its `fencing_token`. The plan's value is
     /// `true` where the node ends `Cancelled` and `false` where it stands `Done` below the root.
-    fn cancel_node(&self, node: TaskId, root: bool) -> Result<Plan<bool>, KernelError> {
+    fn cancel_node(
+        &self,
+        node: TaskId,
+        root: bool,
+        traced: bool,
+    ) -> Result<Plan<bool>, KernelError> {
         let (mut held, version) = self.fetch::<Task>(Key::Task(node))?;
         match held.state {
             TaskState::Cancelled => return Ok(Plan::Done(true)),
@@ -776,7 +793,13 @@ impl Kernel {
             .fencing_token
             .successor()
             .ok_or(KernelError::OutOfRange)?;
-        let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
+        let place = Place::new(node, held.scope, held.compartment);
+        let mut put = Transaction::new().put(Record::Task(held), Expect::Version(version));
+        if traced {
+            let inputs = vec![Key::Task(node)];
+            let entry = decided(place, ("cancel", &[]), inputs, None, self.now()?);
+            put = put.put(Record::TraceEntry(entry), Expect::Absent);
+        }
         Ok(Plan::Commit(put, true))
     }
 

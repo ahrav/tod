@@ -5,19 +5,21 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{DueIndex, PageLimit};
+use tod_core::ports::record_store::{DueIndex, Expect, PageLimit, Record, Transaction};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, Task, TaskId, TaskState,
-    Timestamp, Wait, WorkerId,
+    CorrelationId, Cost, FaultClass, FencingToken, Key, Position, RunId, SourceId, Task, TaskId,
+    TaskState, Timestamp, TraceEntry, Wait, WorkerId,
 };
 use tod_core::run::RunRequest;
+use tod_core::trace::TraceError;
 use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy, ProviderPolicy};
 
+use crate::entries::{Fault, Place, decided};
 use crate::intake::Taking;
 use crate::leases::resting;
-use crate::{Kernel, KernelError, Plan, unpack};
+use crate::{Kernel, KernelError, Plan, commit_error, unpack};
 use inbox::Ahead;
 
 mod inbox;
@@ -126,7 +128,7 @@ pub enum EndCause {
     /// The poll answered the run's end, or `Refused`.
     PeerGone,
     /// `answer` returned an error, or a refused model answer exceeded one frame and the worker answered the run with
-    /// `Invalid`.
+    /// `Invalid`, or the store took no entry for the ground of an answer, which the worker then withheld.
     AnswerFailed,
     /// The peer handed over a request numbered above `RunLimits::turns`.
     TurnCap,
@@ -529,17 +531,22 @@ impl Worker {
         let (run, rule, unknown) = match retry {
             Some(retry) => retry,
             None => {
-                let (run, rule) = self.prepare(&lease).map_err(|_| EndCause::NotStarted)?;
+                let mut met = None;
+                let prepared = self.prepare(&lease, &mut met);
+                let (run, rule) =
+                    prepared.map_err(|error| self.not_started(&lease, fault_of(&error), met))?;
                 (run, rule, 0)
             }
         };
         self.held.set(Some((run, lease.task)));
-        match self.runner.submit(run, lease.task).map_err(|e| e.kind()) {
+        let submitted = self.runner.submit(run, lease.task).map_err(|e| e.kind());
+        let fault = submitted.map_or_else(port_fault, |_| (FaultClass::Conflict, "conflict"));
+        match submitted {
             Ok(Submitted::Duplicate) | Err(PortErrorKind::Unavailable | PortErrorKind::Refused)
                 if first =>
             {
                 self.held.set(None);
-                Err(EndCause::NotStarted)
+                Err(self.not_started(&lease, fault, None))
             }
             Ok(Submitted::New | Submitted::Duplicate) => {
                 let deadline = now.as_millis().saturating_add(self.limits.deadline_ms);
@@ -551,25 +558,66 @@ impl Worker {
                 };
                 Ok((running, PassKind::Started))
             }
-            Err(PortErrorKind::Unavailable | PortErrorKind::Refused) => Err(EndCause::NotStarted),
+            Err(PortErrorKind::Unavailable | PortErrorKind::Refused) => {
+                Err(self.not_started(&lease, fault, None))
+            }
             Err(_) if unknown + 1 < UNKNOWN_SUBMITS => {
                 let retry = Some((run, rule, unknown + 1));
                 Ok((Phase::Waking { lease, retry }, PassKind::Quiet))
             }
-            Err(_) => Err(EndCause::NotStarted),
+            Err(_) => Err(self.not_started(&lease, fault, None)),
+        }
+    }
+
+    /// The wake ends as `NotStarted` whether or not its entry was stored.
+    fn not_started(&self, lease: &Lease, fault: Fault, met: Option<Key>) -> EndCause {
+        let named = ("wake", &lease.token.get().to_le_bytes()[..]);
+        let inputs = [Some(Key::Task(lease.task)), met].into_iter().flatten();
+        let inputs = inputs.collect();
+        let _ = self.record(lease, |place, now| {
+            decided(place, named, inputs, Some(fault), now)
+        });
+        EndCause::NotStarted
+    }
+
+    /// Commits one entry under the lease's fence alone. Where that commit answers `Unavailable`, `record` returns
+    /// `Ok` only if one read finds the entry as it was put.
+    fn record(
+        &self,
+        lease: &Lease,
+        entry: impl FnOnce(Place, Timestamp) -> TraceEntry,
+    ) -> Result<(), KernelError> {
+        let kernel = &self.kernel;
+        let (task, _) = kernel.fetch::<Task>(Key::Task(lease.task))?;
+        let place = Place::new(task.id, task.scope, task.compartment);
+        let entry = Record::TraceEntry(entry(place, kernel.now()?));
+        let fenced = Transaction::new().fence(lease.task, lease.token);
+        let put = fenced.put(entry.clone(), Expect::Absent);
+        match kernel.ports.record_store.commit(put).map_err(commit_error) {
+            Err(KernelError::Unavailable) => match kernel.get(&entry.key())? {
+                Some(held) if *held.record() == entry => Ok(()),
+                _ => Err(KernelError::Unavailable),
+            },
+            committed => committed,
         }
     }
 
     /// Submission retries reuse the submit's id and the rule that `prepare` makes with the run's id and the
     /// worker's policy and wait budget.
-    fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
-        self.kernel.reconcile_task(lease.task)?;
+    /// An error that names an operation or a wait leaves its key in `met`.
+    fn prepare(
+        &self,
+        lease: &Lease,
+        met: &mut Option<Key>,
+    ) -> Result<(CorrelationId, relay::Rule), KernelError> {
+        self.kernel.reconcile_each(lease.task, met)?;
         let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
         let is_clear = || self.is_clear(&self.last_positions());
-        if self.kernel.serve_gone(lease, &owner, &jobs, is_clear)? {
+        let kernel = &self.kernel;
+        if kernel.serve_gone(lease, &owner, &jobs, is_clear, met)? {
             jobs = self.kernel.jobs(lease.task)?;
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
@@ -618,7 +666,22 @@ impl Worker {
         {
             return Ok(PassKind::Quiet);
         }
-        let relay::Answer { reply, turn, then } = relay::relay(&self.kernel, lease, request, rule)?;
+        let (relay::Answer { reply, turn, then }, judged) =
+            relay::relay(&self.kernel, lease, request, rule)?;
+        if let Some((fault, operation)) = judged {
+            let (run, sent) = (rule.kept.run(), fault.0 == FaultClass::Unavailable);
+            let label = if sent { "send" } else { "refused" };
+            let by = [&run.to_bytes()[..], &seq.to_le_bytes()].concat();
+            let inputs = operation.into_iter().collect();
+            let stored = self.record(lease, |place, now| TraceEntry {
+                run,
+                ..decided(place, (label, &by), inputs, Some(fault), now)
+            });
+            stored.map_err(|error| match error {
+                KernelError::LeaseLost => EndCause::LeaseLost,
+                _ => EndCause::AnswerFailed,
+            })?;
+        }
         let answered = self.runner.answer(run, lease.task, seq, reply);
         if let Some(cause @ (EndCause::Parked | EndCause::Finished)) = then {
             return Err(cause);
@@ -628,6 +691,27 @@ impl Worker {
             return Err(cause);
         }
         Ok(PassKind::Relayed(turn))
+    }
+}
+
+const fn port_fault(kind: PortErrorKind) -> Fault {
+    match kind {
+        PortErrorKind::Unavailable => (FaultClass::Unavailable, "unavailable"),
+        PortErrorKind::Refused => (FaultClass::InvalidInput, "refused"),
+        _ => (FaultClass::UnknownOutcome, "unknown-outcome"),
+    }
+}
+
+/// The class and the code of an error that ends a wake.
+const fn fault_of(error: &KernelError) -> Fault {
+    use FaultClass::{Conflict, DeniedByPolicy, InternalFault, NotFound};
+    match error {
+        KernelError::Trace(TraceError::Port(error)) => port_fault(error.kind()),
+        KernelError::Unavailable => port_fault(PortErrorKind::Unavailable),
+        KernelError::Denied(_) => (DeniedByPolicy, "denied"),
+        KernelError::NotFound(_) | KernelError::PayloadMissing => (NotFound, "not-found"),
+        KernelError::Contended => (Conflict, "conflict"),
+        _ => (InternalFault, "internal-fault"),
     }
 }
 

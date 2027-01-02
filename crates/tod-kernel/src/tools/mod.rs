@@ -212,6 +212,7 @@ impl Kernel {
         owner: &Task,
         jobs: &[JobReport],
         is_clear: impl Fn() -> bool,
+        met: &mut Option<Key>,
     ) -> Result<bool, KernelError> {
         if !jobs.iter().any(|job| job.presence == Presence::Gone) {
             return Ok(false);
@@ -223,7 +224,8 @@ impl Kernel {
                     return Ok(());
                 }
                 self.cancel_call(lease, report.job)
-            })?;
+            })
+            .inspect_err(|_| *met = Some(Key::Wait(report.job)))?;
         }
         Ok(true)
     }

@@ -5,6 +5,7 @@ use tod_core::records::{
 };
 use tod_core::verbs::{LEASE_TERM_MS, Lease, RESTART_BOUND, rest_ms};
 
+use crate::entries::{Place, decided, denied};
 use crate::{Kernel, KernelError, Plan, commit_error, unavailable};
 
 /// A task version mismatch causes the lease's commit to conflict.
@@ -125,9 +126,14 @@ impl Kernel {
             .blob_store
             .put(held.compartment, text)
             .map_err(unavailable)?;
+        let place = Place::new(held.id, held.scope, held.compartment);
+        let named = ("restart-bound", &note.id.to_bytes()[..]);
+        let inputs = vec![Key::Note(note.id), Key::Task(held.id)];
+        let entry = decided(place, named, inputs, Some(denied(named.0)), now);
         let put = unpaused
             .check(Key::Task(held.id), Expect::Version(version))
-            .put(Record::Note(note), Expect::Absent);
+            .put(Record::Note(note), Expect::Absent)
+            .put(Record::TraceEntry(entry), Expect::Absent);
         Ok(Plan::Commit(put, Err(KernelError::RestartBound)))
     }
 
