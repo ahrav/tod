@@ -720,8 +720,11 @@ mod tests {
 
     #[cfg(feature = "host-os")]
     #[test]
-    fn a_failed_registration_read_keeps_the_spool_log() {
-        use super::{HostFns, Key, RECORDS, SPOOL, judge_with};
+    fn an_interrupted_registration_read_keeps_the_spool_log() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::{HostFns, RECORDS, SPOOL, judge_with};
         use crate::load;
         use rusqlite::{Connection, config::DbConfig};
 
@@ -751,18 +754,27 @@ mod tests {
             stores::lock(&data).expect("the lease"),
             HostFns::system(),
             |data, clock| {
-                with_the_row(data, clock, DAMAGED, |cursor| {
-                    Key::SourceCursor(cursor.source.clone())
-                })
+                let stores::Stores { records, blobs } = stores::open_on(data, clock)?;
+                let armed = Arc::new(AtomicBool::new(false));
+                let interrupt = armed.clone();
+                let handler = move || interrupt.swap(false, Ordering::Relaxed);
+                let set = records.with_connection(|db| db.progress_handler(1, Some(handler)));
+                set.unwrap();
+                armed.store(true, Ordering::Relaxed);
+                assert!(load::cursor(&records).is_err());
+                assert!(records.fault().is_none());
+                assert!(load::cursor(&records).is_ok());
+                armed.store(true, Ordering::Relaxed);
+                Ok(stores::Stores { records, blobs })
             },
             |_| Ok(()),
         );
         let result = judged.map(drop);
         assert!(
             fs::read(&log).expect("the spool log") == before,
-            "the failed lookup must preserve the spool log"
+            "the interrupted lookup must preserve the spool log"
         );
-        let refused = result.expect_err("a failed pre-open lookup");
+        let refused = result.expect_err("an interrupted pre-open lookup");
         assert!(
             refused.to_string().starts_with(&format!(
                 "stores: {}: unavailable:",
@@ -776,10 +788,16 @@ mod tests {
 
     #[cfg(feature = "host-os")]
     #[test]
-    fn a_failed_scope_lookup_refuses_and_keeps_the_spool_s_files() {
-        use super::{HostFns, Key, RECORDS, SPOOL, judge_with};
+    fn an_interrupted_scope_lookup_refuses_and_keeps_the_spool_s_files() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        use super::{HostFns, Key, RECORDS, RecordStore, SPOOL, judge_with};
         use crate::load;
         use rusqlite::{Connection, config::DbConfig};
+
+        const COUNTING: i64 = i64::MAX / 2;
+        const OFF: i64 = -1;
 
         let binary = std::env::current_exe().expect("the test binary");
         let root = binary.parent().expect("the test binary's directory");
@@ -808,15 +826,36 @@ mod tests {
             &load::host_clock(),
             stores::lock(&data).expect("the lease"),
             HostFns::system(),
-            |data, clock| with_the_row(data, clock, DAMAGED, |cursor| Key::Scope(cursor.scope)),
+            |data, clock| {
+                let stores::Stores { records, blobs } = stores::open_on(data, clock)?;
+                let left = Arc::new(AtomicI64::new(OFF));
+                let steps = left.clone();
+                let handler = move || steps.fetch_sub(1, Ordering::Relaxed) == 0;
+                let set = records.with_connection(|db| db.progress_handler(1, Some(handler)));
+                set.unwrap();
+                let cursor = load::cursor(&records).expect("the cursor");
+                let scope = Key::Scope(cursor.scope);
+                assert!(matches!(records.get(&scope), Ok(Some(_))), "the scope");
+                left.store(COUNTING, Ordering::Relaxed);
+                assert!(load::cursor(&records).is_ok());
+                let first = COUNTING - left.swap(OFF, Ordering::Relaxed);
+                assert!(first > 0, "the cursor's lookup calls the handler");
+                left.store(first, Ordering::Relaxed);
+                assert!(load::cursor(&records).is_ok(), "the first lookup passes");
+                assert!(records.get(&scope).is_err(), "the second lookup fails");
+                assert!(records.fault().is_none());
+                assert!(matches!(records.get(&scope), Ok(Some(_))), "the scope");
+                left.store(first, Ordering::Relaxed);
+                Ok(stores::Stores { records, blobs })
+            },
             |_| Ok(()),
         );
         let result = judged.map(drop);
         assert!(
             files() == before,
-            "the failed lookup of the scope must keep the spool's main file and log"
+            "the interrupted lookup of the scope must keep the spool's main file and log"
         );
-        let refused = result.expect_err("a failed lookup of the scope ahead of the open");
+        let refused = result.expect_err("an interrupted lookup of the scope ahead of the open");
         assert!(
             refused.to_string().starts_with(&format!(
                 "stores: {}: unavailable:",
@@ -830,10 +869,16 @@ mod tests {
 
     #[cfg(feature = "host-os")]
     #[test]
-    fn a_failed_lookup_of_triage_s_cursor_refuses_and_keeps_the_spool_s_files() {
-        use super::{HostFns, Key, RECORDS, SPOOL, Source, judge_with};
+    fn an_interrupted_lookup_of_triage_s_cursor_refuses_and_keeps_the_spool_s_files() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        use super::{HostFns, Key, RECORDS, RecordStore, SPOOL, Sole, Source, Store, judge_with};
         use crate::load;
         use rusqlite::{Connection, config::DbConfig};
+
+        const COUNTING: i64 = i64::MAX / 2;
+        const OFF: i64 = -1;
 
         let binary = std::env::current_exe().expect("the test binary");
         let root = binary.parent().expect("the test binary's directory");
@@ -863,20 +908,41 @@ mod tests {
             stores::lock(&data).expect("the lease"),
             HostFns::system(),
             |data, clock| {
-                let damaged =
-                    "INSERT INTO record (kind, key, version, body) VALUES (?1, ?2, 1, x'00')";
-                with_the_row(data, clock, damaged, |_| {
-                    Key::SourceCursor(Source::Triage.id())
-                })
+                let stores::Stores { records, blobs } = stores::open_on(data, clock)?;
+                let left = Arc::new(AtomicI64::new(OFF));
+                let steps = left.clone();
+                let handler = move || steps.fetch_sub(1, Ordering::Relaxed) == 0;
+                let set = records.with_connection(|db| db.progress_handler(1, Some(handler)));
+                set.unwrap();
+                let held = load::cursor(&records).expect("the cursor");
+                let scope = Key::Scope(held.scope);
+                let triage = Key::SourceCursor(Source::Triage.id());
+                let intake = |records: &Store<Sole>| {
+                    assert!(load::cursor(records).is_ok(), "the cursor of intake");
+                    assert!(matches!(records.get(&scope), Ok(Some(_))), "its scope");
+                };
+                intake(&records);
+                assert!(matches!(records.get(&triage), Ok(None)), "no triage");
+                left.store(COUNTING, Ordering::Relaxed);
+                intake(&records);
+                let both = COUNTING - left.swap(OFF, Ordering::Relaxed);
+                assert!(both > 0, "the lookups of intake call the handler");
+                left.store(both, Ordering::Relaxed);
+                intake(&records);
+                assert!(records.get(&triage).is_err(), "the third lookup fails");
+                assert!(records.fault().is_none());
+                assert!(matches!(records.get(&triage), Ok(None)), "no triage");
+                left.store(both, Ordering::Relaxed);
+                Ok(stores::Stores { records, blobs })
             },
             |_| Ok(()),
         );
         let result = judged.map(drop);
         assert!(
             files() == before,
-            "the failed lookup of triage's cursor must keep the spool's main file and log"
+            "the interrupted lookup of triage's cursor must keep the spool's main file and log"
         );
-        let refused = result.expect_err("a failed lookup of triage's cursor");
+        let refused = result.expect_err("an interrupted lookup of triage's cursor");
         assert!(
             refused.to_string().starts_with(&format!(
                 "stores: {}: unavailable:",
@@ -892,16 +958,9 @@ mod tests {
     type OpenStores = fn(&super::Path, super::HostClock) -> Result<stores::Stores, stores::Error>;
 
     #[cfg(feature = "host-os")]
-    const DAMAGED: &str = "UPDATE record SET body = x'00' WHERE kind = ?1 AND key = ?2";
-    #[cfg(feature = "host-os")]
-    const GONE: &str = "DELETE FROM record WHERE kind = ?1 AND key = ?2";
-
-    /// The stores of `data` behind `sql`, which changes the row under `key`.
-    #[cfg(feature = "host-os")]
-    fn with_the_row(
+    fn without_the_row(
         data: &super::Path,
         clock: super::HostClock,
-        sql: &str,
         key: fn(&super::SourceCursor) -> super::Key,
     ) -> Result<stores::Stores, stores::Error> {
         use super::{RECORDS, RecordStore};
@@ -912,11 +971,12 @@ mod tests {
         drop(records);
         let main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
         let db = Connection::open(&main).unwrap();
-        let changed = db.execute(sql, rusqlite::params![key.kind().code(), key.to_bytes()]);
-        assert_eq!(changed.expect("the change"), 1, "the row under the key");
+        let sql = "DELETE FROM record WHERE kind = ?1 AND key = ?2";
+        let gone = db.execute(sql, rusqlite::params![key.kind().code(), key.to_bytes()]);
+        assert_eq!(gone.expect("the delete"), 1, "the row under the key");
         drop(db);
         let stores = stores::open_on(data, clock)?;
-        assert!(!matches!(stores.records.get(&key), Ok(Some(_))), "{sql}");
+        assert!(matches!(stores.records.get(&key), Ok(None)), "no record");
         Ok(stores)
     }
 
@@ -952,7 +1012,7 @@ mod tests {
     #[test]
     fn a_store_with_no_cursor_of_intake_reads_as_no_registration_and_the_set_up_opens() {
         opens_as_unregistered("setup-no-cursor", |data, clock| {
-            with_the_row(data, clock, GONE, |cursor| {
+            without_the_row(data, clock, |cursor| {
                 super::Key::SourceCursor(cursor.source.clone())
             })
         });
@@ -962,7 +1022,7 @@ mod tests {
     #[test]
     fn a_cursor_whose_scope_has_no_record_reads_as_no_registration_and_the_set_up_opens() {
         opens_as_unregistered("setup-no-scope", |data, clock| {
-            with_the_row(data, clock, GONE, |cursor| super::Key::Scope(cursor.scope))
+            without_the_row(data, clock, |cursor| super::Key::Scope(cursor.scope))
         });
     }
 

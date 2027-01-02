@@ -8,6 +8,10 @@ description = "Tod's SQLite record store: the store file, created once, opened w
 [package.metadata.tod]
 layer = "adapter"
 
+[features]
+# `fixtures` compiles `Store::with_connection`, which hands a case the connection of a one-owner handle.
+fixtures = []
+
 [dependencies]
 rusqlite.workspace = true
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }

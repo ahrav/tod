@@ -323,6 +323,11 @@ fn a_log_that_falls_back_behind_the_first_reading_is_refused_with_both_files_unt
             vec![(2, place(short.0), spill)],
         ),
         (
+            "another last frame ahead of the recovery",
+            last,
+            vec![(1, at, first.clone())],
+        ),
+        (
             "another last frame of the same number",
             last,
             vec![(2, at, first.clone())],

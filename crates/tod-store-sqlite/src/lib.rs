@@ -700,6 +700,14 @@ impl<M: Mode> Store<M> {
     }
 }
 
+#[cfg(feature = "fixtures")]
+impl Store<Sole> {
+    /// `with_connection` runs `act` on the handle's connection, so a case can interrupt the handle's next read.
+    pub fn with_connection<T>(&self, act: impl FnOnce(&mut Connection) -> T) -> T {
+        act(self.raw().connection.as_mut().expect("a live connection"))
+    }
+}
+
 impl Store<Shared> {
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
     /// owns the connection.
