@@ -723,3 +723,39 @@ const fn renewal_due(now: Timestamp, lease: &Lease) -> bool {
 const fn take_in_due(now: Timestamp, taken: Timestamp, lease: &Lease) -> bool {
     now.as_millis().saturating_sub(taken.as_millis()) >= TAKE_IN_MS && !renewal_due(now, lease)
 }
+
+#[cfg(test)]
+mod tests {
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::records::{FaultClass, Key, SourceId};
+    use tod_core::trace::TraceError;
+
+    use super::fault_of;
+    use crate::{DenialKind, KernelError};
+
+    #[test]
+    fn each_error_that_ends_a_wake_has_the_class_and_the_word_of_its_kind() {
+        let port = |kind| KernelError::Trace(TraceError::Port(PortError::new(kind, "")));
+        let absent = KernelError::NotFound(Key::SourceCursor(SourceId::new("ci").unwrap()));
+        let (gone, denied) = (FaultClass::Unavailable, FaultClass::DeniedByPolicy);
+        let (found, inner) = (FaultClass::NotFound, FaultClass::InternalFault);
+        let (unknown, input) = (FaultClass::UnknownOutcome, FaultClass::InvalidInput);
+        let rows = [
+            (port(PortErrorKind::Unavailable), (gone, "unavailable")),
+            (port(PortErrorKind::Refused), (input, "refused")),
+            (
+                port(PortErrorKind::OutcomeUnknown),
+                (unknown, "unknown-outcome"),
+            ),
+            (KernelError::Unavailable, (gone, "unavailable")),
+            (KernelError::Denied(DenialKind::Read), (denied, "denied")),
+            (absent, (found, "not-found")),
+            (KernelError::PayloadMissing, (found, "not-found")),
+            (KernelError::Contended, (FaultClass::Conflict, "conflict")),
+            (KernelError::WrongTask, (inner, "internal-fault")),
+        ];
+        for (error, fault) in rows {
+            assert_eq!(fault_of(&error), fault, "{error:?}");
+        }
+    }
+}
