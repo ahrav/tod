@@ -125,6 +125,8 @@
 4000002598030 # failed: sim::i6::a_step_over_the_bound_is_refused_under_its_lease, fail:liveness-bound, at 591f4690, with the unchanged kernel, as "the run reached its cap of 1200 port calls", under the words duplicate,reorder,skew; the whole run makes 1201, and it passes where a step over the transaction bound raises the cap by its first read of each intent's row (ticket 725)
 6598 # failed: sim::i6::a_step_over_the_bound_is_refused_under_its_lease, fail:liveness-bound, with c610w of ticket 467, a step over the bound that plans its puts ahead of its size refusal, in a scratch copy of the kernel of 591f4690 with the rig of 72192e0f, as "the run reached its cap of 1389 port calls", under the words reorder,skew; passes at 72192e0f, where the whole run makes 700 (ticket 725)
 798 # failed: sim::i6::a_worker_s_provider_calls_are_paid_for_what_they_cost, S2, over the kernel of 788259904, which lacks issue 764: a start charged a hold that was never sent 256,000, the cost of the next call at its position; passes over the kernel of c204cda0d (ticket 773)
+322 # failed: sim::i6::a_worker_s_provider_calls_are_paid_for_what_they_cost, S4, with a dead hold charged whole where a cheaper end entry stands planted in a scratch copy of the kernel of c204cda0d; passes over that kernel (ticket 773)
+391 # failed: sim::i6::a_worker_s_provider_calls_are_paid_for_what_they_cost, S3, with a request entry taken for its hold's own at an equal time alone planted in a scratch copy of the kernel of c204cda0d, where a hold was charged 0 and owed whole; passes over that kernel (ticket 773)
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2
