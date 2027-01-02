@@ -625,5 +625,18 @@ mod tests {
             ),
             (None, None, None)
         );
+        let seventh = Position::new(7).unwrap();
+        for pending in [0, 3] {
+            let expected = IntakeHealth {
+                state: HealthState::Quiet,
+                position: seventh,
+                checked_at: None,
+                last_failure: None,
+                pending,
+                oldest_pending_at: None,
+            };
+            let moved = IntakeHealth::new(HealthState::Quiet, seventh, pending);
+            assert_eq!(moved, expected);
+        }
     }
 }
