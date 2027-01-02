@@ -457,6 +457,8 @@ fn register(
     Ok(RunReply::Wait(state))
 }
 
+/// Where the stored operation names another task, `effect_request` answers its state or `WrongTask` only after
+/// `Kernel::read` served the row to the run's task, so that task holds the facts the read owes.
 fn effect_request(
     kernel: &Kernel,
     lease: &Lease,
@@ -468,8 +470,12 @@ fn effect_request(
     let Some((operation, _)) = verb(kernel.stored_operation(&task, id))? else {
         return Err(Refused::ByRelay(RunRefusal::OutcomeUnknown));
     };
+    let key = Key::Operation(id);
     match operation.state {
         OperationState::Confirmed | OperationState::Failed | OperationState::Unknown => {
+            if operation.task != task.id {
+                verb(kernel.read(task.id, &key))?;
+            }
             Ok(RunReply::Effect(id, operation.state))
         }
         OperationState::Intended | OperationState::Dispatched => {
@@ -481,6 +487,10 @@ fn effect_request(
                 }
                 Err(error @ KernelError::PayloadMissing) => {
                     let _ = kernel.raise_unheld(&operation);
+                    verb(Err(error))
+                }
+                Err(error @ KernelError::WrongTask) => {
+                    verb(kernel.read(task.id, &key))?;
                     verb(Err(error))
                 }
                 Err(error) => verb(Err(error)),

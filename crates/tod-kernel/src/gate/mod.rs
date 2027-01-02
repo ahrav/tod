@@ -15,13 +15,21 @@ const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
 /// `admitted` records the greatest citation depth at which the pass admitted each source. `rows` records the
 /// key and store version of every row the pass read, `None` for a key it found absent. `exposed` and
 /// `read_private` are the facts the closure owes the actor's task: an event or a flagged claim, and a row of a
-/// compartment other than the task's own.
+/// compartment other than the task's own. `join` adds `exposed` and `read_private` of a task row: a row of the
+/// closure, or the row of the task that a wait, an operation or a trace entry of the closure names.
 #[derive(Default)]
 struct Pass {
     admitted: BTreeMap<Key, usize>,
     rows: Vec<(Key, Option<u64>)>,
     exposed: bool,
     read_private: bool,
+}
+
+impl Pass {
+    fn join(&mut self, task: &Task) {
+        self.exposed |= task.exposed;
+        self.read_private |= task.read_private;
+    }
 }
 
 /// A judged read: the served record, and the actor's task row with its store version.
@@ -153,6 +161,7 @@ fn compartment(record: &Record) -> CompartmentId {
 
 /// The actor of a read: its task's scope chain, its task's scope and its task's compartment.
 struct Reader<'a> {
+    task: TaskId,
     chain: &'a [(Scope, u64)],
     scope: ScopeId,
     home: CompartmentId,
@@ -191,6 +200,11 @@ impl Kernel {
     /// meet a moved row or a conflict `read` returns `Contended`; any other failure of the put returns
     /// `Unavailable` and serves nothing.
     /// The fact commit conflicts if any judged scope's version differs from the version the pass read.
+    ///
+    /// The task row also owes each of `exposed` and `read_private` that another task's row holds, where the closure
+    /// holds that row, or a wait, an operation or a trace entry whose `task` names it. For those three the pass
+    /// loads the named row behind the record that names it, and an absent one denies the read. An event's `task` is
+    /// the task it is bound to and adds no fact.
     ///
     /// For an operation to `owner`, the returned row's `payload_hash` is `ContentHash::of(&[])`, and the stored
     /// row keeps its own.
@@ -245,6 +259,7 @@ impl Kernel {
             .scope_chain(task.scope, &mut pass.rows)?
             .ok_or(DENIED)?;
         let reader = Reader {
+            task: actor,
             chain: &chain,
             scope: task.scope,
             home: task.compartment,
@@ -274,6 +289,31 @@ impl Kernel {
             .push((key.clone(), row.as_ref().map(Versioned::version)));
         let record = row.ok_or(DENIED)?.into_record();
         reader.admit(&record, pass)?;
+        let named = match &record {
+            Record::Task(task) => {
+                pass.join(task);
+                return Ok(record);
+            }
+            Record::Wait(wait) => wait.task,
+            Record::Operation(operation) => operation.task,
+            Record::TraceEntry(entry) => entry.task,
+            Record::Scope(_)
+            | Record::Event(_)
+            | Record::Subject(_)
+            | Record::Link(_)
+            | Record::Claim(_)
+            | Record::SourceCursor(_)
+            | Record::Note(_)
+            | Record::Spend(_)
+            | Record::Connection(_) => return Ok(record),
+        };
+        if named != reader.task {
+            let key = Key::Task(named);
+            let row = self.load::<Task>(&key)?;
+            let version = row.as_ref().map(|(_, version)| *version);
+            pass.rows.push((key, version));
+            pass.join(&row.ok_or(DENIED)?.0);
+        }
         Ok(record)
     }
 

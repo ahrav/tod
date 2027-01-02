@@ -103,6 +103,9 @@ pub struct Event {
 /// continuing step that stores a new wait `Completed` beside a completion it does not list. The next park that
 /// commits stores the task `Pending` and clears it. It starts false, every other commit keeps it as read, and it
 /// names no wait.
+/// `Retriever::gather` also sets `exposed` before it hands on a provider's content. `read` also sets each of the
+/// two facts that another task's row holds, where it serves that row, a wait, an operation or a trace entry whose
+/// `task` names it, or a note whose citations reach one of these.
 /// `grants_since_step` counts lease grants since the task's last committed step: a granted claim stores the
 /// count it read plus one, a committed step stores 0, and every other commit keeps the count it read.
 #[derive(Debug, Clone, PartialEq, Eq)]

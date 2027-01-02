@@ -13,7 +13,7 @@ use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, InMemoryRecordStore, IndexEntry, PageLimit,
     PendingSummary, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
 };
-use tod_core::ports::runner::InMemoryRunner;
+use tod_core::ports::runner::{InMemoryRunner, RunEvent};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Authority, CancelRule, Cause, Claim, ClaimId, ClaimState, CompartmentId, ContentHash,
@@ -24,6 +24,7 @@ use tod_core::records::{
     SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind,
     Trigger, Wait, WaitState, WorkerId,
 };
+use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{Manifest, TraceContext, TraceError};
 use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
@@ -31,6 +32,8 @@ use tod_core::verbs::{
 };
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError, RunLimits, Worker};
 
+#[path = "support/script.rs"]
+mod script;
 mod support;
 
 use support::*;
@@ -7608,4 +7611,149 @@ fn a_wake_context_answers_contended_when_its_task_row_moves_before_the_scope_loa
         (old, 2),
         "served once the task's own scope grants"
     );
+}
+
+fn facts_of(rig: &Rig, task: TaskId) -> (bool, bool) {
+    let (task, _) = rig.task(task);
+    (task.exposed, task.read_private)
+}
+
+/// A leased task that holds `facts` as (`exposed`, `read_private`).
+fn holding(rig: &Rig, facts: (bool, bool)) -> Lease {
+    let lease = rig.leased_task(&format!("task-{}", rig.draw()));
+    let (mut task, _) = rig.task(lease.task);
+    (task.exposed, task.read_private) = facts;
+    rig.put(Record::Task(task));
+    lease
+}
+
+#[test]
+fn a_private_read_of_one_task_reaches_no_send_through_a_second_task() {
+    let rig = Rig::new();
+    let apart = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let both = rig.scope_record(rig.scope, None, &[rig.scope, apart]);
+    rig.put(Record::Scope(both));
+    let secret = rig.connection_in(apart, CompartmentId::of(apart));
+    let [first, second] = ["first", "second"].map(|key| rig.leased_task(key));
+    assert!(rig.kernel.read(first.task, &secret).is_ok());
+    let row = rig.kernel.request_effect(&first, comment(b"x")).unwrap();
+    assert_eq!(facts_of(&rig, second.task), (true, false), "exposed alone");
+    assert!(rig.kernel.read(second.task, &Key::Operation(row)).is_ok());
+    let send = rig.kernel.request_effect(&second, comment(b"y")).unwrap();
+    let sent = rig.kernel.dispatch(&second, send);
+    let refused = Err(KernelError::Denied(DenialKind::Publish));
+    assert_eq!((sent, calls_of(&rig.destination)), (refused, vec![]));
+}
+
+#[test]
+fn a_row_of_another_task_gives_its_reader_that_task_s_facts_in_one_commit() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let [n, e, p, b] = [(false, false), (true, false), (false, true), (true, true)];
+    let pairs = [(n, n), (e, n), (p, e), (b, n), (b, p)];
+    for (place, (theirs, held)) in pairs.into_iter().enumerate() {
+        let [writer, reader] = [theirs, held].map(|facts| holding(&rig, facts));
+        let [foreign, own] = [&writer, &reader].map(|lease| {
+            let wait = wait_on(rig.correlation(), START + LEASE_TERM_MS);
+            let key = Key::Wait(wait.correlation_id);
+            rig.kernel.register_wait(lease, wait).unwrap();
+            let effect = rig.kernel.request_effect(lease, comment(b"x"));
+            let entry = Key::TraceEntry(rig.entry(lease.task, "bind", &[]).id);
+            let nested = rig.note(vec![rig.note(vec![key.clone()])]);
+            let operation = Key::Operation(effect.unwrap());
+            [key, operation, entry, Key::Task(lease.task), nested]
+        });
+        let reads = |key, facts: (bool, bool), commits| {
+            let before = store.records().commits();
+            let row = rig.row(key).into_record();
+            assert_eq!(rig.kernel.read(reader.task, key), Ok(row));
+            let made = store.records().commits() - before;
+            let got = (facts_of(&rig, reader.task), made);
+            assert_eq!(got, (facts, commits), "{theirs:?} {key:?}");
+        };
+        let gets = store.reads(&Key::Task(reader.task));
+        own.iter().for_each(|key| reads(key, held, 0));
+        let gets = store.reads(&Key::Task(reader.task)) - gets;
+        assert_eq!(gets, 12, "two a read, and two for the task row it serves");
+        let union = (theirs.0 || held.0, theirs.1 || held.1);
+        reads(&foreign[place], union, u64::from(union != held));
+        reads(&foreign[place], union, 0);
+    }
+}
+
+#[test]
+fn a_task_row_that_moves_behind_its_load_gives_the_reader_what_then_stands() {
+    for moves in [1, 2] {
+        let (rig, store) = Rig::over(Hooked::over);
+        let [writer, reader] = [(); 2].map(|()| holding(&rig, (false, false)));
+        let id = rig.kernel.request_effect(&writer, comment(b"x")).unwrap();
+        let (mut row, (mut task, _)) = (rig.operation(id), rig.task(writer.task));
+        (task.exposed, task.read_private) = (true, true);
+        row.payload_hash = ContentHash::of(b"read there");
+        let keys = [Key::Task(writer.task), Key::Operation(id)];
+        let puts = [Record::Task(task), Record::Operation(row)].map(|row| peer_put(&rig, row));
+        let peer = move || puts.into_iter().take(moves).for_each(|put| put());
+        store.after_get(keys[moves - 1].clone(), peer);
+        let served = rig.kernel.read(reader.task, &keys[1]);
+        assert_eq!(served, Ok(rig.row(&keys[1]).into_record()));
+        assert_eq!(facts_of(&rig, reader.task), (true, true), "{moves}");
+    }
+}
+
+#[test]
+fn a_row_whose_task_is_absent_or_does_not_load_is_not_served() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let [writer, reader] = [(); 2].map(|()| holding(&rig, (false, false)));
+    let mut entry = rig.entry(writer.task, "bind", &[]);
+    let key = Key::TraceEntry(entry.id);
+    store.fail_get_of(Key::Task(writer.task), PortErrorKind::Unavailable);
+    for want in [KernelError::Unavailable, DENIED] {
+        let (read, calls) = (|| rig.kernel.read(reader.task, &key), store.records());
+        assert_refused(rig.observer(), calls, &rig.destination, want, read);
+        entry.task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+        rig.put(Record::TraceEntry(entry.clone()));
+    }
+}
+
+#[test]
+fn a_run_is_told_of_another_task_s_operation_behind_that_task_s_facts() {
+    use OperationState::{Confirmed, Dispatched};
+    let [denied, wrong] = [RunRefusal::Denied, RunRefusal::WrongTask].map(RunReply::Refused);
+    for case in ["settled", "in flight", "absent", "own"] {
+        let rig = Rig::new();
+        let writer = holding(&rig, (false, true));
+        let reader = rig.kernel.bind(rig.take_in(arrival("run")));
+        let reader = reader.unwrap().expect("a new task");
+        let serves = Serves::Finding(SubjectId::mint(rig.at(), rig.draw()).unwrap());
+        for task in [writer.task, reader] {
+            let (task, _) = rig.task(task);
+            rig.put(Record::Task(Task { serves, ..task }));
+        }
+        let asked = rig.kernel.request_effect(&writer, comment(b"x")).unwrap();
+        let confirmed = RunReply::Effect(asked, Confirmed);
+        let absent = TaskId::mint(rig.at(), rig.draw()).unwrap();
+        let (task, state, told, held) = match case {
+            "settled" => (writer.task, Confirmed, &confirmed, true),
+            "in flight" => (writer.task, Dispatched, &wrong, true),
+            "absent" => (absent, Confirmed, &denied, false),
+            _ => (reader, Confirmed, &confirmed, false),
+        };
+        let row = rig.operation(asked);
+        rig.put(Record::Operation(Operation { task, state, ..row }));
+        let next = EffectRequest::new(EffectKind::new("label").unwrap(), tracker(), vec![]);
+        let asks = [comment(b"x"), next].map(RunRequest::RequestEffect);
+        let role = script::Role::once(asks.map(script::Step::Ask).to_vec());
+        let runner = Arc::new(InMemoryRunner::default());
+        runner.on_submit(Box::new(move |_| script::peer(role.clone(), 1)));
+        let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
+        let (ports, sources) = (rig.worker_ports().0, vec![rig.source.clone()]);
+        let mut worker = Worker::new(ports, runner.clone(), sources, limits).unwrap();
+        (0..12).for_each(|_| drop(worker.pass()));
+        let log = runner.log(runner.runs()[0]);
+        let told = RunEvent::Answered(1, told.clone());
+        assert!(log.contains(&told), "{case}: {log:?}");
+        assert_eq!(facts_of(&rig, reader), (true, held), "{case}");
+        let stopped = log.contains(&RunEvent::Answered(2, denied.clone()));
+        let sends = rig.destination.log().len();
+        assert_eq!((stopped, sends), (held, usize::from(!held)), "{case}");
+    }
 }
