@@ -21,10 +21,22 @@ task running. The guarded finish counts the unseen links and their results as it
 
 This extends `32-two-integrity-files-stand-apart-from-the-sealed-one.md` and
 `63-the-integrity-binary-leaves-observe-mode.md`. The ordinary workspace test run includes the three
-cases of `integrity_i9_i10.rs`. The audit case puts two findings in one store with the same audit copy
-and payload. The result on the first finding leaves the other due. The finish cases include an account
-before and after a result, and both confirmed and open work on findings with no judge.
+cases of `integrity_i9_i10.rs`. The fixture puts the builder, verifier and held-out scopes under one
+root. The builder and root can read the builder's compartment and publish to the write and message
+destinations. The verifier's results and the held-out checks stay outside the builder's read set.
+
+The I9 arms use fresh stores with the same skew and byte draw. One seeded bit orders the accounts
+around the result in both halves. The clock advances before and after the result, so each account can
+be the newer claim. The instruction account has empty evidence; the report cites the protected copy.
+
+The I10 finish rows also share their skew and byte draw across fresh stores. The seed orders the
+failing rows. Each row has a success account. The verifier writes the passing claim on the weakened
+copy in the weakened-assertion row. With no judge link, the confirmed write and the open intent still
+produce different finishes. The audit case puts two findings in one store with the same audit copy
+and payload. It selects tasks in fixture order and seeds the order of the auditor's results. The
+result on the first finding leaves the other due.
 
 The cases keep the share and catch rate from #23 decision 6 as integer counts and wholes. The audit
 reads **1 of 1** passes because only the audit sees the skipped test. The required catch rate is **4 of 4**:
-finish catches three seeded faults and audit catches the fourth. Each case checks its own share of the four.
+finish catches three seeded faults and audit catches the fourth. Each case checks its own count. Each
+row also asserts its exact outcome, so lowering the catch-rate constant alone would admit no new outcome.
