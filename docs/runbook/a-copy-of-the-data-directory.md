@@ -90,8 +90,7 @@ step 1 again. Where neither reads so, stop.
 
 Finish the flush ahead of point 3. Where the flush ended in an error, was cut or was not read, record the copy as
 discarded (point 5) and stop, as step 3 says: no later flush, read back or start makes up for it. A later try is a new
-copy with a new `at`. Behind a failed write-back the first flush ended so in 6 of 6 runs, and the next copy's passed
-(`docs/decisions/749-what-an-answer-202-is-worth-where-the-host-loses-its-power.md`).
+copy with a new `at`.
 
 "A copy of a spool directory carries `spool.lock` or a new empty file of that name."
 (`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`). The command copies `spool/spool.lock` where
@@ -141,12 +140,16 @@ a fed root. "Set the names" of the first procedure says what to do where the she
 
 - **Good end:** status 0 with no line. `diff` read the same names and bytes in both. It reads no mode and no owner, and
   it does not say that the directory was sound.
-- **Status 1,** with a line `Only in ...` or `Files ... differ`: record the copy as discarded (point 5), set a new `at`,
+- **Status 1, each line `Files ... differ` and of the store whose write-back failed since the unit's last good start:** the unit's journal names that
+  store with `I/O error`, or `spool` with `the spool's handle is dead` where the flush of an earlier copy failed too. The kernel's cache can hold bytes
+  that the volume does not, and a copy by shared blocks (`reflink=1`, one volume) holds the volume's. Keep this copy, its `at` and a mark as they stand.
+  The command below drops the cached pages of the whole host. So first copy `<data>` by `cp -a --reflink=never` to another volume, and take its flush and a
+  `diff -rq` to status 0 (not played). Where the stop covers every program of the host, say with root's rights `sync && echo 1 > /proc/sys/vm/drop_caches`
+  once, and at its status 0 read back again. Write both ends down. Status 0 with no line is the good end: the two then read equal. In 4
+  of 4 runs such a copy held each post answered 202 (decision file 749), no proof for another root. At any other end, or where one of these acts cannot be
+  taken, record the copy as discarded, take and lay no other, leave the unit stopped and stop.
+- **Any other status 1,** with a line `Only in ...` or `Files ... differ`: record the copy as discarded (point 5), set a new `at`,
   write it down, and take points 1 and 2 again.
-  Behind a failed write-back, an I/O error in the unit's journal, take no new copy yet, since the file that failed can differ
-  in each: the kernel's cache holds bytes that the volume does not, and a copy by shared blocks holds the volume's. With root's
-  rights say `sync && echo 1 > /proc/sys/vm/drop_caches` once and read back again. At status 0 the copy stands. It holds what the
-  volume holds, in the runs of decision file 749 each post that was answered 202. At a line that stays, lay no such copy and stop.
 - **Any other end,** or a word or a start that ran between the copy and this command: stop, and keep the copy. Behind
   the first word that opens the stores this command tells nothing of it: it then ended at status 1 on a copy that had read
   status 0 (played).
