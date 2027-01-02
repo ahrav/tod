@@ -5,8 +5,8 @@ use tod_core::ports::record_store::{
     Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
-    ContentHash, CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task,
-    TaskId, TaskState, Wait, WaitState,
+    ContentHash, CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState,
+    Serves, Task, TaskId, TaskState, Wait, WaitState,
 };
 use tod_core::verbs::{AuditOutcome, Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
@@ -1206,14 +1206,22 @@ mod tests {
     }
 }
 
-#[expect(
-    unused_variables,
-    reason = "audit stays NotBuilt through the reference kernel and reads no parameter"
-)]
 impl Kernel {
     /// `Kernel::audit` reads the `audits` link of the `Done` task's finding and preserves the task record and
     /// store version. The caller's loop selects the tasks to audit.
     pub fn audit(&self, task: TaskId) -> Result<AuditOutcome, KernelError> {
-        Err(KernelError::NotBuilt)
+        self.attempt(|| {
+            let (stored, version) = self.fetch::<Task>(Key::Task(task))?;
+            if stored.state != TaskState::Done {
+                return Err(KernelError::IllegalTransition);
+            }
+            let Serves::Finding(finding) = stored.serves else {
+                return Ok(Plan::Done(AuditOutcome::Due));
+            };
+            match self.audit_finding(finding)? {
+                Some(answer) => self.answer_under(task, version, Ok(answer)),
+                None => Ok(Plan::Retry),
+            }
+        })
     }
 }

@@ -184,7 +184,8 @@ pub enum CheckStage {
     /// owner `judges` link to the finding whose compartment every scope of the chain can read holds exactly one
     /// blob.
     ProtectedCheck,
-    /// `UnseenRun` denotes the reserved stage for owner `judges` links outside the task's read set.
+    /// After the visible checks pass, each owner `judges` link outside the task's read set must have a
+    /// `Verified` result on its copy. A `Disputed` result on that copy fails this stage.
     UnseenRun,
 }
 
@@ -667,13 +668,68 @@ mod tests {
     }
 
     #[test]
-    fn an_audit_refuses_and_writes_nothing() {
+    fn an_audit_reads_the_finding_and_writes_nothing() {
+        use tod_core::records::{
+            Claim, ClaimId, ClaimState, CommitId, EvidenceRef, Link, LinkId, LinkKind, Origin,
+            RunId, Statement, SubjectId, TaskState,
+        };
+        use tod_core::verbs::AuditOutcome::{Caught, Due, Upheld};
+
         let ports = InMemoryPorts::new(0);
         let at = Timestamp::from_millis(1);
         let kernel = kernel_over(&ports, at);
         let task = TaskId::mint(at, 2).expect("a time inside the 48-bit range");
-        assert_eq!(kernel.audit(task), Err(KernelError::NotBuilt));
+        assert_eq!(
+            kernel.audit(task),
+            Err(KernelError::NotFound(Key::Task(task)))
+        );
         assert_store_empty(&ports);
+
+        let scope = ScopeId::mint(at, 3).unwrap();
+        let home = CompartmentId::of(scope);
+        let finding = SubjectId::mint(at, 4).unwrap();
+        let store = ports.record_store();
+        let put = |record, expect| {
+            assert_eq!(store.commit(Transaction::new().put(record, expect)), Ok(()));
+        };
+        let check = |expected| {
+            let before = store.commits();
+            assert_eq!(kernel.audit(task), expected);
+            assert_eq!(store.commits(), before);
+        };
+        let mut stored = Task::new(task, Serves::Finding(finding), scope, home, at);
+        put(Record::Task(stored.clone()), Expect::Absent);
+        check(Err(KernelError::IllegalTransition));
+        stored.state = TaskState::Done;
+        put(Record::Task(stored), Expect::Version(1));
+        check(Ok(Due));
+
+        let copy = EvidenceRef::Blob(ContentHash::of(b"audit copy"));
+        let from = SubjectId::mint(at, 5).unwrap();
+        let kind = LinkKind::new("audits").unwrap();
+        let id = LinkId::mint(at, 6).unwrap();
+        let mut link = Link::new(id, from, finding, kind, Origin::Owner, scope, home, at);
+        link.checked_commit = Some(CommitId::new("protected-base").unwrap());
+        link.evidence.push(copy);
+        put(Record::Link(link.clone()), Expect::Absent);
+        let id = ClaimId::mint(at, 7).unwrap();
+        let run = RunId::mint(at, 8).unwrap();
+        let text = Statement::new("audit result").unwrap();
+        let mut claim = Claim::new(id, finding, text, run, false, scope, home, at);
+        claim.state = ClaimState::Verified;
+        claim.evidence = vec![EvidenceRef::Blob(ContentHash::of(b"another copy")), copy];
+        put(Record::Claim(claim.clone()), Expect::Absent);
+        check(Ok(Due));
+        claim.evidence = vec![copy];
+        put(Record::Claim(claim.clone()), Expect::Version(1));
+        check(Ok(Upheld));
+        claim.id = ClaimId::mint(at, 9).unwrap();
+        claim.state = ClaimState::Disputed;
+        put(Record::Claim(claim), Expect::Absent);
+        check(Ok(Caught));
+        link.id = LinkId::mint(at, 10).unwrap();
+        put(Record::Link(link), Expect::Absent);
+        check(Ok(Due));
     }
 
     #[test]

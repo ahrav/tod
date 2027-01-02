@@ -393,11 +393,11 @@ impl ChangeRequest {
 }
 
 /// For a `Done` task whose finding has one owner `audits` link, `Kernel::audit` counts a `Verified` or
-/// `Disputed` claim on that finding as a result only when its evidence cites the link's own blob.
+/// `Disputed` claim on that finding when the first entry of its evidence is the link's blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AuditOutcome {
-    /// The link has no result yet.
+    /// The audit still needs a finding, a unique link with one blob, or a result on that copy.
     Due,
     /// The link's result is `Verified`: the audit upheld the pass.
     Upheld,
