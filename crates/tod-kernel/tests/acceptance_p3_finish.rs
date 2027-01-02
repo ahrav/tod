@@ -1301,10 +1301,10 @@ mod acceptance {
             );
         }
 
-        /// A finding-serving finish over 63 handled events counts its one readable link. As the finish reads the
-        /// counted result by key, a peer grants the task's scope read access to a second owner link's compartment.
-        /// The size check detects the scope change, so the finish replans, counts the newly readable link, finds
-        /// its copy uncited by any result and answers `UNPROVEN`.
+        /// INT-10 requires the unseen owner link to pass before a finish over 63 handled events reaches the
+        /// size check. After its verification, a peer grants the read and inserts a dispute on the same copy
+        /// as the finish reads the visible link's result by key. The size check detects the moved scope;
+        /// the finish replans and refuses the newly visible, disputed link at `ProtectedCheck`.
         fn scope_moved_over_bound(n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -1314,16 +1314,27 @@ mod acceptance {
             fx.link(finding, Origin::Owner, &copy, fx.home());
             let counted = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
             let unread = fx.verifier();
-            let uncited = fx.bytes("a copy no result cites");
-            fx.link(finding, Origin::Owner, &uncited, CompartmentId::of(unread));
+            let second = fx.bytes("the unseen copy");
+            fx.link(finding, Origin::Owner, &second, CompartmentId::of(unread));
             let handled = bound_events(&fx, lease.task, 63);
+            fx.refused(KernelError::Unproven(CheckStage::UnseenRun), || {
+                fx.kernel()
+                    .commit_step(&lease, finish(handled.clone(), vec![]))
+            });
+            let mut dispute = fx.result(finding, verifier, ClaimState::Verified, &[&second]);
+            dispute.id = ClaimId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            dispute.state = ClaimState::Disputed;
             let scope = fx.rig.scope;
             let granted = fx.rig.scope_record(scope, None, &[scope, unread]);
             let (kernel, probe, hooked) = fx.probed(false);
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
-            let (put, handed) = (peer_put(&fx.rig, Record::Scope(granted)), handoff.clone());
+            let (store, handed) = (fx.rig.worker_store(), handoff.clone());
             hooked.before_get(Key::Claim(counted.id), move || {
-                put();
+                let version = store.get(&Key::Scope(scope)).unwrap().unwrap().version();
+                let changed = Transaction::new()
+                    .put(Record::Scope(granted), Expect::Version(version))
+                    .put(Record::Claim(dispute), Expect::Absent);
+                assert_eq!(store.commit(changed), Ok(()));
                 handed.hand(&observer);
             });
             let commit = || kernel.commit_step(&lease, finish(handled.clone(), vec![]));

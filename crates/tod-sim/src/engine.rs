@@ -1733,6 +1733,8 @@ fn minted(before: &Snapshot, after: &Snapshot) -> Option<Leased> {
     leased.find(|&(id, token)| before.task(id).is_none_or(|row| row.fencing_token != token))
 }
 
+/// `seen` records the stage outcomes observed during this finish. Its commit also requires the
+/// unseen links to pass in the committing state, which `unseen_now` records.
 struct FinishWindow {
     task: TaskId,
     seen: Window,

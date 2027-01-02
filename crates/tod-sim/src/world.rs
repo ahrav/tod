@@ -325,6 +325,7 @@ impl World {
         }
     }
 
+    /// The four record kinds used to classify a finish refusal when the world oracle is off.
     pub(crate) fn finish_rows(&self) -> BTreeMap<Key, Versioned> {
         let kinds = [
             RecordKind::Task,

@@ -20,8 +20,12 @@ This replaces the sentence in that decision's “A staged finish”, `ProtectedC
 The three stages in `32-propose-change-a-run-s-one-path-to-a-change-of-a-scope-or-a.md` now run.
 After `Evidence` and `ProtectedCheck`, finish requires a passing result for each unseen owner `judges`
 link. A missing result or a dispute keeps the task running. The guarded finish counts the unseen links
-and their results as it counts the visible ones.
+and their results as it counts the visible ones. The over-bound fixture keeps the unseen link's verified
+claim at its version. The peer grants access and inserts a new dispute in one commit, so the scope is
+the only guarded row whose version changes. Its size check still has to detect that change.
 
+This extends the refusal window in `425-a-finish-s-refused-protected-check-is-a-refusal-only-beside.md`
+and the `admitted.finish` rule in `465-a-settlement-wakes-its-wait-s-task-a-finish-stands-on-a-stat.md`.
 The simulation judges the link stages from the task, scope, link and claim rows it observes. In a
 judged finish, `Unproven(UnseenRun)` needs a state inside that call where the visible links passed
 and an unseen link failed. Without that witness the refusal is `unclassified-error`. With the oracle
