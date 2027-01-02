@@ -28,6 +28,7 @@ onset read `-` and `cancel` is left out.
 - The task of a wait with a lost completion goes on waiting past the deadline. Issue 805 promises the sign and not the end.
 - A line stays up to a period, a pass and an idle wait behind its end, and so can one that a failed first read named. It
   names more than the promise and hides nothing. A key that is lost again has no second line of the log: no promise is touched.
+- Each key that stands costs its rows and its payload a read in each period. With nothing lost nothing is read: none is touched.
 
 **The sentences this ends.** 384 leaves "the service's line for `lost`" for later tickets, and 660 says "A line for `lost` and
 for the turn of a step or a registration stays left." By 743 that stands "for `lost` and a registration", and now for a

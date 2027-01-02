@@ -474,8 +474,8 @@ enum Faulted {
 
 type Answer = Result<Option<(TaskId, Timestamp)>, KernelError>;
 
-/// Maps each key that `take_lost` handed out to what `named` made of it, and to whether its line of the log is written. A key
-/// stands while `named` is `Some`.
+/// Maps each key that `take_lost` handed out to its `texts_of`, which is `None` once the key holds nothing back, and to whether
+/// its line of the log is written. A key stands while its texts are `Some`.
 #[derive(Default)]
 struct Losses(BTreeMap<Key, (Option<[String; 2]>, bool)>);
 
@@ -485,32 +485,32 @@ impl Losses {
     fn look(&mut self, ask: &dyn Fn(&Key) -> Answer, mut asked: Vec<Key>, period: bool) -> bool {
         asked.retain(|key| !matches!(self.0.get(key), Some((Some(_), _))));
         if period {
-            let standing = self.0.iter().filter(|(_, (named, _))| named.is_some());
+            let standing = self.0.iter().filter(|(_, (texts, _))| texts.is_some());
             asked.extend(standing.map(|(key, _)| key.clone()));
         }
         let mut changed = period;
         for key in asked {
             let held = ask(&key);
-            let alone = || (named(&key, None), false);
-            let (line, _) = self.0.entry(key.clone()).or_insert_with(alone);
+            let alone = || (texts_of(&key, None), false);
+            let (texts, _) = self.0.entry(key.clone()).or_insert_with(alone);
             if let Ok(held) = held {
-                *line = held.and_then(|held| named(&key, Some(held)));
+                *texts = held.and_then(|held| texts_of(&key, Some(held)));
             }
-            changed |= line.is_some();
+            changed |= texts.is_some();
         }
         changed
     }
 
     fn lines(&self) -> Arc<[String]> {
-        let named = self.0.values().filter_map(|(named, _)| named.as_ref());
-        named.map(|[_, line]| line.clone()).collect()
+        let texts = self.0.values().filter_map(|(texts, _)| texts.as_ref());
+        texts.map(|[_, line]| line.clone()).collect()
     }
 
     /// Hands `say` the line of each standing key that has none in the log, and again at a later call where it returns `false`.
     #[cfg(any(test, all(feature = "host-os", feature = "listener-https")))]
     fn tell(&mut self, blobs: &Path, say: &mut dyn FnMut(String) -> bool) {
-        for (named, told) in self.0.values_mut() {
-            if let (Some([text, _]), false) = (named, *told) {
+        for (texts, told) in self.0.values_mut() {
+            if let (Some([text, _]), false) = (texts, *told) {
                 *told = say(one_line(format!("{}: {text}", blobs.display())));
             }
         }
@@ -519,7 +519,7 @@ impl Losses {
 
 /// The text of the log and the line of `tod status` for a key of `TakeIn::lost`. With `held` at `None` the line names the key
 /// alone.
-fn named(key: &Key, held: Option<(TaskId, Timestamp)>) -> Option<[String; 2]> {
+fn texts_of(key: &Key, held: Option<(TaskId, Timestamp)>) -> Option<[String; 2]> {
     let (lost, kind, id) = match key {
         Key::Event(event) => ("payload", "event", event.to_string()),
         Key::Wait(job) => ("command", "wait", job.to_string()),

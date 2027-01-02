@@ -3594,7 +3594,8 @@ mod an_effect_refused_for_a_missing_payload {
                 };
                 let mut named = Vec::from_iter((1..=71).chain([68, 71]).map(line));
                 let mut said = Vec::from_iter(said.map(|(_, line)| line));
-                (named.sort(), said.sort_unstable());
+                named.sort();
+                said.sort_unstable();
                 assert_eq!(said, named, "{text}");
                 return case.finish_vacant();
             }

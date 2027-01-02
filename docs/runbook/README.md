@@ -64,8 +64,8 @@ sends events to one. One file holds one procedure:
   - `reason=payload_missing` with no `recorded=yes` line of the same task: `event=` is the completion of an open wait. Have the
     same completion sent again under its key and to its source, with the same bytes, which replaces a payload that is absent.
     Or restore the root. The wait does not end at its deadline by itself. `tod cancel` of the task ends it.
-  - `reason=command_missing wait=<id>`: the stored command of a tool call is gone, and no act but the root restored brings it
-    back. Say `tod cancel` of the task, or let the call's deadline end the wait. The id behind `wait=` is no task's.
+  - `reason=command_missing wait=<id>`: the stored command of a tool call is gone, and no word of `tod` brings it back: the
+    root restored does. Or say `tod cancel` of the task, or let the call's deadline end the wait. The id behind `wait=` is no task's.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line

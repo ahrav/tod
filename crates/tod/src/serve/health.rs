@@ -126,10 +126,10 @@ pub struct HealthFile {
     region: Region,
     stops: Stops,
     last: Option<Status>,
-    /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded` with reason
-    /// `UNHELD` when neither `source_refuses_posts` nor `log_pass_held` holds.
+    /// When `unheld` is true or `lost` has a line, and `last` is `Some(Status::Healthy)`, the health document reports
+    /// `degraded` with reason `UNHELD` when neither `source_refuses_posts` nor `log_pass_held` holds.
     pub(super) unheld: bool,
-    /// The lines of `tod status` for the lost keys that hold work back. A line here counts as `unheld` in the document.
+    /// The lines of `tod status` for the lost keys that hold work back.
     pub(super) lost: Arc<[String]>,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
@@ -490,7 +490,8 @@ impl HealthDocument {
 }
 
 impl HealthFile {
-    /// `document` derives `status` and `reason` from `last`, `unheld`, `written` and `figures.append_failure_kind`.
+    /// `document` derives `status` and `reason` from `last`, `unheld`, `lost`, `written` and
+    /// `figures.append_failure_kind`.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         self.listing(&[(route::Source::Held, *figures)], &[], &[]).0
@@ -498,9 +499,9 @@ impl HealthFile {
 
     /// When `last` is `Status::Healthy`, the document reads `degraded` with the first reason that holds:
     /// `source_refuses_posts` when a listed source or project has an `append_failure_kind`, `log_pass_held` when
-    /// `pass_held` has an entry and a listed source or project has `unread` above 0, `UNHELD` when `unheld` is true. In
-    /// every other case it reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
-    /// `written`. `listing` also returns `pass_held` when `last` is `Status::Healthy` and the condition of
+    /// `pass_held` has an entry and a listed source or project has `unread` above 0, `UNHELD` when `unheld` is true or `lost`
+    /// has a line. In every other case it reports `last.unwrap_or(Status::Starting)` with the reason computed from that status
+    /// and `written`. `listing` also returns `pass_held` when `last` is `Status::Healthy` and the condition of
     /// `log_pass_held` holds, whichever reason the document shows, and an empty slice otherwise.
     pub(super) fn listing<'a>(
         &self,

@@ -443,21 +443,20 @@ impl Kernel {
             (_, Some(event)) if event.status == EventStatus::Pending => event.correlation_id,
             _ => None,
         };
-        let Some(job) = job else { return Ok(None) };
-        let open = self.load::<Wait>(&Key::Wait(job))?;
-        let Some((wait, _)) = open.filter(|(wait, _)| wait.state == WaitState::Open) else {
+        let wait = job.map(|job| self.load::<Wait>(&Key::Wait(job)));
+        let wait = wait.transpose()?.flatten();
+        let open = wait.filter(|(wait, _)| wait.state == WaitState::Open);
+        let Some((wait, _)) = open else {
             return Ok(None);
         };
         let (missing, since) = match event {
             Some(event) => (!self.holds_payload(&event)?, event.created_at),
             None => {
-                let Some(command) = self.command_of(&wait)? else {
-                    return Ok(None);
-                };
-                let blobs = &self.ports.blob_store;
-                let stored = blobs.get_within(wait.compartment, &command, 0);
-                let stored = stored.map_err(unavailable)?;
-                (stored == BoundedBlob::Absent, wait.created_at)
+                let (blobs, home) = (&self.ports.blob_store, wait.compartment);
+                let command = self.command_of(&wait)?;
+                let stored = command.map(|command| blobs.get_within(home, &command, 0));
+                let stored = stored.transpose().map_err(unavailable)?;
+                (stored == Some(BoundedBlob::Absent), wait.created_at)
             }
         };
         Ok(missing.then_some((wait.task, since)))
