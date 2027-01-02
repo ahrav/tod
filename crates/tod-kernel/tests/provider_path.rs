@@ -174,8 +174,7 @@ impl Relay {
         };
         scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
         rig.put(Record::Scope(scope));
-        let event = rig.take_in(arrival("goal"));
-        let task = rig.kernel.bind(event).unwrap().unwrap();
+        let task = rig.new_task("goal");
         let store = Hooked::over(rig.worker_store());
         let host = rig.ports.worker();
         host.clock().set(rig.at());
@@ -375,6 +374,31 @@ fn a_call_behind_a_fault_takes_the_next_position() {
         relay.rig.runs_traced(relay.task, &[]).join(" "),
         "checkpoint fault output output request request request"
     );
+}
+
+/// A request, a pointer and an entry labelled `bind` that the host records for a run cite its task's first entry.
+#[test]
+fn a_request_and_a_pointer_of_the_host_cite_the_first_entry_of_their_task() {
+    use tod_core::records::Locator;
+    use tod_core::trace::{TraceContext, TracePayload};
+    let rig = Rig::new();
+    let task = rig.leased_task("host").task;
+    let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+    let home = CompartmentId::of(rig.scope);
+    let context = TraceContext::new(task, run, Cost::from_billionths(0), rig.scope, home);
+    let (locator, hash) = (Locator::new("elsewhere/7").unwrap(), ContentHash::of(b""));
+    let pointer = TracePayload::Pointer { locator, hash };
+    let output = TraceLabel::Output.kind();
+    rig.kernel.record_trace(&context, output, pointer).unwrap();
+    let empty = Manifest::new(vec![], vec![], 0, hash).unwrap();
+    rig.kernel.record_model_request(&context, &empty).unwrap();
+    assert_eq!(rig.runs_traced(task, &[]), ["output", "request"]);
+    let (bind, none) = (
+        rig.entry(task, "bind", &[]).kind,
+        TracePayload::Bytes(vec![]),
+    );
+    rig.kernel.record_trace(&context, bind, none).unwrap();
+    assert_eq!(rig.runs_traced(task, &[]), ["bind", "output", "request"]);
 }
 
 #[test]

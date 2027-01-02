@@ -7,7 +7,7 @@
 //! state, recorded at the verb's start mark and cleared at its end mark.
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt::Write as _;
 use std::mem::ManuallyDrop;
 use std::panic::AssertUnwindSafe;
@@ -2252,7 +2252,7 @@ impl Engine for Run {
             Self::watch_stale(&mut core, slot, call, outcome);
             let Some(flight) = core.flights.get_mut(&slot) else {
                 for (task, event) in starts {
-                    core.paths.starts.entry(task).or_insert(event);
+                    self.began(&mut core, puts, task, event);
                 }
                 let opened = core.passes.get(&slot).and_then(|passes| passes.current.at);
                 drop(core);
@@ -2291,7 +2291,7 @@ impl Engine for Run {
                 Verb::Bind(event) if applied => {
                     for key in puts {
                         if let Key::Task(task) = key {
-                            core.paths.starts.entry(*task).or_insert(*event);
+                            self.began(&mut core, puts, *task, *event);
                         }
                     }
                 }
@@ -2703,6 +2703,21 @@ impl Run {
             events.next().is_none().then_some(start)
         };
         puts.iter().filter_map(start).collect()
+    }
+
+    /// `began` maps `task` to `event` and to the one trace entry of `task` that the commit of `puts` stored. It reads
+    /// that entry from the store, and a `task` already in `starts` keeps both values.
+    fn began(&self, core: &mut Core, puts: &[Key], task: TaskId, event: EventId) {
+        if let btree_map::Entry::Vacant(start) = core.paths.starts.entry(task) {
+            start.insert(event);
+            let mut own = puts.iter().filter_map(|key| match self.world.read(key)? {
+                Record::TraceEntry(entry) if entry.task == task => Some(entry.id),
+                _ => None,
+            });
+            if let (Some(first), None) = (own.next(), own.next()) {
+                core.paths.firsts.insert(task, first);
+            }
+        }
     }
 
     /// Episode 2's witness of row 13: after the other slot's grant, the holder's verb meets a commit that

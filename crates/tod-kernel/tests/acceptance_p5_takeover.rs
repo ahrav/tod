@@ -148,8 +148,7 @@ impl World {
 
     /// A goal task of the rig's scope, `Pending` and claimable.
     fn task(&self, key: &str) -> TaskId {
-        let event = self.rig.take_in(arrival(key));
-        self.rig.kernel.bind(event).unwrap().expect("a new task")
+        self.rig.new_task(key)
     }
 
     fn at(&self, millis: u64) {
@@ -3091,10 +3090,8 @@ mod dead_holds {
             (price(&bodies[0]), vec![]),
             "the charge once and no hold"
         );
-        assert_eq!(
-            world.rig.runs_traced(task, &[]).join(" "),
-            "checkpoint input late-output request"
-        );
+        let labels = world.rig.runs_traced(task, &[]).join(" ");
+        assert_eq!(labels, "checkpoint input late-output request");
     }
 
     /// Each stored entry but those of kind `bind` and `checkpoint`, which a new task and a start add.
@@ -3220,11 +3217,9 @@ mod dead_holds {
             assert_eq!(stands.version(), held.version(), "{cause:?}");
             let fault = entries(&world, task, TraceLabel::Fault).remove(0);
             assert_eq!(fault.inputs, [key], "{cause:?}");
-            assert_eq!(
-                world.rig.runs_traced(task, &[old]).join(" "),
-                "checkpoint checkpoint fault output request",
-                "{cause:?}: the new entries of both runs"
-            );
+            let both = world.rig.runs_traced(task, &[old]).join(" ");
+            let runs = "checkpoint checkpoint fault output request";
+            assert_eq!(both, runs, "{cause:?}: the new entries of both runs");
         }
     }
 
@@ -3511,7 +3506,7 @@ mod dead_holds {
         let seen: Vec<_> = faults.iter().map(|one| (one.run, one.cost)).collect();
         assert_eq!(seen, [(run, Cost::from_billionths(quote(&bodies[0])))]);
         let own = world.rig.runs_traced(cut, &[]);
-        assert_eq!(own.join(" "), "checkpoint fault request");
+        assert_eq!(own, ["checkpoint", "fault", "request"]);
         assert_eq!(entries(&world, starts, TraceLabel::Fault), []);
     }
 
@@ -3536,8 +3531,7 @@ mod dead_holds {
         world.at(START + 60_000);
         world.task("starts");
         let _second = started(&world, &policy, &[]);
-        let own = world.rig.runs_traced(cut, &[old]);
-        assert_eq!(own, ["checkpoint", "fault"]);
+        assert_eq!(world.rig.runs_traced(cut, &[old]), ["checkpoint", "fault"]);
     }
 
     #[test]
