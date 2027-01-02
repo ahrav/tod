@@ -431,7 +431,6 @@ fn a_page_with_a_row_outside_its_index_is_refused_ahead_of_the_first_note() {
     for (row, strays) in [
         vec![sound(2, Record::Task(done))],
         vec![sound(2, Record::Scope(home_scope()))],
-        // Its own time is 4 in both indexes.
         vec![sound(5, Record::Task(Root::bound(3, 3)))],
         vec![undecoded(NOW)],
         vec![undecoded(1)],
@@ -520,8 +519,8 @@ fn the_task_at_the_bound_behind_one_that_does_not_decode_is_listed_and_the_sound
     let kernel = root.kernel();
     assert_eq!(restarts(&kernel), [id(2)]);
     let standing = kernel.unheld_alerts().expect("the alerts");
-    let standing: Vec<_> = standing.into_iter().map(|one| one.alert).collect();
-    assert_eq!(standing, [unheld], "behind the broken task's event");
+    let standing = standing.iter().map(|one| &one.alert);
+    assert!(standing.eq([&unheld]), "behind the broken task's event");
     let sound = root.task(3);
     assert_eq!(root.served(&mut root.worker(FULL)), [sound]);
     root.finish();
@@ -632,7 +631,6 @@ fn a_cancel_sets_the_task_aside_in_groups_and_a_second_one_changes_no_row() {
     assert_eq!(kernel.cancel(task), Ok(CancelOutcome::SetAside));
     assert_eq!(kernel.cancel_task(task), Ok(()), "one act");
     assert_eq!(root.rows(), rows);
-
     let cut = kernel.cancel(parent);
     assert_eq!(cut, Err(KernelError::Unavailable), "its child is broken");
     assert_eq!(wait(kept), WaitState::Cancelled);
@@ -643,8 +641,7 @@ fn a_cancel_sets_the_task_aside_in_groups_and_a_second_one_changes_no_row() {
 fn a_row_mended_between_the_read_and_the_commit_keeps_its_wait_and_its_event() {
     use TaskState::{Done, Pending};
     let (done, part) = (KernelError::IllegalTransition, KernelError::Contended);
-    let live = || Ok(CancelOutcome::Cancelled);
-    let (first, second) = ((Site::Commit, 0), (Site::Commit, 1));
+    let [first, second, empty] = [(Site::Commit, 0), (Site::Commit, 1), (Site::Bound, 0)];
     // The mended state, whether its version stays, the place, the answer, and the two versions behind it, 0 for no row.
     for (nth, (state, keeps, (site, earlier), answer, versions)) in [
         (Done, false, first, Err(done.clone()), [1, 1]),
@@ -652,9 +649,9 @@ fn a_row_mended_between_the_read_and_the_commit_keeps_its_wait_and_its_event() {
         (Done, true, first, Err(done.clone()), [1, 1]),
         (Done, true, first, Err(done), [0, 1]),
         (Done, false, second, Err(part), [2, 1]),
-        (Pending, false, first, live(), [2, 1]),
-        (Pending, false, first, live(), [0, 1]),
-        (Pending, false, (Site::Bound, 0), live(), [0, 0]),
+        (Pending, false, first, Ok(CancelOutcome::Cancelled), [2, 1]),
+        (Pending, false, first, Ok(CancelOutcome::Cancelled), [0, 1]),
+        (Pending, false, empty, Ok(CancelOutcome::Cancelled), [0, 0]),
     ]
     .into_iter()
     .enumerate()

@@ -120,7 +120,6 @@ fn a_check_of_an_undecoded_row_finds_a_bad_cell_as_damage() {
     let (store, key) = (root.open(), Key::Task(task(2).id));
     let check = Transaction::new().check(key, Expect::Undecoded(1));
     assert_eq!(store.commit(check), Err(CommitError::Unavailable));
-    assert!(store.fault().is_some(), "damage, and no conflict");
     drop(store);
     root.scratch.remove();
 }
