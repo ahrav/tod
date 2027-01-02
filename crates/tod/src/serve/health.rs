@@ -512,15 +512,18 @@ impl HealthFile {
         };
         let listed = sources.iter().map(|(_, figures)| figures);
         let mut listed = listed.chain(projects.iter().map(|(_, _, figures)| figures));
-        let healthy = status == Status::Healthy;
-        let refuses = healthy && listed.clone().any(|one| one.append_failure_kind.is_some());
-        let held = healthy && !pass_held.is_empty() && listed.any(|one| one.unread > Some(0));
-        let (word, reason) = match (refuses, held) {
-            (true, _) => ("degraded", Some("source_refuses_posts")),
-            (false, true) => ("degraded", Some("log_pass_held")),
-            (false, false) => (word, reason.as_deref()),
+        let mut all = listed.clone();
+        let refuses = status == Status::Healthy && all.any(|one| one.append_failure_kind.is_some());
+        let degraded = status == Status::Healthy
+            && !pass_held.is_empty()
+            && listed.any(|figures| figures.unread > Some(0));
+        let (word, reason, covered) = if degraded {
+            ("degraded", Some("log_pass_held"), pass_held)
+        } else {
+            (word, reason.as_deref(), &pass_held[..0])
         };
-        let covered = if held { pass_held } else { &pass_held[..0] };
+        let refused = ("degraded", Some("source_refuses_posts"));
+        let (word, reason) = if refuses { refused } else { (word, reason) };
         let host_ms = self.clock.now().as_millis();
         let document = Document {
             v: 1,
@@ -565,7 +568,6 @@ pub struct Shown {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Route {
-    last: Option<PortErrorKind>,
     kind: Option<PortErrorKind>,
     since_ms: Option<u64>,
 }
@@ -588,17 +590,19 @@ impl Shown {
     #[must_use]
     pub fn failure(&self, source: &SourceId) -> Failure {
         let route = held(&self.route).get(source).copied().unwrap_or_default();
-        (route.last, route.since_ms)
+        (route.kind, route.since_ms)
     }
 
     pub(super) fn fail(&self, source: &SourceId, kind: Option<PortErrorKind>) {
-        held(&self.route).entry(source.clone()).or_default().last = kind;
+        held(&self.route).entry(source.clone()).or_default().kind = kind;
     }
 
-    /// `still` copies `last` of every route into `kind` under one lock, and `sample` reads `kind`.
-    pub(super) fn still(&self) {
-        let mut routes = held(&self.route);
-        routes.values_mut().for_each(|one| one.kind = one.last);
+    /// `still` copies every route under one lock. The returned `Shown` shares `slot` and `appending` with `self` and owns
+    /// the copied `route`, so a later `fail` on `self` leaves it unchanged.
+    pub(super) fn still(&self) -> Self {
+        let mut still = self.clone();
+        still.route = Arc::new(std::sync::Mutex::new(held(&self.route).clone()));
+        still
     }
 
     /// When `route.kind` is `Some`, `sample` preserves `route.since_ms` if set and assigns `at_ms` otherwise. When
@@ -794,9 +798,11 @@ mod tests {
                 let mut failed = sources;
                 failed[0].1.append_failure_kind = Some("outcome_unknown");
                 let (refused, told) = file.listing(&failed, &projects, &held);
-                let word = br#"{"v":1,"status":"degraded","reason":"source_refuses_posts","#;
-                let refused = (refused.bytes().starts_with(word), told);
-                assert_eq!(refused, (status == Status::Healthy, covered), "{counts:?}");
+                let word = r#""degraded","reason":"source_refuses_posts""#;
+                let whole = landed.replace(r#""healthy","reason":null"#, word);
+                let whole = whole.replacen(r#"kind":null"#, r#"kind":"outcome_unknown""#, 1);
+                let refused = (refused.bytes(), told);
+                assert_eq!(refused, (whole.as_bytes(), covered), "{counts:?}");
                 if status != Status::Healthy || !counts.contains(&Some(1)) {
                     let plain = (landed, &held[..0]);
                     assert_eq!((text, covered), plain, "{status:?} {counts:?}");

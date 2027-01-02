@@ -859,7 +859,6 @@ fn a_post_reads_the_rows_of_each_listed_project_and_no_page_of_an_index() {
     use crate::serve::health::{HealthFile, Status};
     use crate::serve::layout::Layout;
     use crate::serve::run::{Board, GateCounts, Stepper};
-    use tod_core::port_error::PortErrorKind;
     use tod_intake_spool::{FILE_NAME, IntakeSpool, LOCK_FILE};
     let at = Timestamp::from_millis(1);
     let binary = std::env::current_exe().expect("the test binary");
@@ -908,26 +907,47 @@ fn a_post_reads_the_rows_of_each_listed_project_and_no_page_of_an_index() {
     plant_intake(&root);
     assert_eq!(root.gain(&[A]).0, Ok(()));
     let [held, own] = ["intake", &label(A.0)].map(|name| SourceId::new(name).expect("a source"));
-    let rig = counting(&root, (Method::Get, both_and_the_root, Grant::Proceed));
-    let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
-    let runner = Arc::new(crate::serve::peer::runner());
-    let stepper = Stepper::for_projects(ports, runner, None, vec![own.clone()]);
-    let mut stepper = stepper.expect("a stepper");
-    assert_eq!(stepper.list_projects(), Ok(()));
-    let refused = Box::new(GateCounts::default);
-    let board = Board::new(&stepper, &health, Arc::clone(&spool), refused);
-    let (shown, refused) = (board.shown.clone(), Some(PortErrorKind::Refused));
-    shown.fail(&own, refused);
-    rig.calls.store(0, Ordering::SeqCst);
-    *rig.act.lock().expect("the act") = Some(Box::new(move |_| {
-        shown.fail(&held, refused);
-        shown.fail(&own, None);
-    }));
-    board.post(&stepper, &health);
-    let shown = String::from_utf8(board.shown.bytes().to_vec()).expect("a text");
-    let degraded = r#""status":"degraded","reason":"source_refuses_posts""#;
-    assert!(shown.contains(degraded), "no instant was clear: {shown}");
-    drop(spool);
+    let refused = Some(tod_core::port_error::PortErrorKind::Refused);
+    // The figures of a source read the clock three times. In the post call 10 opens those of `triage`, call 16 the project's.
+    for (at, grant, from, to, age, line) in [
+        (16, Grant::Proceed, &own, &held, "0", "age_ms=-"),
+        (16, Grant::Proceed, &held, &own, "0", "age_ms=0"),
+        (10, Grant::Proceed, &held, &own, "0", "age_ms=0"),
+        (16, Grant::FailBefore, &own, &held, "null", "age_ms=-"),
+    ] {
+        let rig = counting(&root, (Method::Now, at, grant));
+        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+        let runner = Arc::new(crate::serve::peer::runner());
+        let stepper = Stepper::for_projects(ports, runner, None, vec![own.clone()]);
+        let mut stepper = stepper.expect("a stepper");
+        assert_eq!(stepper.list_projects(), Ok(()));
+        let counts = Box::new(GateCounts::default);
+        let board = Board::new(&stepper, &health, Arc::clone(&spool), counts);
+        let (shown, clear, failed) = (board.shown.clone(), from.clone(), to.clone());
+        shown.fail(from, refused);
+        *rig.act.lock().expect("the act") = Some(Box::new(move |_| {
+            shown.fail(&failed, refused);
+            shown.fail(&clear, None);
+        }));
+        let posted = |source: &SourceId, age: &str| {
+            board.post(&stepper, &health);
+            let shown = String::from_utf8(board.shown.bytes().to_vec()).expect("a text");
+            let failed = format!(r#"kind":"refused","append_failure_age_ms":{age},"#);
+            let (ahead, _) = shown.split_once(&failed).expect("a failed row");
+            let (_, row) = ahead.rsplit_once(r#""source":""#).expect("its source");
+            let clear = shown.matches(r#"append_failure_kind":null"#).count();
+            let word = r#"{"v":1,"status":"degraded","reason":"source_refuses_posts","#;
+            let own = shown.starts_with(word) && row.starts_with(source.as_str());
+            assert!(own && clear == 2, "{source:?} alone: {shown}");
+        };
+        posted(from, age);
+        assert!(rig.act.lock().expect("the act").is_none(), "it ran");
+        let told = crate::serve::status::read_of(&spool, to, board.shown.failure(to));
+        let told = crate::render::spool(&told, None, Timestamp::from_millis(0));
+        assert!(told.ends_with(line), "the operator's line, {at}: {told}");
+        posted(to, "0");
+    }
+    drop(Arc::into_inner(spool).expect("no board holds the spool"));
     let files = crate::stores::engine_files(&dir, FILE_NAME);
     let files = Vec::from_iter(files.chain([dir.join(LOCK_FILE), layout.health().into()]));
     let dirs = ["spool", "var/tod", "var", ""].map(|name| case.path().join(name));

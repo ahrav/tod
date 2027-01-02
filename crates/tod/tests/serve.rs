@@ -3182,8 +3182,12 @@ mod an_effect_refused_for_a_missing_payload {
             let told = "no new payload is taken in while that connection stands, log_pass_held, \
                 source_refuses_posts, log_pass_held, the service no longer reports a held pass, \
                 operations_unheld, null";
-            assert_eq!(Vec::from_iter(lines).join(", "), told);
-            return case.finish_vacant();
+            assert!(lines.eq(told.split(", ")), "{text}");
+            let kept = case.root().join("kept");
+            std::fs::write(&kept, b"").expect("a further entry");
+            assert!(std::panic::catch_unwind(|| case.finish_vacant()).is_err() && kept.exists());
+            std::fs::remove_file(&kept).expect("the entry goes");
+            return std::fs::remove_dir(kept.parent().unwrap()).expect("an empty directory");
         }
         let case = Case::new("serve-unheld-held-pass");
         let (clock, layout) = (StoreClock::at(START - 1_000), case.layout());
@@ -3243,8 +3247,7 @@ mod an_effect_refused_for_a_missing_payload {
                 }),
                 Box::new(move || {
                     assert_eq!(read(&refused), state("source_refuses_posts", 1));
-                    let retried = post(&refused);
-                    assert_eq!(support::parts(&retried).0, "HTTP/1.1 202 Accepted");
+                    assert!(post(&refused).starts_with(b"HTTP/1.1 202 Accepted\r\n"));
                 }),
                 Box::new(move || {
                     assert_eq!(read(&taken), state("log_pass_held", 2));

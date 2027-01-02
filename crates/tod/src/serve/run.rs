@@ -331,22 +331,25 @@ impl Board {
     /// `listing` joins the file's last status with the figures that `post` samples and `stepper.pass_held`.
     /// `post` returns the held compartments that `listing` returns beside the document.
     pub fn post<'a>(&self, stepper: &'a Stepper, health: &HealthFile) -> &'a [CompartmentId] {
+        let still = self.shown.still();
         let mut listed = stepper.listed(&self.spool, (self.refused)());
-        self.shown.still();
         for (source, figures) in &mut listed {
-            self.failing(&source.id(), figures);
+            self.failing(&still, &source.id(), figures);
         }
         let mut projects = stepper.projects(&self.spool);
         for (_, source, figures) in &mut projects {
-            self.failing(source, figures);
+            self.failing(&still, source, figures);
         }
         let (document, covered) = health.listing(&listed, &projects, &stepper.pass_held);
         self.shown.show(document);
         covered
     }
 
-    fn failing(&self, source: &SourceId, figures: &mut Figures) {
-        let (failed, since) = self.shown.sample(source, figures.at_ms);
+    /// `figures` takes the failure of `still`, and `self.shown.sample` sets or clears the `since_ms` that `Shown::failure`
+    /// returns.
+    fn failing(&self, still: &Shown, source: &SourceId, figures: &mut Figures) {
+        self.shown.sample(source, figures.at_ms);
+        let (failed, since) = still.sample(source, figures.at_ms);
         if let Some(kind) = failed {
             figures.state = SourceState::Unreadable.as_str();
             figures.append_failure_kind = Some(crate::render::kind(kind));

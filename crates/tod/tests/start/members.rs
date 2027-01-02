@@ -149,6 +149,7 @@ fn a_failed_append_of_a_project_shows_in_its_own_entry_of_the_document() {
     static AHEAD: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     let service = Service::new("members-append");
     let (layout, stepped) = (service.case.layout(), service.clock.clone());
+    let (sent, ahead) = std::sync::mpsc::channel();
     let shown = |door: &Door| {
         let health = door.health();
         let of = |entry: &Value, name: &str| entry.get(name).expect("a member").clone();
@@ -159,6 +160,7 @@ fn a_failed_append_of_a_project_shows_in_its_own_entry_of_the_document() {
         let sources = health["sources"].as_array().expect("the sources").iter();
         let rows = Vec::from_iter(sources.chain(projects(&health)).cloned());
         assert_eq!(rows[..3], AHEAD.get_or_init(|| rows.clone())[..3]);
+        assert_eq!([&rows[3]["name"], &rows[3]["source"]], [BETA, &label(BETA)]);
         let rows = Vec::from_iter(rows.iter().map(row));
         (of(&health, "status"), of(&health, "reason"), rows)
     };
@@ -172,6 +174,7 @@ fn a_failed_append_of_a_project_shows_in_its_own_entry_of_the_document() {
     let phases: Vec<Phase<'static>> = vec![
         Box::new(move |door| {
             assert_eq!(shown(door), healthy());
+            sent.send(door.health()["passes"].as_u64()).unwrap();
             let lock = support::spool_file(&layout);
             lock.execute_batch("BEGIN IMMEDIATE").expect("the lock");
             let answer = door.post(SECOND, envelope("dst", "a", "null").as_bytes());
@@ -179,6 +182,7 @@ fn a_failed_append_of_a_project_shows_in_its_own_entry_of_the_document() {
         }),
         Box::new(move |door| {
             assert_eq!(shown(door), refuses(0));
+            assert_eq!(door.health()["passes"], ahead.recv().unwrap().unwrap() + 1);
             stepped.advance(7);
         }),
         Box::new(move |door| {
