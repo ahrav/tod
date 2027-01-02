@@ -29,6 +29,7 @@ use tod_core::records::{
     Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
     WorkerId, encode,
 };
+use tod_core::verbs::AuditOutcome::{Caught, Due};
 use tod_core::verbs::{
     EffectRequest, HealthState, IntakeOutcome, Lease, SettleOutcome, Settlement, Step, StepEnd,
 };
@@ -466,6 +467,65 @@ fn stamp() -> DeliveredBy {
 
 const UNPROVEN: KernelError = KernelError::Unproven(CheckStage::ProtectedCheck);
 const UNEVIDENCED: KernelError = KernelError::Unproven(CheckStage::Evidence);
+
+/// An audit reads every result on the one blob of the finding's one owner `audits` link, and a failed read fails it.
+#[test]
+fn an_audit_rests_on_each_result_of_its_one_owner_link() {
+    let fx = Fx::new(tod_seed());
+    let (finding, verifier) = (fx.subject("finding"), fx.verifier());
+    let [done, cancelled] = [(); 2].map(|()| fx.task(Serves::Finding(finding)));
+    let [judged, copy] = ["judged", "audited"].map(|label| fx.bytes(label));
+    let blob = |copy: &[u8]| EvidenceRef::Blob(ContentHash::of(copy));
+    let audits = |origin, copies| fx.link_of(finding, origin, "audits", copies, fx.home());
+    let result = |state, copy: &[u8]| fx.result(finding, verifier, state, &[copy]);
+    fx.link(finding, Origin::Owner, &judged, fx.home());
+    result(ClaimState::Verified, &judged);
+    let (kernel, store) = fx.hooked();
+    assert_eq!(kernel.commit_step(&done, finish(vec![], vec![])), Ok(()));
+    let audit = || kernel.audit(done.task);
+    assert_eq!(audit(), Ok(Due), "a judges link alone");
+    audits(Origin::Agent, vec![blob(&judged)]);
+    assert_eq!(audit(), Ok(Due), "an agent's link");
+    let mut link = audits(Origin::Owner, vec![blob(&judged), blob(&copy)]);
+    assert_eq!(audit(), Ok(Due), "a link of two blobs");
+    link.evidence.remove(0);
+    fx.rig.put(Record::Link(link));
+    for _ in 0..PageLimit::MAX.get() {
+        result(ClaimState::Verified, &copy);
+        fx.link_of(finding, Origin::Owner, "cites", vec![], fx.home());
+    }
+    result(ClaimState::Disputed, &copy);
+    assert_eq!(audit(), Ok(Caught), "a dispute past the first page");
+    result(ClaimState::Verified, &copy);
+    assert_eq!(audit(), Ok(Caught), "a verified result behind a dispute");
+    store.fail_read_of(IndexEntry::ResultOf(finding), PortErrorKind::Unavailable);
+    assert_eq!(audit(), Err(KernelError::Unavailable));
+    audits(Origin::Owner, vec![blob(&copy)]);
+    assert_eq!(audit(), Ok(Due), "a second audits link past the first page");
+    assert_eq!(kernel.cancel_task(cancelled.task), Ok(()));
+    let refused = Err(KernelError::IllegalTransition);
+    assert_eq!(kernel.audit(cancelled.task), refused);
+}
+
+/// An unseen `judges` link passes by one blob whose `Verified` result still stands when the finish commits.
+#[test]
+fn an_unseen_link_passes_by_its_one_blob_at_the_commit() {
+    let fx = Fx::new(tod_seed());
+    let (finding, verifier) = (fx.subject("finding"), fx.verifier());
+    let lease = fx.task(Serves::Finding(finding));
+    let (copy, outside) = (fx.bytes("the unseen copy"), CompartmentId::of(verifier));
+    let mut link = fx.link_of(finding, Origin::Owner, "judges", vec![], outside);
+    let mut result = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+    let (kernel, store) = fx.hooked();
+    let commit = || kernel.commit_step(&lease, finish(vec![], vec![]));
+    let unproven = Err(KernelError::Unproven(CheckStage::UnseenRun));
+    assert_eq!(commit(), unproven, "a link of no blob");
+    link.evidence = vec![EvidenceRef::Blob(ContentHash::of(&copy))];
+    fx.rig.put(Record::Link(link));
+    result.state = ClaimState::Disputed;
+    store.before_commit(peer_put(&fx.rig, Record::Claim(result)));
+    assert_eq!(commit(), unproven, "a result disputed ahead of the commit");
+}
 
 mod acceptance {
     mod p3 {
