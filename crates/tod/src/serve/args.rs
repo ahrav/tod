@@ -49,6 +49,8 @@ pub struct Args {
     region: Region,
     secret: Option<Reference>,
     pub agent: Option<(Agent, OnLaunch)>,
+    /// The id that `TOD_ROOT` names: `wire` serves the root that stands under it, and makes none.
+    pub root: Option<tod_core::records::ScopeId>,
     #[cfg_attr(
         not(all(feature = "host-os", feature = "listener-https")),
         allow(dead_code, reason = "`wire` and `served` alone read the projects")
@@ -134,6 +136,7 @@ pub fn parse(words: impl IntoIterator<Item = OsString>) -> Result<Args, Usage> {
         region: seen.region.ok_or(Usage)?,
         secret: seen.secret,
         agent: None,
+        root: None,
         projects: Vec::new(),
     })
 }

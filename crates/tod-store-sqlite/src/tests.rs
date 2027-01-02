@@ -1823,7 +1823,12 @@ mod adapter {
         layout_subjects(name, 2, count, "")
     }
 
-    fn layout_subjects(name: &str, layout: usize, count: u128, pragma: &str) -> std::path::PathBuf {
+    pub(super) fn layout_subjects(
+        name: &str,
+        layout: usize,
+        count: u128,
+        pragma: &str,
+    ) -> std::path::PathBuf {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
         use rusqlite::TransactionBehavior;

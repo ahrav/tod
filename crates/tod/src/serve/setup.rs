@@ -79,16 +79,17 @@ pub(super) fn read_root_of(
     store: &dyn RecordStore,
     of: &SourceId,
 ) -> Result<Option<(SourceCursor, Scope)>, PortError> {
-    let Some(Record::SourceCursor(cursor)) = store
-        .get(&Key::SourceCursor(of.clone()))?
-        .map(|r| r.into_record())
-    else {
+    root_by(|key| Ok(store.get(key)?.map(|r| r.into_record())), of)
+}
+
+fn root_by<E>(
+    mut get: impl FnMut(&Key) -> Result<Option<Record>, E>,
+    of: &SourceId,
+) -> Result<Option<(SourceCursor, Scope)>, E> {
+    let Some(Record::SourceCursor(cursor)) = get(&Key::SourceCursor(of.clone()))? else {
         return Ok(None);
     };
-    let Some(Record::Scope(scope)) = store
-        .get(&Key::Scope(cursor.scope))?
-        .map(|r| r.into_record())
-    else {
+    let Some(Record::Scope(scope)) = get(&Key::Scope(cursor.scope))? else {
         return Ok(None);
     };
     let root = scope.id == cursor.scope
@@ -224,10 +225,64 @@ pub fn set_up_named(
     stops: &Stops,
     fns: HostFns,
 ) -> Result<Opened, Refusal> {
-    set_up_held(layout, store_clock, publish, ids, stops, fns)?
+    set_up_held(layout, store_clock, publish, ids, stops, fns, None)?
         .written(layout.data(), FileDestination::repair)
 }
 
+/// `look` returns the locks of `var/tod` and `data` where the scope of `intake` that `data` stores has the id `name`. It
+/// changes no name, no mode and no byte, and opens no handle of the engine.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+pub(super) fn look(layout: &Layout, name: ScopeId, fns: HostFns) -> Result<(Lock, Lock), String> {
+    let (tod, data) = (layout.tod(), layout.data());
+    let told = |refusal: Refusal| refusal.to_string();
+    for dir in [tod.parent().unwrap_or(tod), tod, data] {
+        let found = fs::symlink_metadata(dir);
+        if !matches!(&found, Ok(found) if found.is_dir() && found.uid() == layout.user()) {
+            let gone = matches!(&found, Err(error) if error.kind() == io::ErrorKind::NotFound);
+            let absent = || "absent, and TOD_ROOT names a root that stands".to_owned();
+            let found = if gone { absent() } else { stated(found) };
+            return Err(told(Refusal::new(Reason::Stores, dir.display(), found)));
+        }
+    }
+    let lock = stores::lock(tod).map_err(|unlocked| match unlocked {
+        Unlocked::Held => "another process holds the root".to_owned(),
+        Unlocked::Failed(kind) => told(Refusal::new(Reason::Stores, tod.display(), kind)),
+    })?;
+    let lease = stores::lock_within(data, LEASE_TRIES, || (fns.pause)(LEASE_PAUSE));
+    let held = "another process holds the lease";
+    let lease = lease.map_err(|unlocked| told(locked(unlocked, data, held)))?;
+    let found = match stored_root(&lease.path()) {
+        Ok(stored) if stored == name => return Ok((lock, lease)),
+        Ok(stored) => format!("TOD_ROOT differs from the stored root, {stored}"),
+        Err(found) => found,
+    };
+    Err(told(super::wire::at_records(data, found)))
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn stored_root(data: &Path) -> Result<ScopeId, String> {
+    use tod_store_sqlite::{FILE_NAME, NotJudged, READ_FLAGS, Rows};
+    let main = data.join(RECORDS).join(FILE_NAME);
+    let unread = |found: NotJudged| format!("not read: {}", super::across::reason(found));
+    let open = |suffix| {
+        let mut options = OpenOptions::new();
+        let options = options.read(true).custom_flags(READ_FLAGS);
+        match options.open(stores::beside(&main, suffix)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            file => file.map(Some).map_err(|error| unread(error.into())),
+        }
+    };
+    if open("-journal")?.is_some() {
+        return Err("a rollback journal stands beside the store".to_owned());
+    }
+    let (main, log) = (open("")?.ok_or("no record store")?, open("-wal")?);
+    let mut rows = Rows::of(&main, log.as_ref()).map_err(unread)?;
+    let root = root_by(|key| rows.get(key), &source()).map_err(unread)?;
+    let none = "the cursor of intake or its scope does not read as a root scope";
+    Ok(root.ok_or(none)?.1.id)
+}
+
+/// Given `held`, the lease that `look` took, `set_up_held` opens that directory alone. With none it builds an absent `data`.
 pub(super) fn set_up_held(
     layout: &Layout,
     store_clock: &HostClock,
@@ -235,6 +290,7 @@ pub(super) fn set_up_held(
     ids: (&dyn Clock, &dyn Entropy),
     stops: &Stops,
     fns: HostFns,
+    held: Option<Lock>,
 ) -> Result<Held, Refusal> {
     let mask = (fns.umask)();
     if mask.is_none_or(|mask| mask & 0o700 != 0) {
@@ -259,7 +315,8 @@ pub(super) fn set_up_held(
     let lease = match fs::symlink_metadata(data) {
         Ok(found) if found.is_dir() => {
             let pause = || (fns.pause)(LEASE_PAUSE);
-            let lease = stores::lock_within(data, LEASE_TRIES, pause)
+            let lease = held
+                .map_or_else(|| stores::lock_within(data, LEASE_TRIES, pause), Ok)
                 .map_err(|unlocked| locked(unlocked, data, "another process holds the lease"))?;
             match lease.holds(data) {
                 Ok(true) => lease,
@@ -270,7 +327,7 @@ pub(super) fn set_up_held(
                 Err(error) => return Err(Refusal::new(Reason::Stores, data.display(), error)),
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if held.is_none() && error.kind() == io::ErrorKind::NotFound => {
             on_xfs(fns, tod, Reason::Stores)?;
             let foreign = layout.foreign();
             if let Some(name) = foreign.map_err(refused(Reason::Stores, tod.display()))? {

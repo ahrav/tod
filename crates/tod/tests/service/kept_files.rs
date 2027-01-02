@@ -4,6 +4,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
@@ -323,4 +324,37 @@ pub fn killed_at_its_first_wait(test: &str, case: &Case) {
     life.line(support::OUT, "@waiting");
     let killed = life.kill();
     assert_eq!(killed.status.signal(), Some(9), "{killed:?}");
+}
+
+/// Starts the built binary over `case` with no reference, and with the pairs `beside` and `TOD_ROOT` in its environment.
+pub fn named_start(case: &Case, name: Option<&OsStr>, beside: &[(&str, OsString)]) -> Ran {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg("serve").args(support::LINE);
+    command.current_dir(case.root()).env_remove("TOD_ROOT");
+    command.envs(beside.iter().map(|(key, value)| (key, value)));
+    command.envs(name.map(|name| ("TOD_ROOT", name)));
+    support::ran_with(command, "serve", "")
+}
+
+/// The start that `named_start` makes ends at status 1 with `line`, and changes no name, no mode and no byte of the case.
+pub fn unmoved(case: &Case, name: impl AsRef<OsStr>, beside: &[(&str, OsString)], line: &str) {
+    use support::watch::{ATTRIB, CLOSE_WRITE, MODIFY, NAMES, during};
+    fn below(dir: PathBuf, dirs: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(&dir).expect("a listing") {
+            let entry = entry.expect("an entry");
+            if entry.file_type().expect("its kind").is_dir() {
+                below(entry.path(), dirs);
+            }
+        }
+        dirs.push(dir);
+    }
+    let mut dirs = Vec::new();
+    below(case.root().to_path_buf(), &mut dirs);
+    let changes = MODIFY | ATTRIB | CLOSE_WRITE | NAMES;
+    let start = || named_start(case, Some(name.as_ref()), beside);
+    let (ran, seen) = during(case.root(), &dirs, changes, start);
+    assert_eq!(seen, [], "{line}");
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(said, format!("tod serve: {line}\n"));
+    assert_eq!((ran.status.code(), &ran.stdout[..]), (Some(1), &b""[..]));
 }

@@ -9,13 +9,14 @@ use std::hash::{Hash, Hasher};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
 
-use tod_core::records::{ConnectionId, DeliveryKey, MAX_BODY_LEN, SourceId};
+use tod_core::ports::record_store::Record;
+use tod_core::records::{ConnectionId, DeliveryKey, Key, MAX_BODY_LEN, SourceId, decode};
 
 pub use cells::{TreeKind, read_cells, read_first_values};
 
-use crate::layout::APPLICATION_ID;
+use crate::layout::{APPLICATION_ID, LEAST_POPULATED};
 use crate::rows::{four, integer, leaf, pointers, varint};
-use crate::{LAYOUT, LOG_HEADER, PAIR_FRAMES, walk, whole_header};
+use crate::{LAYOUT, LOG_HEADER, MAX_FRAMES, PAIR_FRAMES, walk, whole_header};
 
 const PAGE: usize = 4_096;
 /// SQLite's `BTCURSOR_MAX_DEPTH`.
@@ -39,6 +40,10 @@ const CELLS_MOST: usize = (PAGE - 8) / 6;
 const COLUMNS: usize = 19;
 const TABLE: usize = 0;
 const PRIMARY: usize = 1;
+/// `KEYED` is the table of layout 2, which stands in the order of its primary key. Its record holds the kind, the key, the
+/// version and, at `KEYED_BODY`, the body.
+const KEYED: usize = TREES.len();
+const KEYED_BODY: usize = 3;
 /// `KIND_COLUMN` and `BODY_COLUMN` index a row's kind code and body in the values that `read_trees` hands to `each_row`.
 pub const KIND_COLUMN: usize = 0;
 pub const BODY_COLUMN: usize = 17;
@@ -174,11 +179,12 @@ impl From<io::Error> for NotJudged {
 
 type Judged<T> = Result<T, NotJudged>;
 
-/// `lay` returns the laid-over file and the image of its page 1.
+/// `lay` returns the laid-over file and the image of its page 1. It takes a log of at most `bound` whole frames.
 fn lay<'f>(
     main: &'f File,
     log: Option<&'f File>,
     (application_id, layout): (i64, i64),
+    bound: u64,
     takes: fn(usize) -> bool,
 ) -> Judged<(Laid<'f>, Vec<u8>)> {
     let mut word = [0; 2];
@@ -206,7 +212,7 @@ fn lay<'f>(
         if held.len() > LOG_HEADER {
             #[cfg(test)]
             seam::note(seam::Read::Walk);
-            let walked = walk(log, size as u64, PAIR_FRAMES).ok_or(NotJudged::Log(held.len()))?;
+            let walked = walk(log, size as u64, bound).ok_or(NotJudged::Log(held.len()))?;
             #[cfg(test)]
             seam::note(seam::Read::Header);
             let mut header = [0; 32];
@@ -260,7 +266,8 @@ pub fn read_trees(
     log: Option<&File>,
     each_row: &mut dyn FnMut(&[Value<'_>]),
 ) -> Judged<Trees> {
-    let (laid, first) = lay(main, log, (APPLICATION_ID, LAYOUT), |size| size == PAGE)?;
+    let numbers = (APPLICATION_ID, LAYOUT);
+    let (laid, first) = lay(main, log, numbers, PAIR_FRAMES, |size| size == PAGE)?;
     let mut reader = Reader {
         laid,
         each_row,
@@ -273,7 +280,7 @@ pub fn read_trees(
             rows: 0,
         },
     };
-    let roots = roots(&first, reader.laid.page_count)?;
+    let roots = roots(&first, reader.laid.page_count, TREES.len())?;
     for (tree, root) in roots.into_iter().enumerate() {
         reader.visit(tree, root, None)?;
         for owed in std::mem::take(&mut reader.owed[tree]).into_values() {
@@ -286,6 +293,88 @@ pub fn read_trees(
     Ok(reader.found)
 }
 
+/// `Rows` reads one record at a time from a store's main file and the whole commits of its log, by positional reads alone.
+pub struct Rows<'f> {
+    laid: Laid<'f>,
+    roots: [u32; TREES.len()],
+}
+
+impl<'f> Rows<'f> {
+    /// `of` takes a store at each layout at which an open admits a record.
+    pub fn of(main: &'f File, log: Option<&'f File>) -> Result<Self, NotJudged> {
+        let takes = |size| size == PAGE;
+        let at = |layout| lay(main, log, (APPLICATION_ID, layout), MAX_FRAMES, takes);
+        let (laid, first, layout) = match at(LAYOUT) {
+            Err(NotJudged::Layout(held)) if (LEAST_POPULATED..LAYOUT).contains(&held.into()) => {
+                let (laid, first) = at(held.into())?;
+                (laid, first, held.into())
+            }
+            laid => laid.map(|(laid, first)| (laid, first, LAYOUT))?,
+        };
+        // The third step adds `PRIMARY` and the fourth the last tree of `TREES`.
+        let trees = TREES.len() - (LAYOUT - layout) as usize;
+        let roots = roots(&first, laid.page_count, trees)?;
+        Ok(Self { laid, roots })
+    }
+
+    /// `get` takes one path from the index by kind and key to an entry and one from the table to its row. It answers `None`
+    /// where no entry holds `key`. A row that runs on to an overflow page ends as `NotJudged`.
+    pub fn get(&mut self, key: &Key) -> Result<Option<Record>, NotJudged> {
+        let (kind, bytes) = (key.kind(), key.to_bytes());
+        let name = [Value::Integer(kind.code().into()), Value::Blob(&bytes)];
+        let (index, body) = match self.roots[PRIMARY] {
+            0 => (KEYED, KEYED_BODY),
+            _ => (PRIMARY, BODY_COLUMN),
+        };
+        let Some((page, mut row)) = self.find(index, &name)? else {
+            return Ok(None);
+        };
+        let unread = NotJudged::Page(page);
+        if index == PRIMARY {
+            let rowid = fields(&row).and_then(|entry| entry.last().copied());
+            let found = self.find(TABLE, &[rowid.ok_or(unread)?])?;
+            row = found.ok_or(unread)?.1;
+        }
+        let values = fields(&row).filter(|values| values.starts_with(&name));
+        let record = match values.and_then(|values| values.get(body).copied()) {
+            Some(Value::Blob(body)) => decode(kind, body).ok(),
+            _ => None,
+        };
+        let own = record.filter(|record| record.key() == *key);
+        own.map(Some).ok_or(unread)
+    }
+
+    /// `find` answers the page and the record of the cell whose key opens with `name`.
+    fn find(&mut self, tree: usize, name: &[Value<'_>]) -> Judged<Option<(u32, Vec<u8>)>> {
+        let (root, most) = match tree {
+            PRIMARY => (PRIMARY, ENTRY_MOST),
+            KEYED => (TABLE, ENTRY_MOST),
+            _ => (TABLE, ROW_MOST),
+        };
+        let mut page = self.roots[root];
+        self.laid.seen.clear();
+        for _ in 0..DEPTH {
+            let unread = NotJudged::Page(page);
+            let image = self.laid.image(page)?.map_err(|_| unread)?;
+            let (cells, right) = cells(&image, tree).ok_or(unread)?;
+            let cell = cells.get(seek(&cells, name));
+            let leaf = tree != TABLE || right.is_none();
+            if let Some(cell) = cell.filter(|cell| leaf && cell.key.starts_with(name)) {
+                let size = usize::try_from(cell.row.1)
+                    .ok()
+                    .filter(|size| *size <= most);
+                let record = size.and_then(|size| image.get(cell.row.0..cell.row.0 + size));
+                return Ok(Some((page, record.ok_or(unread)?.to_vec())));
+            }
+            let Some(right) = right else {
+                return Ok(None);
+            };
+            page = cell.map_or(right, |cell| cell.child);
+        }
+        Err(NotJudged::Page(page))
+    }
+}
+
 fn page_size(word: [u8; 2]) -> usize {
     match u16::from_be_bytes(word) {
         1 => 65_536,
@@ -293,7 +382,7 @@ fn page_size(word: [u8; 2]) -> usize {
     }
 }
 
-fn roots(first: &[u8], pages: u64) -> Judged<[u32; TREES.len()]> {
+fn roots(first: &[u8], pages: u64, trees: usize) -> Judged<[u32; TREES.len()]> {
     let (mut roots, mut other) = ([0; TREES.len()], 0);
     let places = pointers(first, 100, TABLE_LEAF, 8).filter(|places| places.len() <= CELLS_MOST);
     let rows = leaf(first, 100);
@@ -327,7 +416,7 @@ fn roots(first: &[u8], pages: u64) -> Judged<[u32; TREES.len()]> {
         }
     }
     let known = roots.iter().filter(|root| **root > 0).count();
-    if (known, other) == (TREES.len(), 0) {
+    if (known, other) == (trees, 0) {
         Ok(roots)
     } else {
         Err(NotJudged::Schema { known, other })
@@ -407,13 +496,14 @@ fn cells(page: &[u8], tree: usize) -> Option<Cells<'_>> {
     let cells = pointers(page, 0, kind, array)?.into_iter().map(|cell| {
         let (first, at) = varint(page, cell + ahead)?;
         let (key, row) = match (tree, right) {
+            (KEYED, _) => (leading(page.get(at..)?, 2)?.0, (at, first)),
             (TABLE, Some(_)) => (vec![Value::Integer(first.cast_signed())], (0, 0)),
             _ if packed(page, cell + ahead).is_none() => return None,
             (TABLE, None) => {
                 let (rowid, at) = varint(page, at)?;
                 (vec![Value::Integer(rowid.cast_signed())], (at, first))
             }
-            _ => (entry_key(page, at, first, tree)?, (0, 0)),
+            _ => (entry_key(page, at, first, tree)?, (at, first)),
         };
         let child = right.map_or(Some(0), |_| four(page, cell))?;
         Some(Cell { key, child, row })

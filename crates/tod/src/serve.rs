@@ -482,6 +482,21 @@ fn served(
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
 pub fn start(words: Vec<OsString>, root: &Path, values: [Option<OsString>; 3], agent: Names) -> u8 {
+    start_named(words, root, values, agent, None)
+}
+
+/// `start_named` is `start` with `name` as the value of `TOD_ROOT`. Where `name` is no scope's id, `start_named` returns 1
+/// before it accesses `root`.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[must_use]
+pub fn start_named(
+    words: Vec<OsString>,
+    root: &Path,
+    values: [Option<OsString>; 3],
+    agent: Names,
+    name: Option<OsString>,
+) -> u8 {
+    let agent = (agent, name);
     start_under(tod_host_os::dumps::forbid, words, root, values, agent)
 }
 
@@ -491,13 +506,19 @@ fn start_under(
     words: Vec<OsString>,
     root: &Path,
     values: [Option<OsString>; 3],
-    agent: Names,
+    (agent, name): (Names, Option<OsString>),
 ) -> u8 {
-    let Ok(args) = args::parse(words) else {
+    let Ok(mut args) = args::parse(words) else {
         return usage();
     };
     if let Err(error) = forbid() {
         return said(rooted("the core dumps", error));
+    }
+    if let Some(name) = name {
+        args.root = name.to_str().and_then(|name| name.parse().ok());
+        if args.root.is_none() {
+            return said(rooted("TOD_ROOT", "outside its form"));
+        }
     }
     let configured = match configured(agent) {
         Ok(configured) => configured,

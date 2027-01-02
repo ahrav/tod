@@ -16,7 +16,7 @@ use tod_model_cli::{REAP_MS, Values};
 use crate::configured::{self, CAP, MODEL, PRICE_IN, PRICE_OUT, UNITS};
 use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
 
-const KEYS: [&str; 9] = [
+pub const KEYS: [&str; 9] = [
     "TOD_AGENT",
     "TOD_AGENT_ENV",
     "TOD_UNIT_WRAP",

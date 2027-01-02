@@ -28,6 +28,7 @@ use tod_store_sqlite::SqliteStore;
 
 use crate::configured::{self, CAP};
 use crate::support::{self, Case, LINE, Ran, START, StoreClock};
+use kept_files::unmoved;
 use kept_files::{Laid, close_keeping, files, killed_at_its_first_wait, lay, run_keeping, word};
 
 /// The base of the spool that a first start at the store time `START` makes.
@@ -915,5 +916,26 @@ fn a_spool_log_with_answered_appends_behind_a_failing_frame_keeps_each_file_of_t
     }
     let start = || refused(&|| child_start(&case, "configured"));
     laid.refuses_two_starts(&case, &line, start);
+    case.finish();
+}
+
+#[test]
+fn the_name_of_a_configured_root_is_the_id_of_intake_and_its_refusal_gains_no_project() {
+    let case = Case::new("refused-name");
+    assert!(started(&case, configured::names()), "a first start");
+    let records = support::open_records(&case.layout(), &StoreClock::at(START));
+    let id = |source| configured::registered(&records, source).1.id;
+    let (intake, triage) = (id("intake"), id("triage"));
+    drop(records);
+    let keys = crate::configuration::KEYS.into_iter();
+    let values = with_projects(&both()).map(|value| value.expect("a value"));
+    let beside: Vec<_> = keys.chain(["TOD_PROJECTS"]).zip(values).collect();
+    let found = format!("TOD_ROOT differs from the stored root, {intake}");
+    let line = format!("stores: {}: {found}", part(&case, RECORDS).display());
+    unmoved(&case, triage.to_string(), &beside, &line);
+    let launch = || configured::child("fixed");
+    let wired = |name| configured::wired_as(Some(name), &case, configured::names(), launch());
+    assert!(wired(triage).is_none());
+    assert!(wired(intake).is_some());
     case.finish();
 }
