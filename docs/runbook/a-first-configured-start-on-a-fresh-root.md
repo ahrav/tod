@@ -400,15 +400,16 @@ waits for the recorded word of whoever owns the deployment.
 - **What the service starts:** "each grant of a task of the source `triage` starts one `tod peer`, whose course hosts
   at most one session" (the launch's file). The entry's "So a configured service starts no session and makes no
   provider call." held until that launch landed. A session can start now, and its provider calls are charged.
-- **While tasks wait for a region's units,** no session starts and no line is printed: `triage` reads `pending` above 0
-  with the document's `leases_held` at 0, and the health file reads `healthy`. A session whose next call finds no room
-  waits with `leases_held` at 1. The window has room again within 105 s while the host's clock runs evenly (read in the code
-  and by cases on a made clock, not played on a root).
+- **While tasks wait for a region's units,** no session starts and no line is printed: the source that waits, `triage` or a
+  project's, reads `pending` above 0 with the document's `leases_held` at 0, and the health file reads `healthy`. A session
+  whose next call finds no room waits with `leases_held` at 1. The window has room again within 105 s, and the loop finds it
+  up to 5 s later (read in the code and by cases on a made clock, not played on a root).
   `docs/decisions/744-no-session-starts-while-the-window-of-model-calls-has-no-roo.md` holds the rule and its limits. So
-  the line below tells of a fault of the provider or of its client, or of a call with no room at the end of its wait
-  (`Cause::word`, `crates/tod/src/peer/mod.rs`). It can come for a task every 30 s for up to eight grants, then none for
-  about 5 minutes: the rest is 300 s behind the eighth and the ninth grant, and twice as long each time from there on, up to
-  9,600 s (`rest_ms`, `crates/tod-core/src/verbs.rs`).
+  the line below no longer tells of that wait. Its word names a kind of recovery and no origin (`Cause::word`,
+  `crates/tod/src/peer/mod.rs`): a fault of the provider or of its client, or a limit of this host on processes, memory or
+  open files that held the call ahead of its client's start (`failed_start`, `crates/tod-model-cli/src/attempts.rs`). It can
+  come for a task every 30 s for up to eight grants, then none for about 5 minutes: the rest is 300 s behind the eighth and
+  the ninth grant, and twice as long each time from there on, up to 9,600 s (`rest_ms`, `crates/tod-core/src/verbs.rs`).
 
       tod peer: task <id> ended with no result: call-recover
 
@@ -526,7 +527,8 @@ taken out starts unconfigured and needs none of it.
     to it, and start the unit by step 7. The word refuses a figure below the root's spend with its reserved sum, or below
     the sum of the shares, at status 1. At any other end read `cap_billionths=` by `tod status`, and stop where it is not
     the figure. A line `alert kind=budget` of the root leaves behind the word, and a bundle that was denied is worked at its
-    task's next grant: up to 30 s later, or behind its rest where `alert kind=restarts` names it (point 10). With no project's
+    task's next grant. Its lease ends up to 30 s later, or its rest where `alert kind=restarts` names it (point 10). From then
+    on the task can be granted, and the grant waits for its turn and for the room of a region. With no project's
     name the word moves the root's cap alone: `a-scope-at-its-cap.md` has a project's share.
 
   Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure by the stored `<cap>` was not played.
