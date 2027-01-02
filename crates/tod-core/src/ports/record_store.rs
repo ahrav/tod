@@ -6980,7 +6980,7 @@ mod tests {
         Mint, PAGE_BOUND, PENDING_COMPARTMENT, PENDING_CORRELATION, PENDING_CURSOR, PENDING_EQUAL,
         PENDING_HANDLES, PENDING_LEFT, PENDING_LIMIT, PENDING_ORDER, PENDING_TASK, PageLimit,
         PagedRead, PendingEvent, PendingSummary, Put, Record, RecordKind, RecordStore,
-        TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
+        TRANSACTION_BOUND, TaskRow, Transaction, Versioned, conformance, conformance_indexed,
         conformance_max_version, correlation_id, counted_task, delivery,
         equal_read_holds_its_rules, equal_reads, exact_time_reads, filtered_scan, holds,
         index_entries, judge, land_paged, leaves_in_the_commit_that_changes_it, moved_to, put_new,
@@ -7848,6 +7848,9 @@ mod tests {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Fault {
+        DueTasksLosesItsLastRow,
+        DueTasksTakesAnIndexOfWaits,
+        TaskRowLosesTheRow,
         GreatestKeyOfADelivery,
         LatestPutOfADelivery,
         LatestInsertOfADelivery,
@@ -9839,6 +9842,29 @@ mod tests {
                 .collect())
         }
 
+        fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {
+            let row = Defaulted::new(self).task_row(task)?;
+            Ok(row.filter(|_| !matches!(self.fault, Fault::TaskRowLosesTheRow)))
+        }
+
+        fn due_tasks(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Result<Vec<(Timestamp, TaskRow)>, PortError> {
+            let page = Defaulted::new(self).due_tasks(index, through, after, limit);
+            match self.fault {
+                Fault::DueTasksLosesItsLastRow => page.map(|mut page| {
+                    page.pop();
+                    page
+                }),
+                Fault::DueTasksTakesAnIndexOfWaits => Ok(page.unwrap_or_default()),
+                _ => page,
+            }
+        }
+
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
             if let Some(outcome) = self.bound_commit(&transaction) {
                 return outcome;
@@ -11142,6 +11168,21 @@ mod tests {
                 text.contains(rule),
                 "the refusal of {fault:?} names the rule: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn the_second_suite_catches_a_wrong_read_of_a_task_s_row_or_page() {
+        for (fault, rule) in [
+            (
+                Fault::DueTasksLosesItsLastRow,
+                "due_tasks holds the pairs of records_due",
+            ),
+            (Fault::DueTasksTakesAnIndexOfWaits, "due_tasks refuses"),
+            (Fault::TaskRowLosesTheRow, "task_row answers the row of get"),
+        ] {
+            let text = refusal_of(fault);
+            assert!(text.contains(rule), "{fault:?}: {text}");
         }
     }
 
