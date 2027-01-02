@@ -252,7 +252,11 @@ fn commit(
 ) -> Result<RunReply, Refused> {
     let waits = step.waits.iter().map(|wait| wait.correlation_id);
     owned(kernel, lease.task, waits, RunRefusal::Busy, rule, true).map_err(Refused::ByRelay)?;
-    verb(kernel.commit_own_step(lease, step)).map(|()| RunReply::Stepped)
+    let stepped = kernel.commit_own_step(lease, &step);
+    if stepped == Err(KernelError::PayloadMissing) {
+        let _ = kernel.payloads_stand(lease, &step.handled);
+    }
+    verb(stepped).map(|()| RunReply::Stepped)
 }
 
 const fn stepped_end(then: StepEnd) -> Option<EndCause> {
@@ -531,6 +535,8 @@ const fn map(
         | KernelError::NotDue
         | KernelError::IllegalTransition
         | KernelError::NotCorrelated
+        | KernelError::WaitUnsettled
+        | KernelError::FormLevel
         | KernelError::PayloadMissing
         | KernelError::TooLarge
         | KernelError::OutOfRange

@@ -108,19 +108,24 @@ pub fn alert(standing: &StandingAlert) -> String {
         Alert::Budget { scope, .. } if *scope == ScopeId::STORE => ("budget", "store".to_owned()),
         Alert::Budget { scope, .. } => ("budget", scope.to_string()),
         Alert::RestartBound { task, .. } => ("restarts", task.to_string()),
-        Alert::OperationUnheld { task, .. } => ("unheld", task.to_string()),
+        Alert::OperationUnheld { task, .. } | Alert::EventUnheld { task, .. } => {
+            ("unheld", task.to_string())
+        }
     };
     let recorded = if standing.recorded { "yes" } else { "no" };
     let mut line = format!(
         "alert kind={kind} subject={subject} onset_ms={} recorded={recorded}",
         standing.alert.onset().as_millis()
     );
-    if let Alert::OperationUnheld { .. } = standing.alert {
-        let _ = write!(
-            line,
-            " reason={UNHELD} cancel=tod_cancel_through_the_front_or_with_service_stopped"
-        );
-    }
+    let reason = match &standing.alert {
+        Alert::OperationUnheld { .. } => UNHELD.to_owned(),
+        Alert::EventUnheld { event, .. } => format!("payload_missing event={event}"),
+        _ => return line,
+    };
+    let _ = write!(
+        line,
+        " reason={reason} cancel=tod_cancel_through_the_front_or_with_service_stopped"
+    );
     line
 }
 
@@ -171,8 +176,8 @@ pub fn service(word: &LastWord, host: Option<Timestamp>) -> String {
 mod tests {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::records::{
-        Alert, FencingToken, IntakeFailure, Position, ScopeId, SourceId, TaskId, TaskState,
-        Timestamp,
+        Alert, EventId, FencingToken, IntakeFailure, Position, ScopeId, SourceId, TaskId,
+        TaskState, Timestamp,
     };
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_kernel::{SourceState, SourceStatus, StandingAlert};
@@ -316,6 +321,10 @@ mod tests {
             alert(&StandingAlert::new(restarts, false)),
             "alert kind=restarts subject=00000000000100000000000000000002 onset_ms=9 recorded=no"
         );
+        let (task, onset, event) = (id, at(9), EventId::mint(at(9), 5).unwrap());
+        let unnoted = StandingAlert::new(Alert::EventUnheld { task, onset, event }, false);
+        let named = format!(" onset_ms=9 recorded=no reason=payload_missing event={event} ");
+        assert!(alert(&unnoted).contains(&named), "{}", alert(&unnoted));
     }
 
     #[test]

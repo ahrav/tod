@@ -126,6 +126,7 @@ fail_on_use!(GetOnly, RecordStore {
 }
     fn max_version() -> u64;
     fn now() -> Result<Timestamp, PortError>;
+    fn takes(RecordKind) -> bool;
     fn scan(RecordKind) -> Result<Vec<Versioned>, PortError>;
     fn event_by_delivery(&DeliveryId) -> Result<Option<Versioned>, PortError>;
     fn pending_event_summary(&SourceId) -> Result<PendingSummary, PortError>;

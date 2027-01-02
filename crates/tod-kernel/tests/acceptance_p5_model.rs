@@ -5760,6 +5760,42 @@ mod acceptance {
         }
 
         #[test]
+        fn a_turn_settles_a_hold_placed_again_under_its_id_in_its_own_millisecond_alone() {
+            let mut draws = stream(
+                "a_turn_settles_a_hold_placed_again_under_its_id_in_its_own_millisecond_alone",
+            );
+            let (policy, append) = (policy_at_64(&mut draws), text(&mut draws, "go:"));
+            for later in [0, 1] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let (handle, peer) = (case.handle(), case.handle());
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let (store, scope, held) = (case.rig.worker_store(), case.scope, lease.clone());
+                let ran = case.inside_the_send(move || {
+                    let hold = spend_in(&store, scope).holds.remove(0);
+                    let (kernel, id) = (peer.kernel(), hold.correlation);
+                    kernel.settle_spend(scope, id, NOTHING).unwrap();
+                    store.advance(later);
+                    kernel.reserve_spend(&held, id, hold.amount).unwrap();
+                });
+                let outcome = handle.call(&case, &lease, &append);
+                let Ok(ModelOutcome::Answered { charge, .. }) = outcome else {
+                    panic!("{outcome:?}")
+                };
+                assert_eq!(ran.load(Ordering::SeqCst), 1, "the hook ran once");
+                let cost = handle.quotes.last_answer().cost;
+                let quoted = handle.quotes.seen()[0].3;
+                assert!(cost < quoted);
+                assert_eq!(case.entry(TraceLabel::Output, 0).unwrap().cost, cost);
+                let held = vec![quoted.billionths()];
+                let want = [(cost, vec![], cost), (quoted, held, NOTHING)];
+                let (charged, holds, settled) = &want[usize::from(later > 0)];
+                assert_eq!(charge, *charged);
+                case.spent(holds, settled.billionths());
+            }
+        }
+
+        #[test]
         fn an_end_commit_that_meets_a_peer_s_hold_is_planned_again() {
             let mut draws = stream("an_end_commit_that_meets_a_peer_s_hold_is_planned_again");
             let policy = policy_at_64(&mut draws);

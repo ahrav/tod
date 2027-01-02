@@ -92,6 +92,8 @@ fn is_refusal(error: &KernelError) -> bool {
         | KernelError::Unavailable
         | KernelError::NotDue
         | KernelError::NotCorrelated
+        | KernelError::WaitUnsettled
+        | KernelError::FormLevel
         | KernelError::PayloadMissing
         | KernelError::TooLarge
         | KernelError::Contended
@@ -155,8 +157,8 @@ impl Kernel {
     /// leased task.
     /// With `refuse_foreign_waits` enabled, the planner returns `WrongTask` when a pending event's correlation ID
     /// resolves through storage to another task's wait.
-    pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
-        self.commit(lease, &step, true)
+    pub(crate) fn commit_own_step(&self, lease: &Lease, step: &Step) -> Result<(), KernelError> {
+        self.commit(lease, step, true)
     }
 
     fn commit(
@@ -746,7 +748,7 @@ impl Kernel {
 
     /// `plan_leased`, `new_wait` and `settle_under` call this ahead of each move of a `Pending` event to `Handled`,
     /// so a lost payload leaves its event `Pending`.
-    fn payload_stands(&self, event: &Event) -> Result<(), KernelError> {
+    pub(crate) fn payload_stands(&self, event: &Event) -> Result<(), KernelError> {
         let blobs = &self.ports.blob_store;
         match blobs.get(event.compartment, &event.payload_hash) {
             Ok(Some(bytes)) if ContentHash::of(&bytes) == event.payload_hash => Ok(()),
@@ -766,7 +768,8 @@ impl Kernel {
     ///
     /// For a `task` whose stored body does not decode, `cancel` cancels its open waits and then marks its bound pending
     /// events `Handled`, in groups. It returns `SetAside`, and writes neither the row nor a descendant. An event whose
-    /// `correlation_id` names no settled wait stays pending, and the answer is then `NotCorrelated`.
+    /// `correlation_id` names no settled wait stays pending, and the answer is then `WaitUnsettled`. Where the store takes no
+    /// put of an event and one is pending for `task`, the answer is `FormLevel` and no row is written.
     pub fn cancel(&self, task: TaskId) -> Result<CancelOutcome, KernelError> {
         let mut nodes = vec![(task, true)];
         let mut visited = BTreeSet::new();

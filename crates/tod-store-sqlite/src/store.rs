@@ -58,8 +58,9 @@ const UPDATE_KEPT: &str = "UPDATE main.record SET version = :version, body = :bo
 const VERSION: &str = "SELECT version FROM main.record WHERE kind = ?1 AND key = ?2";
 const ROW: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 AND key = ?2";
 /// The five cells that `task_of` reads. A blob above `MAX_BODY_LEN` comes as an empty one, so no read holds it whole.
-const TASK_ROW: &str = "SELECT key, version, CASE WHEN typeof(body) = 'blob' AND length(body) > 1048576 \
-    THEN X'' ELSE body END, claimable_from, at_restart_bound FROM main.record WHERE kind = ?1 AND key = ?2";
+const TASK_ROW: &str = "SELECT key, version, CASE WHEN typeof(body) <> 'blob' THEN NULL \
+    WHEN length(body) > 1048576 THEN X'' ELSE body END, claimable_from, at_restart_bound \
+    FROM main.record WHERE kind = ?1 AND key = ?2";
 const _: () = assert!(tod_core::records::MAX_BODY_LEN == 1_048_576);
 const SCAN: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 ORDER BY key";
 const BY_DELIVERY: &str = "SELECT key, version, body FROM main.record INDEXED BY record_delivery \
@@ -881,7 +882,7 @@ fn judge<'a>(
     }
     for guard in guards {
         match guard {
-            Guard::Check(key, Expect::Undecoded(version)) => {
+            Guard::Check(key @ Key::Task(_), Expect::Undecoded(version)) => {
                 let bound = params![RecordKind::Task.code(), key.to_bytes()];
                 let held = connection.query_row_kept(TASK_ROW, bound, |row| Ok(task_of(row).ok()));
                 match held.optional().map_err(engine_stop(Phase::Guard))? {
@@ -1166,6 +1167,10 @@ impl RecordStore for SqliteStore {
         self.due(index, &select, through, after, page, |row| {
             checked(index.kind(), row, wanted)
         })
+    }
+
+    fn takes(&self, kind: RecordKind) -> bool {
+        kind.level().get() <= self.form_level()
     }
 
     fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {

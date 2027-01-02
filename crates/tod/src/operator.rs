@@ -211,9 +211,12 @@ pub fn ports(records: Arc<dyn RecordStore>, blobs: Arc<dyn BlobStore>) -> Ports 
 /// Callers must use this kernel only to read rows and raise alerts. Every instance shares a worker id, so `claim`
 /// can take another instance's live lease.
 pub(crate) fn kernel(ports: &Ports) -> Kernel {
-    let worker =
-        WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range");
-    Kernel::new(ports.clone(), worker)
+    Kernel::new(ports.clone(), reader())
+}
+
+/// The worker id of each kernel that claims no task.
+pub(crate) fn reader() -> WorkerId {
+    WorkerId::mint(Timestamp::from_millis(0), 1).expect("time 0 lies inside the id range")
 }
 
 fn print(out: &mut dyn Write, mut text: String) -> Result<(), Failure> {
@@ -252,7 +255,8 @@ fn status(
         Alert::Pause { .. }
         | Alert::Budget { .. }
         | Alert::RestartBound { .. }
-        | Alert::OperationUnheld { .. } => true,
+        | Alert::OperationUnheld { .. }
+        | Alert::EventUnheld { .. } => true,
     });
     let host = beside.host.as_ref().map(|host| host());
     let mut lines = render::fleet(&fleet, host);
@@ -375,7 +379,10 @@ fn cancel(ports: &Ports, task: TaskId) -> Result<String, Failure> {
         KernelError::Unavailable | KernelError::Contended | KernelError::TooLarge => {
             refused("the cancel stopped and may stand in part")
         }
-        KernelError::NotCorrelated => refused("an event's wait is not settled"),
+        KernelError::WaitUnsettled => refused("an event's wait is not settled"),
+        KernelError::FormLevel => refused(
+            "the root's form level takes no event, and nothing is changed: start the service once, then say this again",
+        ),
         _ => refused("the cancel failed"),
     })?;
     if outcome == CancelOutcome::SetAside {

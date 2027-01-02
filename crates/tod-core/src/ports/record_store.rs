@@ -137,6 +137,12 @@ pub trait RecordStore: Send + Sync {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError>;
 
+    /// `takes` returns whether a commit of this handle stores a put of `kind`. An adapter that opens a store of an earlier
+    /// form overrides the provided `true`.
+    fn takes(&self, _kind: RecordKind) -> bool {
+        true
+    }
+
     /// `task_row` returns the stored row of `task`, or `None` if `task` has no row. The provided method reads through
     /// [`RecordStore::get`]. An adapter that decodes stored bodies overrides it for [`TaskRow::Undecoded`].
     fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {

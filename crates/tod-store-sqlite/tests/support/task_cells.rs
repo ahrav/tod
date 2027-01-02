@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, params};
 use tod_core::ports::record_store::RecordKind;
-use tod_core::records::TaskId;
+use tod_core::records::{Key, TaskId};
 use tod_store_sqlite::FILE_NAME;
 
 /// Each makes a body that `decode` refuses: one of a level above the reader's, one cut short, one with a byte behind it.
@@ -20,12 +20,19 @@ pub fn engine(store: &Path) -> Connection {
 }
 
 pub fn lay(store: &Path, task: TaskId, cells: &str) {
-    let engine = engine(store);
+    lay_row(store, &Key::Task(task), cells);
+}
+
+/// Changes the row of `key` alone. Where the count of changed rows is another than one, the transaction rolls back.
+pub fn lay_row(store: &Path, key: &Key, cells: &str) {
+    let mut engine = engine(store);
     let unchecked = engine.execute_batch("PRAGMA ignore_check_constraints = ON");
     unchecked.expect("the connection checks no cell");
     let sql = format!("UPDATE record SET {cells} WHERE kind = ?1 AND key = ?2");
-    let bound = params![RecordKind::Task.code(), task.to_bytes()];
-    assert_eq!(engine.execute(&sql, bound), Ok(1), "{cells}");
+    let change = engine.transaction().expect("a transaction");
+    let bound = params![key.kind().code(), key.to_bytes()];
+    assert_eq!(change.execute(&sql, bound), Ok(1), "{cells}");
+    change.commit().expect("the row's cells");
 }
 
 /// The version, the body and the two times.
