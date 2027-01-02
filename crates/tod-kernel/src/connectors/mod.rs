@@ -292,7 +292,9 @@ impl Kernel {
     /// # Errors
     ///
     /// If `task.exposed` is false, `read_connector` returns `Err(KernelError::Unavailable)` before `admitted_entry`.
-    /// `commit_error` maps `Fenced` to `LeaseLost` and `Conflict` to `Contended`.
+    /// `commit_error` maps `Fenced` to `LeaseLost` and `Conflict` to `Contended`. After `record_asked`, `read_connector`
+    /// returns `Err(KernelError::Unavailable)` if `held.exposed` is false and `Err(KernelError::Contended)` if
+    /// `held.scope` or `held.compartment` differs from the value in `task`.
     pub fn read_connector(
         &self,
         connectors: &Connectors,
