@@ -1643,11 +1643,9 @@ mod acceptance {
                 assert_eq!(fx.did(), want);
                 assert_eq!(fx.polls(), 0, "unknown submit {n} hands over no request");
                 if n == 3 {
-                    assert_eq!(
-                        snapshot(fx.rig.observer()),
-                        before,
-                        "the end writes nothing"
-                    );
+                    let after = snapshot(fx.rig.observer());
+                    let fault = "wake UnknownOutcome unknown-outcome";
+                    gained(&before, &after, task, None, &[Key::Task(task)], fault);
                     assert_eq!(fx.expiry(task), expiry, "the end keeps the expiry");
                 }
             }
@@ -3649,14 +3647,18 @@ mod acceptance {
             ];
             for (seq, refusal) in (4..).zip(refusals) {
                 let before = snapshot(fx.rig.observer());
+                let unproven = matches!(refusal, KernelError::Unproven(_));
                 let step = turn(fx.did(), RequestKind::CommitStep);
                 assert_eq!(step.refused, Some(refusal), "request {seq}");
                 assert_eq!(fx.reply(seq), RunReply::Refused(RunRefusal::Invalid));
-                assert_eq!(
-                    snapshot(fx.rig.observer()),
-                    before,
-                    "refused request {seq} commits nothing"
-                );
+                let after = snapshot(fx.rig.observer());
+                if unproven {
+                    let ground = "refused DeniedByPolicy evidence";
+                    let asked = Some((begun(&before, task), seq));
+                    gained(&before, &after, task, asked, &[], ground);
+                } else {
+                    assert_eq!(after, before, "refused request {seq} commits nothing");
+                }
                 assert_eq!(fx.stops(), 0, "a refused final step keeps the run");
             }
             assert_eq!(fx.rig.task(task).0.state, TaskState::Running);
@@ -4318,11 +4320,13 @@ mod acceptance {
                 }));
                 assert_eq!(fx.did(), PassKind::Ended(EndCause::NotStarted), "{kind:?}");
                 assert_eq!(fx.store.ran().before_get, 1, "the pre-submit write applied");
-                assert_eq!(
-                    *locked(&before),
-                    Some(snapshot(fx.rig.observer())),
-                    "the end writes nothing after submit"
-                );
+                let before = locked(&before).take().expect("the submit ran");
+                let fault = match kind {
+                    PortErrorKind::Unavailable => "wake Unavailable unavailable",
+                    _ => "wake InvalidInput refused",
+                };
+                let after = snapshot(fx.rig.observer());
+                gained(&before, &after, task, None, &[Key::Task(task)], fault);
                 assert_eq!(fx.expiry(task), expiry, "the end keeps the expiry");
                 let submits = fx.submits();
                 let [(refused, named)] = submits[..] else {
@@ -4936,12 +4940,15 @@ mod acceptance {
                 PassKind::Quiet,
                 "the submit's outcome is unknown"
             );
-            let commits = second.counted();
+            let (commits, rows) = (second.counted(), snapshot(second.rig.observer()));
             assert_eq!(
                 second.did(),
                 PassKind::Ended(EndCause::NotStarted),
                 "the runner refuses the repeat under the first task's run id"
             );
+            let after = snapshot(second.rig.observer());
+            let fault = "wake InvalidInput refused";
+            gained(&rows, &after, other, None, &[Key::Task(other)], fault);
             assert_eq!(
                 *locked(&second.logged.submit_errors),
                 [PortErrorKind::OutcomeUnknown, PortErrorKind::Refused],
@@ -4954,8 +4961,8 @@ mod acceptance {
             );
             assert_eq!(
                 commits.load(Ordering::SeqCst),
-                0,
-                "the refused repeat writes nothing to the second worker's store"
+                1,
+                "the refused repeat writes its wake's entry alone to the second worker's store"
             );
             assert_eq!(
                 second.submits(),
@@ -5047,11 +5054,14 @@ mod acceptance {
                     [failed.map_or(Ok(Submitted::Duplicate), Err)],
                     "the seeded run answers the wake's submit Duplicate, or the armed failure answers it"
                 );
-                assert_eq!(
-                    *locked(&before),
-                    Some(snapshot(fx.rig.observer())),
-                    "the end writes nothing after submit"
-                );
+                let before = locked(&before).take().expect("the submit ran");
+                let fault = match failed {
+                    None => "wake Conflict conflict",
+                    Some(PortErrorKind::Unavailable) => "wake Unavailable unavailable",
+                    Some(_) => "wake InvalidInput refused",
+                };
+                let after = snapshot(fx.rig.observer());
+                gained(&before, &after, task, None, &[Key::Task(task)], fault);
                 assert_eq!(fx.expiry(task), expiry, "the end keeps the expiry");
                 let polls = if dropped {
                     drop(fx.worker);

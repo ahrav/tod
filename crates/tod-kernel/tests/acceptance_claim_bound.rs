@@ -981,8 +981,14 @@ mod acceptance {
                 Guard::Check(Key::Scope(ScopeId::STORE), Expect::Absent),
                 Guard::Check(Key::Task(task), Expect::Version(version)),
             ];
-            let put = vec![(Key::Note(id), Expect::Absent)];
-            let what = "the note, expected absent, under checks of the store's row and the task";
+            let stand = fx
+                .rig
+                .entry(task, "restart-bound", &[Key::Note(id), Key::Task(task)]);
+            let put = vec![
+                (Key::Note(id), Expect::Absent),
+                (Key::TraceEntry(stand.id), Expect::Absent),
+            ];
+            let what = "the note and the stand's entry, each expected absent, under checks of the store's row and the task";
             assert_eq!(guards_and_puts(&fx.last_commit()), (checked, put), "{what}");
             let note = fx.note(id).expect("the note at the alert's id");
             let body = ContentHash::of(&text());

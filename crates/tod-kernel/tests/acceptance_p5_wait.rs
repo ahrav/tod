@@ -34,10 +34,13 @@ mod acceptance {
         };
         use tod_core::run::{RunRefusal, RunReply, RunRequest};
         use tod_core::verbs::{EffectRequest, ModelPolicy, Question, Step, StepEnd, ToolRequest};
-        use tod_kernel::{DenialKind, EndCause, KernelError, PassKind, RunLimits, Turn, Worker};
+        use tod_kernel::{
+            DenialKind, EndCause, KernelError, PassKind, RequestKind, RunLimits, Turn, Worker,
+        };
 
         use crate::support::{
-            Call, Hooked, Rig, START, Stream, arrival, locked, snapshot, tod_seed, tracker, wait_on,
+            Call, Hooked, Rig, START, Stream, arrival, begun, gained, locked, snapshot, tod_seed,
+            tracker, wait_on,
         };
 
         const LONG: u64 = 600_000;
@@ -459,6 +462,17 @@ mod acceptance {
                 last.expect("an answered request")
             }
 
+            /// The number of the latest request that the runner handed over for the latest run.
+            fn asked(&self) -> u64 {
+                let run = *self.runner.runs().last().expect("an accepted run");
+                let log = self.runner.log(run);
+                let last = log.into_iter().rev().find_map(|event| match event {
+                    RunEvent::Asked(seq) => Some(seq),
+                    _ => None,
+                });
+                last.expect("a request handed over")
+            }
+
             fn seen(&self) -> Seen {
                 Seen {
                     rows: snapshot(self.rig.observer()),
@@ -470,7 +484,8 @@ mod acceptance {
                 }
             }
 
-            /// Relays one request that the wait rule refuses as quiet, with everything in `Seen` equal across it.
+            /// Relays one request that the wait rule refuses as quiet. The store gains the refusal's entry with the
+            /// ground of the request's kind, and everything else in `Seen` is equal across it.
             #[track_caller]
             fn quiet(&mut self, what: &str) {
                 let before = self.seen();
@@ -480,10 +495,19 @@ mod acceptance {
                     "{what}: the relay refuses before any verb"
                 );
                 assert_eq!(self.reply(), RunReply::Refused(RunRefusal::Quiet), "{what}");
+                let after = self.seen();
+                let ground = match turn.request {
+                    RequestKind::ModelCall | RequestKind::ProviderCall => "wait-budget",
+                    _ => "reads-and-plans",
+                };
+                let ground = format!("refused DeniedByPolicy {ground}");
+                let asked = Some((begun(&before.rows, self.task), self.asked()));
+                gained(&before.rows, &after.rows, self.task, asked, &[], &ground);
+                let rows = before.rows.clone();
                 assert_eq!(
-                    self.seen(),
+                    Seen { rows, ..after },
                     before,
-                    "{what}: a quiet request changes nothing"
+                    "{what}: a quiet request changes nothing beside its entry"
                 );
             }
 

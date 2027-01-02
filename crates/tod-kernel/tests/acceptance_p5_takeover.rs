@@ -4834,13 +4834,13 @@ mod acceptance {
             let denied = turn(hand.did(), RequestKind::ModelCall);
             assert_eq!(denied.refused, Some(KernelError::Denied(DenialKind::Read)));
             assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
-            assert_eq!(
-                snapshot(rig.observer()),
-                before,
-                "a call under a revoked parent reserves nothing and writes no entry"
-            );
+            // A call under a revoked parent reserves nothing and writes its refusal's entry alone.
+            let ground = "refused DeniedByPolicy authority";
+            let after = snapshot(rig.observer());
+            let asked = Some((begun(&before, task), 1));
+            gained(&before, &after, task, asked, &[], ground);
             assert_eq!(world.spend(), None, "the denied call holds nothing");
-            assert_eq!((hand.commits(), hand.puts()), (commits, puts));
+            assert_eq!((hand.commits(), hand.puts()), (commits + 1, puts));
             assert!(stand_in.calls().is_empty(), "the denied call sends nothing");
             stands("revoked before the call");
 
@@ -10717,6 +10717,19 @@ mod acceptance {
             refused_at(world, hand, kind, 1);
         }
 
+        /// The one task of `world` that stands `Running`.
+        fn leased(world: &World) -> TaskId {
+            let rows = world.rig.observer().scan(RecordKind::Task).unwrap();
+            let running = rows.iter().filter_map(|row| match row.record() {
+                Record::Task(task) if task.state == TaskState::Running => Some(task.id),
+                _ => None,
+            });
+            let [task] = running.collect::<Vec<_>>()[..] else {
+                panic!("one running task: {rows:?}")
+            };
+            task
+        }
+
         #[track_caller]
         fn refused_at(world: &World, hand: &mut Hand, kind: RequestKind, seq: u64) {
             let stand_in = world.rig.ports.model_access();
@@ -10737,7 +10750,17 @@ mod acceptance {
             assert_eq!(turn(hand.did(), kind).refused, None);
             let reply = hand.answered(seq);
             assert_eq!(reply, RunReply::Refused(RunRefusal::Invalid));
-            assert_eq!(seen(hand), before, "{kind:?} reads and writes nothing");
+            let (rows, commits, blobs, mut reads, sent) = seen(hand);
+            let task = leased(world);
+            let ground = "refused DeniedByPolicy no-policy";
+            let asked = Some((begun(&before.0, task), seq));
+            gained(&before.0, &rows, task, asked, &[], ground);
+            let gets = reads.0.split_off(before.3.0.len());
+            let rule = "the entry reads its own task's row alone";
+            assert_eq!(gets, [Key::Task(task)], "{kind:?}: {rule}");
+            let beside = (before.0.clone(), commits - 1, blobs, reads, sent);
+            let rule = "reads and writes nothing beside its entry";
+            assert_eq!(beside, before, "{kind:?} {rule}");
         }
 
         #[test]
@@ -10945,7 +10968,11 @@ mod acceptance {
             let sent = || (stand_in.calls().len(), stand_in.forwards().len());
             assert_eq!(sent(), (0, 0), "the paused call sends nothing");
             assert_eq!(world.spend(), spend, "the paused call holds nothing");
-            assert_eq!(snapshot(world.rig.observer()), before);
+            let after = snapshot(world.rig.observer());
+            let ground = "refused DeniedByPolicy paused";
+            let task = leased(&world);
+            let asked = Some((begun(&before, task), 1));
+            gained(&before, &after, task, asked, &[], ground);
             world.rig.resume();
             assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
             assert!(matches!(hand.answered(2), RunReply::Model(_)));
@@ -11024,8 +11051,11 @@ mod acceptance {
             assert_eq!(refused, Some(KernelError::Paused));
             assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
             forwarded(&world, &policy, &[]);
+            // No entry of a call and no hold stands beside the refusal's entry.
             let after = snapshot(world.rig.observer());
-            assert_eq!(after, before, "no entry and no hold stands");
+            let ground = "refused DeniedByPolicy paused";
+            let asked = Some((begun(&before, task), 1));
+            gained(&before, &after, task, asked, &[], ground);
             world.rig.resume();
             assert_eq!(turn(hand.did(), RequestKind::ProviderCall).refused, None);
             let answer = hand.answered(2);
@@ -11052,7 +11082,11 @@ mod acceptance {
             let refused = turn(hand.did(), RequestKind::RunTool).refused;
             assert_eq!(refused, Some(KernelError::Paused));
             assert_eq!(hand.answered(1), RunReply::Refused(RunRefusal::Denied));
-            assert_eq!(snapshot(world.rig.observer()), before, "no wait is stored");
+            // No wait is stored beside the refusal's entry.
+            let after = snapshot(world.rig.observer());
+            let ground = "refused DeniedByPolicy paused";
+            let asked = Some((begun(&before, task), 1));
+            gained(&before, &after, task, asked, &[], ground);
             assert_eq!((world.live(), world.submitted()), (vec![], vec![]));
             world.rig.resume();
             let gets = hand.store.gets().len();

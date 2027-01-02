@@ -114,7 +114,15 @@ fn check_coverage(report: &mut Report) {
         "end_work",
         "fact_paths",
     ];
-    let evaluated = ["i3_a", "i3_c", "i3_d", "i6_h", "end_waits", "run_paths"];
+    let evaluated = [
+        "i3_a",
+        "i3_c",
+        "i3_d",
+        "i6_h",
+        "end_waits",
+        "run_paths",
+        "ended_rows",
+    ];
     let count = |name: &&str| report.premises.get(*name).copied();
     let missing: Vec<_> = held
         .iter()
@@ -552,6 +560,18 @@ fn judge_edits(
                 paths: Some(&started),
             },
         ),
+        (
+            "ended_rows",
+            "I11.W9",
+            Point::Change {
+                before: None,
+                after: &cancelled,
+                fence: None,
+                step: None,
+                registration: None,
+                paths: Some(&started),
+            },
+        ),
     ];
     for (function, clause, point) in &edits {
         let mut report = Report::new(path, seed);
@@ -671,7 +691,15 @@ mod tests {
                 assert!(text.contains(&missing), "{name}, {count:?}: {text}");
             }
         }
-        for name in ["i3_a", "i3_c", "i3_d", "i6_h", "end_waits", "run_paths"] {
+        for name in [
+            "i3_a",
+            "i3_c",
+            "i3_d",
+            "i6_h",
+            "end_waits",
+            "run_paths",
+            "ended_rows",
+        ] {
             let text = covered(name, None).unwrap_or_default();
             let unjudged = format!("no premise: []; never evaluated: [\"{name}\"];");
             assert!(text.contains(&unjudged), "{name}: {text}");
