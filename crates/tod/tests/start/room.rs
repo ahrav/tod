@@ -26,6 +26,8 @@ use crate::support::{self, Case, Log, START, StoreClock};
 
 #[path = "ended_session.rs"]
 mod ended_session;
+#[path = "over_quote.rs"]
+mod over_quote;
 
 const ALPHA: &str = "p-e34aecf15fe84f1e11c304b7";
 const BETA: &str = "p-91f7cf5e76b86afaf1a0b29a";
@@ -140,7 +142,7 @@ impl World {
             seen.fetch_or(call && full, Ordering::SeqCst);
             full
         });
-        let policy = Some((made.policy.clone(), Some(look)));
+        let policy = Some((made.policy.clone(), Some((look, made.on_excess.clone()))));
         let own = made.runner.clone();
         let runs_by = if hosted { own } else { runner.clone() };
         let stepper = Stepper::for_projects(ports, runs_by, policy, listed.into());

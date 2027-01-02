@@ -342,7 +342,7 @@ fn a_call_whose_second_pass_fails_keeps_its_quotes_units_until_the_window_has_pa
     let (class, _) = refused(called(&adapter, 1));
     assert_eq!(class, ModelFault::Unknown);
     let hold = adapter.quote(&model(), LEN as u64, LIMIT);
-    assert_eq!(hold, Cost::from_billionths(15_000 * 84 + 75_000 * 16));
+    assert_eq!(hold, Cost::from_billionths(15_000 * 236 + 75_000 * 16));
     assert_eq!(class.charge(hold), hold);
     let during = during.lock().unwrap().take();
     assert_eq!(refused(during.expect("a call inside the first")), full());

@@ -151,7 +151,7 @@ fn a_configured_start_holds_the_child_runner_the_policy_and_the_adapter_and_anot
     let policy = ProviderPolicy::new(model.clone(), version, 2_000);
     assert_eq!(made.policy, policy);
     let quote = made.model_access.quote(&model, 10, 2_000);
-    let own = PRICE_IN * (10 + 1_024) + PRICE_OUT * 2_000;
+    let own = PRICE_IN * (3 * 10 + 1_024) + PRICE_OUT * 2_000;
     assert_eq!(quote, Cost::from_billionths(own));
     let at = Timestamp::from_millis(1);
     let run = CorrelationId::mint(at, 1).expect("an id");

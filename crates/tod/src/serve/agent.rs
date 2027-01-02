@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::runner::Runner;
+use tod_core::ports::wiring::Ports;
 use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion};
 use tod_core::verbs::{LEASE_TERM_MS, ProviderPolicy};
 use tod_kernel::Look;
@@ -38,6 +39,9 @@ const _: () = assert!(super::run::LIMITS.turns > TRIAGE_REQUESTS);
 /// `output`, `projects`.
 pub type Names = [Option<OsString>; 10];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
+/// `Stepper::step` calls `OnExcess` behind its pass with the worker's `Ports`. Where `ModelCli::excess` stands, the call
+/// pauses the store by `operator::pause`. Once that pause has committed it clears the excess and says the line.
+pub type OnExcess = Arc<dyn Fn(&Ports) + Send + Sync>;
 
 #[cfg(not(feature = "agent"))]
 pub use std::convert::{Infallible as Launch, Infallible as UnitDirectory, Infallible as Values};
@@ -57,6 +61,7 @@ pub struct Made {
     pub policy: ProviderPolicy,
     /// The look that `Worker::with_room` takes beside `policy`.
     pub room: Look,
+    pub on_excess: OnExcess,
     pub model_access: Arc<dyn ModelAccess>,
     pub on_ready: Box<dyn FnOnce(Wake) + Send>,
     pub jobs: Option<Arc<UnitDirectory>>,
@@ -92,6 +97,7 @@ mod configured {
     use super::super::launch::hosted;
     use super::*;
     use crate::descriptors::{Refusal, child_runner};
+    use crate::operator;
     use crate::triage::session::GOAL;
 
     const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";
@@ -196,10 +202,23 @@ mod configured {
                 let now = account.now().as_millis();
                 full && end.is_none_or(|end| now < *end.get_or_insert(now.saturating_add(window)))
             };
+            let marked = Arc::clone(&model);
+            let on_excess = move |ports: &Ports| {
+                let paused = marked.excess().filter(|_| operator::pause(ports).is_ok());
+                if paused.is_some() {
+                    marked.clear_excess();
+                }
+                #[cfg(feature = "listener-https")]
+                if let Some(over) = paused {
+                    let ends = "the service paused itself, and tod resume ends the pause";
+                    super::super::said(format!("{over}: {ends}"));
+                }
+            };
             Ok(Made {
                 runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
                 room: Arc::new(room),
+                on_excess: Arc::new(on_excess),
                 model_access: model,
                 on_ready: Box::new(move |wake| hooked.on_ready(move || wake())),
                 jobs: None,

@@ -198,8 +198,8 @@ fn denied(answered: usize) -> tod::serve::agent::Launch {
 
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
 const CHARGE: u64 = 2 * PRICE_IN + 5 * PRICE_OUT;
-/// The hold of one provider call of `BODY`: its bytes and 1,024 for the framing at `PRICE_IN`, 2,000 at `PRICE_OUT`.
-const HOLD: u64 = (BODY.len() as u64 + 1_024) * PRICE_IN + 2_000 * PRICE_OUT;
+/// The hold of one provider call of `BODY`: 3 tokens a byte and 1,024 for the framing at `PRICE_IN`, 2,000 at `PRICE_OUT`.
+const HOLD: u64 = (3 * BODY.len() as u64 + 1_024) * PRICE_IN + 2_000 * PRICE_OUT;
 
 /// Each session of the program adds one line to `ran` under `root`, makes one provider call and reports.
 fn program(root: &Path) -> String {
@@ -593,7 +593,7 @@ fn a_project_scope_given_a_second_read_grant_behind_the_start_launches_no_sessio
     service.finish();
 }
 
-fn alerts(records: &dyn RecordStore, kind: AlertKind) -> Vec<Vec<Key>> {
+pub fn alerts(records: &dyn RecordStore, kind: AlertKind) -> Vec<Vec<Key>> {
     let text = ContentHash::of(kind.text().as_bytes());
     let rows = support::rows(records, RecordKind::Note).into_iter();
     let sources = rows.filter_map(|row| match row {

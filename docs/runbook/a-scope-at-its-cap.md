@@ -40,7 +40,7 @@ is that pause. Hold each named cap against these figures too:
 
 - *The new cap* is the scope's settled and reserved figures, what the calls that you want cost, and two reservations, so
   that one cut call does not deny the scope again. Read a call's reservation as `reserved_billionths` while it is in
-  flight. At most it is `TOD_REGION_UNITS` times the higher of `TOD_PRICE_IN` and `TOD_PRICE_OUT`, 32 calls a session.
+  flight. At most it is three times `TOD_REGION_UNITS` times the higher of `TOD_PRICE_IN` and `TOD_PRICE_OUT`, 32 calls a session.
   Where no figure of an earlier session of that project stands in the deployment's record, take for its calls 32 times a
   reservation, the most that one session can hold, or start from three reservations and say the word again where the
   next session is denied. A play took one reservation for the calls, and it was enough for two calls of 41. A cap of exactly
