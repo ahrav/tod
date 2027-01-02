@@ -126,6 +126,20 @@ fn a_pause_that_does_not_commit_is_made_by_the_next_step_and_stands_over_two_win
     world.finish(1);
 }
 
+/// Each answer above its quote pauses the service, also one behind a resume with no restart.
+#[test]
+fn a_second_answer_above_its_quote_pauses_the_service_again() {
+    let mut world = World::new("start-again", 2 * UNITS, &[]);
+    answers(&world.client, ANSWER, &counted(FRAMING + 9, 1));
+    for call in [1, 2] {
+        assert_eq!(forwarded(&world.made, call), Ok(()));
+        assert_eq!(world.did(), PassKind::Idle);
+        assert!(matches!(world.stepper.step(), Stepped::Paused(_)));
+        support::resume(&world.case.layout(), &world.clock);
+    }
+    world.finish(0);
+}
+
 const FIRST: &str =
     "room::over_quote::the_first_answer_above_its_quote_pauses_the_service_over_a_restart";
 

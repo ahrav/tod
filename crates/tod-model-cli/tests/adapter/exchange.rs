@@ -272,6 +272,17 @@ fn an_answer_at_its_quote_sets_no_mark_and_one_above_it_refuses_each_call_until_
     assert!(adapter.excess().is_some());
 }
 
+/// A price under the quote sets no mark, also where the answer counts more input than the quote allows.
+#[test]
+fn more_input_than_allowed_at_a_price_under_the_quote_sets_no_mark() {
+    let (client, input) = (Scripted::new(), 3 * NEEDED.len() + 65);
+    let counts = format!(r#""input_tokens":{input},"output_tokens":1"#);
+    client.ends(answer("end_turn", "", &counts));
+    let adapter = adapter(&client, &REGIONS);
+    assert!(forward(&adapter, 1, NEEDED.as_bytes()).is_ok());
+    assert_eq!(adapter.excess(), None);
+}
+
 #[test]
 fn a_quote_saturates() {
     let adapter = adapter(&Scripted::new(), &REGIONS);
