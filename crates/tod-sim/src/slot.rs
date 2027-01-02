@@ -247,8 +247,8 @@ impl SlotContext {
         pass
     }
 
-    pub(crate) fn room(&self, calls: u32) {
-        self.shared.engine.room(calls);
+    pub(crate) fn room(&self, calls: u32, again: bool) {
+        self.shared.engine.room(calls, again);
     }
 
     pub(crate) fn scans(&self, source: &SourceId, page: PageLimit) {

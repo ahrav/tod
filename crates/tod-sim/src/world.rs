@@ -117,8 +117,8 @@ impl Engine for Watch {
         self.engine.reading(slot, read);
     }
 
-    fn sent(&self, correlation: CorrelationId, billed: Cost, lost: bool) {
-        self.engine.sent(correlation, billed, lost);
+    fn sent(&self, correlation: CorrelationId, quote: Cost, billed: Cost, lost: bool) {
+        self.engine.sent(correlation, quote, billed, lost);
     }
 }
 
@@ -411,6 +411,19 @@ impl World {
         hold(&self.pushes, "the world's pushes")
             .get(source)
             .map_or(0, Vec::len)
+    }
+
+    /// The cap that the fixture gives the scope of each source.
+    pub(crate) fn caps(&self) -> BTreeMap<ScopeId, Cost> {
+        let capped = self.fixture.sources.iter().filter_map(|plan| {
+            let Record::SourceCursor(cursor) =
+                self.read(&Key::SourceCursor(plan.source.clone()))?
+            else {
+                return None;
+            };
+            Some((cursor.scope, plan.cap))
+        });
+        capped.collect()
     }
 
     pub(crate) fn open_holds(&self) -> u32 {

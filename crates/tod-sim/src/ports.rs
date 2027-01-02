@@ -1,7 +1,8 @@
 //! A slot's port wrappers. For each fallible port call of a live slot, `Engine::before` selects the grant; a
 //! dead slot's wrappers answer fallible calls themselves, under `DEAD_SLOT_BOUND`. `Clock::now` and
 //! `Entropy::next_u128` each count toward the run bound through `Engine::local` before calling their adapter.
-//! `Sandbox` and `Compute` call their adapters directly.
+//! `Sandbox`, `Compute` and the model port's `submit`, `quote` and `call` reach their adapters with no grant, also on a
+//! dead slot.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -30,8 +31,8 @@ use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 use crate::report::Decision;
 
 /// After a slot crashes, its first `DEAD_SLOT_BOUND` port calls that reach `Gate::admit` return the port's
-/// unavailable error. The next such call panics with `DEAD_SLOT_PANIC`. `Clock::now` and `Entropy::next_u128` call
-/// `Gate::local`.
+/// unavailable error, and `ModelFault::Throttled` for a `forward`. The next such call panics with `DEAD_SLOT_PANIC`.
+/// `Clock::now` and `Entropy::next_u128` call `Gate::local`.
 pub const DEAD_SLOT_BOUND: u64 = 64;
 
 /// After a slot crashes, `Gate::admit` panics with this `&'static str` payload on each call after the first
@@ -39,6 +40,9 @@ pub const DEAD_SLOT_BOUND: u64 = 64;
 pub const DEAD_SLOT_PANIC: &str = "a dead slot made a port call past the bound of 64";
 
 pub const ILLEGAL_GRANT: &str = "the engine granted a fault that Method::allows rules out";
+
+/// The `forward` wrapper panics with `PLANTED_ANSWER` where the provider logs the call as sent and answers an error.
+pub const PLANTED_ANSWER: &str = "the provider answered a planted error to a call that it sent";
 
 /// `Clock::now`, `Entropy::next_u128`, and `RecordStore::max_version` panic with `LOCAL_BOUND_PANIC` when called
 /// past the run's bound or after its first failure.
@@ -306,13 +310,14 @@ impl Call {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Grant {
     Proceed,
-    /// The caller receives the port's unavailable error before the call takes effect. For `deliver`, the
-    /// request reaches the destination, which drops it, and the caller receives `OutcomeUnknown`.
+    /// The caller receives the port's unavailable error before the call takes effect, and `ModelFault::Throttled` for a
+    /// `forward`. For `deliver`, the request reaches the destination, which drops it, and the caller receives
+    /// `OutcomeUnknown`.
     FailBefore,
     /// An applied commit returns `Unavailable`, and a refused commit its own error; for `deliver`, the
-    /// destination loses the response.
+    /// destination loses the response; for `forward`, the caller receives `ModelFault::Unknown`.
     ApplyAndFail,
-    /// The slot dies: this call returns the port's unavailable error, and `Gate::admit` counts each later call that
+    /// The slot dies: this call returns what `FailBefore` gives it, and `Gate::admit` counts each later call that
     /// reaches it in `dead_calls`.
     Crash,
 }
@@ -377,9 +382,11 @@ pub trait Engine: Send + Sync {
     /// Call `scans` once per new worker. A second call resets the live worker's `WorkerHistory`.
     fn scans(&self, _slot: SlotId, _source: &SourceId, _page: PageLimit) {}
 
-    fn sent(&self, _correlation: CorrelationId, _billed: Cost, _lost: bool) {}
+    /// The wrapper calls `sent` once per call that the provider answered, with the provider's quote for that request.
+    fn sent(&self, _correlation: CorrelationId, _quote: Cost, _billed: Cost, _lost: bool) {}
 
-    fn room(&self, _calls: u32) {}
+    /// `again` is true where the last `room` was for the same ask: its port calls move to the phase at hand.
+    fn room(&self, _calls: u32, _again: bool) {}
 }
 
 pub type Leased = (TaskId, FencingToken);
@@ -783,13 +790,14 @@ impl Destination for Wrapper<InMemoryPorts> {
     }
 }
 
-impl ModelAccess for Wrapper<dyn ModelAccess> {
+impl ModelAccess for Wrapper<InMemoryPorts> {
     fn submit(&self, correlation: CorrelationId, request: &[u8]) -> Result<Submitted, PortError> {
-        self.inner.submit(correlation, request)
+        self.inner.model_access().submit(correlation, request)
     }
 
     fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
-        self.inner.quote(model, prompt_len, max_output)
+        let provider = self.inner.model_access();
+        provider.quote(model, prompt_len, max_output)
     }
 
     fn call(
@@ -797,7 +805,7 @@ impl ModelAccess for Wrapper<dyn ModelAccess> {
         correlation: CorrelationId,
         request: &ModelRequest<'_>,
     ) -> Result<ModelAnswer, ModelError> {
-        self.inner.call(correlation, request)
+        self.inner.model_access().call(correlation, request)
     }
 
     fn forward(
@@ -809,11 +817,18 @@ impl ModelAccess for Wrapper<dyn ModelAccess> {
         let Some(grant) = self.gate.admit(&call) else {
             return Err(ModelError::new(ModelFault::Throttled, "nothing was sent"));
         };
-        let answer = self.inner.forward(correlation, request);
+        let (provider, len) = (self.inner.model_access(), request.body.len() as u64);
+        let earlier = provider.forwards().len();
+        let answer = provider.forward(correlation, request);
+        assert!(
+            answer.is_ok() || provider.forwards().len() == earlier,
+            "{PLANTED_ANSWER}: {answer:?}"
+        );
         let lost = grant == Grant::ApplyAndFail && answer.is_ok();
         let mut outcome = Outcome::Failed(PortErrorKind::Refused);
         if let Ok(answer) = &answer {
-            self.gate.engine.sent(correlation, answer.cost, lost);
+            let quote = provider.quote(request.model, len, request.max_output);
+            self.gate.engine.sent(correlation, quote, answer.cost, lost);
             outcome = Outcome::Done;
         }
         self.gate.after(&call, &outcome);
@@ -857,10 +872,10 @@ pub(crate) fn wired(
         clock: wrapped(&gate, inner.clock),
         entropy: wrapped(&gate, inner.entropy),
         intake: wrapped(&gate, inner.intake),
-        destination: wrapped(&gate, adapters),
+        destination: wrapped(&gate, Arc::clone(&adapters)),
         sandbox: inner.sandbox,
         compute: inner.compute,
-        model_access: wrapped(&gate, inner.model_access),
+        model_access: wrapped(&gate, adapters),
     };
     (ports, gate)
 }
@@ -902,7 +917,7 @@ pub(crate) mod scripted {
         calls: Mutex<BTreeMap<SlotId, u32>>,
         seen: Mutex<Vec<Seen>>,
         starts: Mutex<Vec<(Option<Leased>, Vec<Leased>)>>,
-        sends: Mutex<Vec<(CorrelationId, Cost, bool)>>,
+        sends: Mutex<Vec<(CorrelationId, [Cost; 2], bool)>>,
         room: Mutex<u32>,
         watch: Mutex<Option<Watch>>,
         /// `after` holds this lock while a watcher runs and while it drops its handle of the watcher, and `before`
@@ -993,7 +1008,8 @@ pub(crate) mod scripted {
             hold(&self.seen, "seen").clone()
         }
 
-        pub(crate) fn sends(&self) -> Vec<(CorrelationId, Cost, bool)> {
+        /// Each send with its quote and its bill.
+        pub(crate) fn sends(&self) -> Vec<(CorrelationId, [Cost; 2], bool)> {
             hold(&self.sends, "sends").clone()
         }
 
@@ -1043,12 +1059,12 @@ pub(crate) mod scripted {
     }
 
     impl Engine for Scripted {
-        fn sent(&self, correlation: CorrelationId, billed: Cost, lost: bool) {
-            hold(&self.sends, "sends").push((correlation, billed, lost));
+        fn sent(&self, correlation: CorrelationId, quote: Cost, billed: Cost, lost: bool) {
+            hold(&self.sends, "sends").push((correlation, [quote, billed], lost));
         }
 
-        fn room(&self, calls: u32) {
-            *hold(&self.room, "room") += calls;
+        fn room(&self, calls: u32, again: bool) {
+            *hold(&self.room, "room") += if again { 0 } else { calls };
         }
 
         fn reading(&self, _: SlotId, read: &dyn Fn() -> super::Reading) {
@@ -1125,7 +1141,7 @@ mod tests {
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::Arrival;
-    use tod_core::ports::model_access::{ModelFault, ProviderRequest};
+    use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, ProviderRequest};
     use tod_core::ports::record_store::{
         CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
         RecordStore, Transaction, Versioned,
@@ -1145,8 +1161,8 @@ mod tests {
     use super::scripted::{Scripted, Seen};
     use super::{
         Call, Completion, DEAD_SLOT_BOUND, DEAD_SLOT_PANIC, Engine, Gate, Grant, ILLEGAL_GRANT,
-        Keys, LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, Port, Probe, SlotId, TaskPut, Verb,
-        WaitPut, hold, slot_ports, uncaused, wired, wrapped,
+        Keys, LOCAL_BOUND_PANIC, Method, OperationPut, Outcome, PLANTED_ANSWER, Port, Probe,
+        SlotId, TaskPut, Verb, WaitPut, hold, slot_ports, uncaused, wired, wrapped,
     };
 
     const A: SlotId = SlotId(0);
@@ -2728,16 +2744,20 @@ mod tests {
         }
     }
 
-    /// `forwarded` returns `Unavailable` for a call that the wrapper kept from the adapter and `OutcomeUnknown` for a
-    /// lost answer.
-    fn forwarded(ports: &Ports) -> Option<PortErrorKind> {
-        let id = CorrelationId::mint(at(), ports.entropy.next_u128()).expect("an id");
+    fn forward(ports: &Ports, id: CorrelationId) -> Result<ModelAnswer, ModelError> {
         let request = ProviderRequest {
             body: b"body",
             model: &ModelVersion::new("m").expect("a version"),
             max_output: 64,
         };
-        let fault = ports.model_access.forward(id, &request).err()?.fault();
+        ports.model_access.forward(id, &request)
+    }
+
+    /// `forwarded` returns `Unavailable` for a call that the wrapper kept from the adapter and `OutcomeUnknown` for a
+    /// lost answer.
+    fn forwarded(ports: &Ports) -> Option<PortErrorKind> {
+        let id = CorrelationId::mint(at(), ports.entropy.next_u128()).expect("an id");
+        let fault = forward(ports, id).err()?.fault();
         Some(match fault {
             ModelFault::Throttled => PortErrorKind::Unavailable,
             ModelFault::Unknown => PortErrorKind::OutcomeUnknown,
@@ -2746,15 +2766,33 @@ mod tests {
     }
 
     #[test]
+    fn a_forward_sent_and_answered_by_a_planted_error_is_refused_and_one_under_a_spent_id_is_not() {
+        for grant in [Grant::Proceed, Grant::ApplyAndFail] {
+            let rig = rig();
+            rig.engine.grant(A, 0, grant);
+            let planted = ModelError::new(ModelFault::Invalid, "planted");
+            rig.adapters.model_access().fail_next(planted);
+            let call = catch_unwind(AssertUnwindSafe(|| forward(&rig.a, correlation())));
+            let payload = call.expect_err("the wrapper panics");
+            let text = payload.downcast_ref::<String>().map_or("", String::as_str);
+            assert!(text.starts_with(PLANTED_ANSWER), "{grant:?}: {text}");
+            assert_eq!(rig.engine.sends(), [], "{grant:?}");
+            let spent = forward(&rig.a, correlation()).map_err(|error| error.fault());
+            assert_eq!(spent, Err(ModelFault::Invalid), "{grant:?}");
+            assert_eq!(rig.engine.sends(), [], "{grant:?}");
+        }
+    }
+
+    #[test]
     fn a_sent_forward_keeps_its_bill_and_an_apply_and_fail_grant_loses_its_answer() {
-        let bill = Cost::from_billionths(4 * 1_000 + 32 * 4_000);
+        let costs = [64, 32].map(|output| Cost::from_billionths(4 * 1_000 + output * 4_000));
         let unknown = Some(PortErrorKind::OutcomeUnknown);
         for (grant, fault) in [(Grant::Proceed, None), (Grant::ApplyAndFail, unknown)] {
             let rig = rig();
             rig.engine.grant(A, 0, grant);
             assert_eq!(forwarded(&rig.a), fault, "{grant:?}");
             let id = rig.adapters.model_access().forwards()[0].correlation;
-            let sends = [(id, bill, fault.is_some())];
+            let sends = [(id, costs, fault.is_some())];
             assert_eq!(rig.engine.sends(), sends, "{grant:?}");
             let seen = before_after(A, &plain(Method::Forward), Outcome::Done);
             assert_eq!(rig.engine.seen(), seen, "{grant:?}");

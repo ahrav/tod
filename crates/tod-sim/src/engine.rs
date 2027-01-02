@@ -291,6 +291,8 @@ struct Core {
     passed_credit: [u32; 2],
     /// `room[phase]` sums what `Engine::room` asks for in the phase, up to `liveness::most_room`.
     room: [u32; 2],
+    /// The phase and the port calls of the last request for room.
+    lent: (usize, u32),
     charges: Charges,
     /// `rung_credit` counts the inserts into each flight's `first_reads`, up to `PASS_CREDIT`: a ladder rung's key and,
     /// when `over_bound` holds for the flight's verb, a `Key::Operation`. In either case, the key must identify the sole
@@ -690,7 +692,8 @@ fn launch(
         landed_credit: [0; 2],
         passed_credit: [0; 2],
         room: [0; 2],
-        charges: Charges::default(),
+        lent: (0, 0),
+        charges: Charges::new(world.caps(), oracle == Oracle::On),
         rung_credit: 0,
         refused_calls: 0,
         passed_claims: Default::default(),
@@ -1849,15 +1852,22 @@ impl Engine for Run {
         passes.worker = WorkerHistory::default();
     }
 
-    fn sent(&self, correlation: CorrelationId, billed: Cost, lost: bool) {
-        self.charged(|charges| charges.sent(correlation, billed, lost));
+    fn sent(&self, correlation: CorrelationId, quote: Cost, billed: Cost, lost: bool) {
+        self.charged(|charges| charges.sent(correlation, quote, billed, lost));
     }
 
-    fn room(&self, calls: u32) {
+    fn room(&self, calls: u32, again: bool) {
         let most = crate::liveness::most_room(&self.expected, most_claims());
         let mut core = self.core();
         let phase = core.phase_index();
-        core.room[phase] = most.min(core.room[phase].saturating_add(calls));
+        let (earlier, lent) = core.lent;
+        if again {
+            core.room[earlier] = core.room[earlier].saturating_sub(lent);
+            core.sum_credit(earlier);
+        }
+        let lent = calls.min(most.saturating_sub(core.room[phase]));
+        core.room[phase] += lent;
+        core.lent = (phase, lent);
         core.sum_credit(phase);
     }
 
@@ -2704,12 +2714,9 @@ impl Run {
     }
 
     fn judge_charges(&self, puts: &[Key]) {
-        let puts = Vec::from_iter(puts.iter().filter_map(|key| self.world.read(key)));
-        let cap = |scope| match self.world.read(&Key::Scope(scope)) {
-            Some(Record::Scope(scope)) => Some(scope.budget.cap()),
-            _ => None,
-        };
-        self.charged(|charges| charges.applied(&puts, cap, self.world.store_time()));
+        let puts = puts.iter().filter(|key| crate::charges::is_read(key));
+        let puts = Vec::from_iter(puts.filter_map(|key| self.world.read(key)));
+        self.charged(|charges| charges.applied(&puts, self.world.store_time()));
     }
 
     fn charged(&self, judge: impl FnOnce(&mut Charges)) {
@@ -2720,7 +2727,7 @@ impl Run {
         }
         let broken = core.charges.broken.take();
         drop(core);
-        if let Some((clause, detail)) = broken.filter(|_| self.oracle == Oracle::On) {
+        if let Some((clause, detail)) = broken {
             let id = FailureId::Clause(clause.to_owned());
             self.fail(Failure { id, detail });
         }
