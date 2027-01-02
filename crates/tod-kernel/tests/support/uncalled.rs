@@ -36,8 +36,8 @@ impl Uncalled {
     }
 }
 
-/// `GetOnly` delegates `RecordStore::get` to `inner`. Each other `RecordStore` method panics with `rule` and
-/// the method the kernel called.
+/// `GetOnly` delegates the two point reads `RecordStore::get` and `RecordStore::task_row` to `inner`: the kernel reads
+/// a task's key by the second. Each other `RecordStore` method panics with `rule` and the method the kernel called.
 pub struct GetOnly {
     inner: Arc<dyn RecordStore>,
     rule: &'static str,
