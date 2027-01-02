@@ -8,7 +8,7 @@ use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transactio
 
 use super::{Form, clock, connect, fresh, remove, subject};
 use crate::{
-    ErrorClass, FILE_NAME, Older, OpenError, Phase, Share, SqliteStore, Unwritten, layout, sidecar,
+    ErrorClass, FILE_NAME, Older, OpenError, Phase, SqliteStore, Unwritten, layout, sidecar,
 };
 
 const SUFFIXES: [&str; 3] = ["", "-wal", "-shm"];
@@ -134,11 +134,12 @@ fn a_held_handle_refuses_a_commit_and_commits_behind_its_fold() {
     }
 }
 
+shared_form! {
 #[test]
 fn a_first_step_refuses_a_log_that_gained_a_second_name_behind_the_gate() {
     let dir = killed("held-linked-log");
     let (main, sync) = (file(&dir, ""), File::sync_all);
-    let share = Share::take(&fs::metadata(&main).expect("the store file"));
+    let share = crate::Share::take(&fs::metadata(&main).expect("the store file"));
     let validated = || {
         let mut store = connect(&dir);
         let kept = store.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
@@ -164,6 +165,7 @@ fn a_first_step_refuses_a_log_that_gained_a_second_name_behind_the_gate() {
     drop(share);
     assert!(main_and_log(&dir) == before);
     remove(&dir);
+}
 }
 
 #[test]
@@ -329,7 +331,7 @@ const FRAME: usize = 4_120;
 #[test]
 fn a_fold_that_a_reader_held_back_closes_the_handle_and_its_drop_changes_nothing() {
     let dir = killed("held-busy");
-    let store = SqliteStore::open_held(&dir, clock()).expect("a held handle");
+    let store = Form::open_held(&dir, clock()).expect("a held handle");
     let before = main_and_log(&dir);
     let reader = connect(&dir);
     let kept = reader.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
@@ -351,6 +353,7 @@ fn a_fold_that_a_reader_held_back_closes_the_handle_and_its_drop_changes_nothing
     remove(&dir);
 }
 
+shared_form! {
 #[test]
 fn a_held_open_refuses_a_log_that_differs_from_the_index_and_keeps_its_bytes() {
     let refusal = OpenError::Failed {
@@ -393,7 +396,9 @@ fn a_held_open_refuses_a_log_that_differs_from_the_index_and_keeps_its_bytes() {
     drop(reader);
     remove(&dir);
 }
+}
 
+shared_form! {
 #[test]
 fn a_handle_that_is_not_held_names_the_rollback_once_its_connection_closed() {
     let detail = "this handle closed its connection after a rollback left its transaction open";
@@ -415,4 +420,5 @@ fn a_handle_that_is_not_held_names_the_rollback_once_its_connection_closed() {
         assert_eq!(read.detail(), detail, "{what}");
     }
     remove(&dir);
+}
 }

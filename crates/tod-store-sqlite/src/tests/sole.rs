@@ -8,13 +8,16 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use rusqlite::Connection;
 use tod_core::ports::record_store::{Expect, RecordKind, RecordStore, Transaction};
 
-use super::{at, clock, connect, fresh, live, remove, subject};
+use super::{clock, connect, fresh, live, remove, subject};
 use crate::{
     At, ErrorClass, FILE_NAME, Mode, Older, OpenError, Shared, Sole, Store, checksum,
     first_setting, frame_sum, layout, marked, open_file_as, sidecar, store, validate,
 };
 
 type Form = Store<Sole>;
+macro_rules! shared_form {
+    ($($case:item)*) => {};
+}
 #[allow(clippy::duplicate_mod, reason = "the held cases run in each form")]
 #[path = "held.rs"]
 mod held;
@@ -355,7 +358,7 @@ fn a_log_that_falls_back_behind_the_first_reading_is_refused_with_both_files_unt
     remove(&dir);
 }
 
-/// A history in which a page falls back twice stands outside: each drawn page takes one older image at one moment.
+/// A page that falls back twice is no history of this case: each drawn page takes one older image at one moment.
 #[test]
 fn where_the_step_passes_the_rows_behind_it_are_those_of_the_recovery_in_400_drawn_histories() {
     let (dir, main, logs) = moments("sole-drawn");
@@ -396,11 +399,7 @@ fn where_the_step_passes_the_rows_behind_it_are_those_of_the_recovery_in_400_dra
         let raises = draw(2) == 0;
         lay(&dir, &main, live);
         let (read, answer) = step(&dir, (false, raises), &fall);
-        let moment = falls
-            .iter()
-            .map(|(moment, ..)| *moment)
-            .max()
-            .expect("a fall");
+        let moment = falls.iter().map(|fall| fall.0).max().expect("a fall");
         ended[moment][usize::from(answer.is_ok())] += 1;
         if answer.is_ok() {
             let behind = rows(&connect(&dir)).expect("the rows behind the step");
@@ -414,7 +413,6 @@ fn where_the_step_passes_the_rows_behind_it_are_those_of_the_recovery_in_400_dra
         }
     }
     assert!(ended.iter().flatten().all(|ends| *ends > 0), "{ended:?}");
-    println!("refused and passed, by the last moment of a fall: {ended:?}");
     remove(&dir);
 }
 
@@ -423,9 +421,8 @@ fn beside_a_connection_of_this_process_that_maps_the_index_file_the_one_owner_is
     let dir = fresh("sole-mapped");
     drop(Form::create(&dir, clock()).expect("create"));
     let other = connect(&dir);
-    other
-        .execute_batch("UPDATE meta SET clock_mark = 788")
-        .expect("a commit");
+    let mark = other.execute_batch("UPDATE meta SET clock_mark = 788");
+    mark.expect("a commit");
     let step = "check that this process maps no index file";
     let refused = Form::open_held(&dir, clock()).map(drop);
     assert_eq!(refused, Err(OpenError::setting(step)));

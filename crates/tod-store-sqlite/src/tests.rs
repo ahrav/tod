@@ -53,6 +53,10 @@ fn after_steps(later: &[&'static str]) -> Vec<&'static str> {
 
 mod cells;
 type Form = SqliteStore;
+/// `held` stands here with `Form` as `SqliteStore` and in `sole` as `Store<Sole>`; the cases inside `shared_form` run here.
+macro_rules! shared_form {
+    ($($case:item)*) => { $($case)* };
+}
 mod held;
 mod held_log;
 #[path = "../tests/scratch/mod.rs"]

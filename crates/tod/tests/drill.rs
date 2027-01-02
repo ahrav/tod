@@ -1716,6 +1716,7 @@ mod dr_1_the_hidden_word {
         let log = records.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
         let aside = elsewhere.root().join("log-aside");
         fs::rename(&log, &aside).expect("the log is moved aside");
+        refused(live.root(), &tmp, &cwd);
         std::os::unix::fs::symlink(&aside, &log).expect("a link named as the log");
         let before = tree(live.root());
         unopened(live.root(), &end, || refused(live.root(), &tmp, &cwd));
