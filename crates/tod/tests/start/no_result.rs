@@ -102,9 +102,9 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
     assert_eq!(unwaited.line(), Some(expected("frame")), "both faults");
 }
 
-/// The peer uses nothing of a failed frame whose link fails at its exit.
+/// The peer uses nothing of a failed frame whose link the system refuses to wait for.
 #[test]
-fn a_failed_frame_ahead_of_a_failed_exit_reads_link() {
+fn a_failed_frame_ahead_of_a_refused_wait_reads_link() {
     let ended = hosted(|_| Unwaited(vec![5, 5, 0, 0, 0, 0, 3, 0, 0, 0]));
     assert_eq!(ended.line(), Some(expected("link")));
 }
