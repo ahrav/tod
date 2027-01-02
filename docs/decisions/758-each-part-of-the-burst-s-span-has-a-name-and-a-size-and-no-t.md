@@ -93,6 +93,11 @@ of code changed, so the ledger of the head is the base's.
 | B2: the record store's log, the same way | its growing syncs, 62 to 3 | 52 ms, 11 percent | the same |
 | B7: a batch checks each row once, behind its last write, or behind the write that fails | probes, 5,672 to 3,840 | 1.7 ms, 0.3 percent | under the gate's band of 2.0 percent |
 
+**Landed cases pin what each patch moves,** and ticket 758 moves no pinned case. As written, the first turns 26 of the blob
+store's 420 cases red, most of them on where a log ends. The second turns 7 of the record store's 569 red, on where the log
+ends and on the index's descriptors, of which it holds one more. The third turns 1 of the 420 red: a batch then writes the
+rows behind one whose check fails. Each of the cases passes on the base.
+
 Two parts were left untried. The read of a repeat's payload compiles its text at each of 302 uses, 1.1 ms, by
 `408-the-three-stores-keep-their-statements-compiled.md`. B3 asks for a layout step.
 
