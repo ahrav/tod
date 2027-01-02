@@ -1693,6 +1693,8 @@ fn a_fact_commit_that_fails_returns_the_kernel_s_error_and_no_content() {
         fenced && !world.rig.task(id).0.exposed,
         "one put behind the entries of three requests, refused by the fence, and no new fact: {attempts:?}"
     );
+    let refused = world.store.take_refused_transaction().unwrap();
+    assert_eq!(refused.puts()[0].key(), Key::Task(id), "the fact's put");
     let world = World::new();
     let (task, _) = neither(&world);
     let (other, id, store) = (world.other.clone(), task.lease.task, world.store.clone());
@@ -1757,6 +1759,8 @@ fn a_conflict_of_the_fact_commit_takes_the_put_again_up_to_the_attempt_bound() {
     );
     let ran = world.store.ran();
     assert_eq!((ran.before_commit, ran.before_get), (3 + 8, 1));
+    let refused = world.store.take_refused_transaction().unwrap();
+    assert_eq!(refused.puts()[0].key(), Key::Task(task.lease.task));
 }
 
 #[test]

@@ -151,6 +151,23 @@ impl Rig {
         assert_eq!(store.commit(Transaction::new().put(record, expect)), Ok(()));
     }
 
+    /// Puts `count` new scopes between `leaf` and its parent.
+    pub fn deepen(&self, leaf: ScopeId, count: usize) {
+        let Record::Scope(mut row) = self.row(&Key::Scope(leaf)).into_record() else {
+            panic!("a scope row")
+        };
+        for _ in 0..count {
+            let next = ScopeId::mint(self.at(), self.draw()).unwrap();
+            self.put(Record::Scope(self.scope_record(
+                next,
+                row.parent,
+                &[self.scope],
+            )));
+            row.parent = Some(next);
+        }
+        self.put(Record::Scope(row));
+    }
+
     pub fn store_scope(&self, paused_at: Option<Timestamp>) -> Record {
         let mut store = Scope::store(self.at());
         store.paused_at = paused_at;

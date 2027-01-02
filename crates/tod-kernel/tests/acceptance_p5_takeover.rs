@@ -63,6 +63,8 @@ struct World {
     rig: Rig,
     model: Arc<dyn ModelAccess>,
     sandbox: Option<Arc<dyn Sandbox>>,
+    /// The sandbox of each kernel that `second` builds, where set.
+    watched: Option<Arc<ProbeHook>>,
     compute: Option<Arc<dyn Compute>>,
     /// Where set, `hand` builds each worker with this row limit as its `RunLimits::page`.
     page: Option<PageLimit>,
@@ -86,6 +88,7 @@ impl World {
             model: rig.ports.model_access().clone(),
             rig,
             sandbox: None,
+            watched: None,
             compute: None,
             page: None,
             draws: Mutex::default(),
@@ -194,6 +197,9 @@ impl World {
 
     fn second(&self) -> (Kernel, Arc<NoScan>, Arc<PutLog>) {
         let (mut ports, store) = self.rig.worker_ports();
+        if let Some(sandbox) = &self.watched {
+            ports.sandbox = sandbox.clone();
+        }
         ports.destination = self.rig.destination.sharing("worker", vec![]);
         let puts = Arc::new(PutLog {
             inner: ports.blob_store.clone(),
@@ -661,7 +667,8 @@ struct ProbeHook {
     probes: Mutex<Vec<(ResourceHandle, Presence)>>,
     /// `sent` records `submit` attempts in mutex acquisition order, including attempts that return an error.
     sent: Mutex<Vec<(Instance, CorrelationId, Vec<u8>)>>,
-    /// Where set, `submit` reads in this store that each submit of a call again stands behind an entry of its own.
+    /// Where set, `submit` reads in this store that a call's own entry and wait stand at its first submit, and that
+    /// each later submit stands behind an entry of its own.
     watched: Mutex<Option<tod_core::ports::record_store::InMemoryRecordStore>>,
 }
 
@@ -698,6 +705,12 @@ impl Sandbox for ProbeHook {
     ) -> Result<Submitted, PortError> {
         locked(&self.sent).push((sandbox, correlation, command.to_vec()));
         if let Some(store) = &*locked(&self.watched) {
+            let wait = store.get(&Key::Wait(correlation)).unwrap();
+            let Some(Record::Wait(wait)) = wait.map(Versioned::into_record) else {
+                panic!("a submit behind its wait")
+            };
+            let own = Key::TraceEntry(asked_id("tool", wait.task, correlation));
+            assert!(store.get(&own).unwrap().is_some(), "the call's own entry");
             let again = |row: &&Versioned| match row.record() {
                 Record::TraceEntry(entry) => {
                     entry.kind.as_str() == "tool-again" && entry.inputs == [Key::Wait(correlation)]
@@ -705,7 +718,8 @@ impl Sandbox for ProbeHook {
                 _ => false,
             };
             let sent = self.sent().into_iter().filter(|sent| sent.1 == correlation);
-            assert_eq!(snapshot(store).iter().filter(again).count(), sent.count());
+            let again = snapshot(store).iter().filter(again).count();
+            assert_eq!(again + 1, sent.count(), "an entry for each later submit");
         }
         self.inner.submit(sandbox, correlation, command)
     }
@@ -2055,6 +2069,7 @@ mod lost_twice {
         let sent = ProbeHook::over(world.rig.ports.ports().sandbox);
         *locked(&sent.watched) = Some(world.rig.worker_store());
         world.sandbox = Some(sent.clone());
+        world.watched = Some(sent.clone());
         sent
     }
 
@@ -2063,7 +2078,7 @@ mod lost_twice {
         let input = tool_input(&mut Stream::new(tod_seed(), "a call lost twice"));
         for road in ["waking pass", "next walk", "second worker"] {
             let mut world = World::new();
-            let _sent = watched(&mut world);
+            let sent = watched(&mut world);
             let (task, job) = if road == "waking pass" {
                 let call = dead_call(&world, &input, None);
                 (call.task, call.job)
@@ -2100,6 +2115,9 @@ mod lost_twice {
             assert!(submits.iter().all(|submit| submit.correlation == job));
             let taken = submits.iter().filter(|s| s.answer == Ok(Submitted::New));
             assert_eq!((submits.len(), taken.count()), (3, 1), "{road}: one job");
+            let sent = sent.sent().into_iter().map(|call| (call.1, call.2));
+            let same = vec![(job, input.input.clone()); 3];
+            assert_eq!(sent.collect::<Vec<_>>(), same, "{road}: the bytes");
             world.push(sandbox.finish(job, b"done"));
             first.worker.take_in();
             second.worker.take_in();
@@ -2113,17 +2131,38 @@ mod lost_twice {
         let world = World::new();
         let (holder, _, _) = world.second();
         let lease = holder.claim(world.task("question")).unwrap();
+        let run = RunId::mint(world.rig.at(), world.rig.draw()).unwrap();
+        holder.begin_run(&lease, run, &[]).unwrap();
         let question = Question::new(Statement::new("which build?").unwrap());
         let asked = holder.ask_person(&lease, question).unwrap();
         let entries = world.rig.asked(lease.task, "question", &[Key::Wait(asked)]);
         let text = PayloadRef::Stored(ContentHash::of(b"which build?"));
-        assert!(entries.len() == 1 && entries[0].payload_ref == text);
+        let host = world.rig.entry(lease.task, "bind", &[]).run;
+        let id = asked_id("question", lease.task, asked);
+        let held = entries.iter().map(|e| (e.id, e.run, e.payload_ref.clone()));
+        assert_eq!(held.collect::<Vec<_>>(), [(id, host, text)]);
+    }
+
+    #[test]
+    fn a_read_of_a_presence_alone_writes_nothing() {
+        let input = tool_input(&mut Stream::new(tod_seed(), "a presence alone"));
+        let world = World::new();
+        world.task("present");
+        let mut hand = world.plain(64);
+        let call = Ask::Fixed(RunRequest::RunTool(input));
+        hand.play_with(reader(vec![call, Ask::Own { from: 0, max: 0 }]));
+        hand.start();
+        assert_eq!(turn(hand.did(), RequestKind::RunTool).refused, None);
+        let before = (snapshot(world.rig.observer()), hand.commits());
+        assert_eq!(turn(hand.did(), RequestKind::JobRead).refused, None);
+        assert_eq!(hand.answered(2), RunReply::Presence(Presence::Live));
+        assert_eq!((snapshot(world.rig.observer()), hand.commits()), before);
     }
 
     #[test]
     fn a_submit_again_stays_where_its_entry_fails_or_a_judged_row_or_the_limit_moved() {
         let input = tool_input(&mut Stream::new(tod_seed(), "a submit again that stays"));
-        for (cut, stored) in [
+        let parked = [
             ("refused", 0),
             ("lost", 1),
             ("task", 0),
@@ -2132,21 +2171,55 @@ mod lost_twice {
             ("limit", 0),
             ("scope behind", 1),
             ("limit behind", 1),
-        ] {
+            ("deep", 0),
+            ("woken", 0),
+        ];
+        let probed = [("note probed", 0), ("wait probed", 0)];
+        let waking = probed.into_iter().chain([("scope", 1)]);
+        let parked = parked.into_iter().chain(probed).map(|row| (row, false));
+        for ((cut, stored), wakes) in parked.chain(waking.map(|row| (row, true))) {
             let mut world = World::new();
             let sent = watched(&mut world);
-            let (task, job, _) = parked_call(&world, "parked", &input, true);
+            let (task, job) = if wakes {
+                let call = dead_call(&world, &input, None);
+                (call.task, call.job)
+            } else {
+                let (task, job, _) = parked_call(&world, "parked", &input, true);
+                (task, job)
+            };
+            if cut == "deep" {
+                world.rig.deepen(world.rig.scope, 60);
+            }
             let mut walker = world.plain(64);
             let (store, clock) = (walker.store.clone(), world.rig.worker_store());
+            let wait = world.rig.wait(job);
             let key = match cut {
                 "task" => Key::Task(task),
-                "wait" => Key::Wait(job),
+                "wait" | "wait probed" => Key::Wait(job),
+                "note probed" => {
+                    Key::Note(call_note_id(CallKind::Tool, job, wait.created_at).unwrap())
+                }
                 _ => Key::Scope(world.rig.scope),
             };
-            let limit = world.rig.wait(job).deadline;
-            let moved = peer_put(&world.rig, world.rig.row(&key).into_record());
+            let limit = wait.deadline;
+            let mut row = world.rig.row(&key).into_record();
+            if let Record::Note(note) = &mut row {
+                note.sources.clear();
+            }
+            let moved = peer_put(&world.rig, row);
             let mut step: Option<Hook> = Some(match cut {
                 "limit" | "limit behind" => Box::new(move || clock.set(limit)),
+                "woken" => {
+                    let (peer, other) = (world.rig.other_worker(), world.rig.correlation());
+                    let (mut due, at) = (wait, Timestamp::from_millis(START + 1));
+                    (due.correlation_id, due.deadline) = (other, at);
+                    world.rig.put(Record::Wait(due));
+                    Box::new(move || {
+                        clock.set(at);
+                        let settled = peer.settle_wait(other, Settlement::Timeout);
+                        assert_eq!(settled, Ok(SettleOutcome::Settled));
+                    })
+                }
                 _ => Box::new(moved),
             });
             sent.arm(job, move || match cut {
@@ -2155,24 +2228,32 @@ mod lost_twice {
                     store.refuse_attempt_after(made, CommitError::Unavailable);
                 }
                 "lost" => store.lose_commit_reply_after(0),
-                "limit" => step.take().unwrap()(),
+                "limit" | "note probed" | "wait probed" | "woken" => step.take().unwrap()(),
                 "scope behind" | "limit behind" => store.record_commits(move |_| {
                     step.take().into_iter().for_each(|step| step());
                 }),
                 _ => store.before_commit(step.take().unwrap()),
             });
-            walker.worker.take_in();
-            assert!(sent.sent().is_empty(), "{cut}: no submit");
+            if wakes {
+                walker.play_with(reader(vec![]));
+                walker.start();
+            } else {
+                walker.worker.take_in();
+            }
+            let cut = format!("{cut}, a waking pass {wakes}");
+            assert_eq!(sent.sent().len(), 1, "{cut}: no submit behind the first");
             let again = world.rig.asked(task, "tool-again", &[Key::Wait(job)]);
             assert_eq!(again.len(), stored, "{cut}");
             assert_eq!(world.rig.wait(job).state, WaitState::Open, "{cut}");
         }
         let world = World::new();
         let call = dead_call(&world, &input, None);
+        world.rig.deepen(world.rig.scope, 63);
         let mut fresh = world.plain(64);
         let commits = applied(&fresh);
         fresh.play_with(reader(vec![]));
         fresh.start();
+        assert_eq!(world.submitted().len(), 2, "a chain that no commit holds");
         let again = (world.rig).asked(call.task, "tool-again", &[Key::Wait(call.job)]);
         let own = putting(&commits, &Key::TraceEntry(again[0].id));
         let fence = |guard: &Guard| matches!(guard, Guard::Fence(task, _) if *task == call.task);

@@ -225,15 +225,15 @@ impl Kernel {
         &self,
         lease: &Lease,
         owner: &Task,
-        jobs: &[JobReport],
+        jobs: &[(JobReport, Rows)],
         is_clear: impl Fn() -> bool,
     ) -> Result<bool, KernelError> {
-        if !jobs.iter().any(|job| job.presence == Presence::Gone) {
+        if !jobs.iter().any(|(job, _)| job.presence == Presence::Gone) {
             return Ok(false);
         }
         self.lease_held(lease)?;
-        for report in jobs {
-            self.serve_call(owner, report, Some(lease), |_| {
+        for (report, judged) in jobs {
+            self.serve_call(owner, (report, judged), Some(lease), |_| {
                 if !is_clear() {
                     return Ok(());
                 }
@@ -245,17 +245,18 @@ impl Kernel {
 
     pub(crate) fn serve_parked(
         &self,
-        wait: &Wait,
+        wait: &(Wait, u64),
         deferred: impl Fn(&Wait) -> bool,
     ) -> Result<(), KernelError> {
-        let parked = self.load::<Task>(&Key::Task(wait.task))?;
+        let parked = self.load::<Task>(&Key::Task(wait.0.task))?;
         let Some((owner, read)) = parked.filter(|(task, _)| is_parked(task)) else {
             return Ok(());
         };
-        let Some(report) = self.job_report(wait)? else {
+        let Some((report, mut judged)) = self.job_report(wait)? else {
             return Ok(());
         };
-        self.serve_call(&owner, &report, None, |judged| {
+        judged.push((Key::Task(owner.id), Some(read)));
+        self.serve_call(&owner, (&report, &judged), None, |judged| {
             if deferred(judged) {
                 return Ok(());
             }
@@ -272,7 +273,7 @@ impl Kernel {
     fn serve_call(
         &self,
         owner: &Task,
-        report: &JobReport,
+        (report, judged): (&JobReport, &[(Key, Option<u64>)]),
         lease: Option<&Lease>,
         cancel: impl FnOnce(&Wait) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
@@ -284,7 +285,7 @@ impl Kernel {
         let placed = |(wait, _): &(Wait, u64)| {
             (wait.state, wait.task, wait.compartment) == stands && wait.deadline > wait.created_at
         };
-        let Some((wait, opened)) = open.filter(placed) else {
+        let Some((wait, _)) = open.filter(placed) else {
             return Ok(());
         };
         let Some(live) = self.instance_of(&wait)? else {
@@ -301,6 +302,8 @@ impl Kernel {
         }
         let mut grants = Vec::new();
         let chain = self.scope_chain(task.scope, &mut grants)?;
+        let scopes = if lease.is_some() { 0 } else { grants.len() };
+        let rows = [judged, &grants[..scopes]].concat();
         grants.push((Key::Task(task.id), Some(version)));
         if !self.unchanged(&grants)? {
             return Ok(());
@@ -321,7 +324,6 @@ impl Kernel {
         if live.until <= at {
             return Ok(());
         }
-        let rows = [&grants[..], &[(Key::Wait(report.job), Some(opened))]].concat();
         let id = self.mint(CorrelationId::mint)?;
         let entry = call_entry(("tool-again", id), &task, (report.job, report.command), at);
         match self.record_asked(lease, &rows, entry) {
@@ -421,19 +423,25 @@ impl Kernel {
     }
 
     pub fn jobs(&self, task: TaskId) -> Result<Vec<JobReport>, KernelError> {
+        let jobs = self.judged_jobs(task)?.into_iter();
+        Ok(jobs.map(|(report, _)| report).collect())
+    }
+
+    pub(crate) fn judged_jobs(&self, task: TaskId) -> Result<Vec<(JobReport, Rows)>, KernelError> {
         let entry = IndexEntry::OpenWaitTask(task);
         let mut reports = self.select_indexed(&entry, |row| {
-            let (wait, _) = unpack::<Wait>(row)?;
-            if (wait.task, wait.state) != (task, WaitState::Open) {
+            let held = unpack::<Wait>(row)?;
+            if (held.0.task, held.0.state) != (task, WaitState::Open) {
                 return Err(KernelError::Unavailable);
             }
-            self.job_report(&wait)
+            self.job_report(&held)
         })?;
-        reports.sort_by_key(|report| (report.presence, report.job));
+        reports.sort_by_key(|(report, _)| (report.presence, report.job));
         Ok(reports)
     }
 
-    fn job_report(&self, wait: &Wait) -> Result<Option<JobReport>, KernelError> {
+    fn job_report(&self, held: &(Wait, u64)) -> Result<Option<(JobReport, Rows)>, KernelError> {
+        let (wait, opened) = (&held.0, Some(held.1));
         let job = wait.correlation_id;
         let Some(id) = call_note_id(CallKind::Tool, job, wait.created_at) else {
             return Ok(None);
@@ -442,11 +450,13 @@ impl Kernel {
         let serves = |(note, _): &(Note, u64)| {
             note.compartment == wait.compartment && note.sources == [Key::Wait(job)]
         };
-        let Some((note, _)) = note.filter(serves) else {
+        let Some((note, noted)) = note.filter(serves) else {
             return Ok(None);
         };
         let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
-        Ok(Some(JobReport::new(job, note.body, presence)))
+        let noted = Some(noted);
+        let rows = vec![(Key::Wait(job), opened), (Key::Note(id), noted)];
+        Ok(Some((JobReport::new(job, note.body, presence), rows)))
     }
 
     pub fn job_log(

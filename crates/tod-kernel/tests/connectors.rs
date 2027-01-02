@@ -50,6 +50,7 @@ struct Writes {
     reading: Result<Reading, KernelError>,
     puts: Puts,
     applied: Vec<Transaction>,
+    asked: usize,
 }
 
 struct World {
@@ -88,6 +89,7 @@ impl World {
         let task = rig.kernel.bind(stored[0]).unwrap().expect("a new task");
         let lease = rig.kernel.claim(task).unwrap();
         let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+        rig.kernel.begin_run(&lease, run, &[]).unwrap();
         let connection = connection_at(&rig, apart, ConnectionState::Admitted);
         let applied = Arc::new(Mutex::new(Vec::new()));
         let (log, blobs) = (applied.clone(), rig.blobs.clone());
@@ -125,9 +127,11 @@ impl World {
 
     fn read(&self, connectors: &Connectors, connection: &ConnectionId, read: &Read) -> Writes {
         let (puts, applied) = (self.rig.blobs.stored().len(), locked(&self.applied).len());
+        let before = snapshot(self.rig.observer());
         let reading =
             (self.rig.kernel).read_connector(connectors, &self.lease, self.run, connection, read);
         let (asked, applied) = self.behind(applied);
+        assert_eq!(self.gained(&before).0, asked, "one row for each commit");
         if let Ok(reading) = &reading {
             let called = matches!(reading, Reading::Answered { .. });
             assert_eq!(asked, usize::from(called), "one entry for each call");
@@ -136,6 +140,7 @@ impl World {
             reading,
             puts: self.rig.blobs.stored()[puts..].to_vec(),
             applied,
+            asked,
         }
     }
 
@@ -154,10 +159,17 @@ impl World {
         (asked.len(), rest)
     }
 
-    fn untraced(&self) -> Vec<Versioned> {
-        let mut rows = snapshot(self.rig.observer());
-        rows.retain(|row| !matches!(row.record(), Record::TraceEntry(_)));
-        rows
+    /// The count of source-read entries that the store gained behind `before`, and its other rows. Each trace row of
+    /// `before` stands at its version.
+    #[track_caller]
+    fn gained(&self, before: &[Versioned]) -> (usize, Vec<Versioned>) {
+        let rows = snapshot(self.rig.observer());
+        let old = |row: &&Versioned| matches!(row.record(), Record::TraceEntry(_));
+        let stands = before.iter().filter(old).all(|row| rows.contains(row));
+        assert!(stands, "an older entry moved");
+        let new = |row: &Versioned| is_source_read(row.record()) && !before.contains(row);
+        let (gained, rest): (Vec<_>, _) = rows.into_iter().partition(new);
+        (gained.len(), rest)
     }
 
     fn owed(&self) -> Vec<Transaction> {
@@ -477,10 +489,10 @@ fn a_host_refusal_makes_no_call() {
         "a store fault of the gate read passes through: {:?}",
         failed.reading
     );
-    let failed = (failed.puts.len(), failed.applied.len());
+    let failed = (failed.puts.len(), failed.applied.len(), failed.asked);
     assert_eq!(
         failed,
-        (0, 0),
+        (0, 0, 0),
         "a store fault of the gate read writes nothing"
     );
     let root = Key::Scope(rig.scope);
@@ -490,7 +502,7 @@ fn a_host_refusal_makes_no_call() {
         (world.store).after_get(root.clone(), peer_put(rig, Record::Scope(scope)));
     }
     let moved = world.read(&connectors, &world.connection, &read);
-    let wrote = (moved.puts.len(), moved.applied.len());
+    let wrote = (moved.puts.len(), moved.applied.len() + moved.asked);
     assert_eq!(
         moved.reading.err(),
         Some(KernelError::Contended),
@@ -839,7 +851,7 @@ fn a_durable_read_keeps_the_answer_whole() {
     let other = Kernel::new(ports, worker);
     let error = PortError::new(PortErrorKind::Unavailable, "a refused put");
     refusing.fail_put_of(&want, error);
-    let before = world.untraced();
+    let before = snapshot(world.rig.observer());
     let counts = (world.rig.blobs.stored().len(), world.commits().len() + 1);
     let refused = other.read_connector(
         &connectors,
@@ -861,9 +873,9 @@ fn a_durable_read_keeps_the_answer_whole() {
         "a refused blob put reaches no put log and applies no commit behind the call's entry"
     );
     assert_eq!(
-        world.untraced(),
-        before,
-        "a refused blob put leaves every row at its version"
+        world.gained(&before),
+        (1, before),
+        "a refused blob put leaves every row at its version beside the call's entry"
     );
     assert_eq!(
         connector.reads()[called..],
@@ -889,8 +901,8 @@ fn a_durable_read_keeps_the_answer_whole() {
         "a taken position ends the read: {:?}",
         taken.reading
     );
-    let wrote = (taken.puts.len(), taken.applied.len());
-    assert_eq!(wrote, (1, 0), "one blob, and no note commit applies");
+    let wrote = (taken.puts.len(), taken.applied.len(), taken.asked);
+    assert_eq!(wrote, (1, 0, 1), "one blob, and no note commit applies");
     let third = Key::Note(position_id(
         world.lease.task,
         &world.connection,
@@ -952,7 +964,8 @@ fn a_durable_read_keeps_the_answer_whole() {
         [(task.compartment, want.clone())],
         "the blob of the stored form stands ahead of the refused commit"
     );
-    assert!(killed.applied.is_empty(), "no note commit applies");
+    let wrote = (killed.applied.len(), killed.asked);
+    assert_eq!(wrote, (0, 1), "no note commit applies");
     assert!(
         world.rig.observer().get(&third).unwrap().is_none(),
         "position 2 holds no note"
@@ -977,12 +990,11 @@ fn a_durable_read_keeps_the_answer_whole() {
         claimed.expect("a second worker's claim behind the expiry");
     });
     fresh.store.before_commit(|| ());
-    let others = |world: &World| {
-        let rows = world.untraced().into_iter();
-        let others = rows.filter(|row| row.record().key() != Key::Task(held.task));
-        others.collect::<Vec<_>>()
+    let others = |mut rows: Vec<Versioned>| {
+        rows.retain(|row| row.record().key() != Key::Task(held.task));
+        rows
     };
-    let before = others(&fresh);
+    let before = snapshot(fresh.rig.observer());
     let lost = fresh.read(&list, &fresh.connection, &read);
     assert_eq!(
         lost.reading.as_ref().err(),
@@ -995,9 +1007,10 @@ fn a_durable_read_keeps_the_answer_whole() {
         (vec![(row.compartment, want)], 0, 2),
         "one request, one blob of the stored form and no commit of the read"
     );
+    let (asked, rest) = fresh.gained(&before);
     assert_eq!(
-        others(&fresh),
-        before,
+        (asked, others(rest)),
+        (1, others(before)),
         "no note is written: every row but the task's keeps its version"
     );
     let (taken, moved) = fresh.rig.task(held.task);
@@ -1012,8 +1025,8 @@ fn a_durable_read_keeps_the_answer_whole() {
 fn unavailable(writes: Writes, row: &str) {
     let ended = matches!(writes.reading, Err(KernelError::Unavailable));
     assert!(ended, "{row} ends the read: {:?}", writes.reading);
-    let wrote = (writes.puts.len(), writes.applied.len());
-    assert_eq!(wrote, (0, 0), "{row} leaves no blob and no note");
+    let wrote = (writes.puts.len(), writes.applied.len(), writes.asked);
+    assert_eq!(wrote, (0, 0, 1), "{row} leaves no blob and no note");
 }
 
 struct Stating(Option<&'static str>);
@@ -1225,14 +1238,14 @@ fn ask_in(
     reuse: Reuse,
 ) -> Consulted {
     let kernel = &world.rig.kernel;
-    let before = source_reads(&snapshot(world.rig.observer()));
+    let before = snapshot(world.rig.observer());
     let asked = kernel.consult_connector(connectors, &world.lease, run, need, reuse);
     let asked = asked.expect("the question returns Ok");
     let called = |reading: &&Reading| matches!(reading, Reading::Answered { .. });
     let called = asked.readings.iter().filter(called).count();
-    let stored = source_reads(&snapshot(world.rig.observer())) - before;
     assert_eq!(
-        stored, called,
+        world.gained(&before).0,
+        called,
         "one entry for each window that the question asks"
     );
     asked
@@ -2056,10 +2069,11 @@ fn a_claim_inside_the_call_ends_the_read_with_nothing_put() {
     assert!(connectors.register(world.connection.clone(), registered));
     let owed = world.owed();
     let writes = world.read(&connectors, &world.connection, &read);
-    let ended = (writes.reading.err(), writes.puts.len(), writes.applied);
+    let applied = (writes.asked, writes.applied);
+    let ended = (writes.reading.err(), writes.puts.len(), applied);
     assert_eq!(
         ended,
-        (Some(KernelError::LeaseLost), 0, owed),
+        (Some(KernelError::LeaseLost), 0, (1, owed)),
         "the read ends with no blob put and no commit behind the gate's fact"
     );
 }
@@ -2282,6 +2296,9 @@ fn a_source_read_leaves_behind_its_entry_and_none_behind_a_failed_or_outdated_on
         ("cancelled", Some(KernelError::TaskCancelled), 0),
         ("parked", Some(KernelError::IllegalTransition), 1),
         ("revoked", None, 1),
+        ("unexposed", Some(KernelError::Unavailable), 1),
+        ("moved", Some(KernelError::Contended), 1),
+        ("apart", Some(KernelError::Contended), 1),
     ] {
         let world = World::new();
         let (rig, task) = (&world.rig, world.lease.task);
@@ -2309,6 +2326,16 @@ fn a_source_read_leaves_behind_its_entry_and_none_behind_a_failed_or_outdated_on
                 rig,
                 Record::Scope(rig.scope_record(rig.scope, None, &[rig.scope])),
             )),
+            "unexposed" | "moved" | "apart" => {
+                let mut row = rig.task(task).0;
+                row.read_private = true;
+                match cut {
+                    "unexposed" => row.exposed = false,
+                    "moved" => row.scope = rig.scope,
+                    _ => row.compartment = CompartmentId::of(world.apart),
+                }
+                Box::new(peer_put(rig, Record::Task(row)))
+            }
             _ => Box::new(|| ()),
         };
         world.store.before_commit(hook);

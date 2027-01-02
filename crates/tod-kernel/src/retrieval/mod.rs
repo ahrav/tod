@@ -381,7 +381,6 @@ impl Retriever {
             session: query.session.clone(),
             versions: BTreeSet::from([VERSION]),
         };
-        out.bound = Some(identity);
         let judged = |rows: &mut Vec<(Key, Option<u64>)>| -> Result<Result<Timestamp, GapKind>, KernelError> {
             let (_, version) = kernel.running(lease)?;
             if !enabled() {
@@ -397,10 +396,12 @@ impl Retriever {
             Ok(Ok(now))
         };
         let dropped = |_| GapKind::Unavailable(Reason::Dropped);
-        ahead(kernel, (lease, run), ("retrieval-bind", id), &rows)?;
+        let home = (!bind.sources.is_empty()).then_some(identity);
+        ahead(kernel, (lease, run), ("retrieval-bind", id), home, &rows)?;
         if !enabled() {
             return out.put(&reach, OFF);
         }
+        out.bound = Some(identity);
         let reply = provider.bind(&bind);
         let offer = match judged(&mut rows)?
             .and_then(|now| reply.accept(&bind.call, now).map_err(dropped))
@@ -460,12 +461,11 @@ impl Retriever {
                 return out.put(after(), DROPPED);
             }
         }
-        ahead(kernel, (lease, run), ("retrieval-find", id), &rows)?;
+        let mut held = rows.clone();
+        held.extend(candidates.iter().map(|c| (c.key.clone(), Some(c.version))));
+        ahead(kernel, (lease, run), ("retrieval-find", id), home, &held)?;
         if !enabled() {
             return out.put(after(), OFF);
-        }
-        if !kernel.hold(candidates.iter().map(versions))? {
-            return Err(KernelError::Contended);
         }
         if sent && kernel.now()? > deadline {
             return out.put(after(), DROPPED);
@@ -539,7 +539,7 @@ impl Retriever {
     fn reads(
         &self,
         kernel: &Kernel,
-        (lease, run): (&Lease, RunId),
+        asker: (&Lease, RunId),
         deadline: Timestamp,
         out: &mut Out,
     ) -> Result<Vec<(usize, Item)>, KernelError> {
@@ -571,7 +571,6 @@ impl Retriever {
                 key,
                 expected,
             };
-            let asker = (lease, run);
             let kind = match self.read(kernel, asker, &binding, request, generation, &mut rows)? {
                 Ok(item) => {
                     gave = true;
@@ -601,7 +600,7 @@ impl Retriever {
             out.put([&source], kind)?;
         }
         let at_home = Some((binding.identity(), true));
-        if gave && home_identity(kernel, lease.task, &mut rows)? != at_home {
+        if gave && home_identity(kernel, asker.0.task, &mut rows)? != at_home {
             items.clear();
             out.put(binding.sources(), GapKind::Denied)?;
         }
@@ -633,7 +632,8 @@ impl Retriever {
                 request.call.id = id;
             }
             let asked = ("retrieval-read", request.call.id);
-            ahead(kernel, (lease, run), asked, rows)?;
+            let home = Some(binding.identity());
+            ahead(kernel, (lease, run), asked, home, rows)?;
             if self.generation.load(SeqCst) != generation {
                 return Ok(Err(Halt::Call(OFF)));
             }
@@ -682,21 +682,24 @@ impl Retriever {
     }
 }
 
-/// `ahead` records the entry of `request` with a check of each scope in `rows`, which holds the task's own row first.
-/// It returns `Contended` if the task's scope then differs from the first scope in `rows`.
+/// `ahead` commits the entry of `request` with the fence of `lease`. It then returns `Contended` if a row behind the
+/// first in `rows` moved, if `held.scope` differs from the scope of the second row, or if `held.compartment` differs
+/// from the compartment of the workspace in `home`.
 fn ahead(
     kernel: &Kernel,
     (lease, run): (&Lease, RunId),
     request: Asked,
+    home: Option<Identity>,
     rows: &[(Key, Option<u64>)],
 ) -> Result<(), KernelError> {
     let (task, _) = kernel.running(lease)?;
     let entry = asked(&task, run, request, kernel.now()?);
-    kernel.record_asked(Some(lease), &rows[1..], entry)?;
+    kernel.record_asked(Some(lease), &[], entry)?;
+    let stands = kernel.unchanged(&rows[1..])?;
     let (held, _) = kernel.running(lease)?;
-    let stays = rows
-        .get(1)
-        .is_some_and(|row| row.0 == Key::Scope(held.scope));
+    let leaf = Key::Scope(held.scope);
+    let at = |it: Identity| held.compartment == CompartmentId::of(it.workspace().scope());
+    let stays = stands && rows.get(1).is_some_and(|row| row.0 == leaf) && home.is_none_or(at);
     stays.then_some(()).ok_or(KernelError::Contended)
 }
 

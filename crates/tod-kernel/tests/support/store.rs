@@ -454,7 +454,9 @@ impl RecordStore for Hooked {
             *locked(&self.refused_transaction) = Some(transaction);
             Err(error)
         } else {
-            self.inner.commit(transaction)
+            let tried = transaction.clone();
+            let refused = |_: &CommitError| *locked(&self.refused_transaction) = Some(tried);
+            self.inner.commit(transaction).inspect_err(refused)
         };
         let reply = reply.and_then(|()| {
             if let (Some(kept), Some(record)) = (kept, locked(&self.record).as_mut()) {

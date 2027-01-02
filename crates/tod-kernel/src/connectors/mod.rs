@@ -313,7 +313,13 @@ impl Kernel {
         let mut entry = asked(&task, run, ("source-read", request), self.now()?);
         entry.inputs = vec![Key::Connection(connection.clone())];
         self.record_asked(Some(lease), &[], entry)?;
-        self.running(lease)?;
+        let (held, _) = self.running(lease)?;
+        if !held.exposed {
+            return Err(KernelError::Unavailable);
+        }
+        if (held.scope, held.compartment) != (task.scope, task.compartment) {
+            return Err(KernelError::Contended);
+        }
         let registered = match admitted()? {
             Ok(registered) => registered,
             Err(refusal) => return Ok(Reading::Refused(refusal)),
