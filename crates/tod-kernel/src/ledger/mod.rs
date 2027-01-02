@@ -115,23 +115,48 @@ impl Kernel {
         lease: &Lease,
         request: EffectRequest,
     ) -> Result<OperationId, KernelError> {
+        self.ask_effect(lease, request, false).map(|(id, _)| id)
+    }
+
+    /// `request_effect`, for a run where `run` is set. A row of another task that answers it once settled, or that
+    /// refuses a takeover for its version, is then served through `inherit` at the version that the plan judged. The
+    /// state beside the id is that of such an answer.
+    pub(crate) fn ask_effect(
+        &self,
+        lease: &Lease,
+        request: EffectRequest,
+        run: bool,
+    ) -> Result<(OperationId, Option<OperationState>), KernelError> {
         self.attempt(|| {
-            let (task, version) = self.leased(lease)?;
+            let (mut task, mut version) = self.leased(lease)?;
             let id = operation_id(&task, &request);
             let current = self.stored_operation(&task, id)?;
             let open =
                 |(operation, _): &(Operation, Expect)| operation.state == OperationState::Intended;
+            let other = match &current {
+                Some((row, at)) if run && row.task != task.id => Some((row.state, (id, *at))),
+                _ => None,
+            };
+            if let Some((state, row)) = other
+                && !matches!(state, OperationState::Intended | OperationState::Dispatched)
+            {
+                return self.inherit((&mut task, &mut version), row, Ok((id, Some(state))));
+            }
             if current.as_ref().is_some_and(|stored| !open(stored)) {
                 if !self.unchanged(&[(Key::Task(task.id), Some(version))])? {
                     return Ok(Plan::Retry);
                 }
-                return Ok(Plan::Done(id));
+                return Ok(Plan::Done((id, None)));
             }
             if task.state != TaskState::Running {
                 return self.answer_under(task.id, version, Err(KernelError::IllegalTransition));
             }
             let held = current.as_ref().map(|(_, expect)| *expect);
             let planned = self.plan_effect(&task, &request, current);
+            if let (Err(KernelError::OutOfRange), Some((_, row))) = (&planned, other) {
+                let refused = Err(KernelError::OutOfRange);
+                return self.inherit((&mut task, &mut version), row, refused);
+            }
             if let (Err(KernelError::OutOfRange), Some(Expect::Version(held))) = (&planned, held)
                 && !self.unchanged(&[
                     (Key::Task(task.id), Some(version)),
@@ -141,13 +166,32 @@ impl Kernel {
                 return Ok(Plan::Retry);
             }
             let Some((operation, expect)) = planned? else {
-                return self.answer_under(task.id, version, Ok(id));
+                return self.answer_under(task.id, version, Ok((id, None)));
             };
             let transaction = Transaction::new()
                 .put(Record::Task(task), Expect::Version(version))
                 .fence(lease.task, lease.token)
                 .put(Record::Operation(operation), expect);
-            Ok(Plan::Commit(transaction, id))
+            Ok(Plan::Commit(transaction, (id, None)))
+        })
+    }
+
+    /// The state of the operation `id`, which the mark of a run's send refused as another task's, once the run's task
+    /// holds the facts that the row owes: settled, or `WrongTask`. A row that left the other task is `Contended`.
+    pub(crate) fn taken_over(
+        &self,
+        lease: &Lease,
+        id: OperationId,
+    ) -> Result<OperationState, KernelError> {
+        self.attempt(|| {
+            let (mut task, mut version) = self.lease_held(lease)?;
+            let other = self.stored_operation(&task, id)?;
+            let other = other.filter(|(row, _)| row.task != task.id);
+            let (row, at) = other.ok_or(KernelError::Contended)?;
+            let state = row.state;
+            let flying = matches!(state, OperationState::Intended | OperationState::Dispatched);
+            let answer = (!flying).then_some(state).ok_or(KernelError::WrongTask);
+            self.inherit((&mut task, &mut version), (id, at), answer)
         })
     }
 

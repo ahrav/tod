@@ -66,6 +66,7 @@ pub struct Hooked {
     misorder: Mutex<Option<Misorder>>,
     wait_limits: Mutex<Vec<usize>>,
     record: Mutex<Option<CommitRecord>>,
+    bound: Mutex<Option<u64>>,
     ran: Mutex<Ran>,
 }
 
@@ -109,6 +110,7 @@ impl Hooked {
             misorder: Mutex::new(None),
             wait_limits: Mutex::new(vec![]),
             record: Mutex::new(None),
+            bound: Mutex::default(),
             ran: Mutex::new(Ran::default()),
         })
     }
@@ -254,6 +256,11 @@ impl Hooked {
         *locked(&self.record) = Some(Box::new(record));
     }
 
+    /// From now on the store states `bound` as its largest version, and it forwards each commit as before.
+    pub fn cap(&self, bound: u64) {
+        *locked(&self.bound) = Some(bound);
+    }
+
     pub fn wait_limits(&self) -> Vec<usize> {
         locked(&self.wait_limits).clone()
     }
@@ -324,7 +331,7 @@ fn hook_for(hooks: &Mutex<Vec<(Key, Hook)>>, key: &Key) -> Option<Hook> {
 
 impl RecordStore for Hooked {
     fn max_version(&self) -> u64 {
-        self.inner.max_version()
+        locked(&self.bound).unwrap_or_else(|| self.inner.max_version())
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {

@@ -123,7 +123,8 @@ impl Kernel {
     /// row keyed by `task.scope`: the read returns `NotFound` with that key for an absent row, and a row whose
     /// compartment differs from the task's returns `Unavailable`.
     /// When an effect matches an `Intended` row with fewer than four versions left, the step's store-version
-    /// check returns `OutOfRange`, and `request_effect` returns the row's id.
+    /// check returns `OutOfRange`. `request_effect` returns the row's id where `repeats` matches the request to it,
+    /// and `OutOfRange` for every other one, such as another task's.
     /// Each recheck settlement commit requires the fencing token of `lease`.
     /// Lease loss aborts the recheck settlement commit.
     /// Once the store acknowledges the step's own commit, `commit_step` returns `Ok(())` even if a recheck fails.
@@ -139,8 +140,9 @@ impl Kernel {
     /// Each planning attempt returns `WrongTask` if the step names a wait registered to a task other than the
     /// leased task.
     /// With `refuse_foreign_waits` enabled, the planner returns `WrongTask` when a pending event's correlation ID
-    /// resolves through storage to another task's wait. `inherit` then serves the task each operation that a finish
-    /// names, or that refuses an intent for its version. A finish plans again where a named row moved meanwhile.
+    /// resolves through storage to another task's wait. By `inherit` the plan serves the task each operation of another
+    /// task that its finish judges or whose version refuses an intent. Contention behind a fact that the call stored is
+    /// `OutcomeUnknown`.
     pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         self.commit(lease, &step, true)
     }
@@ -151,7 +153,12 @@ impl Kernel {
         step: &Step,
         refuse_foreign_waits: bool,
     ) -> Result<(), KernelError> {
-        let planned = self.attempt(|| self.plan_step(lease, step, refuse_foreign_waits));
+        let mut took = false;
+        let planned = self.attempt(|| self.plan_step(lease, step, refuse_foreign_waits, &mut took));
+        let planned = match planned {
+            Err(KernelError::Contended) if took => Err(KernelError::OutcomeUnknown),
+            planned => planned,
+        };
         let opened = self.size_under(lease, planned)?;
         for wait in &opened {
             self.look_again(lease, wait);
@@ -174,15 +181,19 @@ impl Kernel {
 
     /// The plan lists the waits that `commit_step` stores as `Open`. A refusal stands while the task row holds
     /// the version `leased` read. If the task version changes, `plan_step` returns `Plan::Retry` so the next
-    /// attempt revalidates the lease.
+    /// attempt revalidates the lease. A fact that the plan stores raises `version` and sets `took`.
     fn plan_step(
         &self,
         lease: &Lease,
         step: &Step,
         refuse_foreign_waits: bool,
+        took: &mut bool,
     ) -> Result<Plan<Vec<Wait>>, KernelError> {
-        let (task, version) = self.leased(lease)?;
-        match self.plan_leased(lease, step, task, version, refuse_foreign_waits) {
+        let (task, leased) = self.leased(lease)?;
+        let mut version = leased;
+        let planned = self.plan_leased(lease, step, task, &mut version, refuse_foreign_waits);
+        *took |= version != leased;
+        match planned {
             Err(refusal) if is_refusal(&refusal) => {
                 self.answer_under(lease.task, version, Err(refusal))
             }
@@ -210,7 +221,7 @@ impl Kernel {
         lease: &Lease,
         step: &Step,
         mut task: Task,
-        version: u64,
+        version: &mut u64,
         refuse_foreign_waits: bool,
     ) -> Result<Plan<Vec<Wait>>, KernelError> {
         if task.state != TaskState::Running {
@@ -331,14 +342,13 @@ impl Kernel {
         }
         let mut counted = Vec::new();
         if to == TaskState::Done {
-            let mut seen = Vec::new();
-            for &id in requests.keys().filter(|_| refuse_foreign_waits) {
-                seen.push((Key::Operation(id), self.inherit(&task, id)?));
-            }
-            let judged = self.judge_finish(&task, requests.keys());
-            if !self.unchanged(&seen)? {
-                return Ok(Plan::Retry);
-            }
+            let judged = if refuse_foreign_waits {
+                let effects = step.effects.iter();
+                let named: Vec<_> = effects.map(|effect| operation_id(&task, effect)).collect();
+                self.judge_own_finish((&mut task, version), &named)
+            } else {
+                self.judge_finish(&task, requests.keys())
+            };
             let Some(mut guards) = judged? else {
                 return Ok(Plan::Retry);
             };
@@ -356,8 +366,13 @@ impl Kernel {
             let mut intents = Vec::new();
             let max = self.ports.record_store.max_version();
             for (request, current) in stored {
-                if refuse_foreign_waits && puts_intent(current.as_ref(), max).is_err() {
-                    self.inherit(&task, operation_id(&task, request))?;
+                if puts_intent(current.as_ref(), max).is_err()
+                    && let Some((row, at)) = &current
+                    && refuse_foreign_waits
+                    && row.task != task.id
+                {
+                    let (row, refused) = ((row.id, *at), Err(KernelError::OutOfRange));
+                    return self.inherit((&mut task, version), row, refused);
                 }
                 if puts_intent(current.as_ref(), max)? {
                     intents.push((request, current));
@@ -379,7 +394,7 @@ impl Kernel {
                 });
                 let rest = puts
                     .chain(marks)
-                    .chain([(Key::Task(task.id), Expect::Version(version))]);
+                    .chain([(Key::Task(task.id), Expect::Version(*version))]);
                 if self.finds_again(&lookups)? && self.stands(&transaction)? && self.hold(rest)? {
                     return Err(KernelError::TooLarge);
                 }
@@ -405,7 +420,7 @@ impl Kernel {
         } else if next == TaskState::Running && unlisted.is_some() {
             task.woken = true;
         }
-        transaction = transaction.put(Record::Task(task), Expect::Version(version));
+        transaction = transaction.put(Record::Task(task), Expect::Version(*version));
         let room = TRANSACTION_BOUND.saturating_sub(transaction.len());
         let mut counted = counted
             .into_iter()

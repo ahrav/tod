@@ -9,8 +9,7 @@ use tod_core::port_error::PortError;
 use tod_core::ports::model_access::{ModelFault, ModelRecovery, StopReason};
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
-    CorrelationId, Cost, IntakeFailure, Key, OperationId, OperationState, RunId, Task, TaskId,
-    Wait, WaitState,
+    CorrelationId, Cost, IntakeFailure, Key, OperationState, RunId, TaskId, Wait, WaitState,
 };
 use tod_core::run::{
     MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, MAX_ROW_KEYS, RunRefusal, RunReply, RunRequest,
@@ -21,7 +20,6 @@ use tod_core::verbs::{
 };
 
 use super::{EndCause, RequestKind, Turn};
-use crate::ledger::operation_id;
 use crate::model::{KeptRun, MAX_ANSWER_LEN};
 use crate::{Kernel, KernelError};
 
@@ -34,8 +32,6 @@ pub(super) struct Answer {
 enum Refused {
     ByRelay(RunRefusal),
     ByVerb(KernelError),
-    /// A verb's refusal after this request may have committed.
-    Behind(KernelError),
     /// The run ends with no answer.
     Ends(EndCause),
 }
@@ -224,11 +220,6 @@ pub(super) fn relay(
             turn.refused = Some(error);
             refusal
         }
-        Err(Refused::Behind(error)) => {
-            let refusal = map(&error, settling, true)?;
-            turn.refused = Some(error);
-            refusal
-        }
     };
     Ok(Answer {
         reply: RunReply::Refused(refusal),
@@ -252,7 +243,7 @@ fn joined(
 }
 
 /// Each wait the step names whose load found it absent joins the run's wait set before the next wait's load,
-/// even if `commit_own_step` later fails. A finish that contends after the task's facts rose answers `OutcomeUnknown`.
+/// even if `commit_own_step` later fails.
 fn commit(
     kernel: &Kernel,
     lease: &Lease,
@@ -261,16 +252,7 @@ fn commit(
 ) -> Result<RunReply, Refused> {
     let waits = step.waits.iter().map(|wait| wait.correlation_id);
     owned(kernel, lease.task, waits, RunRefusal::Busy, rule, true).map_err(Refused::ByRelay)?;
-    let finish = step.then == StepEnd::Finish && !step.effects.is_empty();
-    let facts = |(task, _): (Task, u64)| (task.exposed, task.read_private);
-    let before = finish.then(|| kernel.leased(lease).map(facts));
-    let stepped = kernel.commit_own_step(lease, step);
-    if stepped == Err(KernelError::Contended)
-        && before.is_some_and(|before| before != kernel.leased(lease).map(facts))
-    {
-        return Err(Refused::Behind(KernelError::Contended));
-    }
-    verb(stepped).map(|()| RunReply::Stepped)
+    verb(kernel.commit_own_step(lease, step)).map(|()| RunReply::Stepped)
 }
 
 const fn stepped_end(then: StepEnd) -> Option<EndCause> {
@@ -475,21 +457,8 @@ fn register(
     Ok(RunReply::Wait(state))
 }
 
-/// `told` answers by the operation `id` as `gate` serves it to the run's task, behind the facts that the read owes:
-/// its state once settled, and in flight `WrongTask` under another task and `Contended` under the run's own.
-fn told(kernel: &Kernel, task: TaskId, id: OperationId) -> Result<RunReply, Refused> {
-    use OperationState::{Dispatched, Intended};
-    let served = kernel.gate(task, &Key::Operation(id), true);
-    let Record::Operation(row) = served.map_err(Refused::Behind)? else {
-        return verb(Err(KernelError::Unavailable));
-    };
-    match row.state {
-        Intended | Dispatched if row.task == task => Err(Refused::Behind(KernelError::Contended)),
-        Intended | Dispatched => verb(Err(KernelError::WrongTask)),
-        settled => Ok(RunReply::Effect(id, settled)),
-    }
-}
-
+/// A settled operation of another task is told by the state that the verb's plan judged. One that the run lost behind
+/// that plan, or that is in flight, is refused by the mark and judged by `taken_over`.
 fn effect_request(
     kernel: &Kernel,
     lease: &Lease,
@@ -497,23 +466,19 @@ fn effect_request(
     turn: &mut Turn,
 ) -> Result<RunReply, Refused> {
     let (task, _) = verb(kernel.leased(lease))?;
-    let id = operation_id(&task, &effect);
-    let requested = kernel.request_effect(lease, effect);
-    if requested == Err(KernelError::OutOfRange) {
-        verb(kernel.inherit(&task, id))?;
+    let (id, other) = verb(kernel.ask_effect(lease, effect, true))?;
+    if let Some(state) = other {
+        return Ok(RunReply::Effect(id, state));
     }
-    verb(requested)?;
     let Some((operation, _)) = verb(kernel.stored_operation(&task, id))? else {
         return Err(Refused::ByRelay(RunRefusal::OutcomeUnknown));
     };
-    if operation.task != task.id {
-        return told(kernel, task.id, id);
-    }
+    let own = operation.task == task.id;
     match operation.state {
-        OperationState::Confirmed | OperationState::Failed | OperationState::Unknown => {
+        OperationState::Confirmed | OperationState::Failed | OperationState::Unknown if own => {
             Ok(RunReply::Effect(id, operation.state))
         }
-        OperationState::Intended | OperationState::Dispatched => {
+        _ => {
             turn.dispatched = true;
             match kernel.dispatch(lease, id) {
                 Ok(state) => Ok(RunReply::Effect(id, state)),
@@ -524,7 +489,10 @@ fn effect_request(
                     let _ = kernel.raise_unheld(&operation);
                     verb(Err(error))
                 }
-                Err(KernelError::WrongTask) => told(kernel, task.id, id),
+                Err(KernelError::WrongTask) => {
+                    let state = verb(kernel.taken_over(lease, id))?;
+                    Ok(RunReply::Effect(id, state))
+                }
                 Err(error) => verb(Err(error)),
             }
         }

@@ -16,10 +16,8 @@ const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
 /// key and store version of every row the pass read, `None` for a key it found absent. `exposed` and
 /// `read_private` are the facts the closure owes the actor's task: an event or a flagged claim, and a row of a
 /// compartment other than the task's own. A task row that `admit` takes in also owes the two facts that it holds.
-/// With `at_home` set, `admit` refuses an operation of a compartment other than the task's own as `WrongTask`.
 #[derive(Default)]
 struct Pass {
-    at_home: bool,
     admitted: BTreeMap<Key, usize>,
     rows: Vec<(Key, Option<u64>)>,
     exposed: bool,
@@ -166,9 +164,6 @@ impl Reader<'_> {
     /// another scope deny the read, and every other row adds the facts it owes to `pass`.
     fn admit(&self, record: &Record, pass: &mut Pass) -> Result<(), KernelError> {
         let at = compartment(record);
-        if pass.at_home && at != self.home && matches!(record, Record::Operation(_)) {
-            return Err(KernelError::WrongTask);
-        }
         if !chain_reads(self.chain, at) || flagged_elsewhere(record, self.scope) {
             return Err(DENIED);
         }
@@ -209,17 +204,24 @@ impl Kernel {
     /// For an operation to `owner`, the returned row's `payload_hash` is `ContentHash::of(&[])`, and the stored
     /// row keeps its own.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
-        self.gate(actor, key, false)
+        self.gate(actor, key, &[]).map(|(record, ..)| record)
     }
 
-    /// `gate` is `read`. With `home` set it answers `WrongTask` and stores no fact for an operation that stands
-    /// outside the compartment of `actor`'s task.
-    pub(crate) fn gate(&self, actor: TaskId, key: &Key, home: bool) -> Result<Record, KernelError> {
+    /// `gate` is `read` behind a plan that read each row of `first` at the version beside it. Once one of them has
+    /// moved it answers `Contended` and stores no fact. It also gives the actor's row as the read leaves it.
+    fn gate(
+        &self,
+        actor: TaskId,
+        key: &Key,
+        first: &[(Key, Expect)],
+    ) -> Result<(Record, Task, u64), KernelError> {
         let served = self.attempt(|| {
             let mut pass = Pass::default();
-            pass.at_home |= home;
             let judged = self.read_pass(actor, key, &mut pass);
-            let decided = matches!(judged, Ok(_) | Err(DENIED | KernelError::WrongTask));
+            let decided = judged.is_ok() || judged.as_ref().err() == Some(&DENIED);
+            if decided && !self.hold(first.iter().map(|(key, at)| (key, *at)))? {
+                return Err(KernelError::Contended);
+            }
             if decided && !self.unchanged(&pass.rows)? {
                 return Ok(Plan::Retry);
             }
@@ -238,15 +240,15 @@ impl Kernel {
                 task.read_private || pass.read_private,
             );
             if facts == (task.exposed, task.read_private) {
-                return Ok(Plan::Done(record));
+                return Ok(Plan::Done((record, task, version)));
             }
             (task.exposed, task.read_private) = facts;
             let mut commit = Transaction::new();
             for (scope, scope_version) in chain {
                 commit = commit.check(Key::Scope(scope.id), Expect::Version(scope_version));
             }
-            let put = commit.put(Record::Task(task), Expect::Version(version));
-            Ok(Plan::Commit(put, record))
+            let put = commit.put(Record::Task(task.clone()), Expect::Version(version));
+            Ok(Plan::Commit(put, (record, task, version.saturating_add(1))))
         });
         match served {
             Err(KernelError::TooLarge) => Err(KernelError::Unavailable),
@@ -254,19 +256,23 @@ impl Kernel {
         }
     }
 
-    /// `inherit` serves `task` the operation `id` where the row, as loaded and as read, stands in the task's
-    /// compartment under another task. It returns the version that it loaded, `None` for an absent row.
-    pub(crate) fn inherit(&self, task: &Task, id: OperationId) -> Result<Option<u64>, KernelError> {
-        let key = Key::Operation(id);
-        let row = self.load::<Operation>(&key)?;
-        let version = row.as_ref().map(|(_, version)| *version);
-        if row.is_some_and(|(row, _)| row.task != task.id && row.compartment == task.compartment) {
-            match self.gate(task.id, &key, true) {
-                Ok(_) | Err(KernelError::WrongTask) => {}
-                Err(error) => return Err(error),
-            }
+    /// Gives a plan's `answer` once `task`, which the plan read at `version`, was served the operation `id` of another
+    /// task, which it read at `at`. The put of a fact changes `task` and raises `version`. Where either row has moved,
+    /// the plan runs again.
+    pub(crate) fn inherit<T>(
+        &self,
+        (task, version): (&mut Task, &mut u64),
+        (id, at): (OperationId, Expect),
+        answer: Result<T, KernelError>,
+    ) -> Result<Plan<T>, KernelError> {
+        let (own, key) = (Key::Task(task.id), Key::Operation(id));
+        let first = [(own, Expect::Version(*version)), (key.clone(), at)];
+        match self.gate(task.id, &key, &first) {
+            Ok((_, row, now)) => (*task, *version) = (row, now),
+            Err(KernelError::Contended) => return Ok(Plan::Retry),
+            Err(error) => return Err(error),
         }
-        Ok(version)
+        answer.map(Plan::Done)
     }
 
     fn read_pass(&self, actor: TaskId, key: &Key, pass: &mut Pass) -> Result<Served, KernelError> {
