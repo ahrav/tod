@@ -14,15 +14,20 @@ that can read or write it stands, by any of these ways. So the leases prove, and
 
 ## The word
 
-1. **The two locks.** It asks for the lock of the directory above the root, where a start's lock stands, then for the root's
-   own, each once by `stores::lock`. A lock that another open holds is *somebody*, and the word then asks for no lease. It
-   holds both until every descriptor of the proof is closed, and lets them go ahead of the walk.
-2. **The place.** The root stands on XFS, and the mount table of the process shows no mount point at or below it. A root that
-   is itself a mount point is refused by this rule too.
-3. **The leases.** It raises its soft limit of open files to the hard one and lists every entry by the bytes of its path. Each
-   inode gets one lease by `tod_host_os::cache::sole`, under its first name, and the opened file has to be the listed one. It
-   keeps every lease until all stand and then reads each back by `leased`. Behind that it lists again. Another entry, another
-   inode or another time of modification of a directory is a name that came or went.
+1. **The two locks.** It raises its soft limit of open files to the hard one first. Then it asks for the lock of the directory
+   above the root, where a start's lock stands, ahead of any look for the last part of the path: a first start holds that lock
+   before the root is there. It reaches the root through that locked directory and asks for its lock, each once by
+   `stores::lock`. A lock that another open holds is *somebody*, and the word then asks for no lease. It holds both until every
+   descriptor of the proof is closed, and lets them go ahead of the walk.
+2. **The place.** The root's own name is no link. It stands on XFS, and the mount table of the process shows no mount point at
+   or below it, ahead of the listing and again behind the leases. A root that is itself a mount point is refused by this rule
+   too. `/proc/sys/fs/leases-enable` reads 1, for an empty root too.
+3. **The leases.** It lists every entry by the bytes of its path, through the locked root. Each inode gets one lease by
+   `tod_host_os::cache::sole`, under its first name, and the opened file has to be the listed one. Where the lease is refused and
+   the name leads to another file than the listed one, the answer is *cannot tell* and not *somebody*. It keeps every lease until
+   all stand and then reads each back by `leased`. Behind that it lists again. Another entry, another inode or another time of a
+   directory, its modification or its last change, reads *cannot tell*. So does an argument that leads no more to the two
+   locked directories.
 4. **The names.** It compares the device and the inode of each descriptor of each thread with the listed files, or with the
    one directory whose lock was held. A descriptor that can neither read nor write is passed by.
 
@@ -33,10 +38,20 @@ that can read or write it stands, by any of these ways. So the leases prove, and
 | it cannot tell | 3 | `tod holders: unread: <path>: <what was wrong>` |
 
 A wrong line of arguments reads the usage at status 2. Status 3 with no last line says that standard output failed. A byte
-outside `0x20` to `0x7e` of a path stands as `\x` and two digits. The word writes no byte and makes no entry of the root.
+outside `0x20` to `0x7e` of a path stands as `\x` and two digits, and a backslash as two. The word itself writes no byte of
+the root and makes no entry there; its output goes where its caller sends it.
 
 ## The limits
 
+- Two listings tell what differs between them. A program can set a directory's time of modification back, and no call sets
+  its time of last change, so a name that came and went moves that one. On a kernel that stamps both times by its tick, a
+  name can come and go inside one tick with both times equal. There the word does not keep the ticket's "a name that came or
+  went meanwhile, reads *cannot tell*". The reading on Linux 6.18 is the one measured. A mount that came and went between the
+  two reads of the table is not told. So `none` stays a word on a tree that nobody changes.
+- A descriptor that another process shares with the word itself is no other open, so no lease tells of it. The word starts no
+  process.
+- The lines with a process id are candidates: a process can close a descriptor and open another file under its number between
+  the two reads of the walk.
 - A file that was removed or replaced while somebody had it open is no file of the root any more, and the word says nothing of
   it. A file that somebody moves into the root behind the listing was never leased.
 - A process that only stands in the root, or that has a directory open without its lock, holds no file. Where a lock was held,

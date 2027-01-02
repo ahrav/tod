@@ -103,11 +103,14 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   *played* or *measured* of an end is of the rule at its play: a plain `kill <pid>`, but for a compartment's file on a stopped root.
 - *The word of the holders* is `tod holders "${data:?}"`. Say it with the unit stopped and every launcher held off until the
   copy or the move ends, by the service's user or with root's rights. `none` is the kernel's word for that instant on a tree
-  that nobody changes, and no more. Its last line is the answer (decision file 778):
-  - `tod holders: none`, status 0: no process had a file of `<data>` open, and nobody held its lock or the lock of `<root>/var/tod`.
-  - `tod holders: held: <path>`, status 1: somebody has that path. Each line `pid=<id> path=<path>` ahead of it names a process.
-    `unseen: <n> lists did not read` in their place says that the search found none: somebody is there all the same. Without
-    root's rights say it again with them, since `tod serve` hides its lists from its own user too (measured).
+  that nobody changes, and no more. Its last line is the answer (decision file 778). Send its output to a place outside
+  `<data>`. A signal, a torn line or a missing last line is no answer:
+  - `tod holders: none`, status 0: at that instant no other open and no other lock stood in conflict with a lease on a file of
+    `<data>`, with its lock or with the lock of `<root>/var/tod`.
+  - `tod holders: held: <path>`, status 1: a lock or a lease met a conflict at that path. Whoever it was can be gone by now.
+    Each line `pid=<id> path=<path>` ahead of it names a candidate. `unseen: <n> lists did not read` in their place says that
+    the search found none: the conflict stood all the same. Without root's rights say it again with them, since `tod serve`
+    hides its lists from its own user too (measured).
   - `tod holders: unread: <path>: <why>`, status 3: the word cannot tell. That is no `none`. So is status 3 with no such line,
     where standard output failed.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
