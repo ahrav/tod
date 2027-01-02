@@ -2865,6 +2865,28 @@ mod figures_of_a_pass {
         case.finish();
     }
 
+    /// The first pass itself gives the line, with the lead that the host's clock leaves behind the figures of that pass.
+    #[test]
+    fn a_store_ahead_is_told_at_the_first_pass_by_the_clock_behind_its_figures() {
+        let case = Case::new("figures-first-line");
+        drop(settled(&case, &StoreClock::at(START)));
+        let clock = StoreClock::at(START - 30_000);
+        let mut wired = settled_over(&case, &clock);
+        let mut stepper = stepper(&wired, &Calls::default());
+        let slow = Box::new(move || {
+            clock.advance(9_000);
+            GateCounts::default()
+        });
+        let board = Board::new(&stepper, &wired.health, wired.opened.spool.clone(), slow);
+        let (mut told, (said, lines)) = (Default::default(), mpsc::channel());
+        let mut say = |line, _| said.send(line).is_ok();
+        let _ = stepper.step();
+        board.tell(&stepper, &mut wired.health, &mut told, false, &mut say);
+        let line: String = lines.try_recv().expect("the line of the first pass");
+        assert!(line.contains(" 12000 ms ahead "), "{line}");
+        case.finish();
+    }
+
     #[test]
     fn a_step_back_of_the_host_and_an_unread_time_each_degrade_the_next_post_alone() {
         const STEP: u64 = 3_600_000;

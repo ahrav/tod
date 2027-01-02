@@ -928,6 +928,25 @@ mod tests {
         }
     }
 
+    /// The first listed source alone dates the document and is held against the host's clock.
+    #[test]
+    fn the_first_of_two_sources_alone_is_held_against_the_hosts_clock() {
+        let (file, read) = made();
+        let ahead = "\"store_clock_ahead\"";
+        for (first, second, reason) in [(10_001, 10_002, "null"), (10_002, 10_001, ahead)] {
+            let at = |at| Figures {
+                at_ms: Some(at),
+                ..read
+            };
+            let (one, last) = (at(first), at(second));
+            let listed = [(route::Source::Triage, one), (route::Source::Held, last)];
+            let document = file.listing(&listed, &[], &[]).0;
+            let text = String::from_utf8_lossy(document.bytes());
+            let read = format!(r#""reason":{reason},"at_ms":{first},"#);
+            assert!(text.contains(&read), "{text}");
+        }
+    }
+
     #[test]
     fn an_unheld_operation_degrades_the_document_of_a_healthy_file_alone() {
         let args = "--mode shadow --port 8443 --destination private --region r1";
