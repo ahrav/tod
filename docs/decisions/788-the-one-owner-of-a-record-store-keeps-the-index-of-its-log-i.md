@@ -15,6 +15,7 @@ Area: SQLite record store
 6. **Outside readers.** Another process that reads the record store beside its owner is answered `database is locked`. The service's words answer in its place: `GET /v1/health` and the operator's `status`.
 7. **A further handle of the process** is let in and shares the one index. The cases open such handles; the service opens none. It leaves the first-use step to the first handle. It touches no promise.
 8. **The drill `kill-after-accept`** closes its record store around its holder and opens it again behind the holder's end, as a successor does. An absent log passes the holder's check only where the marker holds the device and the inode of the main file that stands there. Its prints and its verdict words are as they were.
+9. **A road for the cases.** The adapter's feature `fixtures` compiles `Store::with_connection`, by which three cases of `setup.rs` interrupt one lookup of a `Store<Sole>` and read the same row at the next call. The dev-dependencies of `tod` alone turn it on, and a build of the service resolves without them.
 
 ## The play
 
@@ -43,3 +44,4 @@ Each stands as it was for `Store<Shared>`.
 - The ground of point 3 is one page cache over one device. On a device that answers two reads of one block with two contents this does not keep "Losing a worker or a host loses no work."
 - A loss of power inside the write-again of a healthy log is as it was: where it damages bytes beside those being written, this does not keep "Losing a worker or a host loses no work."
 - A start can find the lease free and the engine's lock not yet (`305-a-root-has-one-owning-process.md`), or an outside program with the store open. It waits the store's 5 s, goes on when the lock comes free, and is else refused as busy. Where that program empties the log as it ends inside the wait, the start is refused at the comparison and the next one opens. It touches no promise.
+- No case holds the sync of the commit that raises the form level, since no row differs without it: over a log that held bytes the fold writes the raise's log again and syncs it, over an empty one the next commit's sync takes the raise's frames along, and a level that a loss of power takes back is raised again by the next start. It touches no promise.
