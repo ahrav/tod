@@ -304,6 +304,7 @@ pub type Refused = Box<dyn Fn() -> GateCounts + Send>;
 
 /// The compartments that the last document covered, and the tasks whose last line said that they began.
 pub type Told = (Vec<CompartmentId>, BTreeSet<TaskId>);
+pub type Posted<'a> = (&'a [CompartmentId], Option<u64>);
 
 /// `Board` holds what the loop builds the health document from after each pass, and the slot it shows it in.
 pub struct Board {
@@ -333,8 +334,8 @@ impl Board {
     }
 
     /// `listing` joins the file's last status with the figures that `post` samples and `stepper.pass_held`.
-    /// `post` returns the held compartments that `listing` returns beside the document.
-    pub fn post<'a>(&self, stepper: &'a Stepper, health: &HealthFile) -> &'a [CompartmentId] {
+    /// `post` returns the held compartments that `listing` returns, and the second field of its `HealthDocument`.
+    pub fn post<'a>(&self, stepper: &'a Stepper, health: &HealthFile) -> Posted<'a> {
         let still = self.shown.still();
         let mut listed = stepper.listed(&self.spool, (self.refused)());
         for (source, figures) in &mut listed {
@@ -345,13 +346,15 @@ impl Board {
             self.failing(&still, source, figures);
         }
         let (document, covered) = health.listing(&listed, &projects, &stepper.pass_held);
+        let ahead = document.1;
         self.shown.show(document);
-        covered
+        (covered, ahead)
     }
 
     /// In a pass that ends a period of the alerts, `tell` reads the undecoded tasks again. It shows the document ahead of
     /// the first line, and hands `say` one deadline for every line of the call. A task whose line `say` answers with
-    /// `false` is told at the next period, and a compartment's line is said once.
+    /// `false` is told at the next period, and a compartment's line is said once. At the first pass of `stepper` the line of
+    /// a store's time past `AHEAD_MS` is said ahead of the others, once.
     pub fn tell(
         &self,
         stepper: &Stepper,
@@ -363,8 +366,14 @@ impl Board {
         if period {
             health.undecoded = stepper.reader.undecoded();
         }
-        let held = self.post(stepper, health);
+        let (held, ahead) = self.post(stepper, health);
         let until = Instant::now() + IDLE;
+        if let Some(ahead) = ahead.filter(|_| stepper.passes == 1) {
+            let line = format!(
+                "the store's time stands {ahead} ms ahead of the host's clock: until the host's clock has passed it no source turns stale and no work grows old"
+            );
+            say(line, until);
+        }
         for line in turned(passes, held) {
             say(line, until);
         }

@@ -48,6 +48,13 @@ sends events to one. One file holds one procedure:
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the running service holds `does not decode and is
   passed by`, the health document, not `health.json`, holds the member `undecoded`, or `tod check` prints a line
   `check task=<id> undecoded` or ends with `class=task`. Read it ahead of any `tod cancel`.
+- No page holds this state: the health document, not `health.json`, reads `degraded` with `store_clock_ahead` or
+  `store_clock_unreadable`, or a line of a start opens with `tod serve: the store's time stands `. Take no silence of this root
+  for a good one while the word stands: no source turns stale and no work grows old (read in the code, not played). At
+  `store_clock_ahead`, and at the line, read `store_ahead_ms`, by which the store's time stands ahead of the host's clock. Hold
+  that clock against a second clock ahead of any change of it. Where the two agree, change nothing: the word ends by itself once
+  10,000 ms or less are left. At `store_clock_unreadable` look at the store: read the unit's last lines by
+  `journalctl -r -o cat -u <unit>`, and where the word stays, hand them over with the document.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line

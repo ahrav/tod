@@ -3378,11 +3378,13 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         assert_eq!(inode(&case), before, "a repeated status");
         file.write(Status::Healthy).expect("a write of healthy");
         let healthy = (Value::from("healthy"), Value::Null);
-        assert_eq!(both(&file), (healthy.clone(), healthy.clone()));
+        let no_time = ("degraded".into(), "store_clock_unreadable".into());
+        let healthy = (healthy, no_time);
+        assert_eq!(both(&file), healthy);
         let before = inode(&case);
         file.walked(5, 5);
         assert_eq!(inode(&case), before, "behind healthy");
-        assert_eq!(both(&file), (healthy.clone(), healthy));
+        assert_eq!(both(&file), healthy);
         drop(file);
         let rows = [
             (30, 31, 9),
