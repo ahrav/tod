@@ -1828,6 +1828,13 @@ const HELD: u64 = 7;
 type Said = (Option<i32>, String, String);
 
 const PLAIN: &str = "acme/alpha:5000000000 acme/beta:4000000000";
+const ABOVE: &str = "a root with projects serves no scope above its cap:";
+
+fn differs(sum: impl std::fmt::Display, least: u64) -> String {
+    format!(
+        "TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, {sum}; it is {CAP}, and the least that fits is {least}"
+    )
+}
 
 fn whole(act: &str) -> String {
     let whole = act.strip_prefix("cap ").filter(|act| !act.contains(' '));
@@ -1869,7 +1876,7 @@ impl Service {
 
     /// The act moves the row under `key` and puts one note of `text`, whose time is the answer. The status word then
     /// prints `line`.
-    fn writes(&self, act: &str, (line, was): (&str, u64), text: &str, key: &Key) -> Timestamp {
+    fn writes(&self, act: &str, (line, was): (&str, u128), text: &str, key: &Key) -> Timestamp {
         let rows = || self.rows().into_iter().flatten().collect::<Vec<_>>();
         let now = || self.records().now().expect("the store's time");
         let ahead = now();
@@ -1921,14 +1928,15 @@ impl Service {
         at
     }
 
-    /// What a start that names `cap` and `projects` finds in the record store, where it does not serve.
-    fn starts(&self, cap: u64, projects: &str) -> String {
+    /// A start that names `cap` and `projects` serves, or ends with `found` and writes nothing.
+    fn starts(&self, cap: u64, projects: &str, found: &str) {
         let role = format!("cap {cap}|{projects}");
+        if !found.is_empty() {
+            return crate::projects::refuses(&self.case, &role, found);
+        }
         let ran = support::spawn("projects::child", &role, self.case.root(), &support::LINE);
-        let text = String::from_utf8_lossy(&ran.stderr);
-        let found = text.split_once("/records: ").map_or("", |(_, found)| found);
-        assert_eq!(ran.status.success(), found.is_empty(), "{text}");
-        found.trim_end().to_owned()
+        let started = String::from_utf8_lossy(&ran.stdout).contains(tod::serve::STARTED);
+        assert!(ran.status.success() && started, "{ran:?}");
     }
 
     /// A session of the root's own, under a start that names `cap`, whose calls behind the first `answered` are
@@ -2066,12 +2074,11 @@ fn a_raised_cap_ends_the_root_s_alert_and_a_start_that_names_it_answers_the_next
     let text = format!("tod spend v1: cap from {CAP} to {cap}");
     let line = root_line(&service, settled, 0, ROOT_PART + 1);
     let key = Key::Scope(root.id);
-    service.writes(&format!("cap {cap}"), (&line, CAP), &text, &key);
+    service.writes(&format!("cap {cap}"), (&line, CAP.into()), &text, &key);
     root.budget = Budget::capped_at(Cost::from_billionths(ROOT_PART + 1));
     assert_eq!(service.scope("triage"), root, "the cap alone");
     alerted(&[]);
-    let asked = format!(" shares, {cap}; it is {CAP}, ");
-    assert!(service.starts(CAP, PLAIN).contains(&asked), "{asked}");
+    service.starts(CAP, PLAIN, &differs(cap, CAP - ROOT_PART + settled));
     service.session_of_the_root(cap, "answered", 1);
     let row = service.spend("triage").expect("the root's row");
     assert_eq!(row.settled.billionths(), settled + CHARGE);
@@ -2090,17 +2097,16 @@ fn a_whole_stands_at_or_above_the_shares_with_what_the_root_spent_and_holds() {
         let act = format!("cap {cap}");
         let text = format!("tod spend v1: cap from {was} to {cap}");
         let line = root_line(&service, 20, HELD, cap - shares);
-        service.writes(&act, (&line, was), &text, &key);
+        service.writes(&act, (&line, was.into()), &text, &key);
         service.repeats(&act, &line, cap);
-        assert_eq!(service.starts(cap, PLAIN), "");
+        service.starts(cap, PLAIN, "");
     }
     let past = "the triage root's cap with what this share leaves passes the range of a cap";
     let mut earlier = service.scope("triage");
     for (part, sum) in [(CAP, "19000000000"), (u64::MAX, "out of range")] {
         earlier.budget = Budget::capped_at(Cost::from_billionths(part));
         put(&service.records(), Record::Scope(earlier.clone()));
-        let asked = format!("shares, {sum}; it is {CAP}, and the least that fits is {least}");
-        assert!(service.starts(CAP, PLAIN).ends_with(&asked), "{asked}");
+        service.starts(CAP, PLAIN, &differs(sum, least));
         if part > CAP {
             service.refuses(&format!("cap {} {ALPHA}", SHARES[0] - 1), past);
         }
@@ -2109,10 +2115,11 @@ fn a_whole_stands_at_or_above_the_shares_with_what_the_root_spent_and_holds() {
             let text = format!("the cap {cap} is below {below} reserved sum, {least}");
             service.refuses(&format!("cap {cap}"), &text);
         }
-        let (code, line, _) = service.says(&format!("cap {least}"));
-        let was = format!(" was_billionths={sum} written=yes\n");
-        assert!(code == Some(0) && line.ends_with(&was), "{line}");
-        assert_eq!(service.starts(least, PLAIN), "");
+        let was = u128::from(part) + u128::from(shares);
+        let text = format!("tod spend v1: cap from {was} to {least}");
+        let line = root_line(&service, 20, HELD, 27);
+        service.writes(&format!("cap {least}"), (&line, was), &text, &key);
+        service.starts(least, PLAIN, "");
     }
     service.finish();
 }
@@ -2120,21 +2127,21 @@ fn a_whole_stands_at_or_above_the_shares_with_what_the_root_spent_and_holds() {
 #[test]
 fn a_carry_above_a_part_is_written_and_no_start_serves_it_ahead_of_a_cap_word_that_makes_room() {
     let service = Service::new("paths-carry-above");
-    let starts = |cap, share| service.starts(cap, &format!("{ALPHA}:{share}"));
+    let starts = |cap, of: &str, end: &str| service.starts(cap, &format!("{ALPHA}:{of}"), end);
     let wrote = |act: &str| assert_eq!(service.says(act).0, Some(0), "{act}");
-    let above = "a root with projects serves no scope above its cap:";
     let sum = "holds a spend with its reserved sum of";
-    assert_eq!(starts(100, 40), "");
+    starts(100, "40", "");
     wrote(&format!("carry 41 {ALPHA}"));
-    let of_alpha = format!("{above} {ALPHA} {sum} 41 over a cap of 40");
-    assert_eq!(starts(100, 40), of_alpha);
+    let of_alpha = format!("{ABOVE} {ALPHA} {sum} 41 over a cap of 40");
+    starts(100, "40", &of_alpha);
+    starts(100, "40 acme/beta:5", &of_alpha);
     wrote(&format!("cap 41 {ALPHA}"));
-    assert_eq!(starts(100, 41), "");
+    starts(100, "41", "");
     wrote("carry 60");
-    let of_root = format!("{above} the triage root {sum} 60 over a cap of 59");
-    assert_eq!(starts(100, 41), of_root);
+    let of_root = format!("{ABOVE} the triage root {sum} 60 over a cap of 59");
+    starts(100, "41", &of_root);
     wrote("cap 101");
-    assert_eq!(starts(101, 41), "");
+    starts(101, "41", "");
     service.finish();
 }
 
@@ -2142,15 +2149,14 @@ fn a_carry_above_a_part_is_written_and_no_start_serves_it_ahead_of_a_cap_word_th
 #[test]
 fn a_hold_above_the_share_of_either_project_ends_the_start_and_one_at_it_serves() {
     let service = Service::new("paths-held-above");
-    let starts = || service.starts(100, &format!("{ALPHA}:40 {BETA}:30"));
-    assert_eq!(starts(), "");
+    let starts = |found: &str| service.starts(100, &format!("{ALPHA}:40 {BETA}:30"), found);
+    starts("");
     for (name, share) in [(ALPHA, 40), (BETA, 30)] {
         planted(&service.records(), &label(name), share - 5, &[4, 2]);
         let sum = format!("reserved sum of {} over a cap of {share}", share + 1);
-        let (found, above) = (starts(), format!("{name} holds a spend with its {sum}"));
-        assert!(found.ends_with(&above), "{above}: {found}");
+        starts(&format!("{ABOVE} {name} holds a spend with its {sum}"));
         planted(&service.records(), &label(name), share - 5, &[4, 1]);
-        assert_eq!(starts(), "", "{name} at its share");
+        starts("");
     }
     service.finish();
 }
@@ -2288,7 +2294,8 @@ fn moves_share(service: &Service, figures: [u64; 2], was: u64, share: u64) {
     let key = Key::Scope(service.scope(&label(ALPHA)).id);
     let line = share_line(service, figures, share);
     let text = format!("tod spend v1: cap from {was} to {share}");
-    service.writes(&format!("cap {share} {ALPHA}"), (&line, was), &text, &key);
+    let act = format!("cap {share} {ALPHA}");
+    service.writes(&act, (&line, was.into()), &text, &key);
 }
 
 #[test]
@@ -2367,7 +2374,7 @@ fn a_share_is_raised_while_the_shares_with_the_root_s_spend_stand_inside_its_cap
         over(most + 1, CAP - SHARES[1] - was);
         moves_share(&service, [10, 3], was, figure);
         let projects = PLAIN.replace(&share.to_string(), &figure.to_string());
-        assert_eq!(service.starts(CAP, &projects), "");
+        service.starts(CAP, &projects, "");
     }
     planted(&service.records(), &own, spent, &[]);
     for figure in [share + 5, spent - 1] {

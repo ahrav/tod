@@ -143,7 +143,12 @@ the manager's kill (point 7). At any other result stop, and hand over both.
 
 ## 4. The copy
 
-Where whoever owns the deployment asks for no copy, go to point 5. Else take points 1 to 3 of the copy page. Good end: its read
+On a root that holds a project, or that the new build is to gain its first, run the `grep -c` of point 9 for both builds. Where the
+earlier one alone prints 0, the first gain or cap word of the new one ends that build's way back, and a copy from ahead of it is
+the only one. Take it there, or have whoever owns the deployment record, ahead of point 5, that this deploy has no way back behind
+such a start or word.
+
+Else, where whoever owns the deployment asks for no copy, go to point 5. Otherwise take points 1 to 3 of the copy page. Good end: its read
 back at status 0 with no line, and its closing word, by `<earlier tod>`, at status 0. The start behind that word is point 5
 here, and at a bad end the deploy waits, as it says. Write beside the copy whether it holds this page's own pause, and on a
 configured root take what point 10 of the first start's page asks of it ahead of point 5.
@@ -154,8 +159,12 @@ configured root take what point 10 of the first start's page asks of it ahead of
 2. Run `systemctl show -p ExecStart,NeedDaemonReload <unit>`, the `sha256sum` of point 2 and the compare of `Environment`, which
    no digest covers: `systemctl show -p Environment <unit> | tr ' ' '\n' | diff "<kept>" -`. Good end: `path=<new tod>` with
    `NeedDaemonReload=no`, each digest as at point 2, and status 0 with no line from the compare. Else `<` opens what stood at
-   point 2 and `>` what stands now; a `"` that moved is no difference. A share or a cap that a refusal or `tod spend` gave since
-   is right, in a digest too, and so is an entry by act 3 of point 9. At any other end start nothing: one entry more can gain a
+   point 2 and `>` what stands now; a `"` that moved is no difference. A share that a refusal or `tod spend` gave since is right,
+   in a digest too, and so is an entry by act 3 of point 9. A `TOD_SPEND_CAP` that differs is right only as the figure that the
+   deployment's record names today, on a root with projects *the owner's whole* of step 1 of `a-scope-at-its-cap.md`, and never
+   because a line printed it: a root of 100 with a share of 40 that the earlier build gained prints 140. Where the root stores
+   another sum than that whole, take steps 1 and 2 of that page ahead of the start. At any other end start nothing: one entry
+   more can gain a
    project for good. Where else a file of `EnvironmentFiles=` changed, came or went, stop: the earlier build served with those
    of point 2. Else take act 1 once more, with `Environment` as at point 2. At a second bad end the deploy waits, as below.
 3. Start the unit by step 7, and write its `from` and `MainPID` down. Good end: started healthy, with lines such as these:
@@ -163,7 +172,8 @@ configured root take what point 10 of the first start's page asks of it ahead of
        {"v":1,"status":"healthy","reason":null,"at_ms":1798621283471,"started_at_ms":1798621283315,"pid":2888180,"mode":"shadow","region":"r1"}
        tod serve: started on 127.0.0.1:18443
 
-**Where the deploy waits,** take acts 1 to 3 with `<earlier tod>`, then point 6. At a bad end stop, but for the first row below.
+**Where the deploy waits,** take acts 1 to 3 with `<earlier tod>`, on a root with projects by the head of point 9, then point 6.
+At a bad end stop, but for the first row below.
 
 At a refused start take step 1: ahead of it and behind it `failed` is right. Then *read the tries*, with `from` at that build's
 first start: `journalctl -r -o short-iso --since "${from:?}" -u <unit>`. Good end: the line of that start, or the one that
@@ -174,8 +184,9 @@ neither build, hand over. Where any try holds a text of the first row, take it, 
 |---|---|
 | `are not of one life`, `behind a frame that fails`, `stands past the last position`, `as it was written` or `does not stand on the volume` | the first procedure, from its start |
 | `is newer than this binary's` | act 1: the unit starts another build than `<new tod>` |
+| `a root with projects serves no scope above its cap` | step 1 of `a-scope-at-its-cap.md`, with this page's own pause left standing and no `tod resume` there. The line names the first such scope, so read each. Behind a healthy start come back to point 6 |
 | `TOD_PROJECTS` | "The refusals" of the page of a gain, by the rule below |
-| `tod serve: agent: ` or `TOD_SPEND_CAP` | "The refusal lines" of the first start's page |
+| `tod serve: agent: ` or `TOD_SPEND_CAP` | "The refusal lines" of the first start's page, but for the earlier build on a root with projects: act 3 of point 9 |
 | any other text | "The line of a refusal" of step 5 |
 
 **The rule.** At `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` set that entry to the
@@ -263,13 +274,30 @@ the earlier build. The three numbers do not tell it, and no start tells it ahead
 
 - *Neither prints 0:* a project gained or a cap moved by the new build needs no copy. Go on below. The earlier build takes the
   same `TOD_SPEND_CAP`, and each share as it is stored.
-- *The earlier one alone prints 0, and the new build gained a project or a word of it moved a cap or a share:* do not start the
-  earlier build on this root. The way back is the copy of point 4 alone, laid by step 6 of the first procedure.
-- *The earlier one alone prints 0, and the new build did neither,* or *both print 0:* go on below.
+- *The earlier one alone prints 0:* it fits this root only where the root's own `cap_billionths=`, which act 2 reads, is the
+  `TOD_SPEND_CAP` of the print of point 2, and where the deployment's record still allows that figure beside the shares. Then go on
+  below with that print set back in the unit. Say no cap word by that build: it writes the figure on the root's line beside the
+  shares. Where the two differ, as behind a gain or a cap word of the new build, do not start the earlier build on this root. The
+  way back is the copy of point 4 alone, where its root's own line held that print, by *The copy of point 4 laid back* below.
+- *Both print 0:* go on below. The setting of both is the cap of the root's own line.
+
+*The copy of point 4 laid back.* With no copy from ahead of the gain or the word the unit serves on by the new build, or stays
+stopped. Else, in this order:
+
+- **The senders.** Hold every sender, and stop the unit by step 1. Write into the deployment's record each delivery that was
+  answered since the copy, and each that was sent since with no answer or is still under way, or that there is none. Its owner rules
+  on each: lost, or sent again. Without a ruling on each lay no copy. The compare of the senders' records speaks of those from ahead
+  of the copy.
+- **The unit.** Ahead of step 6 set its program to `<earlier tod>`, and its `TOD_PROJECTS` and `TOD_SPEND_CAP` to the print of point
+  2, by acts 1 and 2 of point 5. A start gains each project that the unit still names, a paused one too.
+- **The copy.** Take step 6 with it. Its carry reads each cap as the earlier build does. What a project that the copy lacks settled
+  and reserved goes onto the root's row once, by act 3 of "The copy laid back" of the page of a gain.
+- **The end.** Keep the directory that step 6 moved aside until each ruling is carried out. The senders go back by act 6 of that
+  part.
 
 **Where the three numbers of point 2 are equal, the record says that the blob store's layout stayed, and the root gained no
 project since the earlier build served it, or gained one and that build knows the name `TOD_PROJECTS`,** it serves the root on
-with what it holds, behind a gain by the value of act 3. A build ahead of that name, where
+with what it holds, where the head of this point lets it, behind a gain by the value of act 3. A build ahead of that name, where
 `grep -c TOD_PROJECTS "<earlier tod>"` prints 0, refuses a root that gained one, whatever the numbers are: point 1 of the page
 of a gain has the one way back then. In a new shell hold "The two builds" of point 2 against the record first.
 
@@ -291,10 +319,15 @@ of the stop the senders hold, and the deployment's owner records what becomes of
    the front is back too. Then take acts 1 to 3 of point 5 with `<earlier tod>` in the place of `<new tod>`. On a root with
    no project whose cap was moved since that build served it, the unit names the cap that the root holds now, where the
    deployment's record names that figure too. On a root with projects the unit keeps *the owner's whole* of step 1 of
-   `a-scope-at-its-cap.md`, and takes it from no printed line.
-   **At a line on `TOD_SPEND_CAP` from a build that printed 0 at the head of this point,** on a root with projects, the unit's
-   file is right and the build does not fit: it prints the root's part. Set no unit to that figure, start that build no more,
-   and take the second case at the head of this point.
+   `a-scope-at-its-cap.md`, and takes it from no printed line. For a build that prints 0 at the head of this point it is the
+   print of point 2.
+   **At `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` from the earlier build, where it alone printed 0
+   there,** on a root with projects, hold the setting against the print of point 2 first. Where it is another one or absent, the
+   unit's file is wrong: set it back, and take those acts once more. Where it is that print, the root's line moved and the build does
+   not fit: set no unit to `<cap>`, start that build no more, and lay the copy by the head of this point. Where both printed 0,
+   `<cap>` is the setting where the deployment's record names it. A `TOD_SPEND_CAP` that is absent, out of its
+   form or below the shares has a line of its own behind `tod serve: agent: `, ahead of each read of the root. It is the unit's
+   file, as below, and no ground for a copy. At `a root with projects serves no scope above its cap` take the table of point 5.
    Where the line that refused the new build refuses this one too, or another one on `TOD_PROJECTS` or `TOD_SPEND_CAP` does, the
    unit's file refuses and no build does: take step 1, set the file to the print of point 2, but for that cap, and take those acts once
    more. **At `TOD_PROJECTS lacks <entries>, which the root holds`** the root gained those projects, no word takes one off it,
@@ -327,5 +360,6 @@ once. The rows of point 7, the sentence behind them and the figures of point 3, 
 plays of "The room" are of a test build with a made provider and no session unit, on one host; no line here names its commit.
 
 **Not played:** what no play met of points 2 to 6, such as a `failed` unit at point 2; a word or a read through a front; points
-1, 4, 8, and a kill inside a deploy; the cases of issue 790 at the head of point 9; a host restart; a real provider or agent;
+1, 4, 8, and a kill inside a deploy; the cases of issue 790 at point 4 and at point 9, the copy laid back there among them; a host
+restart; a real provider or agent;
 the system's manager; any other refused start.

@@ -24,6 +24,7 @@ use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
 
 use crate::configured::{self, CAP};
+use crate::refused_root::kept_files::{Laid, run_keeping};
 use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
 
 const COUNT: &str = "the store holds another count of source cursors than one";
@@ -157,6 +158,7 @@ fn child() {
             configured::across_exec(std::os::fd::AsRawFd::as_raw_fd(&null), true);
         }
         "cap" => names[4] = Some((CAP + 1).to_string().into()),
+        "unset" => names = Names::default(),
         cap if cap.starts_with("cap ") => names[4] = Some(cap[4..].into()),
         other if other.starts_with("killed at ") => {}
         other => panic!("an unknown fault {other}"),
@@ -258,7 +260,7 @@ fn at_records(case: &Case, found: &str) -> String {
     format!("stores: {}: {found}", records.display())
 }
 
-fn refuses(case: &Case, role: &str, found: &str) {
+pub fn refuses(case: &Case, role: &str, found: &str) {
     let before = stood(case);
     let line = refused(case, role, &LINE);
     assert_eq!(line, format!("tod serve: {}", at_records(case, found)));
@@ -522,6 +524,29 @@ fn refused_everywhere(case: &Case, projects: &str, found: &str) {
     assert_eq!(words(case), said, "{found}");
     assert_eq!(stood(case), before, "{found}");
     refuses(case, &format!("none|{projects}"), found);
+}
+
+#[test]
+fn a_project_s_scope_that_no_cursor_names_ends_a_start_a_word_and_a_gain_and_writes_nothing() {
+    for list in [A, ""] {
+        let case = Case::new("projects-stray");
+        let ran = spawned(&case, &format!("none|{list}"), &LINE);
+        assert_eq!(ran.status.code(), Some(0), "{list}: {ran:?}");
+        let (_, mut stray) = configured::registered(&opened(&case), "triage");
+        (stray.parent, stray.id, stray.scope) = (Some(stray.id), other(), other());
+        put(&opened(&case), Record::Scope(stray));
+        refused_everywhere(&case, list, UNSOUND);
+        let ports = InMemoryPorts::new(38).worker().ports();
+        let (ids, before) = ((&*ports.clock, &*ports.entropy), stood(&case));
+        let answer = gain(case.layout().data(), Cost::from_billionths(CAP), ids, &[]);
+        assert_eq!(answer, Err(at_records(&case, UNSOUND)), "{list}");
+        assert_eq!(stood(&case), before, "{list}");
+        let sql = "UPDATE record SET body = x'00' WHERE key = (SELECT min(key) FROM record WHERE kind = 1)";
+        assert_eq!(store(&case.layout()).execute(sql, []), Ok(1));
+        let line = refused(&case, &format!("none|{list}"), &LINE);
+        assert!(line.ends_with(UNREAD), "{line}");
+        case.finish();
+    }
 }
 
 fn other() -> ScopeId {
@@ -1360,10 +1385,13 @@ fn a_gain_on_a_stopped_root_writes_nothing_where_its_whole_is_not_the_sum_of_the
     let cost = Cost::from_billionths;
     let list = judged(Some(worded(&both()).as_ref()), cost(CAP)).expect("both projects");
     let refuses = |whole: u64, found: &str| {
-        let before = stood(&case);
+        let main = case.layout().data().join("records/store.db");
+        run_keeping(&main, "UPDATE record SET kind = kind");
+        let laid = Laid::of(&case);
+        assert!(laid.logs().iter().any(|(_, length)| *length > 32));
         let answer = gain(case.layout().data(), cost(whole), ids, &list);
         assert_eq!(answer, Err(found.to_owned()));
-        assert_eq!(stood(&case), before, "{found}");
+        laid.stands(found);
     };
     refuses(CAP + 1, OTHER_CAP);
     let (_, root) = configured::registered(&opened(&case), "triage");
@@ -1374,6 +1402,9 @@ fn a_gain_on_a_stopped_root_writes_nothing_where_its_whole_is_not_the_sum_of_the
     refuses(CAP, &sum.replace("10000000001", "10000000000"));
     put(&opened(&case), Record::Scope(root));
     assert_eq!(gain(case.layout().data(), cost(CAP), ids, &list), Ok(()));
+    spent(&case, CAP, 0);
+    let above = "a root with projects serves no scope above its cap: the triage root holds a spend with its reserved sum of 10000000000 over a cap of 1000000000";
+    refuses(CAP, above);
     case.finish();
 }
 
@@ -1437,6 +1468,8 @@ fn a_project_whose_alias_holds_a_space_ends_a_start_and_both_words() {
 fn a_stored_cap_that_differs_ends_a_start_ahead_of_the_comparison_with_the_name() {
     let case = standing("projects-cap-first", A);
     refuses(&case, &format!("cap|{B}"), OTHER_CAP);
+    let unset = OTHER_CAP.replace("it is 10000000001", "it is unset");
+    refuses(&case, "unset|", &unset);
     case.finish();
 }
 

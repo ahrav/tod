@@ -421,7 +421,8 @@ fn served(
     let records = &*wired.opened.records;
     let mut roster_changed = false;
     if named {
-        match projects::gain_roster_locked(records, (&*clock, &*entropy), &args.projects) {
+        let whole = wired.layout.triage_cap;
+        match projects::gain_roster_locked(records, (&*clock, &*entropy), &args.projects, whole) {
             Ok(roster) => {
                 roster_changed = roster != stepper.stored;
                 stepper.stored = roster;

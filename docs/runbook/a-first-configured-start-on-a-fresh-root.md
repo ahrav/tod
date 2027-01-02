@@ -511,7 +511,9 @@ taken out starts unconfigured and needs none of it.
   at status 1 with the line, and the unit `failed`.
 - **Row 3** (`capped`). The line tells what the root asks for, and gives no leave to spend. On a root with projects it goes on
   behind `triage cap` with ` with the projects' shares, <sum>; it is <setting>, and the least that fits is <least>`: take
-  `a-scope-at-its-cap.md` there, whose step 3 reads it, and none of the acts below. Where a cap word of `tod spend` was
+  `a-scope-at-its-cap.md` there, whose step 3 reads it, and none of the acts below. Where the root has projects and the line ends
+  at `<cap>`, the build is from ahead of issue 790: take the head of point 9 of `a-deploy-of-a-new-build.md`, and none of the acts
+  below. Where a cap word of `tod spend` was
   said on this root, take `a-scope-at-its-cap.md`, as `README.md` has it for this line, and none of the acts below.
   - At the first configured start on `<new>`, that root is not fresh: go to "A later try" of point 8.
   - On a root that started healthy as configured before, set `TOD_SPEND_CAP` to `<cap>` with the other names in the

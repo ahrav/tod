@@ -290,9 +290,11 @@ pub fn caps_alone(before: &[Versioned], after: &[Versioned]) {
         let Record::Scope(was) = row.record() else {
             continue;
         };
-        let mut moved = after.iter().map(|row| row.record().clone());
-        let moved = moved.find(|own| own.key() == row.record().key());
-        let Some(Record::Scope(mut own)) = moved else {
+        let mut moved = after.iter();
+        let moved = moved.find(|own| own.record().key() == row.record().key());
+        let moved = moved.unwrap_or_else(|| panic!("no scope behind {was:?}"));
+        assert_eq!(moved.version(), row.version() + 1, "one put of {was:?}");
+        let Record::Scope(mut own) = moved.record().clone() else {
             panic!("no scope behind {was:?}");
         };
         own.budget = was.budget;

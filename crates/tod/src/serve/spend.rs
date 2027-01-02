@@ -2,11 +2,11 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
 use tod_core::records::{Budget, Cost, Key, Note, NoteId, Scope, Spend};
 
-use super::projects::{Listed, MOST, admitted, shown};
+use super::projects::{Listed, MOST, admitted};
 use super::setup::Opened;
 use super::status;
 use crate::cli::SpendAct;
-use crate::triage::projects::alias;
+use crate::triage::projects::{alias, label};
 use crate::triage::route::Source;
 
 const ROOTLESS: &str = "the root holds no triage root, so no spend and no cap";
@@ -23,7 +23,7 @@ const REFUSED: &str = "the store refused the commit, and nothing was written";
 /// `docs/decisions/666-tod-spend-carries-a-spend-onto-a-stopped-root-and-moves-its.md`.
 ///
 /// For a `SpendAct::Share` whose figure differs, the `Transaction` puts the `Scope` of the triage root beside the
-/// `Scope` of the project, and the sum of the two caps stays.
+/// `Scope` of the project, and the sum of the two caps stays. A raise also checks the `Spend` row of the triage root.
 ///
 /// `write` returns the scope's `spend` line followed by `project=` for an act with a name, or by `whole_billionths=` for
 /// `SpendAct::Cap` on a root with a stored project, then by `was_billionths` and `written`. For that `SpendAct::Cap`
@@ -56,6 +56,7 @@ pub(super) fn write_locked(
         SpendAct::Carry(_, Some(name)) | SpendAct::Share(_, name) => {
             let mut stored = listed.stored.iter();
             let own = stored.find(|(_, scope)| alias(scope) == Some(name));
+            let own = own.filter(|(_, scope)| label(name) == scope.name.as_str());
             let (cursor, scope) = own.ok_or(UNNAMED)?;
             (cursor.source.clone(), scope.id, format!(" project={name}"))
         }
@@ -93,21 +94,24 @@ pub(super) fn write_locked(
         SpendAct::Share(figure, _) => ("cap", part, figure.get()),
     };
     refused(act, figure, [wide(spend.settled), held, shares])?;
-    let (wanted, former) = (u128::from(figure), shown(was));
+    let wanted = u128::from(figure);
     let mut put = Transaction::new();
     if matches!(act, SpendAct::Share(..)) && wanted != was {
         let Some((root_at, Record::Scope(mut root))) = read(&Key::Scope(root.id))? else {
             return Err(UNREAD.to_owned());
         };
-        let spent = (wanted > was).then(|| spend_of(&root)).transpose()?;
-        let spent = spent.map_or(Some(0), |(_, row)| row.sum().map(wide));
         let cap = root.budget.cap().billionths();
         let both = u128::from(cap) + was;
-        if spent.is_none_or(|spent| wanted + spent > both) {
-            let spent = spent.map_or_else(|| "out of range".to_owned(), |spent| spent.to_string());
-            return Err(format!(
-                "this raise and the triage root's spend, {spent}, sum to more than its cap, {cap}"
-            ));
+        if wanted > was {
+            let (spent_at, row) = spend_of(&root)?;
+            let spent = row.sum().map(wide);
+            if spent.is_none_or(|spent| wanted + spent > both) {
+                let spent = spent.map_or("out of range".to_owned(), |spent| spent.to_string());
+                return Err(format!(
+                    "this raise and the triage root's spend, {spent}, sum to more than its cap, {cap}"
+                ));
+            }
+            put = put.check(Key::Spend(root.id), spent_at);
         }
         root.budget = budget(both - wanted)?;
         put = put.put(Record::Scope(root), root_at);
@@ -115,7 +119,7 @@ pub(super) fn write_locked(
     let (unread, written) = if wanted == was {
         (UNREAD, "no")
     } else {
-        let text = format!("tod spend v1: {word} from {former} to {figure}");
+        let text = format!("tod spend v1: {word} from {was} to {figure}");
         let body = blobs.put(scope.compartment, text.as_bytes());
         let body = body.map_err(|_| UNSTORED)?;
         let (head, _) = body.as_bytes().split_first_chunk().expect("32 bytes");
@@ -143,7 +147,7 @@ pub(super) fn write_locked(
     };
     let line = status::spend(records, &source, &scope).ok_or(unread)?;
     Ok(format!(
-        "{line}{project} was_billionths={former} written={written}"
+        "{line}{project} was_billionths={was} written={written}"
     ))
 }
 

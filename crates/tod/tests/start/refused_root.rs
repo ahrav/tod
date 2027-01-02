@@ -1,5 +1,5 @@
 #[path = "../service/kept_files.rs"]
-mod kept_files;
+pub mod kept_files;
 
 use std::ffi::OsString;
 use std::fs::DirBuilder;
@@ -617,9 +617,10 @@ fn ends_with(case: &Case, (child, role): (&str, &str), found: &str) {
 
 #[test]
 fn child_whose_stored_share_moves_at_the_first_read() {
-    let Some((_, words)) = support::role() else {
+    let Some((role, words)) = support::role() else {
         return;
     };
+    let share = 4_000_000_000 - u64::from(role.ends_with(OTHER_BETA));
     let layout = Layout::new(&here()).expect("the case root resolves");
     let wait = support::done_at_first_wait();
     let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
@@ -628,14 +629,28 @@ fn child_whose_stored_share_moves_at_the_first_read() {
         once.call_once(|| {
             let records = support::open_records(&layout, &StoreClock::at(START));
             let cap = |cap| Budget::capped_at(Cost::from_billionths(cap));
-            let (share, part) = (cap(3_999_999_999), cap(1_000_000_001));
+            let (share, part) = (cap(share), cap(1_000_000_001));
             rescoped(&records, &label("acme/beta"), |scope| scope.budget = share);
             rescoped(&records, "triage", |scope| scope.budget = part);
         });
         read(ended, within)
     });
-    let names = with_projects(&format!("{ALPHA} {OTHER_BETA}"));
+    let names = with_projects(&role);
     std::process::exit(i32::from(ended(words, host, names)));
+}
+
+#[test]
+fn a_root_s_part_that_moves_behind_the_first_check_ends_a_start_that_gains_and_one_that_does_not() {
+    let child = "refused_root::child_whose_stored_share_moves_at_the_first_read";
+    for list in [both(), format!("{ALPHA} {BETA}:w2 acme/gamma:1")] {
+        let case = killed_with_projects("refused-part-moved");
+        let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, 10000000001; it is 10000000000, and the least that fits is 9000000000";
+        ends_with(&case, (child, &list), found);
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let scopes = support::rows(&records, RecordKind::Scope).len();
+        assert_eq!(scopes, 4, "{list}");
+        case.finish();
+    }
 }
 
 #[test]
@@ -643,9 +658,10 @@ fn a_start_that_a_project_refuses_never_serves_where_the_stored_share_moves_to_i
     let case = killed_with_projects("refused-moved");
     laid(&case);
     let child = "refused_root::child_whose_stored_share_moves_at_the_first_read";
-    ends_with(&case, (child, "changed"), SHARE);
+    let other = format!("{ALPHA} {OTHER_BETA}");
+    ends_with(&case, (child, &other), SHARE);
     assert_eq!(connections(&case), 0);
-    serves(&case, &format!("{ALPHA} {OTHER_BETA}"));
+    serves(&case, &other);
     case.finish();
 }
 

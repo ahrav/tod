@@ -456,6 +456,9 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   its result. At the same line again, stop. The store loses nothing at this refusal. This row rests on the landed case
   `a_word_over_a_store_one_layout_step_short_is_refused_and_a_start_runs_the_step` (`crates/tod/tests/serve.rs`) and was
   not played on a host.
+- It holds `a root with projects serves no scope above its cap` or `with the projects' shares, `, in the line of the start that led
+  here, while this word ends at status 0: the stores are sound. Take `a-scope-at-its-cap.md` from its step 1, and leave a pause that
+  stands as it is.
 - Any other line: where the stores refuse a start while this word ends at status 0, run `tod check "${data:?}"` first. It
   tells a zeroed page of the index of a compartment's hashes, which the status word passes, by a line such as
   `tod check: not judged: blobs: page <n>`, and no zeroed page of the payloads (not played). Then stop.
@@ -479,7 +482,10 @@ failed sync by the engine, behind `empty the compartment's log failed: ` at a fi
 ## 6. The laying of one whole copy
 
 This step loses the arrivals since the copy, and takes back each `tod pause`, `tod resume`, `tod cancel` and `tod spend`
-said since.
+said since. So ahead of act 1 hold every sender, and write into the deployment's record each delivery that was answered since the
+copy, and each that was sent since with no answer or is still under way, or that there is none. Whoever owns the deployment rules
+on each: lost, or sent again. Without a ruling on each lay no copy, and keep the directory that act 2 moves aside until each is
+carried out. The compare of the senders' records speaks of the deliveries from ahead of the copy alone.
 It needs the deployment's own copy: a whole copy of `<data>` that the deployment took at an earlier time, while no process
 held the root and the root read sound, by a command that ended at status 0. A record of the deployment has to say so,
 since no read of a copy is sure to tell one that stopped ahead of its logs. Take the copy by
@@ -791,7 +797,10 @@ apart, on a paused root.)
 1. Where the record holds a `tod spend ... cap` said since the copy, say the last one again for each scope that a `spend`
    line of this root names, by step 2 of `a-scope-at-its-cap.md`, which gives their order. On a root with projects a word with
    no name takes the whole: type the figure that was typed then, and never the `cap_billionths=` of the root's line, which is the
-   root's part. Start nothing ahead of it: the
+   root's part. A build that prints 0 at the head of point 9 of `a-deploy-of-a-new-build.md` reads each cap otherwise. Where this
+   root is to serve by such a build, say here no cap word of a later one, and hold `TOD_SPEND_CAP` against the root's own line and each
+   share against its project's, here and in act 2. Where the record names another cap for that build than its line holds, stop.
+   Start nothing ahead of it: the
    start of act 2 is refused under a `TOD_SPEND_CAP` that is not the whole that this root stores. A
    project that this root lacks takes no word here: the word would end with `the root holds no project of that name`. The start
    of act 2 gains it, with the share of its entry in `TOD_PROJECTS`. A project that `TOD_PROJECTS` no longer names takes none.
@@ -806,7 +815,7 @@ apart, on a paused root.)
    was laid lacks the pause and the caps of act 1. On the `spend` lines of that closing word hold the last cap with no name of
    the record against the sum of `cap_billionths=` of all lines, which is the root's own where it holds no project. Hold the
    last cap with a project's name against the `cap_billionths=` of that project's line. At another figure say that cap as in act
-   1, and take the copy anew, behind its room check.
+   1, by *A word said again* of `a-scope-at-its-cap.md`, and take the copy anew, behind its room check.
 3. Ahead of the first carry read the figure of each scope once, and write it down: `settled_billionths` with
    `reserved_billionths` of its `spend` line on the root that the laying moved aside, or of the last such line in the record.
    For the root add that of each project that act 2 counts into it, once: the sum is the root's figure at each place below.
@@ -821,7 +830,12 @@ apart, on a paused root.)
    nothing, and the line can then end above what was spent, by the printed sum at most.
    On a root that holds projects no later run of the root's own scope releases it once the last task under `triage` has ended: its
    room stays gone for each later gain until a raised whole gives it back, by `a-scope-at-its-cap.md` (an outside play).
-4. Start the unit by step 7, still paused. Hand over each carry with its figure and the time of its line, and the line of
+4. Hold each `settled_billionths` against act 3 first: one above it was typed too high, as below. Then add `settled_billionths` and
+   `reserved_billionths` of each `spend` line. On a root with projects a sum above the line's `cap_billionths=` keeps the root from a
+   start, a paused one too, and a right carry can leave it, since what the copy held reserved counts on top. Take nothing off the
+   carry. With the unit stopped and the store paused make room by steps 1 and 2 of `a-scope-at-its-cap.md`, and set the unit's
+   figures by its step 3, with no start and no `tod resume` there.
+   Start the unit by step 7, still paused. Hand over each carry with its figure and the time of its line, and the line of
    each project of act 2 that took none. The resume waits for what whoever owns the deployment rules on the spend that no
    carry holds.
 
@@ -836,7 +850,8 @@ apart, on a paused root.)
   Where it says neither, and at `unread`, stop. Then start again as above (read in the code, not played).
 - **No line gives a figure for a scope:** that is no spend of 0. Leave the root paused, and ask whoever owns the deployment.
 - **A figure was typed too high:** no word lowers a spend. The sign is a `settled_billionths` above the figure that act 3 wrote
-  down. The word ends at status 0 all the same. Above its `cap_billionths` it has each later call of that scope denied, and no
+  down. The word ends at status 0 all the same. Where it stands with the reserved figure above its `cap_billionths` each later call
+  of that scope is denied, and no
   alert stands until the first of them. On a root with projects it has the next start refused, until a cap word makes room
   (`a-scope-at-its-cap.md`). So hold each printed line against act 3 ahead of act 4. The way back is the copy of
   act 2, laid whole by this step with a new `at`. Behind it each carry is owed again, by the figures that act 3 wrote down. The
