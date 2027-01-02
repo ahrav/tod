@@ -561,14 +561,15 @@ mod tests {
             types(&payload, &invented(SEED));
             payload
         };
-        let text = |len: usize| format!(r#""{}""#, "x".repeat(len));
+        let quoted = |text: &str| format!(r#""{text}""#);
+        let text = |len: usize| quoted(&"x".repeat(len));
         let print = |members: &[(&str, &str)]| evidence(whole(members).as_bytes());
         for len in [1, 65_536] {
             assert_eq!(print(&[("evidence", &text(len))]), Some("x".repeat(len)));
         }
         let escaped = print(&[("evidence", r#""a\n\u00e9 b""#)]);
         assert_eq!(escaped.as_deref(), Some("a\n\u{e9} b"));
-        let wide = format!(r#""{}""#, "\u{e9}".repeat(32_769));
+        let wide = quoted(&"\u{e9}".repeat(32_769));
         for none in ["null", r#""""#, "7", r#"["x"]"#, &text(65_537), &wide] {
             assert_eq!(print(&[("evidence", none)]), None, "{none:.20}");
         }
@@ -576,7 +577,6 @@ mod tests {
         assert_eq!(print(&[("evidence", r#""x""#); 2]), None, "a repeated one");
         let digits = "0123456789abcdef".repeat(4);
         let named = |members: &[(&str, &str)]| binary(whole(members).as_bytes());
-        let quoted = |text: &str| format!(r#""{text}""#);
         let held = &*quoted(&digits);
         assert_eq!(named(&[("binary", held)]), Some(digits.clone()));
         for none in [
@@ -589,12 +589,8 @@ mod tests {
         }
         assert_eq!(named(&[("binary", &"7".repeat(64))]), None, "a number");
         assert_eq!(named(&[("binary", held); 2]), None, "a repeated one");
-        let empty = object(&[("v", "1"), ("feed", r#""dst""#), ("body", "null")]);
-        let other = envelope(
-            "issue",
-            &object(&[&FIELDS[..], &[("binary", held)]].concat()),
-        );
-        for payload in [&empty, &other] {
+        let other = object(&[&FIELDS[..], &[("binary", held)]].concat());
+        for payload in [envelope("dst", "null"), envelope("issue", &other)] {
             assert_eq!(binary(payload.as_bytes()), None, "no bundle: {payload}");
         }
     }

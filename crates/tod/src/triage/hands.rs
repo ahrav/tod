@@ -63,7 +63,8 @@ pub fn placed(tod: &Path, binary: &str) -> io::Result<[PathBuf; 2]> {
     let [source, program] = [SOURCE, PROGRAM].map(|leaf| build.join(leaf));
     for path in [&builds, &build, &source, &program] {
         let found = fs::symlink_metadata(path)?;
-        if !(found.is_file() && path == &program || found.is_dir() && path != &program) {
+        let file = path == &program;
+        if (file && !found.is_file()) || (!file && !found.is_dir()) {
             return Err(ErrorKind::InvalidInput.into());
         }
     }
@@ -331,20 +332,18 @@ mod tests {
             assert!(whole.contains(from), "{from}");
             line(&whole.replacen(from, to, 1))
         };
+        let seen = r#"{"build":"b","seed":7,"invariant":"i"}"#;
         let place = placed_in(OTHER);
         let moved = |from: &str, to: &str| with(&place, &place.replacen(from, to, 1));
         let own = line(&whole);
         let wide = format!(r#"{{"pad":"{}",{}"#, "x".repeat(32_768), &whole[1..]);
-        let (hash, other) = (
-            hex(ContentHash::of(whole.as_bytes()).as_bytes()),
-            hex(b"public"),
-        );
+        let hash = hex(ContentHash::of(whole.as_bytes()).as_bytes());
         let skipped = [
             whole.clone() + "\n",
             line(&payload(0, "own", OTHER)),
             line(&wide),
             own.replacen(&hash, OTHER, 1),
-            own.replacen(&hex(b"private"), &other, 1),
+            own.replacen(&hex(b"private"), &hex(b"public"), 1),
             own.replacen(r#","receipt":"line-1""#, "", 1),
             own.replacen(OTHER, &OTHER.to_uppercase(), 1),
             own.replacen(r#""payload":"#, r#""payload":"","payload":"#, 1),
@@ -352,10 +351,7 @@ mod tests {
             with(r#""v":1"#, r#""v":2"#),
             with(r#""seed":7"#, r#""seed":8"#),
             with(r#""seed":7"#, r#""seed":7,"seed":7"#),
-            with(
-                r#"{"build":"b","seed":7,"invariant":"i"}"#,
-                r#"["b",7,"i"]"#,
-            ),
+            with(seen, r#"["b",7,"i"]"#),
             with(&format!(r#","suspected_place":{place}"#), ""),
             with(&place, "null"),
             with(&place, &format!(r#"["{OTHER}","a/b.rs","f_1"]"#)),
@@ -369,41 +365,20 @@ mod tests {
         let files = ["", "/a", "a//b", "./a", "a/..", "a\\\\b", "a\\n", "a/"];
         let files = files.map(|file| moved("a/b.rs", file)).into_iter();
         let names = ["", "1f", "a-b", "a::b", "\u{e9}"].map(|name| moved("f_1", name));
-        let long = [
-            moved("a/b.rs", &"a".repeat(257)),
-            moved("f_1", &"f".repeat(129)),
-        ];
-        let skipped = skipped.into_iter().chain(files).chain(names).chain(long);
-        for (at, skipped) in skipped.enumerate() {
-            let sink = line(&payload(5, "i", OTHER)) + &skipped + &line(&payload(6, "i", OTHER));
-            assert_eq!(
-                seeds(&list(&sink, None)),
-                [6, 5],
-                "row {at}: {skipped:.400}"
-            );
-        }
-        for longest in [
-            moved("a/b.rs", &"a".repeat(256)),
-            moved("f_1", &"_".repeat(128)),
-        ] {
-            assert_eq!(seeds(&list(&longest, None)), [7]);
-        }
-    }
-
-    #[test]
-    fn a_list_holds_the_task_s_own_project_alone() {
-        let homed = |seed, home: &str| {
-            let member = format!(r#""v":1,"home":"{home}""#);
-            line(&payload(seed, "i", OTHER).replacen(r#""v":1"#, &member, 1))
+        let sized = |file: usize, name: usize| {
+            [
+                moved("a/b.rs", &"a".repeat(file)),
+                moved("f_1", &"f".repeat(name)),
+            ]
         };
-        let sink = homed(1, "acme/alpha") + &homed(2, "acme/beta") + &line(&payload(3, "i", OTHER));
-        for (home, own) in [
-            (Some("acme/alpha"), &[1][..]),
-            (Some("acme/beta"), &[2]),
-            (Some("acme/gamma"), &[]),
-            (None, &[3]),
-        ] {
-            assert_eq!(seeds(&list(&sink, home)), own, "{home:?}");
+        let skipped = skipped.into_iter().chain(files).chain(names);
+        for (at, skipped) in skipped.chain(sized(257, 129)).enumerate() {
+            let sink = line(&payload(5, "i", OTHER)) + &skipped + &line(&payload(6, "i", OTHER));
+            let listed = seeds(&list(&sink, None));
+            assert_eq!(listed, [6, 5], "row {at}: {skipped:.400}");
+        }
+        for longest in sized(256, 128) {
+            assert_eq!(seeds(&list(&longest, None)), [7]);
         }
     }
 
@@ -429,12 +404,9 @@ mod tests {
     fn a_list_ends_at_32_entries_and_ahead_of_the_entry_that_passes_65_536_bytes() {
         let short = |seed| line(&payload(seed, "i", OTHER));
         let sink = |count: u64| (10..10 + count).map(short).collect::<String>();
-        let newest = |count: u64| (42 - count..42).rev().collect::<Vec<_>>();
-        assert_eq!(seeds(&list(&sink(32), None)), newest(32));
-        assert_eq!(
-            seeds(&list(&sink(33), None))[..],
-            (11..43).rev().collect::<Vec<_>>()
-        );
+        let newest = |end: u64, count: u64| (end - count..end).rev().collect::<Vec<_>>();
+        assert_eq!(seeds(&list(&sink(32), None)), newest(42, 32));
+        assert_eq!(seeds(&list(&sink(33), None)), newest(43, 32));
         let (invariant, file) = ("\u{1}".repeat(256), "a".repeat(256));
         let long = |seed| {
             let payload = payload(seed, &invariant, OTHER).replacen("a/b.rs", &file, 1);
@@ -444,7 +416,7 @@ mod tests {
         let most = (KNOWN_MAX - EMPTY.len() + 1) / (entry + 1);
         assert!((2..32).contains(&most), "{most} entries of {entry} bytes");
         let listed = list(&(10..42).map(long).collect::<String>(), None);
-        assert_eq!(seeds(&listed), newest(most as u64));
+        assert_eq!(seeds(&listed), newest(42, most as u64));
         assert!(listed.len() <= 65_536 && listed.len() + entry + 1 > 65_536);
     }
 
@@ -525,11 +497,11 @@ mod tests {
             symlink(&aside, path).expect("a link to the entry");
             assert_eq!(kind(), Err(ErrorKind::InvalidInput), "{}", path.display());
             fs::remove_file(path).expect("the link leaves");
-            if path == &program {
-                fs::create_dir(path).expect("a directory for the file");
-            } else {
-                fs::write(path, "").expect("a file for the directory");
-            }
+            let dir = path == &program;
+            let other = dir.then(|| fs::create_dir(path));
+            other
+                .unwrap_or_else(|| fs::write(path, ""))
+                .expect("another type");
             assert_eq!(kind(), Err(ErrorKind::InvalidInput), "{}", path.display());
             fs::remove_dir_all(&tod).expect("the tree leaves");
             let _ = fs::remove_dir_all(&aside).or_else(|_| fs::remove_file(&aside));

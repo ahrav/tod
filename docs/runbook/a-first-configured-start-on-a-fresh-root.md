@@ -99,6 +99,21 @@ which it does not do its work, and none that holds a secret. Leave out `/etc/ld.
 Where a session still lacks one, its line ends with `link` or `failed program=`, and the last words of point 10 can name
 the path.
 
+**The builds.** A session that investigates a reported failure is shown the source and the program of the failing build,
+by `docs/decisions/843-an-investigation-s-session-is-handed-the-print-the-known-fin.md`. The deployment places them, and
+the service makes, writes and removes nothing there. What places one: no line. Place none ahead of the first start, since
+point 1 asks that `<new>` hold no `var`. The place is `<new>/var/tod/builds/<binary>/`, where `<binary>` is the 64 small
+hexadecimal digits of the program's BLAKE3 hash, as `b3sum --no-names` prints them (not played). It holds two entries:
+
+- `tod-sim`, the program, a regular file and no link;
+- `source`, the tree that it was built from: `crates/`, `Cargo.toml` and `Cargo.lock` alone. It holds no link, no `sim/`, no
+  `fixtures/` and no `.git`, and no file of a name that the placed agent program reads as its own configuration.
+
+Another user than the service's owns `builds` and all below it, and the service's user can read it and not write it. Where
+an entry is absent, a link or of another type, the journal holds `tod serve: task <id>: no session is launched: Build(`
+with the kind at each grant of that task, and the next grant reads the place anew. A placed tree
+is about 21 MB, and it stays until the deployment removes it.
+
 **What a start will receive.** No line reads it whole: "The unit" in point 2 of `a-deploy-of-a-new-build.md` prints what the
 manager holds, without the text of a file. The deployment's record names what reads the values that a unit's next start
 receives, whatever file or drop-in sets them, and as the manager holds them: stop where it does not. Take that read on the

@@ -5,7 +5,7 @@ pub const CLIENT: &str = "/usr/bin/systemd-run";
 pub const MEMORY_MAX: u64 = 4 << 30;
 pub const TASKS_MAX: u32 = 256;
 pub const PLACE_MAX: u64 = 1 << 30;
-/// The share of one processor that a unit takes in each period of the quota, in percent.
+/// The most processor time that a unit takes in each period of the quota, in percent of one processor.
 pub const CPU_QUOTA: u32 = 200;
 
 /// The paths of the host's system that each unit shows. The manager passes over an absent path that stands behind `-`.

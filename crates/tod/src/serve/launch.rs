@@ -38,7 +38,7 @@ pub enum Unlaunched {
     ReadGrant,
     /// The stored report or its delivery does not give each part that an investigation is handed.
     Bundle,
-    /// The deployment placed no tree or no program of the failing build.
+    /// A path of the failing build is absent, a link or of another type.
     Build(ErrorKind),
     /// The reports sink did not open, was locked or did not read.
     Sink(ErrorKind),

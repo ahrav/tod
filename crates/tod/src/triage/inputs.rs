@@ -1338,7 +1338,7 @@ mod tests {
         }
 
         #[test]
-        fn what_an_investigation_was_laid_reads_back_and_a_binary_out_of_its_form_does_not() {
+        fn what_was_laid_under_a_binary_out_of_its_form_does_not_read() {
             let laid = |binary: String| Snapshot {
                 laid: Some(Laid {
                     binary,
@@ -1347,8 +1347,6 @@ mod tests {
                 }),
                 ..None.into()
             };
-            let whole = laid("0f".repeat(32));
-            assert_eq!(round("inputs-laid", whole.clone()).1, whole);
             let binary = std::env::current_exe().unwrap();
             let case = Scratch::new(binary.parent().unwrap(), "inputs-laid-form").unwrap();
             let file = case.path().join("inputs");

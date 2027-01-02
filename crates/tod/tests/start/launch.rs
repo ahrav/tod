@@ -159,12 +159,19 @@ fn serves(payload: &str) -> Serves {
     }
 }
 
-fn stand((records, blobs): &Stores, (task, draw): (TaskId, u128), payload: &str, serves: Serves) {
+fn stand(stores: &Stores, (task, draw): (TaskId, u128), payload: &str, serves: Serves) {
+    let row = Task::new(task, serves, scope(), CompartmentId::of(scope()), AT);
+    put(&stores.0, Record::Task(row));
+    pend(stores, (task, draw), payload, EventStatus::Pending);
+}
+
+fn pend(
+    (records, blobs): &Stores,
+    (task, draw): (TaskId, u128),
+    payload: &str,
+    status: EventStatus,
+) {
     let (scope, home) = (scope(), CompartmentId::of(scope()));
-    put(
-        records,
-        Record::Task(Task::new(task, serves, scope, home, AT)),
-    );
     let hash = blobs.put(home, payload.as_bytes()).expect("a stored blob");
     let source = SourceId::new("triage").expect("a source");
     let key = DeliveryKey::new(&format!("d-{draw}")).expect("a key");
@@ -172,7 +179,7 @@ fn stand((records, blobs): &Stores, (task, draw): (TaskId, u128), payload: &str,
     let kind = EventKind::new("feed.dst").expect("a kind");
     let event = EventId::mint(AT, draw).expect("a time inside the id range");
     let mut event = Event::new(event, key, kind, hash, scope, home, AT);
-    event.task = Some(task);
+    (event.task, event.status) = (Some(task), status);
     put(records, Record::Event(event));
 }
 
