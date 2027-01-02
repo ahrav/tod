@@ -325,15 +325,14 @@ mod tests {
         );
         let family = InMemoryPorts::new(7);
         drop(family.worker());
-        let drawn = family.worker();
-        let _second_draw = drawn.ports().entropy.next_u128();
-        drop(drawn);
-        let third = InMemoryEntropy::new(7_u64.wrapping_add(stride.wrapping_mul(3)));
-        assert_eq!(
-            family.worker().ports().entropy.next_u128(),
-            third.next_u128(),
-            "worker 3 behind two dropped ones, the first undrawn and the second drawn from"
-        );
+        for n in [2, 3] {
+            let expected = InMemoryEntropy::new(7_u64.wrapping_add(stride.wrapping_mul(n)));
+            assert_eq!(
+                family.worker().ports().entropy.next_u128(),
+                expected.next_u128(),
+                "worker {n} behind dropped ones: worker 1 drew nothing, worker 2 drew once"
+            );
+        }
     }
 
     #[test]
@@ -391,14 +390,29 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "a worker of the in-memory ports takes at most 2^31 draws")]
     fn a_draw_past_the_streams_bound_panics() {
         let mut first = InMemoryPorts::new(7);
+        let drawn = MAX_WORKER_DRAWS - 1;
         first.entropy = Arc::new(WorkerEntropy {
-            stream: InMemoryEntropy::new(7),
-            draws: AtomicU64::new(MAX_WORKER_DRAWS),
+            stream: InMemoryEntropy::new(
+                7_u64.wrapping_add(drawn.wrapping_mul(2).wrapping_mul(SPLIT_MIX_INCREMENT)),
+            ),
+            draws: AtomicU64::new(drawn),
         });
-        let _past = first.ports().entropy.next_u128();
+        let _next_first_draw = first.worker().ports().entropy.next_u128();
+        let entropy = first.ports().entropy;
+        let _last = entropy.next_u128();
+        let past = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entropy.next_u128()))
+            .expect_err("the draw behind the last one panics");
+        let text = past
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| past.downcast_ref::<String>().map(String::as_str))
+            .expect("a panic message");
+        assert!(
+            text.starts_with("a worker of the in-memory ports takes at most 2^31 draws"),
+            "the panic names the worker's bound: {text}"
+        );
     }
 
     #[test]

@@ -626,10 +626,17 @@ mod tests {
             (None, None, None)
         );
         let seventh = Position::new(7).unwrap();
-        let moved = IntakeHealth::new(HealthState::Quiet, seventh, 3);
-        assert_eq!(
-            (moved.state, moved.position, moved.pending),
-            (HealthState::Quiet, seventh, 3)
-        );
+        for pending in [0, 3] {
+            let expected = IntakeHealth {
+                state: HealthState::Quiet,
+                position: seventh,
+                checked_at: None,
+                last_failure: None,
+                pending,
+                oldest_pending_at: None,
+            };
+            let moved = IntakeHealth::new(HealthState::Quiet, seventh, pending);
+            assert_eq!(moved, expected);
+        }
     }
 }

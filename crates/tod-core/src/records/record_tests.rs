@@ -41,10 +41,7 @@ fn granting() -> Authority {
 fn scope_builds_empty_and_full() {
     let (_, compartment, created_at) = common();
     let id = ScopeId::mint(at(1), 7).unwrap();
-    let elsewhere = CompartmentId::of(ScopeId::mint(at(1), 3).unwrap());
-    let authority = Authority::empty()
-        .with_read(elsewhere)
-        .with_publish(DestinationId::new("tracker").unwrap());
+    let authority = granting();
     let budget = Budget::capped_at(Cost::from_billionths(5));
     let mut scope = Scope::new(id, authority.clone(), budget, compartment, created_at);
     let expected = Scope {
@@ -68,20 +65,8 @@ fn scope_builds_empty_and_full() {
     let bare = Scope::new(id, Authority::empty(), budget, compartment, created_at);
     assert_eq!(bare.authority, Authority::empty());
     let bare_expected = Scope {
-        id,
-        parent: None,
-        goal_version: GoalVersion::INITIAL,
         authority: Authority::empty(),
-        budget,
-        name: ScopeName::of(id),
-        aliases: AliasSet::empty(),
-        purpose: None,
-        state: ScopeState::Active,
-        paused_at: None,
-        scope: id,
-        compartment,
-        created_at,
-        schema_version: SchemaVersion::INITIAL,
+        ..expected
     };
     assert_eq!(bare, bare_expected);
     let parent = ScopeId::mint(at(0), 9).unwrap();
@@ -295,21 +280,8 @@ fn task_builds_empty_and_full() {
     assert!(task.is_well_formed());
     let for_goal = Task::new(task_id(), Serves::Goal, scope, compartment, created_at);
     let for_goal_expected = Task {
-        id: task_id(),
-        parent_task: None,
         serves: Serves::Goal,
-        lease_holder: None,
-        fencing_token: FencingToken::INITIAL,
-        state: TaskState::Pending,
-        lease_expires_at: None,
-        exposed: false,
-        read_private: false,
-        woken: false,
-        grants_since_step: 0,
-        scope,
-        compartment,
-        created_at,
-        schema_version: SchemaVersion::INITIAL,
+        ..expected
     };
     assert_eq!(for_goal, for_goal_expected);
 }
@@ -683,24 +655,23 @@ fn source_cursor_builds_empty_and_full() {
         at(150),
         PortError::new(PortErrorKind::Unavailable, "timed out"),
     );
-    let filled = SourceCursor {
-        source: SourceId::new("ci").unwrap(),
-        position: Position::START,
+    let mut filled = SourceCursor {
         checked_at: Some(at(140)),
         last_failure: Some(last_failure.clone()),
-        stale_after_ms: 45_000,
-        pending_after_ms: 60_000,
-        pending_alert_at: None,
-        scope,
-        compartment,
-        created_at,
-        schema_version: SchemaVersion::INITIAL,
+        ..expected.clone()
     };
     cursor.checked_at = Some(at(140));
+    assert_ne!(cursor, expected, "checked_at alone differs");
+    let checked = cursor.clone();
     cursor.last_failure = Some(last_failure.clone());
+    assert_ne!(cursor, checked, "last_failure alone differs");
     assert_eq!(cursor.checked_at, Some(at(140)));
     assert_eq!(cursor.last_failure, Some(last_failure));
     assert_ne!(cursor, expected);
+    assert_eq!(cursor, filled);
+    cursor.pending_alert_at = Some(at(160));
+    assert_ne!(cursor, filled, "pending_alert_at alone differs");
+    filled.pending_alert_at = Some(at(160));
     assert_eq!(cursor, filled);
 }
 
@@ -726,19 +697,17 @@ fn note_builds_empty_and_full() {
         Key::Note(NoteId::mint(at(10), 2).unwrap()),
     ];
     note.subjects = vec![subject(8)];
+    assert_ne!(note, expected, "subjects alone differ");
+    let with_subjects = note.clone();
     note.sources = sources.clone();
+    assert_ne!(note, with_subjects, "sources alone differ");
     assert_eq!(note.subjects, [subject(8)]);
     assert_eq!(note.sources, sources);
     assert_ne!(note, expected);
     let filled = Note {
-        id,
         subjects: vec![subject(8)],
         sources,
-        body,
-        scope,
-        compartment,
-        created_at,
-        schema_version: SchemaVersion::INITIAL,
+        ..expected
     };
     assert_eq!(note, filled);
 }

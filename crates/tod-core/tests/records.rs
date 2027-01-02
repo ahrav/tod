@@ -79,34 +79,30 @@ mod records {
     ];
 
     fn core_sources() -> Vec<(PathBuf, String)> {
-        fn walk(dir: &Path, found: &mut Vec<(PathBuf, String)>) {
-            let entries = std::fs::read_dir(dir)
-                .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
-                .unwrap_or_else(|error| panic!("{} is not listed: {error}", dir.display()));
-            for entry in entries {
-                let path = entry.path();
-                let kind = entry.file_type().unwrap_or_else(|error| {
-                    panic!("the kind of {} is not read: {error}", path.display())
-                });
-                assert!(
-                    kind.is_dir() || kind.is_file(),
-                    "{} is neither a file nor a directory: {kind:?}",
-                    path.display()
-                );
-                if kind.is_dir() {
-                    walk(&path, found);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    let text = std::fs::read_to_string(&path)
-                        .unwrap_or_else(|error| panic!("{} is not read: {error}", path.display()));
-                    found.push((path, text));
+        let mut found = Vec::new();
+        let mut waiting = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(path) = waiting.pop() {
+            let kind = std::fs::symlink_metadata(&path)
+                .unwrap_or_else(|error| panic!("the kind of {path:?} is not read: {error}"))
+                .file_type();
+            assert!(
+                kind.is_dir() || kind.is_file(),
+                "{path:?} is neither a file nor a directory: {kind:?}"
+            );
+            if kind.is_dir() {
+                let entries = std::fs::read_dir(&path)
+                    .unwrap_or_else(|error| panic!("{path:?} is not listed: {error}"));
+                for entry in entries {
+                    let entry =
+                        entry.unwrap_or_else(|error| panic!("{path:?} is not listed: {error}"));
+                    waiting.push(entry.path());
                 }
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|error| panic!("{path:?} is not read: {error}"));
+                found.push((path, text));
             }
         }
-        let mut found = Vec::new();
-        walk(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut found,
-        );
         found
     }
 
@@ -124,8 +120,7 @@ mod records {
                 for forbidden in FORBIDDEN {
                     assert!(
                         !line.contains(forbidden),
-                        "{}:{} spells {forbidden}",
-                        path.display(),
+                        "{path:?}:{} spells {forbidden}",
                         number + 1
                     );
                 }
