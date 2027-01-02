@@ -250,11 +250,12 @@ impl Worker {
     /// `settle_due_page` attempts timeout settlement for a due, unmatched wait only when each noted source present in
     /// `reached` has reached or passed the position that `reached_note` noted for the wait. When `last_positions` returns
     /// `Err`, `settle_due_page` skips timeout settlement for that call. At each due row, `settle_due_page` first removes a
-    /// note whose `due` differs from the wait's `deadline`, so `reached_note` notes the wait's sources anew. While
-    /// `every_source_read` returns `false`, `settle_due_page` attempts timeout settlement only when `now` is at or past
-    /// `deadline` plus `LEASE_TERM_MS`, or at the last millisecond of a `Timestamp` where that sum passes it. See
-    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md`,
-    /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md` and
+    /// note whose `due` differs from the wait's `deadline`, so `reached_note` notes the wait's sources anew. See
+    /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` and
+    /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
+    /// While `every_source_read` returns `false`, `settle_due_page` attempts timeout settlement only when `now` is at or past
+    /// `deadline` plus `LEASE_TERM_MS`, or at the last millisecond of a `Timestamp` where that sum passes it, and hands
+    /// `settle_event` the `deadline` that it listed. See
     /// `docs/decisions/771-a-due-wait-beside-an-unread-source-stays-open-for-one-lease.md`.
     fn settle_due_page(
         &mut self,
@@ -267,6 +268,7 @@ impl Worker {
         let now = self.kernel.now()?;
         let rows = rows_due(&self.kernel, index, now, self.due_after.as_ref(), page)?;
         let last = rows.len() < page.get();
+        let every_read = self.every_source_read();
         let mut asked = None;
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
@@ -289,18 +291,21 @@ impl Worker {
                     Ok(Some((found, _))) if deferred.iter().any(|event| event.id == found.id) => {}
                     Ok(hit) => {
                         let result = hit.map(|(e, _)| {
-                            settle(&self.kernel, id, Settlement::Completion(e.id), done)
+                            settle(&self.kernel, id, Settlement::Completion(e.id), None, done)
                         });
                         let unmatched = matches!(
                             result,
                             None | Some(Err(NotFound(_) | NotCorrelated | WrongTask))
                         );
                         let end = wait.deadline.as_millis().saturating_add(LEASE_TERM_MS);
-                        if unmatched
+                        let listed = due.filter(|_| !every_read);
+                        // `reached_note` notes the sources in `reached` also for a wait that `end` holds `Open`.
+                        let reached = unmatched
                             && !skip
-                            && self.reached_note(id, &mut asked)
-                            && (self.every_source_read() || now.as_millis() >= end)
-                            && settle(&self.kernel, id, Settlement::Timeout, done).is_ok()
+                            && (self.reached.is_empty() || self.reached_note(id, &mut asked));
+                        if reached
+                            && (every_read || now.as_millis() >= end)
+                            && settle(&self.kernel, id, Settlement::Timeout, listed, done).is_ok()
                         {
                             self.noted.remove(&id);
                         }
@@ -494,7 +499,7 @@ fn take_event(kernel: &Kernel, event: &PendingEvent, done: &mut TakeIn) -> Optio
         Err(_) => return None,
     }
     let id = event.correlation_id?;
-    let answer = settle(kernel, id, Settlement::Completion(event.id), done);
+    let answer = settle(kernel, id, Settlement::Completion(event.id), None, done);
     matches!(answer, Err(Contended | Unavailable | PayloadMissing)).then_some(id)
 }
 
@@ -514,12 +519,13 @@ fn settle(
     kernel: &Kernel,
     id: CorrelationId,
     settlement: Settlement,
+    listed: Option<Timestamp>,
     done: &mut TakeIn,
 ) -> Result<SettleOutcome, KernelError> {
     if matches!(settlement, Settlement::Completion(_)) {
         done.offered += 1;
     }
-    let settled = kernel.settle_event(id, settlement);
+    let settled = kernel.settle_event(id, settlement, listed);
     if let (Err(PayloadMissing), Settlement::Completion(event)) = (&settled, settlement) {
         lose(done, Key::Event(event));
     }
@@ -694,6 +700,8 @@ mod tests {
         let last = wired
             .intake()
             .push(&source, Arrival::new(key, kind, vec![], vec![]));
+        let walked = worker.settle_due_page(&[], None, &mut TakeIn::default());
+        assert_eq!((walked, worker.noted.len()), (Ok(()), 1), "no source read");
         for (reached, expected) in [
             (Position::START, (WaitState::Open, 2)),
             (last, (WaitState::TimedOut, 1)),

@@ -677,36 +677,6 @@ fn next_draw(fx: &Fixture) -> u128 {
     fx.own.ports().entropy.next_u128()
 }
 
-/// Beside an unread source, every due page holds each wait `Open` to `LEASE_TERM_MS` past its deadline and walks on.
-#[test]
-fn each_due_page_beside_an_unread_source_holds_a_wait_to_its_own_end_and_the_walk_goes_on() {
-    let mut fx = Fixture::new(limits(200, LONG, 31), 0, &["side"]);
-    let parked = |due: u64| {
-        let (lease, awaited) = (fx.rig.leased_task(&due.to_string()), fx.rig.correlation());
-        let waits = vec![wait_on(awaited, START + due)];
-        let park = tod_core::verbs::Step::new(vec![], waits, vec![], StepEnd::Park);
-        fx.rig.kernel.commit_step(&lease, park).unwrap();
-        awaited
-    };
-    let first = parked(1_000);
-    let later: Vec<_> = (20_000..20_031).map(parked).collect();
-    for stray in 0..31 {
-        let stray = arrival(&format!("stray-{stray}")).with_correlation_id(fx.rig.correlation());
-        fx.rig.ports.intake().push(&fx.rig.source, stray);
-    }
-    fx.at(1_000 + LEASE_TERM_MS);
-    let side = SourceId::new("side").unwrap();
-    fx.rig.ports.intake().fail_next_reads(&side, 3);
-    fx.did();
-    let rows = [(); 2].map(|()| {
-        fx.worker.take_in();
-        fx.clocked.wait_index_reads.swap(0, Ordering::SeqCst)
-    });
-    let open = |id: &&CorrelationId| fx.rig.wait(**id).state == WaitState::Open;
-    let read = (fx.rig.wait(first).state, later.iter().filter(open).count());
-    assert_eq!((read, rows[1]), ((WaitState::TimedOut, 31), 1));
-}
-
 mod acceptance {
     mod p5 {
         use super::super::*;
@@ -8771,6 +8741,7 @@ mod acceptance {
 
             #[test]
             fn a_due_wait_beside_an_unread_source_times_out_with_no_call_of_last() {
+                use WaitState::{Open, TimedOut};
                 let ends = ["a failed read", "a refused head", "an invalid commit"];
                 for (noted, end) in ends.map(|end| [(false, end), (true, end)]).concat() {
                     let what = format!("noted ahead: {noted}, {end}");
@@ -8782,22 +8753,22 @@ mod acceptance {
                         fx.did();
                         assert_eq!(fx.rig.wait(awaited).state, WaitState::Open, "{what}");
                     }
-                    let due = fx.now() - START;
-                    for (past, state) in [(29_999, WaitState::Open), (30_000, WaitState::TimedOut)]
-                    {
-                        fx.at(due + past);
-                        let (source, spool) = (&fx.rig.source, fx.rig.ports.intake());
-                        match end {
-                            "a failed read" => spool.fail_next_reads(source, 1),
-                            "a refused head" => {
-                                spool.push(source, oversized(&fx, "refused"));
-                            }
-                            "an invalid commit" => {
-                                fx.clocked.refuse_commit.store(true, Ordering::SeqCst);
-                            }
-                            other => panic!("no plant stands for {other}"),
+                    let (source, spool) = (&fx.rig.source, fx.rig.ports.intake());
+                    match end {
+                        "a failed read" => spool.fail_next_reads(source, 3),
+                        "a refused head" => {
+                            spool.push(source, oversized(&fx, "refused"));
                         }
-                        super::arrive(&fx, "answer", awaited);
+                        "an invalid commit" => {}
+                        other => panic!("no plant stands for {other}"),
+                    }
+                    super::arrive(&fx, "answer", awaited);
+                    let due = fx.now() - START;
+                    for (past, state) in [(1, Open), (29_999, Open), (30_000, TimedOut)] {
+                        fx.at(due + past);
+                        fx.clocked
+                            .refuse_commit
+                            .store(end == ends[2], Ordering::SeqCst);
                         fx.did();
                         let asked = intake.lasts.load(Ordering::SeqCst);
                         let read = (fx.rig.wait(awaited).state, asked);
@@ -10037,8 +10008,7 @@ mod acceptance {
                 let awaited = due_wait(&fx);
                 push(&fx, "seen", 100);
                 super::arrive(&fx, "answer", awaited);
-                // `settle_due_page` attempts this wait's timeout beside the failed read only from `LEASE_TERM_MS` past its
-                // deadline on, and the conflicts of `contend` refuse that attempt.
+                // `settle_due_page` attempts a timeout beside a failed read from `LEASE_TERM_MS` past the deadline on.
                 fx.at(fx.now() - START + LEASE_TERM_MS);
                 fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
                 super::contend(&fx, fx.rig.wait(awaited).task);
@@ -10117,10 +10087,35 @@ mod acceptance {
             }
 
             #[test]
+            fn an_answer_outlasts_a_read_that_fails_behind_the_first_due_page_of_its_pass() {
+                let (mut fx, intake) = counted_over(&["side"]);
+                let (source, side) = (fx.rig.source.clone(), SourceId::new("side").unwrap());
+                first_seen(&mut fx, &source);
+                first_seen(&mut fx, &side);
+                let awaited = due_wait(&fx);
+                repeats(&fx, &source, 30);
+                super::arrive(&fx, "answer", awaited);
+                repeats(&fx, &side, 30);
+                fx.rig.ports.intake().push(&side, arrival("new"));
+                let (peer, failing) = (fx.rig.ports.worker(), source.clone());
+                let fail = move || peer.intake().fail_next_reads(&failing, 1);
+                *locked(&intake.at_last) = Some(Box::new(fail));
+                fx.clocked.wait_index_reads.store(0, Ordering::SeqCst);
+                fx.did();
+                let pages = fx.clocked.wait_index_reads.load(Ordering::SeqCst);
+                let health = fx.rig.kernel.intake_health(&source).unwrap().state;
+                let read = (fx.rig.wait(awaited).state, pages, health);
+                assert_eq!(read, (WaitState::Open, 2, HealthState::Unreadable));
+                fx.worker.take_in();
+                assert_eq!(fx.rig.wait(awaited).state, WaitState::Completed);
+            }
+
+            #[test]
             fn a_wait_beside_an_unread_source_is_timed_out_by_the_note_of_the_read_one() {
                 use WaitState::{Open, TimedOut};
-                for (backlog, at_the_end) in [(30, TimedOut), (200, Open)] {
-                    let (mut fx, _) = counted_over(&["side"]);
+                let legs = [(30, 0, TimedOut), (200, 0, Open), (30, 1, Open)];
+                for (backlog, failing, at_the_end) in legs {
+                    let (mut fx, intake) = counted_over(&["side"]);
                     let side = SourceId::new("side").unwrap();
                     handled(&mut fx, "seen");
                     let awaited = due_wait(&fx);
@@ -10130,33 +10125,95 @@ mod acceptance {
                         push(&fx, "seen", if past == 1 { backlog } else { 200 });
                         fx.at(due + past);
                         fx.rig.ports.intake().fail_next_reads(&side, 1);
+                        let failing = if past == LEASE_TERM_MS { failing } else { 0 };
+                        intake.fail_lasts.store(failing, Ordering::SeqCst);
                         fx.did();
+                        assert_eq!(intake.fail_lasts.load(Ordering::SeqCst), 0);
                         fx.rig.wait(awaited).state
                     });
                     let expected = [Open, Open, at_the_end, TimedOut];
                     let what = "unread at the start of the first due pass";
-                    assert_eq!(read, expected, "{backlog} {what}");
+                    assert_eq!(read, expected, "{backlog} {what}, failed calls: {failing}");
                 }
             }
 
             #[test]
-            fn a_stored_completion_settles_its_wait_behind_a_row_that_an_unread_source_bars() {
-                let (mut fx, _) = counted();
-                let (_, barred) = waiting(&fx, "barred", 1_000);
-                let (_, answered) = waiting(&fx, "answered", 1_001);
+            fn each_due_page_beside_an_unread_source_holds_a_wait_to_its_own_end_and_walks_on() {
+                let mut fx = Fixture::new(limits(200, LONG, 31), 0, &["side"]);
+                let parked = |due: u64| waiting(&fx, &due.to_string(), due).1;
+                let first = parked(1_000);
+                let later: Vec<_> = (20_000..20_031).map(parked).collect();
+                (0..31).for_each(|n| super::push_unmatched(&fx, n));
+                fx.at(1_000 + LEASE_TERM_MS);
                 let side = SourceId::new("side").unwrap();
-                let (compartment, at) = (CompartmentId::of(fx.rig.scope), fx.rig.at());
-                let cursor =
-                    SourceCursor::new(side.clone(), STALE_AFTER_MS, fx.rig.scope, compartment, at);
-                fx.rig.put(Record::SourceCursor(cursor));
-                let done = arrival("done").with_correlation_id(answered);
-                fx.rig.ports.intake().push(&side, done);
-                assert_eq!(fx.rig.kernel.intake(&side, 8).unwrap().stored.len(), 1);
-                fx.at(fx.now() - START + 1_001);
-                fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+                fx.rig.ports.intake().fail_next_reads(&side, 3);
                 fx.did();
-                let read = [barred, answered].map(|awaited| fx.rig.wait(awaited).state);
-                assert_eq!(read, [WaitState::Open, WaitState::Completed]);
+                fx.clocked.wait_index_reads.store(0, Ordering::SeqCst);
+                let rows = [(); 2].map(|()| {
+                    fx.worker.take_in();
+                    fx.clocked.wait_index_reads.swap(0, Ordering::SeqCst)
+                });
+                let open = |id: &&CorrelationId| fx.rig.wait(**id).state == WaitState::Open;
+                let read = (fx.rig.wait(first).state, later.iter().filter(open).count());
+                assert_eq!((read, rows), ((WaitState::TimedOut, 31), [31, 1]));
+            }
+
+            #[test]
+            fn a_stored_completion_settles_its_wait_behind_a_row_that_an_unread_source_bars() {
+                use WaitState::{Completed, Open};
+                for (page, first) in [(64, [Open, Completed]), (1, [Open; 2])] {
+                    let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                    let other = fx.rig.leased_task("other").task;
+                    let (_, barred) = waiting(&fx, "barred", 1_000);
+                    let (_, answered) = waiting(&fx, "answered", 1_001);
+                    let side = SourceId::new("side").unwrap();
+                    let (home, at) = (CompartmentId::of(fx.rig.scope), fx.rig.at());
+                    let cursor =
+                        SourceCursor::new(side.clone(), STALE_AFTER_MS, fx.rig.scope, home, at);
+                    fx.rig.put(Record::SourceCursor(cursor));
+                    let done = |key, wait| arrival(key).with_correlation_id(wait);
+                    fx.rig.ports.intake().push(&side, done("refused", barred));
+                    fx.rig.ports.intake().push(&side, done("done", answered));
+                    let stored = fx.rig.kernel.intake(&side, 8).unwrap().stored;
+                    let mut moved = fx.rig.event(stored[0]);
+                    moved.task = Some(other);
+                    fx.store
+                        .before_get(Key::Wait(barred), peer_put(&fx.rig, Record::Event(moved)));
+                    super::arrive(&fx, "answer", barred);
+                    fx.at(1_001);
+                    fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 2);
+                    let (mut offered, mut read) = (0, Vec::new());
+                    for _ in 0..3 {
+                        offered += fx.worker.take_in().offered;
+                        read.push([barred, answered].map(|awaited| fx.rig.wait(awaited).state));
+                    }
+                    assert_eq!(read, [first, [Open, Completed], [Completed; 2]], "{page}");
+                    assert_eq!((offered, fx.store.ran().before_get), (3, 1), "{page}");
+                }
+            }
+
+            #[test]
+            fn a_deadline_moved_behind_its_listing_keeps_its_own_term_beside_an_unread_source() {
+                let read = [false, true].map(|at_commit| {
+                    let (mut fx, _) = counted();
+                    let awaited = due_wait(&fx);
+                    super::arrive(&fx, "answer", awaited);
+                    fx.at(fx.now() - START + LEASE_TERM_MS);
+                    let mut moved = fx.rig.wait(awaited);
+                    moved.deadline = Timestamp::from_millis(fx.now());
+                    let (store, moves) = (fx.store.clone(), peer_put(&fx.rig, Record::Wait(moved)));
+                    fx.store.before_get(Key::Wait(awaited), move || {
+                        if at_commit {
+                            store.before_commit(moves);
+                        } else {
+                            moves();
+                        }
+                    });
+                    fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+                    states(&mut fx, awaited, 2)
+                });
+                let expected = [WaitState::Open, WaitState::Completed];
+                assert_eq!(read, [expected; 2], "behind the listing, at the commit");
             }
 
             #[test]
@@ -10164,7 +10221,7 @@ mod acceptance {
                 let last = u64::MAX - START;
                 for (deadline, end) in [(1_000, 1_000 + LEASE_TERM_MS), (last - 1, last)] {
                     let (mut fx, _) = counted();
-                    let (_, awaited) = waiting(&fx, "parked", deadline);
+                    let parked = ["one", "two"].map(|key| waiting(&fx, key, deadline).1);
                     let read = [end - 1, end].map(|now| {
                         fx.at(now);
                         fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
@@ -10181,9 +10238,9 @@ mod acceptance {
                             .after_read(move || first.after_read(behind_due_page));
                         fx.worker.take_in();
                         assert_eq!(fx.now(), end, "the clock passes the end in each take-in");
-                        fx.rig.wait(awaited).state
+                        parked.map(|awaited| fx.rig.wait(awaited).state)
                     });
-                    let expected = [WaitState::Open, WaitState::TimedOut];
+                    let expected = [[WaitState::Open; 2], [WaitState::TimedOut; 2]];
                     assert_eq!(read, expected, "a deadline {deadline} ms on");
                 }
             }
@@ -10208,7 +10265,7 @@ mod acceptance {
                 answer: u64,
             }
 
-            fn swept(seed: u64) -> (Vec<(u64, CorrelationId)>, usize) {
+            fn swept(seed: u64) -> (Vec<(u64, CorrelationId)>, [usize; 2]) {
                 let (mut fx, intake, _) = counted_missing(&[]);
                 let mut draws = Draws((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 let source = fx.rig.source.clone();
@@ -10227,7 +10284,7 @@ mod acceptance {
                     });
                 }
                 let (mut lost, mut keys, mut idle, mut pushed) = (Vec::new(), Vec::new(), 0, 0);
-                let mut held = 0;
+                let (mut held, mut barred) = (0, 0);
                 for pass in 0.. {
                     assert!(pass < 5_000, "seed {seed}: the worker comes to rest");
                     fx.at(fx.now() - START + draws.below(500));
@@ -10249,6 +10306,8 @@ mod acceptance {
                         }
                         match draws.below(12) {
                             0 => {
+                                let ends = waits.iter().map(|wait| wait.deadline + LEASE_TERM_MS);
+                                assert!(ends.min() > Some(fx.now()), "seed {seed}: in each term");
                                 fx.rig.ports.intake().fail_next_reads(&source, 1);
                                 unread = true;
                             }
@@ -10258,13 +10317,16 @@ mod acceptance {
                         }
                     }
                     let asked = intake.lasts.load(Ordering::SeqCst);
+                    let reads = intake.reads.load(Ordering::SeqCst);
                     let at_rest = fx.did() == PassKind::Idle && fx.now() >= pushed + 65_000;
                     let asked = intake.lasts.load(Ordering::SeqCst) > asked;
+                    let failed = unread && intake.reads.load(Ordering::SeqCst) > reads;
                     fx.rig.ports.intake().fail_next_reads(&source, 0);
                     for wait in waits.iter_mut().filter(|wait| wait.early) {
                         let state = fx.rig.wait(wait.awaited).state;
                         let due = fx.now() >= wait.deadline && position(&fx) < wait.answer;
                         held += usize::from(asked && !unread && due && state == WaitState::Open);
+                        barred += usize::from(failed && due && state == WaitState::Open);
                         if state == WaitState::TimedOut {
                             wait.early = false;
                             lost.push((seed, wait.awaited));
@@ -10294,7 +10356,7 @@ mod acceptance {
                         wait.awaited
                     );
                 }
-                (lost, held)
+                (lost, [held, barred])
             }
 
             #[test]
@@ -10302,8 +10364,10 @@ mod acceptance {
                 let (lost, held): (Vec<_>, Vec<_>) = (0..16).map(swept).unzip();
                 let lost = lost.concat();
                 assert_eq!(lost, [], "{} waits lost, each with its seed", lost.len());
-                let held: usize = held.iter().sum();
+                let [held, barred] =
+                    [0, 1].map(|at| held.iter().map(|held| held[at]).sum::<usize>());
                 assert!(held > 0, "a due wait is held for its unread answer");
+                assert!(barred > 0, "a due wait is held behind a failed read");
             }
 
             #[test]

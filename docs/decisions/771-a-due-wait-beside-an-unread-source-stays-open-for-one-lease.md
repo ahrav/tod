@@ -7,33 +7,39 @@ held no wait, so one failed read could store the timeout of a wait whose answer 
 
 1. *The bar.* `settle_due_page` in `crates/tod-kernel/src/worker/inbox.rs` stores no timeout of a due wait where a source of
    the worker is unread in the pass and the time is less than `LEASE_TERM_MS`, 30,000 ms, past the wait's deadline. The time
-   is the one reading of the store's clock that listed the page, so the bar makes no port call, while the walk of open calls
-   behind it can make its landed calls for a row still open. Where that end passes the last millisecond of a `Timestamp`, the
-   end is that millisecond. The rule is the same for each of the three kinds, at a first due sight and for a noted wait. The
-   bar judges the deadline that the page listed, which no verb of the kernel changes and only a direct write to the store moves.
+   is the one reading of the store's clock that listed the page, so the bar makes no port call. A wait that it keeps open can be
+   searched again at a later due page, with calls of `last`, and the walk of open calls can make its landed calls for it. Where
+   that end passes the last millisecond of a `Timestamp`, the end is that millisecond. The rule is the same for each of the
+   three kinds, at a first due sight and for a noted wait. Each attempt of a timeout beside an unread source compares the
+   deadline that the page listed with the one that it loads and, where the two differ, leaves the wait for a fresh due sight.
+   No verb of the kernel moves a deadline; a direct write to the store can.
 2. *Why it ends.* A source that stays unread may not hold a task for ever. From the end on, entry 480 decides alone.
 3. *What stays.* A stored completion settles its wait, the walk goes on to the next row, and the sources that were read are
-   noted as before, so a later append at one of them lengthens no hold. A pass that read every source, the notes and their
-   bound, a failed `last`, the walk of open calls and the waking pass keep their rules. The last two ask for every source
-   already (entries 492 and 501), and the due walk that each names behind a source that does not read now waits for the end.
+   noted as before, so a later append at one of them lengthens no hold. Where no source was read the wait gets no note. A pass
+   that read every source, the notes' bound, a failed `last`, the walk of open calls and the waking pass keep their rules. The
+   last two ask for every source already (entries 492 and 501), and the due walk that each names behind a source that does not
+   read now waits for the end.
 
 ## The sentences of entry 480 that end
 
+Beside an unread source each of these now holds only from the end of the bar on. From there a due sight of the wait permits the
+timeout, behind the note, the search and the settlement as before, and a later page can put that sight off.
+
 - Limit (a): "A wait whose pass meets a failed read of the take-in is timed out as before, where no other source holds it: 21
-  of the sweep's 2,219 waits, with one source." Now that holds from the end of the bar on.
-- Limit (a): "A source that never reads joins no note, so its wait is timed out behind a take that ends unread." Now behind
-  the first such take whose due page is read at the end of the bar or later.
-- "A due wait's timeout is stored once each source that is not unread has reached the position that `last` answered for it at
-  the wait's first due sight at which that source was not unread. Where every source is unread it is stored as before." Beside
-  an unread source both now hold only from the end of the bar on, also where each other source has reached that position.
-- "A source whose take ended unread holds no wait at that sight, and it does not release a wait that another source holds."
-  Now it holds each due wait until the end of the bar, and its second half stands.
-- "3. *At a due sight* the timeout is stored where every source is unread or has reached its noted position." Now an unread
-  source also needs the end of the bar.
+  of the sweep's 2,219 waits, with one source. A source that never reads joins no note, so its wait is timed out behind a take
+  that ends unread."
+- The rule: "A due wait's timeout is stored once each source that is not unread has reached the position that `last` answered
+  for it at the wait's first due sight at which that source was not unread. Where every source is unread it is stored as
+  before. A source whose take ended unread holds no wait at that sight, and it does not release a wait that another source
+  holds." Its last half stands. And: "3. *At a due sight* the timeout is stored where every source is unread or has reached its
+  noted position."
 - Limit (d): "The kernel builds no chunk that a store in contract answers with `Invalid`, so behind that error the timeout is
-  stored as before where no other source holds the wait (case N3)." Now from the end of the bar on, as case N3 reads it.
-- In its line on entry 276: "Now a due deadline is settled at the take-in at which each source that is not unread has reached
-  the wait's note." With another source unread there, it is now settled only from the end of the bar on.
+  stored as before where no other source holds the wait (case N3)." In limits (c) and (h): "the timeout is stored in pass
+  ceil((U - 30) / 64) + 1" and "times it out once its take has reached the old spool's noted position".
+- In its lines on entries 82, 276 and 288: "Now it permits one once the takes have reached the wait's note." "Now it times out
+  there once the takes have reached its note." "Now it permits it once the takes have reached the wait's note." "Now a due
+  deadline is settled at the take-in at which each source that is not unread has reached the wait's note." "Now it times the
+  call out there once the takes have reached the wait's note."
 - The cases: N9 begins at the end of the bar, and N1 counts the waits lost in a pass with an armed read fault as well.
 
 ## The limits
@@ -43,8 +49,7 @@ held no wait, so one failed read could store the timeout of a wait whose answer 
   correlation key can be missed by that walk."
 - One failed read can still lose an answer where a due page at that end or later comes ahead of the source's next good take: at
   a first due sight there, as behind a long stop, or where a noted wait's backlog outlasts the term (a run: 2,500 repeats).
-- The end permits a timeout and schedules none. While any source is unread, the timeout becomes eligible at that end, subject
-  to the existing note, search and settlement checks. A refused head stays unread until an operator replaces it.
+- The end permits a timeout and schedules none. A refused head stays unread until an operator replaces it.
 
 Four limits stay as they were. Lines are those of this ticket's base, under `crates/tod-kernel/src/`.
 

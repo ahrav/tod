@@ -17660,10 +17660,10 @@ mod a_seeking_pass_over_the_file_store {
     }
 }
 
-mod a_due_wait_beside_a_failed_read_of_the_spool {
+mod a_due_wait_beside_a_planted_failed_read {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tod::serve::{run::Stepper, wire};
+    use tod::serve::{run::Stepper, setup, wire};
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::intake::{Batch, Intake};
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
@@ -17698,10 +17698,9 @@ mod a_due_wait_beside_a_failed_read_of_the_spool {
         let clock = StoreClock::at(START);
         let wired = support::wired(&case, &clock);
         let records = &wired.opened.records;
-        let at = Timestamp::from_millis(START);
-        let scope = support::registered(&**records);
-        let home = CompartmentId::of(scope);
-        let due = Timestamp::from_millis(START + 1_000);
+        let (at, due) = [START, START + 1_000].map(Timestamp::from_millis).into();
+        let (_, root) = setup::intake_root(&**records).expect("the registration");
+        let (scope, home) = (root.id, CompartmentId::of(root.id));
         let id = TaskId::mint(at, 0x771).expect("a task id");
         let awaited = CorrelationId::mint(at, 0x771).expect("a correlation id");
         let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
