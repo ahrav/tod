@@ -27,17 +27,23 @@ pub fn send(_: BorrowedFd<'_>, _: &[u8]) -> io::Result<usize> {
 /// Waits for write readiness or a terminal event. The caller's write reports the outcome.
 #[cfg(unix)]
 pub fn wait_writable(fd: BorrowedFd<'_>) -> io::Result<()> {
-    poll(fd, libc::POLLOUT)
+    poll(fd, libc::POLLOUT, -1).map(drop)
 }
 
 /// Waits for read readiness or a terminal event. The caller's read reports the outcome.
 #[cfg(unix)]
 pub fn wait_readable(fd: BorrowedFd<'_>) -> io::Result<()> {
-    poll(fd, libc::POLLIN)
+    poll(fd, libc::POLLIN, -1).map(drop)
+}
+
+/// Waits as `wait_readable` does, for `millis` milliseconds at most, and returns whether the caller's read has an outcome.
+#[cfg(unix)]
+pub fn readable_within(fd: BorrowedFd<'_>, millis: libc::c_int) -> io::Result<bool> {
+    poll(fd, libc::POLLIN, millis)
 }
 
 #[cfg(unix)]
-fn poll(fd: BorrowedFd<'_>, events: libc::c_short) -> io::Result<()> {
+fn poll(fd: BorrowedFd<'_>, events: libc::c_short, millis: libc::c_int) -> io::Result<bool> {
     let mut event = libc::pollfd {
         fd: fd.as_raw_fd(),
         events,
@@ -45,8 +51,9 @@ fn poll(fd: BorrowedFd<'_>, events: libc::c_short) -> io::Result<()> {
     };
     loop {
         // SAFETY: `event` is one writable pollfd and `fd` keeps its descriptor open throughout the call.
-        if unsafe { libc::poll(&mut event, 1, -1) } > 0 {
-            return Ok(());
+        let ready = unsafe { libc::poll(&mut event, 1, millis) };
+        if ready >= 0 {
+            return Ok(ready > 0);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -60,21 +67,24 @@ fn poll(fd: BorrowedFd<'_>, events: libc::c_short) -> io::Result<()> {
 pub fn pipe() -> io::Result<(PipeReader, PipeWriter)> {
     let (output, input) = io::pipe()?;
     let mut on: libc::c_int = 1;
-    // SAFETY: `FIONBIO` reads the one integer `on`, and `output` keeps its descriptor open throughout the call.
-    if unsafe { libc::ioctl(output.as_raw_fd(), libc::FIONBIO, &raw mut on) } < 0 {
+    // SAFETY: `FIONBIO` reads the one integer `on`, and `output` keeps its descriptor open throughout the call. Haiku's
+    // `ioctl` also reads the length 0 behind it, and other systems read no fourth argument.
+    if unsafe { libc::ioctl(output.as_raw_fd(), libc::FIONBIO, &raw mut on, 0_usize) } < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok((output, input))
 }
 
-/// The count of bytes that `fd` holds for its next reads, or 0 where the system refuses the count.
+/// The count of bytes that the pipe `fd` holds for its next reads, or 0 where the system refuses the count. The system
+/// counts in 32 bits, so the rest of a file past 4 GiB has no true count here.
 #[cfg(unix)]
 #[must_use]
 pub fn held(fd: BorrowedFd<'_>) -> u64 {
-    let mut held: libc::c_int = 0;
-    // SAFETY: `FIONREAD` writes the one integer `held`, and `fd` keeps its descriptor open throughout the call.
-    unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &raw mut held) };
-    held.try_into().unwrap_or_default()
+    let mut held: u32 = 0;
+    // SAFETY: `FIONREAD` writes the one integer `held` of 32 bits, and `fd` keeps its descriptor open throughout the
+    // call. Haiku's `ioctl` also reads the length 0 behind it.
+    unsafe { libc::ioctl(fd.as_raw_fd(), libc::FIONREAD, &raw mut held, 0_usize) };
+    held.into()
 }
 
 #[must_use]
@@ -104,6 +114,12 @@ mod tests {
         drop(input);
         super::wait_readable(output.as_fd()).unwrap();
         assert_eq!(output.read(&mut [0]).unwrap(), 0, "the stream's end");
+        // A file counts as a pipe does, and no pipe of a process without a privilege holds 2 GiB.
+        let place = std::env::current_exe().unwrap().with_extension("2-gib");
+        let large = std::fs::File::create(&place).unwrap();
+        std::fs::remove_file(place).unwrap();
+        large.set_len(1 << 31).unwrap();
+        assert_eq!(super::held(large.as_fd()), 1 << 31);
     }
 
     #[test]

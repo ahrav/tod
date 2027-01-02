@@ -7,14 +7,17 @@ use super::*;
     target_arch = "x86",
     target_arch = "x86_64"
 ))]
-const WAIT4: u32 = if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")) {
-    260
+/// The numbers of `wait4` and `waitid`.
+const WAITS: (u32, u32) = if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")) {
+    (260, 95)
 } else if cfg!(all(target_arch = "x86_64", target_pointer_width = "32")) {
-    0x4000_0000 + 61
+    (0x4000_0000 + 61, 0x4000_0000 + 529)
 } else if cfg!(target_arch = "x86_64") {
-    61
+    (61, 247)
+} else if cfg!(target_arch = "arm") {
+    (114, 280)
 } else {
-    114
+    (114, 284)
 };
 
 #[cfg(any(
@@ -35,7 +38,7 @@ fn a_status_error_after_either_kill_outcome_suppresses_the_reason_and_document()
             Act::Wait,
         ];
         let mut link = session(&case, &acts);
-        refuse_kill(&mut link, WAIT4);
+        refuse_kill(&mut link, WAITS.0);
         if kill_refused {
             refuse_kill(&mut link, KILL.unwrap());
         }
@@ -94,18 +97,14 @@ fn answer_status_probe(link: &mut Command, errno: u32) {
     unsafe extern "C" {
         fn prctl(option: i32, ...) -> i32;
     }
-    const THIRD_ARGUMENT: u32 = 32;
-    const NO_HANG: u32 = 1;
     let install = move || {
         let steps = [
             Step(0x20, 0, 0, 0),
-            Step(0x15, 0, 3, WAIT4),
-            Step(0x20, 0, 0, THIRD_ARGUMENT),
-            Step(0x15, 0, 1, NO_HANG),
+            Step(0x15, 0, 1, WAITS.1),
             Step(0x06, 0, 0, 0x0005_0000 | errno),
             Step(0x06, 0, 0, 0x7fff_0000),
         ];
-        let filter = Filter(6, steps.as_ptr());
+        let filter = Filter(4, steps.as_ptr());
         // SAFETY: `filter` and `steps` outlive both calls, and the closure allocates nothing between fork and exec.
         let set = unsafe {
             prctl(38, 1_usize, 0_usize, 0_usize, 0_usize) == 0
@@ -179,6 +178,28 @@ fn a_status_that_the_wait_alone_reads_says_how_the_program_ended() {
     }
 }
 
+/// A program that asks its parent to trace it stops at a signal, and a wait of the link then reads that stop.
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_stop_of_a_program_that_its_link_traces_is_no_end_of_it() {
+    for reason in [None, Some("end_turn".to_owned())] {
+        let ends = reason.is_some();
+        let acts = [Act::Result(DOCUMENT.into()), Act::Stopped(reason)];
+        let linked = Linked::new("link-stopped", &acts);
+        let fifo = guarded("the program's start", &linked.fifo);
+        if ends {
+            let end = expected_end(TurnEnd::EndTurn, DOCUMENT);
+            assert_eq!(linked.frame(), end);
+        } else {
+            assert_eq!(linked.failed(), ProgramEnd::Killed);
+        }
+        closed(&linked.frames);
+        Linked::gone(fifo);
+        assert_eq!(linked.child.ended().status.code(), Some(0));
+        linked.case.finish();
+    }
+}
+
 const OPEN_FILES: i32 = if cfg!(any(
     target_arch = "mips",
     target_arch = "mips32r6",
@@ -195,11 +216,23 @@ const OPEN_FILES: i32 = if cfg!(any(
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_refused_wait_for_the_write_end_ends_the_link_failed_with_its_end_frame_cut() {
+    let acts = [Act::Ask(1), Act::Wait, Act::End("end_turn".to_owned())];
+    refuse_waits(&acts, FrameFault::Cut);
+}
+
+/// With no reader of its error stream a program waits on a full pipe.
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_refused_wait_for_the_error_stream_ends_the_turn_of_a_program_that_writes_on() {
+    let acts = [Act::Ask(1), Act::Wait, Act::Flood];
+    refuse_waits(&acts, FrameFault::FailedCut);
+}
+
+fn refuse_waits(acts: &[Act], cut: FrameFault) {
     unsafe extern "C" {
         fn prlimit(process: i32, resource: i32, new: *const [u64; 2], old: *mut [u64; 2]) -> i32;
     }
-    let acts = [Act::Ask(1), Act::Wait, Act::End("end_turn".to_owned())];
-    let linked = Linked::new("link-poll-refused", &acts);
+    let linked = Linked::new("link-poll-refused", acts);
     let fifo = guarded("the program's start", &linked.fifo);
     assert_eq!(linked.frame(), LinkFrame::Call(b"b".to_vec()));
     let link = i32::try_from(linked.child.id()).expect("a process id");
@@ -208,7 +241,7 @@ fn a_refused_wait_for_the_write_end_ends_the_link_failed_with_its_end_frame_cut(
     assert_eq!(set, 0, "{}", io::Error::last_os_error());
     released(&linked.case);
     let end = guarded("the output's end", &linked.frames);
-    assert_eq!(end, Err(FrameFault::Cut), "a whole end frame");
+    assert_eq!(end, Err(cut), "a whole end frame");
     Linked::gone(fifo);
     assert_eq!(linked.child.ended().status.code(), Some(1));
     linked.case.finish();

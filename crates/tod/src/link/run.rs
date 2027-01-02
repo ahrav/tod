@@ -5,7 +5,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{self, Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -58,7 +58,7 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
     let (errors, stream) = Errors::piped().map_err(|_| Unstarted::Program)?;
     let mut program = started(&link, port, stream).map_err(|_| Unstarted::Program)?;
     let mut input = program.stdin.take().expect("a piped input");
-    let lines = program.stdout.take().expect("a piped output");
+    let stream = program.stdout.take().expect("a piped output");
     let session = Arc::new(Session {
         output: Mutex::new(File::from(output)),
         program: Mutex::new(Some(program)),
@@ -66,7 +66,12 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
         place: link.place,
     });
     let following = Arc::clone(&session);
-    let follows = thread::Builder::new().spawn(move || following.errors.follow());
+    let follows = thread::Builder::new().spawn(move || {
+        // With no reader the program would wait on a full pipe.
+        if !following.errors.follow() {
+            following.end_by_turn(TurnEnd::Failed, None);
+        }
+    });
     let (serving, reading) = (Arc::clone(&session), Arc::clone(&session));
     let limit = link.limit;
     let serves = thread::Builder::new().spawn(move || {
@@ -75,6 +80,7 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
         let _ = http::serve_within(limit, accept, io::stdin(), &serving.output, outside);
         serving.end_by_turn(TurnEnd::Failed, None);
     });
+    let lines = Lines(stream, Arc::clone(&session));
     let mut lines = BufReader::new(lines);
     let end = follows.and(serves).map_or(TurnEnd::Failed, |_| {
         acp::turn(&mut lines, &mut input, &session.place, &prompt)
@@ -113,8 +119,8 @@ fn started(link: &Link, port: u16, errors: PipeWriter) -> io::Result<Child> {
         .spawn()
 }
 
-/// The most bytes that `follow` takes with `kept` locked once.
-const PIECE: u64 = 4_096;
+/// The most bytes of one read: a stream that carries packets holds no longer one, and a shorter read loses a packet's rest.
+const PIECE: usize = 4_096;
 
 /// The program's error stream and the last `WORDS_MAX` bytes read from it. No read of `stream` waits for a byte.
 struct Errors {
@@ -134,30 +140,49 @@ impl Errors {
         self.kept.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `follow` waits for the stream with `kept` unlocked, so `rest` never waits for a program that writes nothing.
-    fn follow(&self) {
-        while nowait::wait_readable(self.stream.as_fd()).is_ok()
-            && self.take(&mut self.kept(), PIECE)
-        {}
+    /// `follow` waits for the stream with `kept` unlocked, so `rest` never waits for a program that writes nothing. It
+    /// returns whether the stream ended, and `false` where the system refuses a wait or a read.
+    fn follow(&self) -> bool {
+        while nowait::wait_readable(self.stream.as_fd()).is_ok() {
+            if let Some(ended) = self.step() {
+                return ended;
+            }
+        }
+        false
     }
 
-    /// Takes at most `most` bytes that the stream holds, and returns whether the stream goes on.
-    fn take(&self, kept: &mut Vec<u8>, most: u64) -> bool {
-        // `read_to_end` tries an interrupted read again, and keeps what it read ahead of an error.
-        let read = (&self.stream).take(most).read_to_end(kept);
-        kept.drain(..kept.len().saturating_sub(WORDS_MAX));
-        match read {
-            Ok(length) => length as u64 == most,
-            Err(error) => error.kind() == ErrorKind::WouldBlock,
+    /// Reads once, and answers `None` where the stream goes on, also where it holds no byte now.
+    fn step(&self) -> Option<bool> {
+        use ErrorKind::{Interrupted, WouldBlock};
+        match self.take(&mut self.kept(), PIECE as u64) {
+            Ok(0) => Some(true),
+            Err(error) if !matches!(error.kind(), WouldBlock | Interrupted) => Some(false),
+            _ => None,
         }
+    }
+
+    /// Takes at most `most` bytes by one read and returns their count, 0 at the stream's end.
+    fn take(&self, kept: &mut Vec<u8>, most: u64) -> io::Result<u64> {
+        let mut piece = [0; PIECE];
+        let read = (&self.stream).take(most).read(&mut piece)?;
+        kept.extend_from_slice(&piece[..read]);
+        kept.drain(..kept.len().saturating_sub(WORDS_MAX));
+        Ok(read as u64)
     }
 
     /// `rest` takes what the stream holds behind the program's end, by one count, since a process that the program left
     /// behind can write on.
     fn rest(&self) -> MutexGuard<'_, Vec<u8>> {
         let mut kept = self.kept();
-        self.take(&mut kept, nowait::held(self.stream.as_fd()));
+        self.drain(&mut kept, nowait::held(self.stream.as_fd()));
         kept
+    }
+
+    /// Takes `held` bytes of the stream, or fewer where it holds fewer.
+    fn drain(&self, kept: &mut Vec<u8>, mut held: u64) {
+        while let Ok(read @ 1..) = self.take(kept, held) {
+            held -= read;
+        }
     }
 }
 
@@ -171,6 +196,28 @@ fn ended(status: ExitStatus, before: bool) -> ProgramEnd {
     }
 }
 
+/// The milliseconds of one wait for the program's output.
+const STEP: i32 = 1_000;
+
+/// The program's output. It also ends where the program has failed and then wrote no byte for a `STEP`, since a process
+/// that the program left behind can hold the stream open.
+struct Lines(ChildStdout, Arc<Session>);
+
+impl Read for Lines {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        let mut failed = false;
+        // Where the system refuses the wait, the read waits.
+        while !nowait::readable_within(self.0.as_fd(), STEP).unwrap_or(true) {
+            if failed {
+                return Ok(0);
+            }
+            // A whole wait stands behind this look, so a byte that the program wrote ahead of its end is read.
+            failed = self.1.has_failed();
+        }
+        self.0.read(into)
+    }
+}
+
 /// `output` bypasses Rust's stdout buffer.
 struct Session {
     output: Mutex<File>,
@@ -180,16 +227,23 @@ struct Session {
 }
 
 impl Session {
+    /// Returns whether the program has ended by a signal or by a status other than 0.
+    fn has_failed(&self) -> bool {
+        let held = self.program.lock().unwrap_or_else(PoisonError::into_inner);
+        let program = held.as_ref().map(Child::id);
+        program.and_then(tod_host_os::sigchld::end_of) == Some(false)
+    }
+
     fn end_by_turn(&self, end: TurnEnd, input: Option<ChildStdin>) -> ! {
         // The guard lives until `process::exit`, so this frame is the last frame.
         let output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         drop(input);
         let mut held = self.program.lock().unwrap_or_else(PoisonError::into_inner);
-        let looked = held.as_mut().map(Child::try_wait);
-        let before = matches!(looked, Some(Ok(Some(_))));
-        // A refused kill permits a blocking wait only when the status probe has already reaped the child.
-        let reached = held
-            .take_if(|program| program.kill().is_ok() || matches!(program.try_wait(), Ok(Some(_))));
+        // `Child::try_wait` would take a traced program's stop for its end, and `kill` would then send nothing.
+        let has_ended = |program: &mut Child| tod_host_os::sigchld::end_of(program.id()).is_some();
+        let before = held.as_mut().is_some_and(has_ended);
+        // A refused kill permits a blocking wait only when the status probe has found the child's end.
+        let reached = held.take_if(|program| program.kill().is_ok() || has_ended(program));
         // `end_from_outside` takes this lock while `wait` or `publish` can block.
         drop(held);
         let waited = reached.and_then(|mut program| program.wait().ok());

@@ -19,6 +19,14 @@ filter = '''
 '''
 slow-timeout = { period = "30s", terminate-after = 2 }
 
+# Each case below reads a pipe that stays open, so a read that waits for a byte or for the end stops the case as failed at 60 s.
+[[profile.default.overrides]]
+filter = '''
+(package(=tod-host-os) & kind(lib) & test(=nowait::tests::a_pipe_counts_what_it_holds_and_its_read_end_waits_for_no_byte))
+| (package(=tod) & kind(lib) & test(=link::run::terminal_tests::the_words_still_in_the_pipe_are_taken_while_another_process_holds_the_stream_open))
+'''
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 [[profile.default.overrides]]
 filter = 'package(=tod) & binary(=start) & test(/^(calls|deliveries|door|intake_paths|root)::/)'
 slow-timeout = { period = "60s", terminate-after = 5 }

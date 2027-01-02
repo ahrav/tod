@@ -70,7 +70,10 @@ pub struct UnitSettings {
 pub struct Inputs {
     pub file: PathBuf,
     pub task: TaskId,
-    /// The file that takes the last bytes of a failed session's error stream.
+    /// The file that takes the last bytes of a failed session's error stream, in a directory that no session reads and
+    /// under another path than `file`. Behind a whole `LinkFrame::Failed` the peer removes the entry at this path, also
+    /// where the program wrote no byte. `None` leaves every file as it stands. A refused removal or write leaves the run's
+    /// ending as it is.
     pub errors: Option<PathBuf>,
 }
 

@@ -94,7 +94,10 @@ impl Unit<'_> {
         property(&format!("RuntimeMaxSec={}ms", self.run_max_ms));
         property("KillSignal=SIGKILL");
         property(&format!("MemoryMax={MEMORY_MAX}"));
-        // Behind a kill at `MemoryMax` the unit's other processes run on, so the command can say how its program ended.
+        // Swap would hold a further part of the command's memory beside `MemoryMax`.
+        property("MemorySwapMax=0");
+        // Behind a kill at `MemoryMax` the manager then stops no other process, so a command that lives on can say how its
+        // program ended.
         property("OOMPolicy=continue");
         property(&format!("TasksMax={TASKS_MAX}"));
         property("LimitCORE=0");

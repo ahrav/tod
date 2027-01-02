@@ -29,6 +29,7 @@ use crate::support::{self, Case, Log, START, StoreClock};
 mod last_words;
 
 const TOD: &str = env!("CARGO_BIN_EXE_tod");
+const SPOKEN: &str = "canary-745-of-the-error-stream";
 
 /// The service starts `tod peer` from its own image, and the image of a service inside a case is this test binary.
 extern "C" fn become_tod() {
@@ -313,7 +314,7 @@ fn serve(body: &str, words: &[OsString]) -> ! {
         }
         let over = |step: &Stepped| matches!(step, Stepped::Passed(pass) if matches!(pass.did, PassKind::Ended(_)));
         if seen.steps().iter().any(over) {
-            assert!(!door.health().to_string().contains("canary"));
+            assert!(!door.health().to_string().contains(SPOKEN));
             return Woke::Done;
         }
         std::thread::yield_now();
@@ -336,13 +337,14 @@ fn served(body: &str, words: &[&str], judge: impl FnOnce(&Path, String, Task, Ev
         .map(|word| word.replace("{root}", root))
         .collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let script = "echo canary >&2; echo started >ran\n";
+    let script = format!("echo {SPOKEN} >&2; echo started >ran\n");
     fs::write(case.root().join("program"), script).expect("the program's script");
     let command = support::rerun(ENTRY, body, case.root(), &words);
     let ran = support::ran_with(command, "the service", "");
     assert_eq!(ran.status.code(), Some(0), "{ran:?}");
     let errors = String::from_utf8_lossy(&ran.stderr).into_owned();
-    assert!(!support::found(&ran.stdout, &support::spellings(b"canary")));
+    let needles = support::spellings(SPOKEN.as_bytes());
+    assert!(!support::found(&ran.stdout, &needles));
     let records = support::open_records(&case.layout(), &StoreClock::at(START));
     let (mut tasks, events) = (support::tasks(&records), support::events(&records));
     assert_eq!((tasks.len(), events.len()), (1, 1), "{tasks:?} {events:?}");
@@ -374,9 +376,8 @@ fn the_entry_s_error_stream_holds_the_line_of_a_session_with_no_result_alone() {
             let place = root.join("var/tod/agent/work").join(task.id.to_string());
             assert_eq!(place.join("ran").exists(), ran, "{program}");
             let errors = root.join("var/tod/agent/errors").join(task.id.to_string());
-            let (needles, mut holders) = (support::spellings(b"canary"), Vec::new());
-            support::files_under(root, &mut holders);
-            holders.retain(|file| support::found(&fs::read(file).expect("a file"), &needles));
+            let needles = support::spellings(SPOKEN.as_bytes());
+            let mut holders = support::scanned(root, &needles).expect("regular files alone");
             holders.sort();
             let given = [Some(root.join("program")), ran.then_some(errors)];
             let given: Vec<_> = given.into_iter().flatten().collect();

@@ -55,7 +55,7 @@ fn task() -> TaskId {
     TaskId::mint(AT, 7).expect("a time inside the id range")
 }
 
-fn other() -> TaskId {
+pub fn other() -> TaskId {
     TaskId::mint(AT, 8).expect("a time inside the id range")
 }
 

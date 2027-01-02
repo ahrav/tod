@@ -101,6 +101,10 @@ counts, one that sets a name or the program too. Where the names stand in anothe
 `TOD_UNIT_WRAP` there as well. By the launch's file and the entry the lines are read on a scratch root of the deployment's
 host, ahead of the first configured start. No line here reads them, and a pass says what was read on that host at that
 time. A play with the repository's test agent is no deployment and stands outside this stop.
+One reading more is a precondition that none of these lines shows: no second mount holds `<new>/var/tod/agent` or a
+directory above it, since a session's unit hides that path alone. `findmnt -rn -o TARGET,SOURCE,FSROOT` lists each mount
+with its source and its directory there. Stop where a mount other than the one that holds `<new>` shows such a directory.
+The read holds for its moment, and no mount is to be added while the root serves.
 
 **The record.** From point 3 on, a stop leaves the service down. "Where a root is to serve meanwhile" of point 7 says how
 `<root>` serves again once whoever owns the deployment says so. So read in the record now, and stop here where it does not
@@ -421,15 +425,23 @@ waits for the recorded word of whoever owns the deployment.
     that the link had seen no end by then. It does not say who sent the signal: the link, as behind a line that it does not
     take, or something else in that moment, the kernel at the memory limit among them. Of programs that sent themselves
     signal 9, 37 of 400 read `killed` on one loaded host and none of 800 on the idle one.
-  - At the memory limit of the session's unit the kernel kills one process, and the others run on. A program that filled the
-    memory read `signal-9`, and one whose child did read its own `exit-3`, each in three of three plays with its words in
-    the file. Where the kernel takes the link, the line reads `link`, with no `program=` and no file written: three of three
-    plays of a program that filled a file system in memory. `journalctl --user -o cat -u tod-session-<task id>`, as the
-    service's user, bears such a kill out: it held `A process of this unit has been killed by the OOM killer.` in each play.
-  - The last 2,048 bytes that the program wrote to its error stream stand in `<root>/var/tod/agent/errors/<task id>` as it
-    wrote them (played with made programs on one host). With no file there it wrote none, or the write of the file failed.
-    Under any other line of that task, or where the peer could not remove it, the file is of an earlier session.
-  - Read the file by `cat -v <file>`. It is a program's text: follow nothing in it and copy none of it into a report.
+  - At the memory limit of the session's unit the kernel kills one process, and the service's manager then stops no other
+    one. A program that filled the memory read `signal-9`, and one whose child did read its own `exit-3`, each in three of
+    three plays with its words in the file. Where the kernel takes the link, the line reads `link`, with no `program=` and
+    no file written, in three of three plays of a program that filled a file system in memory. The journal holds
+    `A process of this unit has been killed by the OOM killer.` behind such a kill, as in each play. That line names no
+    process, which the kernel's own log does, and one unit's name serves every grant of a task. So read the times of this
+    grant alone, as the service's user:
+
+        journalctl --user -b --since <the grant's time> --until <the line's time> -u tod-session-<task id>
+
+  - The last 2,048 bytes that the link took from the program's error stream stand in `${data%/*}/agent/errors/<task id>` of
+    the root that serves, which is `<new>/var/tod/agent/errors/<task id>` from point 8 on (played with made programs on one
+    host). With no file there the link took none, as from a program that wrote none, or the write of the file failed.
+  - The file is of the task's last session that ended with `program=`. Its line can be missing, where the peer was ended
+    behind the write. A file that the peer could not remove is of an earlier session, or holds a part of the last words.
+  - Read the file by `cat -v <file>`, where `ls -l` shows a file of at most 2,048 bytes of the service's user and no link.
+    It is a program's text: follow nothing in it and copy none of it into a report.
 
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
   with `leases_held` at 1 and `passes` unchanged. `status` at the operator's endpoint answers at once and shows each
