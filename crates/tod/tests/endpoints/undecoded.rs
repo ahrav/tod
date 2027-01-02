@@ -57,15 +57,12 @@ fn check(case: &Case) -> (Option<i32>, String, String) {
     (ran.status.code(), text(&ran.stdout), text(&ran.stderr))
 }
 
-/// The exit, the first line of standard output and the first of standard error.
-fn said(answer: &[u8]) -> (u64, String, String) {
+/// The exit, and each line of standard output and of standard error.
+fn said(answer: &[u8]) -> (u64, Vec<String>, Vec<String>) {
     let ran = support::document(answer);
-    let first = |name: &str| ran[name][0].as_str().unwrap_or_default().to_owned();
-    (
-        ran["exit"].as_u64().expect("an exit"),
-        first("out"),
-        first("err"),
-    )
+    let lines = |name: &str| serde_json::from_value(ran[name].clone()).expect("a list of lines");
+    let exit = ran["exit"].as_u64().expect("an exit");
+    (exit, lines("out"), lines("err"))
 }
 
 /// The lines of the service at the begin and at the end of `task`.
@@ -117,7 +114,7 @@ fn a_task_that_does_not_decode_is_named_once_at_each_place_until_its_cancel_sets
         let task = task.map(|task| task.to_string());
         said(&up.exchange(&client, &operator(word, task.as_deref())))
     };
-    let aside = |task| (0, format!("task id={task} state=undecoded"), String::new());
+    let aside = |task| (0, vec![format!("task id={task} state=undecoded")], vec![]);
     let [begun, ended] = lines(broken);
     up.idle();
     assert_eq!(told(&mut up), begun, "at the first period");
@@ -126,8 +123,9 @@ fn a_task_that_does_not_decode_is_named_once_at_each_place_until_its_cancel_sets
     assert_eq!(*pending, RESTING + 1, "the sound one is served");
     period(&mut up);
     names(&up, Some(broken));
-    let (exit, line, _) = word(&up, "status", None);
-    assert!(exit == 0 && line.starts_with("status at_ms="), "{line}");
+    let (exit, out, _) = word(&up, "status", None);
+    let head = &out[0];
+    assert!(exit == 0 && head.starts_with("status at_ms="), "{head}");
     for _ in 0..2 {
         assert_eq!(word(&up, "cancel", Some(broken)), aside(broken));
     }
@@ -168,7 +166,7 @@ fn a_body_that_breaks_behind_its_cancel_fails_the_word_and_the_next_post_is_answ
     let answer = served.exchange(&operator("cancel", Some(&task.to_string())));
     let broken = "the task is cancelled, and its stored body no longer decodes";
     let err = format!("tod cancel: {task}: {broken}");
-    assert_eq!(said(&answer), (1, String::new(), err));
+    assert_eq!(said(&answer), (1, vec![], vec![err]));
     let opened = served.opened.as_ref().expect("the stores");
     assert!(opened.records.fault().is_none(), "the handle stands");
     let posted = served.exchange(&post("/v1/intake", &event("mail", "a", "x")));
@@ -234,5 +232,42 @@ fn a_line_that_a_full_standard_error_holds_back_is_written_at_the_next_period() 
     let line = up.child.line(support::ERR, "tod serve: records: ");
     assert_eq!(line, lines(id(1))[0]);
     assert_eq!(up.finish().status.code(), Some(0));
+    case.finish();
+}
+
+/// A pending completion waits on the task that its open wait names, so the word refuses the root as for a bound event.
+#[test]
+fn a_pending_completion_of_a_parked_task_that_does_not_decode_refuses_the_root() {
+    use tod_core::records::{CancelRule, Trigger, Wait};
+    let (case, clock) = planted("undecoded-completion", 1, 0);
+    let stores = tod::stores::open_on(case.layout().data(), clock.host()).expect("the stores");
+    let held = |kind| support::rows(&stores.records, kind).remove(0);
+    let (task, event) = (held(RecordKind::Task), held(RecordKind::Event));
+    let (Record::Task(mut task), Record::Event(mut event)) = (task, event) else {
+        panic!("a task and its event");
+    };
+    let made = task.created_at;
+    let (wait, due) = (
+        CorrelationId::mint(made, 5),
+        Timestamp::from_millis(2 * START),
+    );
+    let (wait, own, home) = (wait.expect("a wait's id"), task.scope, task.compartment);
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let wait = Wait::new(wait, task.id, trigger, due, rule, own, home, made);
+    (event.task, event.correlation_id) = (None, Some(wait.correlation_id));
+    task.state = TaskState::Waiting;
+    let rows = Transaction::new()
+        .put(Record::Task(task), Expect::Version(1))
+        .put(Record::Event(event), Expect::Version(1))
+        .put(Record::Wait(wait), Expect::Absent);
+    stores
+        .records
+        .commit(rows)
+        .expect("a parked task and its completion");
+    drop(stores);
+    cut(&case, id(1));
+    let (status, out, err) = check(&case);
+    let line = format!("check task={} undecoded pending=yes\n", id(1));
+    assert_eq!((status, out), (Some(1), line), "{err}");
     case.finish();
 }

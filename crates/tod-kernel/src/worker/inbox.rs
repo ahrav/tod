@@ -464,11 +464,9 @@ impl Kernel {
         let rows = store.due_tasks(index, through, after, page);
         let rows = rows.map_err(crate::unavailable)?;
         let due = |(at, row): &(Timestamp, TaskRow)| {
-            let listed = match row {
-                TaskRow::Sound(row) => index.time_of(row.record()) == Some(*at),
-                TaskRow::Undecoded { .. } => true,
-            };
-            (listed && *at <= through).then(|| (*at, row.key()))
+            let own = Some(*at).filter(|at| *at <= through);
+            let strays = matches!(row, TaskRow::Sound(row) if index.time_of(row.record()) != own);
+            own.filter(|_| !strays).map(|at| (at, row.key()))
         };
         if !in_contract(&rows, after, page, due) {
             return Err(Unavailable);

@@ -139,8 +139,8 @@ impl Kernel {
     /// # Errors
     ///
     /// The first error of any source or of the walk ends the read. `Unavailable` for a failed port read, a stored
-    /// record other than a task that does not decode, a record of another kind than its key names, a store scope
-    /// row out of the shape
+    /// record of another kind than its key names, a stored record other than a task that does not decode, a store
+    /// scope row out of the shape
     /// that [`Kernel::store_scope_row`] names, a page exceeding its limit or containing a pair of index time and
     /// key less than or equal to the preceding pair, a row of the walk whose `DueIndex::AtRestartBound` time is
     /// missing or later than `at`, or a health state outside the set `SourceState::of` recognizes;

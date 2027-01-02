@@ -47,7 +47,7 @@ sends events to one. One file holds one procedure:
   the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the running service holds `does not decode and is
   passed by`, the health document, not `health.json`, holds the member `undecoded`, or `tod check` prints a line
-  `check task=<id> undecoded` or ends with `class=task`. Read it ahead of any `tod cancel`.
+  `check task=<id> undecoded` or one that holds `class=task`. Read it ahead of any `tod cancel`.
 - No page holds this state: the health document, not `health.json`, reads `degraded` with `store_clock_ahead`,
   `store_clock_unreadable` or `pass_standing`, or a line of a start opens with `tod serve: the store's time stands `. Take no
   silence of this root for a good one while one of these words stands (read in the code, not played).

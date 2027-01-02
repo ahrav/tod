@@ -372,13 +372,14 @@ fn cancel(ports: &Ports, task: TaskId) -> Result<String, Failure> {
     let outcome = kernel(ports).cancel(task).map_err(|error| match error {
         KernelError::NotFound(Key::Task(id)) if id == task => refused(absent),
         KernelError::IllegalTransition => refused("the task is done"),
-        KernelError::Unavailable | KernelError::Contended => {
+        KernelError::Unavailable | KernelError::Contended | KernelError::TooLarge => {
             refused("the cancel stopped and may stand in part")
         }
+        KernelError::NotCorrelated => refused("an event's wait is not settled"),
         _ => refused("the cancel failed"),
     })?;
     if outcome == CancelOutcome::SetAside {
-        return Ok(render::set_aside(task));
+        return Ok(format!("task id={task} state=undecoded"));
     }
     let row = ports.record_store.task_row(task);
     let row = TaskRow::sound(row.map_err(|_| refused(UNAVAILABLE))?);

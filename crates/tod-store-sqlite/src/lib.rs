@@ -21,8 +21,8 @@
 //! its kind's level. With a valid key, a read that decodes a body above its kind's level returns `Refused` and
 //! leaves the handle usable. `task_row` and `due_tasks` answer such a body, and every other task body that `decode`
 //! refuses, with `TaskRow::Undecoded`, and leave the handle usable.
-//! `put` refuses bodies longer than `MAX_BODY_LEN`. SQLite can load an oversized cell from an external writer
-//! up to the engine's own size limit before the adapter refuses it.
+//! `put` refuses bodies longer than `MAX_BODY_LEN`. Every read but those two can load an oversized cell from an external
+//! writer up to the engine's own size limit before the adapter refuses it.
 //! See "SQLite record store", "Tasks, ledger and gate" and "Ports" in `docs/decisions/` for the storage contracts.
 #![forbid(unsafe_code)]
 

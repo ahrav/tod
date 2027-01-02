@@ -915,7 +915,7 @@ mod tests {
 
     #[test]
     fn an_undecoded_task_is_told_behind_a_held_pass_and_ahead_of_an_unheld_operation() {
-        let (mut file, figures) = made();
+        let (mut file, mut figures) = made();
         let at = Timestamp::from_millis(1);
         let passes = [CompartmentId::of(ScopeId::mint(at, 1).expect("an id"))];
         let tasks = [1, 2, 3].map(|draw| TaskId::mint(at, draw).expect("an id"));
@@ -925,6 +925,7 @@ mod tests {
         for (last, count, held, at_ms, reason) in [
             (Status::Healthy, 3, &passes[..], None, "log_pass_held"),
             (Status::Healthy, 3, &passes, ahead, "log_pass_held"),
+            (Status::Healthy, 2, &passes, level, "source_refuses_posts"),
             (Status::Healthy, 1, &[], None, "store_clock_unreadable"),
             (Status::Healthy, 1, &[], ahead, "store_clock_ahead"),
             (Status::Healthy, 1, &[], level, "task_undecoded"),
@@ -934,6 +935,7 @@ mod tests {
         ] {
             file.last = Some(last);
             file.undecoded = tasks[..count].iter().copied().collect();
+            figures.append_failure_kind = (reason == "source_refuses_posts").then_some("refused");
             let listed = [(route::Source::Held, Figures { at_ms, ..figures })];
             let (document, _) = file.listing(&listed, &[], held);
             let document: serde_json::Value =

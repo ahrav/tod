@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use tod_core::ports::record_store::{Record, RecordKind as Kind};
 use tod_core::records::{
-    CompartmentId, ContentHash, EventStatus, FormError, Key, OperationState, PayloadRef, Position,
-    Receipt, SourceId, TaskId,
+    CompartmentId, ContentHash, CorrelationId, EventStatus, FormError, Key, OperationState,
+    PayloadRef, Position, Receipt, SourceId, TaskId, WaitState,
 };
 use tod_store_sqlite::TreeKind::{self, Index, Rowid, WithoutRowid};
 use tod_store_sqlite::Value::{self, Blob, Integer, Null};
@@ -85,12 +85,11 @@ fn task_of(values: &[Value<'_>]) -> Option<TaskId> {
     let cell = |column: usize| values.get(column).copied().unwrap_or(Null);
     let timed = |column| matches!(cell(column), Null | Blob([_, _, _, _, _, _, _, _]));
     let times = timed(CLAIMABLE_FROM_COLUMN) && timed(AT_RESTART_BOUND_COLUMN);
-    let key = match [KEY_COLUMN, VERSION_COLUMN, BODY_COLUMN].map(cell) {
-        [Blob(key), Integer(1..), Blob(_)] if times => Key::from_bytes(Kind::Task, key),
-        _ => return None,
-    };
-    match key {
-        Ok(Key::Task(task)) => Some(task),
+    match [KEY_COLUMN, VERSION_COLUMN, BODY_COLUMN].map(cell) {
+        [Blob(key), Integer(1..), Blob(_)] if times => match Key::from_bytes(Kind::Task, key) {
+            Ok(Key::Task(task)) => Some(task),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -110,12 +109,14 @@ pub struct Stored {
     receipts: Vec<Option<Line>>,
     undecoded_tasks: Vec<TaskId>,
     pending_tasks: HashSet<TaskId>,
+    completions: Vec<CorrelationId>,
+    open_waits: HashMap<CorrelationId, TaskId>,
 }
 
 impl Stored {
     pub fn row(&mut self, values: &[Value<'_>]) {
-        use Kind::{Event, Operation, SourceCursor, Task, TraceEntry};
-        let read = [Event, SourceCursor, Operation, TraceEntry, Task];
+        use Kind::{Event, Operation, SourceCursor, Task, TraceEntry, Wait};
+        let read = [Event, SourceCursor, Operation, TraceEntry, Task, Wait];
         let Some(kind) = kind_of(values, &read) else {
             return;
         };
@@ -126,6 +127,7 @@ impl Stored {
                 if event.status == EventStatus::Pending {
                     owed.1 += 1;
                     self.pending_tasks.extend(event.task);
+                    self.completions.extend(event.correlation_id);
                 }
             }
             Ok(Record::SourceCursor(cursor)) => self.cursors.push((cursor.source, cursor.position)),
@@ -146,11 +148,17 @@ impl Stored {
                 }
             }
             Ok(Record::Task(_)) => {}
-            _ if kind == TraceEntry => self.undecoded_entry = true,
-            _ => match task_of(values).filter(|_| kind == Task) {
+            Err(_) if kind == Task => match task_of(values) {
                 Some(task) => self.undecoded_tasks.push(task),
                 None => self.undecoded = true,
             },
+            Ok(Record::Wait(wait)) if wait.state == WaitState::Open => {
+                self.open_waits.insert(wait.correlation_id, wait.task);
+            }
+            // A wait whose body does not decode is passed over, as a row of a kind outside `read`.
+            _ if kind == Wait => {}
+            _ if kind == TraceEntry => self.undecoded_entry = true,
+            _ => self.undecoded = true,
         }
     }
 }
@@ -179,7 +187,7 @@ pub struct Found {
     /// One line for each task whose body does not decode.
     pub rows: String,
     undecoded: usize,
-    /// The tasks among them that a pending event is bound to.
+    /// The tasks among them that a pending event is bound to, or whose open wait one completes.
     waiting: Vec<TaskId>,
 }
 
@@ -206,6 +214,7 @@ impl Found {
     #[must_use]
     pub fn refusal(&self) -> Option<String> {
         let (class, tasks): (_, &[TaskId]) = match self {
+            Self { waiting, .. } if !waiting.is_empty() => ("task", waiting),
             Self { unheld: 1.., .. } => ("payload", &[]),
             Self { apart: 1.., .. } => ("position", &[]),
             Self { lineless, .. } if !lineless.is_empty() => ("receipt", lineless),
@@ -213,7 +222,6 @@ impl Found {
             _ => match self.others? {
                 (1.., _) => ("operation", &[]),
                 (_, 1..) => ("trace", &[]),
-                _ if !self.waiting.is_empty() => ("task", &self.waiting),
                 _ => return None,
             },
         };
@@ -245,13 +253,6 @@ pub fn read(data: &Path, all: &[PathBuf], stored: Stored, open: Open<'_>) -> Res
     first.try_for_each(known)?;
     let mut found = Found::default();
     (found.serves, found.cursors) = (serves, stored.cursors.len());
-    found.undecoded = stored.undecoded_tasks.len();
-    for task in stored.undecoded_tasks {
-        let waits = stored.pending_tasks.contains(&task);
-        let pending = if waits { "yes" } else { "no" };
-        found.rows += &format!("check task={task} undecoded pending={pending}\n");
-        found.waiting.extend(waits.then_some(task));
-    }
     let sources = stored.cursors.iter().map(|(source, _)| source);
     let further = sources.filter(|source| !landed().contains(source));
     found.projects = further.cloned().collect();
@@ -264,7 +265,19 @@ pub fn read(data: &Path, all: &[PathBuf], stored: Stored, open: Open<'_>) -> Res
         let read = lined(&sink, &receipts.ok_or("a receipt")?, open, &mut found);
         read.map_err(|why| format!("sink: {}", reason(why.into())))?;
     }
-    if found.refusal().is_some() {
+    // The fourth read runs beside an undecoded task, and a class of the reads above ends the word ahead of it.
+    let refused = found.refusal().is_some();
+    found.undecoded = stored.undecoded_tasks.len();
+    let parked = stored.completions.iter();
+    let parked = parked.filter_map(|id| stored.open_waits.get(id));
+    let waited: HashSet<_> = stored.pending_tasks.iter().chain(parked).collect();
+    for task in stored.undecoded_tasks {
+        let waits = waited.contains(&task);
+        let pending = if waits { "yes" } else { "no" };
+        found.rows += &format!("check task={task} undecoded pending={pending}\n");
+        found.waiting.extend(waits.then_some(task));
+    }
+    if refused {
         return Ok(found);
     }
     if stored.undecoded_entry {

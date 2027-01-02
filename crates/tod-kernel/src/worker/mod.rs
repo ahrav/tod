@@ -179,7 +179,7 @@ enum Phase {
 }
 
 pub struct Worker {
-    kernel: Arc<Kernel>,
+    kernel: Kernel,
     runner: Arc<dyn Runner>,
     sources: Vec<(SourceId, Option<(Key, usize)>)>,
     /// Maps each source to the position its last take reached. `keep_reached` removes a source whose take returned
@@ -247,7 +247,7 @@ impl Worker {
             .into_iter()
             .filter(|source| seen.insert(source.clone()));
         Ok(Self {
-            kernel: Arc::new(Kernel::new(ports, worker)),
+            kernel: Kernel::new(ports, worker),
             runner,
             sources: sources.map(|source| (source, None)).collect(),
             reached: BTreeMap::new(),
@@ -460,9 +460,7 @@ impl Worker {
                     Ok(lease) => {
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
                     }
-                    // The body broke behind the page, and the read again shows it.
-                    Err(KernelError::Unavailable) if self.kernel.load_decoded(task) == Ok(None) => {
-                    }
+                    Err(KernelError::Unavailable) if self.kernel.broke(task) => {}
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
                     }
@@ -499,7 +497,7 @@ impl Worker {
                         self.kept.remove(at);
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
                     }
-                    Err(KernelError::Unavailable) if self.kernel.load_decoded(task) == Ok(None) => {
+                    Err(KernelError::Unavailable) if self.kernel.broke(task) => {
                         self.kept.remove(at);
                     }
                     Err(KernelError::Unavailable | KernelError::Paused) => {
@@ -525,10 +523,11 @@ impl Worker {
             .due_tasks(index, self.kernel.now()?, after, page)
     }
 
-    /// The kernel of this worker's passes. Every holder shares the set that `Kernel::undecoded` looks at again.
+    /// `shares` gives `reader` the set that this worker's loads note in. `reader` keeps a worker id of its own.
     #[must_use]
-    pub fn kernel(&self) -> Arc<Kernel> {
-        Arc::clone(&self.kernel)
+    pub fn shares(&self, mut reader: Kernel) -> Kernel {
+        reader.undecoded = Arc::clone(&self.kernel.undecoded);
+        reader
     }
 
     fn wake(

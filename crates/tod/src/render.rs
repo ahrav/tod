@@ -137,11 +137,6 @@ pub fn task(id: TaskId, state: TaskState) -> String {
 }
 
 #[must_use]
-pub fn set_aside(id: TaskId) -> String {
-    format!("task id={id} state=undecoded")
-}
-
-#[must_use]
 pub fn fleet(status: &FleetStatus, host: Option<Timestamp>) -> Vec<String> {
     let mut lines = vec![header(
         status.at,

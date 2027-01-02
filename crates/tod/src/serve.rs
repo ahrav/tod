@@ -180,6 +180,9 @@ fn said(line: impl Display) -> u8 {
 /// `said_by` returns `true` once the whole line is written. It returns `false` when a write fails or `until` passes first.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn said_by(line: impl Display, until: std::time::Instant) -> bool {
+    if std::time::Instant::now() >= until {
+        return false;
+    }
     let line = format!("tod serve: {line}\n");
     let descriptor = std::io::stderr()
         .as_fd()
@@ -527,6 +530,11 @@ mod tests {
 
     use super::{STARTED, args, start_under};
     use crate::stores::Scratch;
+
+    #[test]
+    fn a_line_at_its_deadline_starts_no_write() {
+        assert!(!super::said_by("a line", std::time::Instant::now()));
+    }
 
     const CASE: &str = "serve::tests::a_start_whose_core_dumps_cannot_be_ended_ends_at_status_1_and_touches_no_path";
     const CHILD: &str = "core-dumps-child";
