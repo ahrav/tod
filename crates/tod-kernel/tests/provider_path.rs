@@ -1,3 +1,9 @@
+#[path = "support/p5_model.rs"]
+#[allow(
+    dead_code,
+    reason = "the model path's support serves its own cases too"
+)]
+mod p5_model;
 mod support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,8 +16,8 @@ use tod_core::ports::model_access::{ModelError, ModelFault, ModelRecovery};
 use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
 use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::records::{
-    Budget, CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Key, ModelVersion,
-    PayloadRef, RunId, ScopeId, TaskId, Timestamp, WaitState,
+    Budget, CompartmentId, ContentHash, CorrelationId, Cost, EvidenceRef, InstructionVersion, Key,
+    ModelVersion, PayloadRef, RunId, ScopeId, TaskId, Timestamp, WaitState,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{Manifest, TraceError, TraceLabel, run_entry_id};
@@ -149,6 +155,7 @@ struct Relay {
     store: Arc<Hooked>,
     blobs: Arc<Blobs>,
     runner: Arc<InMemoryRunner>,
+    quotes: Arc<p5_model::Quotes>,
     worker: Worker,
     task: TaskId,
     first_reads: Option<usize>,
@@ -184,6 +191,8 @@ impl Relay {
         let blobs = Blobs::over(ports.blob_store.clone());
         ports.record_store = store.clone();
         ports.blob_store = blobs.clone();
+        let quotes = p5_model::Quotes::over(ports.model_access);
+        ports.model_access = quotes.clone();
         let runner = Arc::new(InMemoryRunner::default());
         runner.on_submit(Box::new(move |_| {
             Box::new(Asks(requests.clone().into_iter()))
@@ -197,6 +206,7 @@ impl Relay {
             store,
             blobs,
             runner,
+            quotes,
             worker,
             task,
             first_reads: None,
@@ -353,21 +363,29 @@ fn waiting() -> (Relay, Arc<AtomicBool>) {
 
 #[test]
 fn a_call_whose_task_moves_while_it_waits_is_refused_with_nothing_stored_or_sent() {
-    for (moves_home, is_full) in [(false, true), (false, false), (true, true), (true, false)] {
+    let moves = [(true, false), (true, true), (false, true)];
+    let rows = moves
+        .into_iter()
+        .flat_map(|moved| [(moved, true), (moved, false)]);
+    for ((moves_scope, moves_home), is_full) in rows {
         let (mut relay, full) = waiting();
         let (rig, (mut task, _)) = (&relay.rig, relay.rig.task(relay.task));
         let other = ScopeId::mint(rig.at(), rig.draw()).unwrap();
-        let mut scope = rig.scope_record(other, None, &[other, rig.scope]);
+        let home = if moves_scope { other } else { rig.scope };
+        let mut scope = rig.scope_record(home, None, &[other, rig.scope]);
         scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
         rig.put(Record::Scope(scope));
-        task.scope = other;
+        task.scope = home;
         if moves_home {
             task.compartment = CompartmentId::of(other);
         }
         rig.put(Record::Task(task));
         full.store(is_full, Ordering::SeqCst);
+        let quoted = relay.quotes.seen().len();
         let (refused, blobs) = relay.during(Relay::refused);
-        assert_eq!(refused, KernelError::Unavailable, "{moves_home} {is_full}");
+        let row = format!("{moves_scope} {moves_home} {is_full}");
+        assert_eq!(refused, KernelError::Unavailable, "{row}");
+        assert_eq!(relay.quotes.seen().len(), quoted, "{row}: no quote");
         assert_eq!((blobs, relay.sent()), (vec![], (0, 0)));
         assert_eq!(relay.requests(), []);
         for scope in [other, relay.rig.scope] {
@@ -375,6 +393,32 @@ fn a_call_whose_task_moves_while_it_waits_is_refused_with_nothing_stored_or_sent
             assert_eq!(spend, Ok(None), "no hold");
         }
     }
+}
+
+/// A read of the run's open wait fails at the second look of the first call, so its answer comes ahead of that look.
+#[test]
+fn the_moment_of_a_call_s_wait_ends_with_its_answer() {
+    let wait = CorrelationId::mint(Timestamp::from_millis(START), 9).unwrap();
+    let opens = RunRequest::RegisterWait(wait_on(wait, START + 600_000));
+    let mut relay = Relay::new(vec![opens, asks(0), asks(1)]);
+    let moments = Arc::new(Mutex::new(Vec::new()));
+    let seen = moments.clone();
+    let look = Arc::new(move |_: u64, since: Option<&mut Option<u64>>| {
+        since.is_some_and(|since| {
+            locked(&seen).push(*since);
+            since.get_or_insert(7) == &7
+        })
+    });
+    let worker = relay.worker;
+    relay.worker = worker.with_room(policy(), Cost::from_billionths(ROOMY), Some(look));
+    assert_eq!(relay.did(), PassKind::Started);
+    relay.relayed();
+    assert_eq!([relay.did(), relay.did()], [const { PassKind::Quiet }; 2]);
+    let fault = PortErrorKind::Unavailable;
+    relay.store.fail_get_of(Key::Wait(wait), fault);
+    assert_eq!(relay.relayed().1, RunReply::Refused(RunRefusal::Busy));
+    assert_eq!(relay.did(), PassKind::Quiet);
+    assert_eq!(*locked(&moments), [None, Some(7), None]);
 }
 
 #[test]

@@ -102,6 +102,7 @@ impl Drop for Fifo {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Report {
     pub pid: u32,
+    pub started: u64,
     pub env: BTreeMap<String, String>,
     pub args: Vec<String>,
     pub dir: String,
@@ -164,12 +165,13 @@ pub fn play() {
     front.respond("initialize", json!({"protocolVersion": 1}));
     let session = front.respond("session/new", json!({"sessionId": "s1"}));
     let asked = front.request("session/prompt");
-    let (link, _) = process(std::process::id());
+    let (link, started) = process(std::process::id());
     let (peer, link_started) = process(link);
     let (_, peer_started) = process(peer);
     let streams = [0, 1, 2].map(|number| fs::read_link(format!("/proc/{link}/fd/{number}")));
     let report = Report {
         pid: std::process::id(),
+        started,
         env: std::env::vars().collect(),
         args,
         dir: shown(&std::env::current_dir().expect("the working directory")),
@@ -374,7 +376,7 @@ fn answered(mut stream: TcpStream) -> Vec<u8> {
 }
 
 /// `/proc/<pid>/stat` records the parent's id in field 4 and the start time of `pid` in field 22.
-fn process(pid: u32) -> (u32, u64) {
+pub fn process(pid: u32) -> (u32, u64) {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("a process");
     let (_, fields) = stat.rsplit_once(')').expect("a command in parentheses");
     let fields: Vec<&str> = fields.split_whitespace().collect();

@@ -202,7 +202,8 @@ pub fn part(_: &str, _: u64) -> Part {
         let output = File::options().write(true).open("/dev/fd/3");
         let output = output.expect("the run's pipe at descriptor 3");
         let input = io::stdin().as_fd().try_clone_to_owned();
-        let host = session_peer::host::over(input.expect("the run's input").into(), output);
+        let input = File::from(input.expect("the run's input"));
+        let host = session_peer::host::over(input, output);
         session_peer::run(host, Some(KilledAheadOfItsStep));
     }))
 }

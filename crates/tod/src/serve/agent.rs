@@ -85,7 +85,6 @@ mod configured {
 
     use tod_core::port_error::PortError;
     use tod_core::ports::clock::Clock;
-    use tod_core::ports::model_access::ModelFault;
     use tod_core::records::TaskId;
     use tod_model_cli::{Attempts, ChildClient, ModelCli, fits_model, fits_region};
 
@@ -184,17 +183,18 @@ mod configured {
                 attempts: Attempts::default(),
             });
             let version = version(GOAL, MAX_OUTPUT);
-            let (account, window) = (clock.clone(), self.values.window_ms.get());
+            let window = self.values.window_ms.get();
             let model = Arc::new(ModelCli::new(self.values.clone(), client, clock));
             let own = Arc::clone(&model);
             let most = self.values.budget.saturating_sub(self.values.framing);
             let most = most.saturating_sub(MAX_OUTPUT.into());
-            let room = move |len: u64, end: Option<&mut Option<u64>>| {
-                let len = if end.is_some() { len } else { len.min(most) };
-                let look = own.room(len, MAX_OUTPUT);
-                let full = look.is_err_and(|error| error.fault() == ModelFault::Overloaded);
-                let now = account.now().as_millis();
-                full && end.is_none_or(|end| now < *end.get_or_insert(now.saturating_add(window)))
+            let room = move |len: u64, since: Option<&mut Option<u64>>| {
+                let len = if since.is_some() { len } else { len.min(most) };
+                let Ok(Some(now)) = own.room(len, MAX_OUTPUT) else {
+                    return false;
+                };
+                let waited = |since: u64| now.saturating_sub(since);
+                since.is_none_or(|since| waited(*since.get_or_insert(now)) < window)
             };
             Ok(Made {
                 runner,

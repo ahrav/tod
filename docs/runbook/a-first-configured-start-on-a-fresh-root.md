@@ -412,7 +412,8 @@ waits for the recorded word of whoever owns the deployment.
   5 s ahead of its next look, and a pass's own work or a renewal left due can bring that look later (read in the code, not
   played on a root).
   `docs/decisions/744-no-session-starts-while-the-window-of-model-calls-has-no-roo.md` holds the rule and its limits. So
-  the line below tells of that wait only where the call was still without room at its end, one window on. Its word names a
+  the line below tells of that wait only where the call was still without room at its end, one window on: the service
+  makes one call at a time, and no other caller takes the room ahead of it. Its word names a
   kind of recovery and no origin (`Cause::word`,
   `crates/tod/src/peer/mod.rs`): a fault of the provider or of its client, a limit of this host on processes, memory or
   open files that held the call ahead of its client's start (`failed_start`, `crates/tod-model-cli/src/attempts.rs`), or

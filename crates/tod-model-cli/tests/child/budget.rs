@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
-use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::clock::{Clock, InMemoryClock};
 use tod_core::ports::model_access::{ModelAccess, ModelError, ModelFault, ModelRequest};
 use tod_core::records::{Cost, InstructionVersion, Timestamp};
 use tod_model_cli::{Client, Ending, Exchange, ModelCli, Values};
@@ -318,8 +318,11 @@ fn an_overflow_in_either_addition_is_invalid_and_takes_no_room() {
     assert_eq!(refused(first), above, "the length and the framing");
     let second = sized(&adapter, 2, LEN + 1);
     assert_eq!(refused(second), above, "their sum and the output limit");
-    assert_eq!(refused(adapter.room(LEN as u64 + 17, 0)), above);
-    assert_eq!(refused(adapter.room(LEN as u64 + 1, LIMIT)), above);
+    assert_eq!(refused(adapter.room(LEN as u64 + 17, 0).map(drop)), above);
+    assert_eq!(
+        refused(adapter.room(LEN as u64 + 1, LIMIT).map(drop)),
+        above
+    );
     assert_eq!(client.sent(), []);
     assert_eq!(forwarded(&adapter, 3), Ok(()), "the whole budget is free");
     assert_eq!(refused(forwarded(&adapter, 4)), full());
@@ -361,17 +364,18 @@ fn ten_looks_record_no_call_and_answer_as_the_budget_would() {
     let (adapter, clock) = limited(&REGIONS, 150, Box::new(client.clone()));
     let look = |len: usize| adapter.room(len as u64, LIMIT).map_err(|e| e.fault());
     let looks = |len| [(); 10].map(|()| look(len));
-    assert_eq!(looks(LEN), [Ok(()); 10]);
+    let full = || Ok(Some(clock.now().as_millis()));
+    assert_eq!(looks(LEN), [Ok(None); 10]);
     assert_eq!(forwarded(&adapter, 1), Ok(()));
     clock.advance(1);
-    assert_eq!(looks(LEN), [Ok(()); 10], "one region is free");
+    assert_eq!(looks(LEN), [Ok(None); 10], "one region is free");
     assert_eq!(forwarded(&adapter, 2), Ok(()), "the looks took no room");
-    assert_eq!(looks(LEN), [Err(ModelFault::Overloaded); 10], "50 in each");
+    assert_eq!(looks(LEN), [full(); 10], "50 in each");
     assert_eq!(looks(LEN + 51), [Err(ModelFault::Invalid); 10]);
     assert_eq!(refused(sized(&adapter, 3, LEN + 51)).0, ModelFault::Invalid);
     clock.advance(WINDOW - 2);
-    assert_eq!(look(LEN), Err(ModelFault::Overloaded));
+    assert_eq!(look(LEN), full());
     clock.advance(1);
-    assert_eq!(look(LEN), Ok(()), "the first call's region alone");
+    assert_eq!(look(LEN), Ok(None), "the first call's region alone");
     assert_eq!(client.sent().len(), 2);
 }

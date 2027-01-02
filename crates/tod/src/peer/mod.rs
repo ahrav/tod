@@ -24,9 +24,10 @@ pub trait HostSide {
     /// `Ok(None)` signals EOF before a reply; `Err` signals a wire error.
     fn reply(&mut self) -> io::Result<Option<RunReply>>;
     /// Waits for the host's answer or for anything on `link`, a byte or its end, and returns whether `link` alone is
-    /// ready. A host side with no wait returns `false`, and the peer then reads the answer.
-    fn link_alone(&self, _link: BorrowedFd<'_>) -> bool {
-        false
+    /// ready. A host side with no wait returns `Ok(false)`, and the peer then reads the answer. `Err` signals a refused
+    /// wait, and the peer ends the run as at a wire error.
+    fn link_alone(&self, _link: BorrowedFd<'_>) -> io::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -224,14 +225,15 @@ pub fn run_course<H: Hosting>(
             State::AwaitNames(session, own) => session.admit(own),
             State::Serving(session) => session.serve(&mut host),
             State::InCall(mut session, mut call) => {
-                if let Some(frame) = session.last_frame(&host, &mut call) {
-                    shell.unanswered = true;
-                    session.ended(frame)
-                } else {
-                    session.answer(&mut host, call).unwrap_or_else(|refusal| {
+                let last = session.last_frame(&host, &mut call);
+                shell.unanswered = !matches!(last, Ok(None));
+                match last {
+                    Ok(Some(frame)) => session.ended(frame),
+                    Err(_) => session.close(Cause::Host),
+                    Ok(None) => session.answer(&mut host, call).unwrap_or_else(|refusal| {
                         let exit = State::NoResult(Cause::Call(refusal));
                         shell.hand(&mut host, Event::Refused(refusal), exit)
-                    })
+                    }),
                 }
             }
             State::EndTaken(session, end, document) => match session.end_behind_frame() {
@@ -304,24 +306,26 @@ impl<H: Hosting> Session<H> {
         }
     }
 
-    /// Returns what the link wrote ahead of the answer to `call`, where it ends the run. The document of a whole turn stays
-    /// with `call`, since that turn can bring a report, and the answer is read next.
+    /// Returns what the link wrote ahead of the answer to `call`, where it ends the run, or the refusal of the wait. The
+    /// document of a whole turn stays with `call`, since that turn can bring a report, and the answer is read next.
     fn last_frame(
         &mut self,
         host: &impl HostSide,
         call: &mut Asked,
-    ) -> Option<Result<LinkFrame, FrameFault>> {
-        let link = H::watched(&self.output)?;
-        if call.document.is_some() || !host.link_alone(link) {
-            return None;
+    ) -> io::Result<Option<Result<LinkFrame, FrameFault>>> {
+        let Some(link) = H::watched(&self.output).filter(|_| call.document.is_none()) else {
+            return Ok(None);
+        };
+        if !host.link_alone(link)? {
+            return Ok(None);
         }
-        match read_link(&mut self.output) {
+        Ok(match read_link(&mut self.output) {
             Ok(LinkFrame::End(TurnEnd::EndTurn, document)) => {
                 call.document = Some(document);
                 None
             }
             frame => Some(frame),
-        }
+        })
     }
 
     fn call(mut self, host: &mut impl HostSide, call: Asked) -> State<H> {

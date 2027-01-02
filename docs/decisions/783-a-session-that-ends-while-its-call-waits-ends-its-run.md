@@ -9,8 +9,9 @@ seen: its call was made and paid, and the neighbor waited behind it. Now the pee
 output, a byte or its end. Behind a call a link writes its last frame alone. The wait on both is
 `tod_host_os::nowait::wait_either_readable`, so the feature `runner-child` now brings `host-os`. It has no limit of time
 and goes on behind an interrupted call. The peer reads the host through a `File`, which has no buffer, so no answer lies
-where the wait does not see it. Where the system refuses the wait, and where a case's hosting or host side takes no part
-in it, the peer reads the answer alone, as before.
+where the wait does not see it. Where a case's hosting or host side takes no part in the wait, the peer reads the answer
+alone, as before. Where the system refuses the wait, the run ends by the word `host` and the host gets no further request.
+A peer with no session takes no copy of its input, so it needs no descriptor to spare.
 - *The host is ready, alone or with the link.* The answer is read first, and the run goes on as before.
 - *A whole turn.* The peer keeps its frame and the answer comes next, since such a turn can have a report.
 - *A second call.* It is a fault, and the run ends by the word `frame`.

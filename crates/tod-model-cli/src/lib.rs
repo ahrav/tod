@@ -152,14 +152,14 @@ impl ModelCli {
             .ok_or_else(|| unsent("the call is above a region's whole budget"))
     }
 
-    /// `room` answers as the budget would answer a `forward` of `body_len` bytes at the same clock reading, and
-    /// records no call.
+    /// `room` judges a `forward` of `body_len` bytes as the budget would at the same clock reading, and records no call.
+    /// It returns `None` where a region has the units, and the reading in milliseconds where each region lacks them now.
     ///
     /// # Errors
     ///
-    /// `ModelFault::Overloaded` where each region lacks the units now, and `ModelFault::Invalid` where the units
-    /// exceed `Values::budget`, or `Values::regions` is empty or holds a name that `child::fits_region` refuses.
-    pub fn room(&self, body_len: u64, max_output: u32) -> Result<(), ModelError> {
+    /// `ModelFault::Invalid` where the units exceed `Values::budget`, or `Values::regions` is empty or holds a name that
+    /// `child::fits_region` refuses.
+    pub fn room(&self, body_len: u64, max_output: u32) -> Result<Option<u64>, ModelError> {
         let units = self.units(body_len, max_output)?;
         self.budget.room(&self.values, units)
     }

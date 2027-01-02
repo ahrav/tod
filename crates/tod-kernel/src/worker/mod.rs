@@ -182,8 +182,8 @@ enum Phase {
 
 /// Answers whether a provider call whose body has the given length has no room now. Ahead of a claim the second
 /// argument is `None`, and a length above what an empty window holds counts as that one. At a call the argument holds
-/// the end of the call's wait, which the first answer `true` sets. At that end, and for a call that no window holds, it
-/// reads `false`.
+/// the moment of the call's first look with no room, which that look sets. One window behind it, and for a call that no
+/// window holds, it reads `false`.
 pub type Look = Arc<dyn Fn(u64, Option<&mut Option<u64>>) -> bool + Send + Sync>;
 
 pub struct Worker {
@@ -403,8 +403,14 @@ impl Worker {
         self.kept.push_back(task);
     }
 
-    /// `seek` calls `take` and `claim` even when the first call to `take_chunks` returns zero. A zero on a later
-    /// round ends the pass before `take`.
+    /// Asks the policy's `Look` ahead of a claim.
+    fn is_full(&self) -> bool {
+        let room = self.policy.as_deref().and_then(relay::Policy::room);
+        room.is_some_and(|full| full(self.first_call, None))
+    }
+
+    /// `seek` calls `take` even when the first call to `take_chunks` returns zero, and then `claim` where `is_full` reads
+    /// false. A zero on a later round ends the pass before `take`.
     fn seek(&mut self, now: Timestamp) -> (Phase, PassKind) {
         self.stop();
         self.taken_at = now;
@@ -415,8 +421,7 @@ impl Worker {
         let mut done = TakeIn::default();
         self.take_chunks(&mut open, &mut done);
         let mut all_read = self.take(Ahead::Chunks, &mut done);
-        let room = self.policy.as_deref().and_then(relay::Policy::room);
-        let full = room.is_some_and(|full| full(self.first_call, None));
+        let mut full = self.is_full();
         if !full && let Some(ended) = self.claim(now) {
             return ended;
         }
@@ -432,11 +437,11 @@ impl Worker {
             if done.stored > stored || done.lost.iter().any(|key| matches!(key, Key::Event(_))) {
                 all_read &= self.take(Ahead::LaterChunks, &mut done);
             }
-            if !full
-                && (acts(&done) > acted || self.claim_after.is_some())
-                && let Some(ended) = self.claim(at)
-            {
-                return ended;
+            if acts(&done) > acted || self.claim_after.is_some() {
+                full = self.is_full();
+                if !full && let Some(ended) = self.claim(at) {
+                    return ended;
+                }
             }
         }
         let between = (self.claim_after.is_some() && !full)
