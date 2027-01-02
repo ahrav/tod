@@ -1,6 +1,8 @@
 //! `docs/decisions/620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md` defines the scope of `check`
 //! across a stopped root, and
 //! `docs/decisions/653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md` defines its fourth read.
+//! `docs/decisions/746-a-stored-task-that-does-not-decode-is-passed-by-named-and-se.md` defines the lines and the members of
+//! its undecoded tasks.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -10,13 +12,15 @@ use std::path::{Path, PathBuf};
 
 use tod_core::ports::record_store::{Record, RecordKind as Kind};
 use tod_core::records::{
-    CompartmentId, ContentHash, EventStatus, FormError, OperationState, PayloadRef, Position,
-    Receipt, SourceId, TaskId,
+    CompartmentId, ContentHash, CorrelationId, EventStatus, FormError, Key, OperationState,
+    PayloadRef, Position, Receipt, SourceId, TaskId, WaitState,
 };
 use tod_store_sqlite::TreeKind::{self, Index, Rowid, WithoutRowid};
 use tod_store_sqlite::Value::{self, Blob, Integer, Null};
-use tod_store_sqlite::{BODY_COLUMN, KIND_COLUMN, NotJudged, read_cells};
+use tod_store_sqlite::{AT_RESTART_BOUND_COLUMN, CLAIMABLE_FROM_COLUMN, VERSION_COLUMN};
+use tod_store_sqlite::{BODY_COLUMN, KEY_COLUMN, KIND_COLUMN, NotJudged, read_cells};
 
+use super::account::agrees;
 use super::layout::{SINK, SPOOL};
 use super::projects::landed;
 use super::run::POSITIONS;
@@ -76,6 +80,26 @@ pub(super) fn record_of(kind: Kind, values: &[Value<'_>]) -> Result<Record, Form
     tod_core::records::decode(kind, body)
 }
 
+/// `key_of` returns the key of a row of `kind` whose version is 1 or more and whose body is a blob.
+fn key_of(kind: Kind, values: &[Value<'_>]) -> Option<Key> {
+    match [KEY_COLUMN, VERSION_COLUMN, BODY_COLUMN].map(|column| values.get(column)) {
+        [Some(Blob(key)), Some(Integer(1..)), Some(Blob(_))] => Key::from_bytes(kind, key).ok(),
+        _ => None,
+    }
+}
+
+/// `task_of` returns the key of a task's row that `key_of` passes and whose two time cells are each null or 8 bytes long.
+fn task_of(values: &[Value<'_>]) -> Option<TaskId> {
+    let cell = |column: usize| values.get(column).copied().unwrap_or(Null);
+    let timed = |column| matches!(cell(column), Null | Blob([_, _, _, _, _, _, _, _]));
+    match key_of(Kind::Task, values)? {
+        Key::Task(task) if timed(CLAIMABLE_FROM_COLUMN) && timed(AT_RESTART_BOUND_COLUMN) => {
+            Some(task)
+        }
+        _ => None,
+    }
+}
+
 fn owed(stored: &mut Payloads, own: CompartmentId, hash: ContentHash) -> &mut (u64, u64) {
     let hashes = stored.entry(own).or_default();
     hashes.entry(*hash.as_bytes()).or_default()
@@ -89,12 +113,17 @@ pub struct Stored {
     others: Payloads,
     cursors: Vec<(SourceId, Position)>,
     receipts: Vec<Option<Line>>,
+    undecoded_tasks: Vec<TaskId>,
+    pending_tasks: HashSet<TaskId>,
+    /// The wait that each pending completion names, the event's compartment and the task that it is bound to.
+    completions: Vec<(CorrelationId, CompartmentId, Option<TaskId>)>,
+    open_waits: HashMap<CorrelationId, (CompartmentId, TaskId)>,
 }
 
 impl Stored {
     pub fn row(&mut self, values: &[Value<'_>]) {
-        use Kind::{Event, Operation, SourceCursor, TraceEntry};
-        let read = [Event, SourceCursor, Operation, TraceEntry];
+        use Kind::{Event, Operation, SourceCursor, Task, TraceEntry, Wait};
+        let read = [Event, SourceCursor, Operation, TraceEntry, Task, Wait];
         let Some(kind) = kind_of(values, &read) else {
             return;
         };
@@ -102,7 +131,13 @@ impl Stored {
             Ok(Record::Event(event)) => {
                 let owed = owed(&mut self.payloads, event.compartment, event.payload_hash);
                 owed.0 += 1;
-                owed.1 += u64::from(event.status == EventStatus::Pending);
+                if event.status == EventStatus::Pending {
+                    owed.1 += 1;
+                    self.pending_tasks.extend(event.task);
+                    let wait = event.correlation_id;
+                    let named = wait.map(|wait| (wait, event.compartment, event.task));
+                    self.completions.extend(named);
+                }
             }
             Ok(Record::SourceCursor(cursor)) => self.cursors.push((cursor.source, cursor.position)),
             Ok(Record::Operation(operation)) => {
@@ -121,6 +156,22 @@ impl Stored {
                     *traces += 1;
                 }
             }
+            Ok(record @ Record::Task(_)) => {
+                self.undecoded |= task_of(values).is_none() || !agrees(values, &record);
+            }
+            Err(_) if kind == Task => match task_of(values) {
+                Some(task) => self.undecoded_tasks.push(task),
+                None => self.undecoded = true,
+            },
+            Ok(Record::Wait(wait))
+                if wait.state == WaitState::Open
+                    && key_of(kind, values) == Some(Key::Wait(wait.correlation_id)) =>
+            {
+                let named = (wait.compartment, wait.task);
+                self.open_waits.insert(wait.correlation_id, named);
+            }
+            // Each other wait is passed over, as a row of a kind outside `read`.
+            _ if kind == Wait => {}
             _ if kind == TraceEntry => self.undecoded_entry = true,
             _ => self.undecoded = true,
         }
@@ -147,7 +198,13 @@ pub struct Found {
     lineless: Vec<TaskId>,
     shared: Vec<TaskId>,
     first_apart: String,
-    others: Option<(u64, u64)>,
+    /// What the fourth read found, or the reason at which it ended.
+    others: Option<Result<(u64, u64), String>>,
+    /// One line for each task whose body does not decode.
+    pub rows: String,
+    undecoded: usize,
+    /// The tasks among them that a pending event is bound to, or whose open wait one completes.
+    waiting: Vec<TaskId>,
 }
 
 impl fmt::Display for Found {
@@ -161,9 +218,11 @@ impl fmt::Display for Found {
             "events={events} unheld={unheld} pending_unheld={pending} serves={serves} cursors={cursors} apart={apart} \
              lines={lines} part={part} receipt={receipt} lineless={lineless} shared={shared}"
         )?;
-        self.others.map_or(Ok(()), |(operations, traces)| {
-            write!(f, " operations_unheld={operations} traces_unheld={traces}")
-        })
+        if let Some(Ok((operations, traces))) = &self.others {
+            write!(f, " operations_unheld={operations} traces_unheld={traces}")?;
+        }
+        let (tasks, pending) = (self.undecoded, self.waiting.len());
+        write!(f, " tasks_undecoded={tasks} pending_undecoded={pending}")
     }
 }
 
@@ -171,13 +230,18 @@ impl Found {
     #[must_use]
     pub fn refusal(&self) -> Option<String> {
         let (class, tasks): (_, &[TaskId]) = match self {
+            Self { waiting, .. } if !waiting.is_empty() => ("task", waiting),
+            Self {
+                others: Some(Err(reason)),
+                ..
+            } => return Some(format!("not judged: {reason}")),
             Self { unheld: 1.., .. } => ("payload", &[]),
             Self { apart: 1.., .. } => ("position", &[]),
             Self { lineless, .. } if !lineless.is_empty() => ("receipt", lineless),
             Self { shared, .. } if !shared.is_empty() => ("shared", shared),
-            _ => match self.others? {
-                (1.., _) => ("operation", &[]),
-                (_, 1..) => ("trace", &[]),
+            _ => match self.others {
+                Some(Ok((1.., _))) => ("operation", &[]),
+                Some(Ok((_, 1..))) => ("trace", &[]),
                 _ => return None,
             },
         };
@@ -221,17 +285,34 @@ pub fn read(data: &Path, all: &[PathBuf], stored: Stored, open: Open<'_>) -> Res
         let read = lined(&sink, &receipts.ok_or("a receipt")?, open, &mut found);
         read.map_err(|why| format!("sink: {}", reason(why.into())))?;
     }
-    if found.refusal().is_some() {
+    // The fourth read runs beside an undecoded task, and a class of the reads above ends the word ahead of it.
+    let refused = found.refusal().is_some();
+    found.undecoded = stored.undecoded_tasks.len();
+    // A completion settles a wait of its own compartment, whose task it is bound to where it is bound.
+    let parked = stored.completions.iter().filter_map(|(id, own, bound)| {
+        let (home, task) = stored.open_waits.get(id)?;
+        (own == home && bound.is_none_or(|bound| bound == *task)).then_some(task)
+    });
+    let waited: HashSet<_> = stored.pending_tasks.iter().chain(parked).collect();
+    for task in stored.undecoded_tasks {
+        let waits = waited.contains(&task);
+        let pending = if waits { "yes" } else { "no" };
+        found.rows += &format!("check task={task} undecoded pending={pending}\n");
+        found.waiting.extend(waits.then_some(task));
+    }
+    if refused {
         return Ok(found);
     }
-    if stored.undecoded_entry {
-        return Err("a stored body".to_owned());
-    }
-    stored.others.keys().map(named).try_for_each(known)?;
-    let mut others = Found::default();
-    payloads(&named, stored.others, open, &mut others).map_err(of_blobs)?;
-    let (operations, traces) = (others.unheld, others.pending);
-    found.others = Some((operations, traces));
+    let others = || {
+        if stored.undecoded_entry {
+            return Err("a stored body".to_owned());
+        }
+        stored.others.keys().map(named).try_for_each(known)?;
+        let mut others = Found::default();
+        payloads(&named, stored.others, open, &mut others).map_err(of_blobs)?;
+        Ok((others.unheld, others.pending))
+    };
+    found.others = Some(others());
     Ok(found)
 }
 
@@ -505,7 +586,8 @@ mod tests {
             };
             opens.set(0);
             let found = read(&data, mains, stored, &counting);
-            (found.map(|found| found.others), opens.get())
+            let others = found.and_then(|found| found.others.transpose());
+            (others, opens.get())
         };
         let listed = [held.clone()];
         let none = Payloads::new;

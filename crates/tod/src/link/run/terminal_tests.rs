@@ -12,6 +12,14 @@ fn errors(stream: impl Into<OwnedFd>) -> Errors {
     Errors { stream, kept }
 }
 
+/// The bound stands ahead of the 60 s at which the profile of nextest ends the cases that it names.
+fn guarded<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, returned) = mpsc::channel();
+    thread::spawn(move || sender.send(run()));
+    let ended = returned.recv_timeout(Duration::from_secs(50));
+    ended.expect("the reads end under their guard")
+}
+
 #[test]
 fn a_peer_that_receives_the_complete_end_cannot_claim_the_exit_or_append_a_call() {
     let end = LinkFrame::End(TurnEnd::EndTurn, b"{}".to_vec());
@@ -84,10 +92,14 @@ fn signal_9_reads_as_the_links_kill_unless_the_program_had_ended_ahead_of_it() {
     }
 }
 
-/// A program that ended well can have left the turn's last answer to a process of its own. `left` is such a process's end of
-/// the output: it writes at the first look and at the second one, and it stays open.
 #[test]
 fn a_program_has_failed_behind_a_signal_or_a_status_other_than_0_alone() {
+    guarded(each_program_s_output_ends_by_its_failure);
+}
+
+/// A program that ended well can have left the turn's last answer to a process of its own. `left` is such a process's end of
+/// the output: it writes at the first look and at the second one, and it stays open.
+fn each_program_s_output_ends_by_its_failure() {
     for (script, failed) in [
         ("exit 0", false),
         ("exit 1", true),
@@ -152,7 +164,8 @@ fn the_words_still_in_the_pipe_are_taken_while_another_process_holds_the_stream_
     // A pipe of one page of 4,096 bytes takes the whole write.
     let bytes: Vec<u8> = (0..=250).cycle().take(3_000).collect();
     held.write_all(&bytes).unwrap();
-    assert_eq!(*errors.rest(), bytes[bytes.len() - WORDS_MAX..]);
+    let rest = guarded(move || errors.rest().clone());
+    assert_eq!(rest, bytes[bytes.len() - WORDS_MAX..]);
 }
 
 /// Another reader of the stream can take the byte that the wait saw.
@@ -185,9 +198,13 @@ fn the_read_behind_the_programs_end_takes_what_the_stream_held_and_no_more() {
     assert!(rest.capacity() <= 8_192, "{} bytes", rest.capacity());
 }
 
-/// A stream whose read waits stands for one that a signal interrupts. The signal's handler writes the bytes of the next read.
 #[test]
 fn an_interrupted_read_behind_the_programs_end_is_read_again() {
+    guarded(a_read_goes_on_behind_a_signal);
+}
+
+/// A stream whose read waits stands for one that a signal interrupts. The signal's handler writes the bytes of the next read.
+fn a_read_goes_on_behind_a_signal() {
     static LEFT: AtomicI32 = AtomicI32::new(0);
     extern "C" fn writes(_: i32) {
         // SAFETY: `write` is async-signal-safe and reads the five bytes.

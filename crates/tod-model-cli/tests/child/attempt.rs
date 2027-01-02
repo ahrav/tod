@@ -151,6 +151,8 @@ fn a_model_or_a_region_in_the_form_of_an_address_is_invalid_and_starts_no_child(
     let adapter = one_call(&["file:///dev/null", "region-a"]);
     let outcomes = both(&adapter, 1, PLATFORMS);
     assert_eq!(outcomes, [region.clone(), region.clone()]);
+    let look = adapter.room(1, LIMIT).map_err(|error| refused(Err(error)));
+    assert_eq!(look.map(drop), region);
     assert_eq!(home.starts(), 0);
 
     let reference = invalid("the model reference is outside its form");

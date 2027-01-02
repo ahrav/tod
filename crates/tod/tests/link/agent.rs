@@ -64,6 +64,7 @@ pub enum Act {
     Post { body: String, answer: String },
     PostBytes { body: String, answer: Vec<u8> },
     Ask(usize),
+    Send(String),
     Withhold,
     Cut,
     Result(String),
@@ -101,6 +102,7 @@ impl Drop for Fifo {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Report {
     pub pid: u32,
+    pub started: u64,
     pub env: BTreeMap<String, String>,
     pub args: Vec<String>,
     pub dir: String,
@@ -110,6 +112,8 @@ pub struct Report {
     pub descriptors: BTreeMap<u32, String>,
     pub parent: (u32, u64),
     pub grandparent: (u32, u64),
+    /// What the link's own streams 0, 1 and 2 are.
+    pub link: Vec<String>,
 }
 
 pub fn pairs() -> [String; 2] {
@@ -161,11 +165,13 @@ pub fn play() {
     front.respond("initialize", json!({"protocolVersion": 1}));
     let session = front.respond("session/new", json!({"sessionId": "s1"}));
     let asked = front.request("session/prompt");
-    let (link, _) = process(std::process::id());
+    let (link, started) = process(std::process::id());
     let (peer, link_started) = process(link);
     let (_, peer_started) = process(peer);
+    let streams = [0, 1, 2].map(|number| fs::read_link(format!("/proc/{link}/fd/{number}")));
     let report = Report {
         pid: std::process::id(),
+        started,
         env: std::env::vars().collect(),
         args,
         dir: shown(&std::env::current_dir().expect("the working directory")),
@@ -175,6 +181,7 @@ pub fn play() {
         descriptors,
         parent: (link, link_started),
         grandparent: (peer, peer_started),
+        link: streams.iter().flatten().map(|to| shown(to)).collect(),
     };
     let report = serde_json::to_vec(&report).expect("the report encodes");
     fs::write(REPORT, report).expect("the report");
@@ -185,6 +192,7 @@ pub fn play() {
             Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer.as_bytes()),
             Act::PostBytes { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
             Act::Ask(length) => held.push(asked_of(&"b".repeat(length))),
+            Act::Send(body) => held.push(asked_of(&body)),
             Act::Withhold => {
                 let mut stream = connected();
                 let head = "POST /messages HTTP/1.1\r\ncontent-length: 8\r\n\r\n";
@@ -368,7 +376,7 @@ fn answered(mut stream: TcpStream) -> Vec<u8> {
 }
 
 /// `/proc/<pid>/stat` records the parent's id in field 4 and the start time of `pid` in field 22.
-fn process(pid: u32) -> (u32, u64) {
+pub fn process(pid: u32) -> (u32, u64) {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("a process");
     let (_, fields) = stat.rsplit_once(')').expect("a command in parentheses");
     let fields: Vec<&str> = fields.split_whitespace().collect();
@@ -411,4 +419,13 @@ pub fn judge_descriptors(report: &Report, held: &[u32], fifo: &Path) {
     }
     let given = [0, 1, 2, 9].map(|number| report.descriptors.contains_key(&number));
     assert_eq!(given, [true; 4], "the program's four streams");
+    // `LINE` gives the program its protocol as 9, and its error stream as 1 too.
+    let [input, output, errors, protocol] = [0, 1, 2, 9].map(|number| &report.descriptors[&number]);
+    assert_eq!(output, errors, "the two streams of `1>&2`");
+    assert_eq!(report.link.len(), 3, "the link's three streams");
+    let mut others = [input, protocol].into_iter().chain(&report.link);
+    assert!(
+        others.all(|other| other != errors),
+        "the error stream is a pipe of its own: {report:?}"
+    );
 }

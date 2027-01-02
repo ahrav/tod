@@ -34,5 +34,5 @@ filter = 'package(=tod) & binary(=start) & test(/^(calls|deliveries|door|intake_
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
-filter = 'package(=tod) & binary(=start) & test(/^(crossing|held_run|replay)::/)'
+filter = 'package(=tod) & binary(=start) & test(/^(crossing|held_run|peer_loop::crossed_end|replay|room|wired)::/)'
 slow-timeout = { period = "60s", terminate-after = 5 }

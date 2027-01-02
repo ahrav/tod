@@ -5,6 +5,7 @@ use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::runner::Runner;
 use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion};
 use tod_core::verbs::{LEASE_TERM_MS, ProviderPolicy};
+use tod_kernel::Look;
 
 use super::run::Wake;
 #[cfg(feature = "agent")]
@@ -54,6 +55,8 @@ pub struct Agent {
 pub struct Made {
     pub runner: Arc<dyn Runner>,
     pub policy: ProviderPolicy,
+    /// The look that `Worker::with_room` takes beside `policy`.
+    pub room: Look,
     pub model_access: Arc<dyn ModelAccess>,
     pub on_ready: Box<dyn FnOnce(Wake) + Send>,
     pub jobs: Option<Arc<UnitDirectory>>,
@@ -180,10 +183,24 @@ mod configured {
                 attempts: Attempts::default(),
             });
             let version = version(GOAL, MAX_OUTPUT);
+            let window = self.values.window_ms.get();
+            let model = Arc::new(ModelCli::new(self.values.clone(), client, clock));
+            let own = Arc::clone(&model);
+            let most = self.values.budget.saturating_sub(self.values.framing);
+            let most = most.saturating_sub(MAX_OUTPUT.into());
+            let room = move |len: u64, since: Option<&mut Option<u64>>| {
+                let len = if since.is_some() { len } else { len.min(most) };
+                let Ok(Some(now)) = own.room(len, MAX_OUTPUT) else {
+                    return false;
+                };
+                let waited = |since: u64| now.saturating_sub(since);
+                since.is_none_or(|since| waited(*since.get_or_insert(now)) < window)
+            };
             Ok(Made {
                 runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
-                model_access: Arc::new(ModelCli::new(self.values.clone(), client, clock)),
+                room: Arc::new(room),
+                model_access: model,
                 on_ready: Box::new(move |wake| hooked.on_ready(move || wake())),
                 jobs: None,
             })

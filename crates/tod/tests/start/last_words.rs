@@ -264,7 +264,7 @@ fn a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file
         ("other", frame(0, CANARY), "exit", exited, stays),
         // The path ends in the name of another task.
         ("leaf", frame(0, CANARY), "exit", exited, Some(CANARY)),
-        // The inputs are read and the directory is opened with the one free descriptor, so no link starts.
+        // The inputs are read with the one free descriptor. The copy of the peer's input then takes it, so no link starts.
         ("slot", frame(0, CANARY), "exit", "unit", stays),
         ("moved", frame(0, CANARY), moved, exited, stays),
     ] {

@@ -1,5 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -96,6 +97,10 @@ impl Hosting for SessionUnit {
         let mut client = Command::new(self.client);
         client.args(words).env_clear();
         piped(client.env("XDG_RUNTIME_DIR", runtime))
+    }
+
+    fn watched(output: &ChildStdout) -> Option<BorrowedFd<'_>> {
+        LinkProcess::watched(output)
     }
 
     fn end(client: Child) -> io::Result<bool> {
