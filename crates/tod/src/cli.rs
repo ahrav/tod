@@ -18,6 +18,7 @@ pub enum Line {
     ReplaceSpool(PathBuf),
     Spend(PathBuf, SpendAct),
     Check(PathBuf, Option<PathBuf>),
+    Holders(PathBuf),
     Carry(PathBuf, Option<String>),
     Link(Link),
     Peer(Vec<OsString>),
@@ -129,6 +130,8 @@ pub const REPLACE_SPOOL_USAGE: &str = "usage: tod replace-spool <root>";
 pub const SPEND_USAGE: &str = "usage: tod spend <root> carry <billionths as decimal digits> [<owner>/<name>] | tod spend <root> cap <billionths as decimal digits> [<owner>/<name>]";
 
 pub const CHECK_USAGE: &str = "usage: tod check <root> [<record>]";
+
+pub const HOLDERS_USAGE: &str = "usage: tod holders <root>";
 
 pub const CARRY_USAGE: &str = "usage: tod carry <directory> [<path word>]";
 
@@ -283,6 +286,7 @@ fn spend(args: &[OsString]) -> Option<Line> {
 /// Malformed `replace-spool` commands select `REPLACE_SPOOL_USAGE`.
 /// Malformed `spend` commands select `SPEND_USAGE`.
 /// Malformed `check` commands select `CHECK_USAGE`.
+/// Malformed `holders` commands select `HOLDERS_USAGE`.
 /// `carry` requires a directory and accepts one optional path word matching `[a-z0-9-]{1,64}`. An invalid argument count
 /// or path word selects `CARRY_USAGE`.
 /// Malformed `link` commands select `LINK_USAGE`, and malformed `peer` commands select `PEER_USAGE`.
@@ -314,6 +318,12 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
             [root] => Ok(Line::Check(root.into(), None)),
             [root, record] => Ok(Line::Check(root.into(), Some(record.into()))),
             _ => Err(CHECK_USAGE),
+        };
+    }
+    if args.first().is_some_and(|word| word == "holders") {
+        return match &args[1..] {
+            [root] => Ok(Line::Holders(root.into())),
+            _ => Err(HOLDERS_USAGE),
         };
     }
     if args.first().is_some_and(|word| word == "carry") {
@@ -489,6 +499,19 @@ mod tests {
         }
         assert_eq!(CHECK_USAGE, "usage: tod check <root> [<record>]");
         assert_eq!(parse(args(&["check", "r"])), Err(Usage));
+    }
+
+    #[test]
+    fn the_word_holders_takes_one_root() {
+        use super::{HOLDERS_USAGE, Line, line};
+
+        let root = PathBuf::from("r");
+        assert_eq!(line(args(&["holders", "r"])), Ok(Line::Holders(root)));
+        assert_eq!(parse(args(&["holders", "r"])), Err(Usage));
+        for words in [&["holders"][..], &["holders", "r", "x"]] {
+            assert_eq!(line(args(words)), Err(HOLDERS_USAGE), "{words:?}");
+        }
+        assert_eq!(HOLDERS_USAGE, "usage: tod holders <root>");
     }
 
     #[test]

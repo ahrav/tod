@@ -10,6 +10,12 @@ package(=tod) & binary(=serve) & test(=the_status_judges_a_root_as_a_start_does:
 '''
 slow-timeout = { period = "30s", terminate-after = 2 }
 
+# A case of `holders` waits for its child's line and for its child's writes with no limit of its own, so a child that
+# stalls ends the case as failed at 60 s.
+[[profile.default.overrides]]
+filter = 'package(=tod) & binary(=holders)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 # Each case below waits on a channel with no limit, so a lost wake ends the case as failed at 60 s.
 [[profile.default.overrides]]
 filter = '''

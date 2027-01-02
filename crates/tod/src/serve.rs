@@ -7,6 +7,8 @@ pub mod args;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 pub mod endpoints;
 pub mod health;
+#[cfg(feature = "host-os")]
+pub mod holders;
 pub mod host;
 #[cfg(feature = "agent")]
 pub mod launch;

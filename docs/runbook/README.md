@@ -115,6 +115,20 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   Two programs stand outside this rule, since neither has a store's file open. The flush session of step 3 of
   `a-start-refused-by-the-word-rows.md` ends by its `quit`. A pass of `the-carry-word.md` that you started ends by `kill <pid>`. A mark
   *played* or *measured* of an end is of the rule at its play: a plain `kill <pid>`, but for a compartment's file on a stopped root.
+- *The word of the holders* is `tod holders "${data:?}"`. Say it with the unit stopped and every launcher held off until the
+  copy or the move ends, by the service's user or with root's rights. `none` is the kernel's word for that instant on a tree
+  that nobody changes, and no more. Its last line is the answer (decision file 778). Send its output to a place outside
+  `<data>`. A signal, a torn line or a missing last line is no answer:
+  - `tod holders: none`, status 0: at that instant no other open and no other lock stood in conflict with a lease on a file of
+    `<data>`, with its lock or with the lock of `<root>/var/tod`.
+  - `tod holders: held: <path>`, status 1: a lock or a lease met a conflict at that path. Whoever it was can be gone by now.
+    Each line `pid=<id> path=<path>` ahead of it names a candidate. `unseen: <n> lists did not read` in their place says that
+    the search found none: the conflict stood all the same. Without root's rights say it again with them, since `tod serve`
+    hides its lists from its own user too (measured).
+  - `tod holders: unread: <path>: <why>`, status 3: the word cannot tell. That is no `none`. So is status 3 with no such line,
+    where standard output failed. A kernel older than Linux 5.6 has no `openat2` and gives this line in the place of `none`. So
+    does a path that leads through a link of `/proc` to an open file, a root or a working directory, such as `/proc/<pid>/root`:
+    give the plain path of `<data>`. From 19 January 2038 on the word gives this line in the place of `none` too.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text

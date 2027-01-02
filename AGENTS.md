@@ -39,11 +39,15 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `crates/tod/tests/measures/stopped.rs` two cases start a measure case under `PTRACE_TRACEME` and step the thread that the
   test harness starts for it; in
   `crates/tod/tests/endpoints.rs` the case of a failed sync of the record of `tod carry` installs such a filter on
-  threads of its own. The
+  threads of its own, and in `crates/tod/tests/holders/cases.rs` three cases install one on threads of their own that hands
+  each of four calls to another thread by `SECCOMP_RET_USER_NOTIF`, which wants Linux 5.5. The
   queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
   shutdown. The case `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails
   where `unshare` gives no user and process namespace with a procfs of its own, unless `TOD_SERVE_WAIVED_ARMS` lists
-  the key `link-own-procfs`; it is then passed over with a line on standard error. In `crates/tod/tests/serve.rs` the
+  the key `link-own-procfs`; it is then passed over with a line on standard error. In
+  `crates/tod/tests/holders/cases.rs` the cases `what_the_word_cannot_judge_reads_unread` and
+  `a_name_that_leads_elsewhere_is_not_opened` fail where `unshare -rm` gives no mount namespace in which `mount` binds a
+  directory. In `crates/tod/tests/serve.rs` the
   case `a_command_meets_the_lease_of_its_own_root_alone` fails where this process opens a directory of mode 0300, unless
   `TOD_SERVE_WAIVED_ARMS` lists the key `data-mode-0300`, which waives the arm that reads the refusal of that directory
   and leaves a line on standard error. The case in

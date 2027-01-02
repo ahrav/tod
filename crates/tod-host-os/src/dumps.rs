@@ -36,3 +36,35 @@ pub fn forbid() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// `raise_files` sets the soft limit of `RLIMIT_NOFILE` to its hard limit.
+///
+/// # Errors
+///
+/// `raise_files` returns the OS error if `libc::getrlimit` or `libc::setrlimit` fails.
+pub fn raise_files() -> io::Result<()> {
+    let (rlim_cur, rlim_max) = (0, 0);
+    let mut held = libc::rlimit { rlim_cur, rlim_max };
+    // SAFETY: `held` is valid for writing throughout the call, and `libc::getrlimit` keeps no pointer to it.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut held) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    held.rlim_cur = held.rlim_max;
+    // SAFETY: `held` is valid for reading throughout the call, and `libc::setrlimit` keeps no pointer to it.
+    match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const held) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// `put` writes `bytes` through `out` itself, so it works where the process can open no further descriptor.
+///
+/// # Errors
+///
+/// `put` returns the OS error of a failed write, which is `EBADF` where `out` takes no write.
+pub fn put(out: std::os::fd::BorrowedFd<'_>, bytes: &[u8]) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: The borrow keeps `out` open throughout the call, and `ManuallyDrop` leaves it open behind the call.
+    let file = unsafe { std::fs::File::from_raw_fd(out.as_raw_fd()) };
+    io::Write::write_all(&mut *std::mem::ManuallyDrop::new(file), bytes)
+}
