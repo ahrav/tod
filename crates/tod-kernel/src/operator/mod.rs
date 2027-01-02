@@ -146,8 +146,9 @@ mod tests {
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::ports::wiring::{InMemoryPorts, Ports};
     use tod_core::records::{
-        CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind,
-        FencingToken, ScopeId, SourceCursor, SourceId, TaskId, Timestamp, WorkerId,
+        CompartmentId, ContentHash, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
+        EventId, EventKind, FencingToken, Operation, OperationId, ScopeId, Serves, SourceCursor,
+        SourceId, TaskId, Timestamp, WorkerId,
     };
     use tod_core::verbs::Lease;
 
@@ -178,14 +179,33 @@ mod tests {
         event.task = Some(task);
         let put = Transaction::new().put(Record::Event(event), Expect::Absent);
         assert_eq!(wired.record_store().commit(put), Ok(()));
-        let look = |ports: Ports| {
+        let look = |ports: Ports, ids: &[EventId]| {
             let kernel = Kernel::new(ports, WorkerId::mint(at, 4).unwrap());
-            kernel.payloads_stand(&Lease::new(task, FencingToken::INITIAL, at), &[id])
+            kernel.payloads_stand(&Lease::new(task, FencingToken::INITIAL, at), ids)
         };
-        assert_eq!(look(wired.ports()), Err(KernelError::PayloadMissing));
+        assert_eq!(look(wired.ports(), &[id]), Err(KernelError::PayloadMissing));
+        for absent in [1, 5] {
+            let mixed = [id, EventId::mint(at, absent).unwrap()];
+            assert_eq!(look(wired.ports(), &mixed), Err(KernelError::Unavailable));
+        }
         let mut unread = wired.ports();
         unread.blob_store = Arc::new(Unread);
-        assert_eq!(look(unread), Err(KernelError::Unavailable));
+        assert_eq!(look(unread, &[id]), Err(KernelError::Unavailable));
+    }
+
+    #[test]
+    fn an_operation_s_alert_past_the_last_id_time_answers_out_of_range() {
+        let (wired, at) = (InMemoryPorts::new(0), Timestamp::from_millis(1));
+        let (scope, task) = (ScopeId::mint(at, 1).unwrap(), TaskId::mint(at, 2).unwrap());
+        let (home, hash) = (CompartmentId::of(scope), ContentHash::of(b"gone"));
+        let to = DestinationId::new("tracker").unwrap();
+        let kind = EffectKind::new("comment").unwrap();
+        let id = OperationId::derive(home, task, Serves::Goal, &kind, &to);
+        let late = Timestamp::from_millis(1 << 48);
+        let operation = Operation::new(id, task, hash, to, scope, home, late);
+        let kernel = Kernel::new(wired.ports(), WorkerId::mint(at, 4).unwrap());
+        let raised = kernel.raise_unheld(&operation);
+        assert_eq!(raised, Err(KernelError::OutOfRange));
     }
 
     /// A base or an oldest pending time after `now` reads as zero milliseconds old, so neither condition holds

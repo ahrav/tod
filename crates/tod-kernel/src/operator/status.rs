@@ -10,7 +10,7 @@ use tod_core::verbs::{HealthState, IntakeHealth, Lease, RESTART_BOUND};
 use super::conditions;
 use crate::leases::restart_alert;
 use crate::spend::budget_alert;
-use crate::{Kernel, KernelError, advances, commit_error, unavailable, unpack};
+use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
 /// `Stale` and `Unreadable` take precedence over `Paused`, which replaces `Busy` and `Quiet` on a paused chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,34 +319,40 @@ impl Kernel {
         };
         let ids = BTreeSet::from_iter(events).into_iter();
         let read = ids.map(look).reduce(Result::and).unwrap_or(Ok(()));
-        let mut parts = lost.chunks(tod_core::ports::record_store::TRANSACTION_BOUND);
-        let _ = parts.try_for_each(|part| self.raise(part));
+        let _ = self.raise(&lost);
         let stand = lost.is_empty().then_some(());
         read.and(stand.ok_or(KernelError::PayloadMissing))
     }
 
     pub(crate) fn raise_unheld(&self, operation: &Operation) -> Result<(), KernelError> {
         let alert = unheld_alert(operation);
+        alert.id().ok_or(KernelError::OutOfRange)?;
         self.raise(&[(alert, operation.scope, operation.compartment)])
     }
 
-    /// Puts the note of each alert that has an id and no note, all in one commit behind their texts.
+    /// Puts each missing note behind its text, `TRANSACTION_BOUND` to a commit. A conflict plans that commit anew.
     fn raise(&self, alerts: &[(Alert, ScopeId, CompartmentId)]) -> Result<(), KernelError> {
-        let (blobs, mut put) = (&self.ports.blob_store, Transaction::new());
-        for (alert, scope, compartment) in alerts {
-            if let Some(id) = alert.id()
-                && self.load::<Note>(&Key::Note(id))?.is_none()
-                && let Some(note) = alert.note(*scope, *compartment, self.now()?)
-            {
-                let text = blobs.put(*compartment, alert.text().as_bytes());
-                text.map_err(unavailable)?;
-                put = put.put(Record::Note(note), Expect::Absent);
-            }
+        let bound = tod_core::ports::record_store::TRANSACTION_BOUND;
+        for _ in alerts.chunks(bound) {
+            self.attempt(|| {
+                let mut put = Transaction::new();
+                for (alert, scope, compartment) in alerts {
+                    if put.len() < bound
+                        && let Some(id) = alert.id()
+                        && self.load::<Note>(&Key::Note(id))?.is_none()
+                        && let Some(note) = alert.note(*scope, *compartment, self.now()?)
+                    {
+                        let text = alert.text().as_bytes();
+                        let text = self.ports.blob_store.put(*compartment, text);
+                        text.map_err(unavailable)?;
+                        put = put.put(Record::Note(note), Expect::Absent);
+                    }
+                }
+                let done = put.is_empty().then_some(Plan::Done(()));
+                Ok(done.unwrap_or(Plan::Commit(put, ())))
+            })?;
         }
-        if put.is_empty() {
-            return Ok(());
-        }
-        self.ports.record_store.commit(put).map_err(commit_error)
+        Ok(())
     }
 
     /// The store's own scope with its store version, `None` where no row stands at [`ScopeId::STORE`], read by

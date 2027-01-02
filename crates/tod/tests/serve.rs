@@ -3042,8 +3042,10 @@ mod an_effect_refused_for_a_missing_payload {
             let taken = Kernel::new(ports, taker).intake(&source, 64);
             let events = taken.expect("the take-in").stored;
             let home = CompartmentId::of(support::registered(&*opened.records));
-            let file = format!("blobs/{}.db", home.scope());
-            let file = case.layout().data().join(file);
+            let file = case
+                .layout()
+                .data()
+                .join(format!("blobs/{}.db", home.scope()));
             let made = Self { events, file };
             for nth in (0..ids.len()).filter(|nth| !Self::is_sound(*nth)) {
                 let hash = ContentHash::of(support::arrival(&ids[nth]).payload());
@@ -3060,14 +3062,13 @@ mod an_effect_refused_for_a_missing_payload {
         fn rows(&self, opened: &Opened, sound: bool) -> Vec<(Event, Task)> {
             let events = support::events(&*opened.records);
             let tasks = support::tasks(&*opened.records);
-            let chosen = (0..self.events.len()).filter(|nth| Self::is_sound(*nth) == sound);
-            let row = |nth: usize| {
-                let event = events.iter().find(|one| one.id == self.events[nth]);
-                let event = event.expect("the event").clone();
+            let placed = self.events.iter().enumerate();
+            let chosen = placed.filter(|(nth, _)| Self::is_sound(*nth) == sound);
+            let mut rows = Vec::from_iter(chosen.map(|(_, id)| {
+                let event = events.iter().find(|one| one.id == *id).expect("the event");
                 let task = tasks.iter().find(|one| Some(one.id) == event.task);
-                (event, task.expect("its task").clone())
-            };
-            let mut rows: Vec<_> = chosen.map(row).collect();
+                (event.clone(), task.expect("its task").clone())
+            }));
             rows.sort_by_key(|(event, _)| event.id);
             rows
         }
@@ -3144,13 +3145,12 @@ mod an_effect_refused_for_a_missing_payload {
                 };
                 assert_eq!(first.unheld(), lost.iter().map(noted).collect::<Vec<_>>());
                 assert_eq!(unheld_lines(&first), lines_of(&lost, &[]));
-                first.since();
+                assert_eq!(first.since().1.last(), Some(&degraded()));
                 let [unread, _, again] = first_walked(&lost);
                 let put = "INSERT INTO blob (hash, data) VALUES (?1, X'00')";
                 first.made.stored(put, &lost[unread].0.payload_hash);
                 let (id, before) = (lost[again].0.delivery_id.key().as_str(), first.notes());
-                let body = support::arrival(id).payload().to_vec();
-                let posted = support::post("/v1/intake", &body);
+                let posted = support::post("/v1/intake", support::arrival(id).payload());
                 let posted = support::exchange(first.address, &first.client, &posted);
                 assert_eq!(support::parts(&posted).0, "HTTP/1.1 202 Accepted");
                 assert_eq!(before, 31, "beside the old-work alert's note");
@@ -3197,6 +3197,9 @@ mod an_effect_refused_for_a_missing_payload {
         let second = looped_over(&case, &clock, played, |_| lost, twice);
         let walked = [const { PassKind::Idle }; 2];
         assert_eq!(second.since().0, walked, "a second start");
+        let mut rows = second.made.rows(&second.opened, false);
+        rows.retain(|(_, task)| task.state == TaskState::Cancelled);
+        assert_eq!(rows[0].0.status, EventStatus::Handled);
         assert_eq!((second.notes(), sessions().len()), (notes, 6));
         drop(second);
         case.finish();

@@ -563,6 +563,9 @@ impl Kernel {
             let Record::Operation(operation) = row.record() else {
                 return Err(KernelError::Unavailable);
             };
+            if operation.task != task {
+                return Err(KernelError::Unavailable);
+            }
             Ok(match operation.state {
                 OperationState::Dispatched | OperationState::Unknown => Some(operation.id),
                 OperationState::Intended | OperationState::Confirmed | OperationState::Failed => {

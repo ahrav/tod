@@ -1,16 +1,19 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::destination::Destination;
-use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, PageLimit, Record, RecordStore};
+use tod_core::ports::record_store::{
+    DueIndex, Expect, IndexEntry, PageLimit, Record, RecordStore, Versioned,
+};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::records::{
-    Alert, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-    DeliveryKey, EffectKind, Event, EventId, EventKind, EventStatus, Hold, Key, Operation,
-    OperationId, OperationState, RunId, ScopeId, Serves, Spend, Task, TaskId, TaskState, Timestamp,
-    TraceEntry, Trigger, Wait, WaitState, WorkerId,
+    Alert, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey,
+    EffectKind, Event, EventId, EventKind, EventStatus, Hold, Key, Operation, OperationId,
+    OperationState, RunId, ScopeId, Serves, Spend, Task, TaskId, TaskState, Timestamp, TraceEntry,
+    Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::RunRequest;
 use tod_core::trace::{TraceLabel, run_entry_id};
@@ -80,6 +83,7 @@ impl Stage {
             unread: Mutex::default(),
         });
         (ports.record_store, ports.blob_store) = (store.clone(), blobs.clone());
+        (ports.destination, ports.clock) = (rig.destination.clone(), rig.ports.ports().clock);
         let runner = Arc::new(InMemoryRunner::default());
         let limits = RunLimits::new(200, 600_000, PageLimit::MAX);
         let sources = vec![rig.source.clone()];
@@ -131,24 +135,75 @@ impl Stage {
         locked(&self.blobs.lost).extend(keys);
     }
 
+    fn alter(&self, task: TaskId, change: impl FnOnce(&mut Task)) {
+        let (mut row, _) = self.rig.task(task);
+        change(&mut row);
+        self.rig.put(Record::Task(row));
+    }
+
     /// A task behind `grants` grants to another worker, whose last lease ends now.
     fn granted(&self, grants: u32) -> TaskId {
         let (task, at) = (self.task(), self.rig.observer().now().unwrap());
-        let (mut row, _) = self.rig.task(task);
-        (row.state, row.grants_since_step) = (TaskState::Running, grants);
-        row.fencing_token = row.fencing_token.successor().unwrap();
-        (row.lease_holder, row.lease_expires_at) = (WorkerId::mint(at, 8), Some(at));
-        self.rig.put(Record::Task(row));
+        self.alter(task, |row| {
+            (row.state, row.grants_since_step) = (TaskState::Running, grants);
+            row.fencing_token = row.fencing_token.successor().unwrap();
+            (row.lease_holder, row.lease_expires_at) = (WorkerId::mint(at, 8), Some(at));
+        });
         task
     }
 
-    fn noted(&self) -> TaskId {
+    fn noted(&self, body: &[u8]) -> TaskId {
         let task = self.granted(1);
-        let event = self.event(task, GONE[0], None);
-        let (alert, at) = (self.standing(task, event).alert, self.rig.at());
-        let note = alert.note(self.rig.scope, self.home, at).unwrap();
-        self.rig.put(Record::Note(note));
+        let event = self.event(task, body, None);
+        self.rig.put(self.note(task, event));
         task
+    }
+
+    fn note(&self, task: TaskId, event: EventId) -> Record {
+        let (alert, at) = (self.standing(task, event).alert, self.rig.at());
+        Record::Note(alert.note(self.rig.scope, self.home, at).unwrap())
+    }
+
+    /// The checkpoint of a run whose peer went behind its first request.
+    fn died(&mut self) -> TraceEntry {
+        self.each_run(vec![ASKS]);
+        assert_eq!(self.passes()[3], PassKind::Ended(EndCause::PeerGone));
+        self.rig.trace_entries().remove(0)
+    }
+
+    /// Puts a hold of 1 for each call.
+    fn hold(&self, calls: &[(RunId, u64)]) {
+        let (one, at) = (Cost::from_billionths(1), self.rig.observer().now().unwrap());
+        let mut spend = Spend::new(self.rig.scope, self.home, at);
+        for call in calls {
+            let hold = Hold::new(self.rig.correlation(), one, at);
+            spend.holds.push(Hold {
+                call: Some(*call),
+                ..hold
+            });
+        }
+        self.rig.put(Record::Spend(spend));
+    }
+
+    /// The settled sum and the call of each hold.
+    fn spent(&self) -> (u64, Vec<(RunId, u64)>) {
+        let Record::Spend(row) = self.rig.row(&Key::Spend(self.rig.scope)).into_record() else {
+            panic!("the scope's spend row");
+        };
+        let calls = row.holds.iter().filter_map(|hold| hold.call);
+        (row.settled.billionths(), calls.collect())
+    }
+
+    /// An effect of `task` that the destination holds and whose row reads `Unknown`.
+    fn unknown(&self, task: TaskId) -> OperationId {
+        let (kind, body) = (EffectKind::new("comment").unwrap(), b"sent");
+        let id = OperationId::derive(self.home, task, Serves::Goal, &kind, &tracker());
+        let (hash, scope, at) = (ContentHash::of(body), self.rig.scope, self.rig.at());
+        let mut operation = Operation::new(id, task, hash, tracker(), scope, self.home, at);
+        operation.state = OperationState::Unknown;
+        self.rig.put(Record::Operation(operation.clone()));
+        self.rig.destination.deliver(&operation, body).unwrap();
+        id
     }
 
     fn standing(&self, task: TaskId, event: EventId) -> StandingAlert {
@@ -172,6 +227,11 @@ impl Stage {
 
     fn lease_ends(&self) {
         self.rig.observer().advance(LEASE_TERM_MS + 1);
+    }
+
+    fn wake(&mut self) -> Vec<PassKind> {
+        self.lease_ends();
+        self.passes()
     }
 
     fn grants(&self, task: TaskId) -> u32 {
@@ -224,19 +284,16 @@ fn each_lost_payload_of_a_task_raises_its_own_note_and_the_task_is_passed_by_unt
     let planned: Vec<_> = lost.iter().map(|one| (note(one), Expect::Absent)).collect();
     assert_eq!(*locked(&commits), [(planned, 0)], "one commit of the notes");
     assert_eq!(stage.kernel.unheld_alerts(), Ok(lost.to_vec()));
-
     let row = stage.rig.row(&Key::Task(task));
     let away = CompartmentId::of(ScopeId::mint(stage.rig.at(), 99).unwrap());
     stage.blobs.put(away, b"gone").unwrap();
-    stage.lease_ends();
-    assert_eq!(stage.passes(), [PassKind::Idle]);
+    assert_eq!(stage.kernel.unheld_alerts(), Ok(lost.to_vec()), "none yet");
+    assert_eq!(stage.wake(), [PassKind::Idle]);
     stage.blobs.put(stage.home, b"gone").unwrap();
     assert_eq!(stage.kernel.unheld_alerts(), Ok(lost[2..].to_vec()));
-    stage.lease_ends();
-    assert_eq!(stage.passes(), [PassKind::Idle], "one is still gone");
+    assert_eq!(stage.wake(), [PassKind::Idle], "one is still gone");
     assert_eq!(stage.rig.row(&Key::Task(task)), row, "no grant, no write");
     assert_eq!(locked(&commits).len(), 1, "and no note");
-
     stage.blobs.put(stage.home, b"also gone").unwrap();
     assert_eq!(stage.kernel.unheld_alerts(), Ok(vec![]), "each is back");
     assert_eq!(stage.passes(), finished());
@@ -253,25 +310,25 @@ fn a_failed_read_of_a_payload_is_no_loss_at_the_look_and_ends_the_pass_at_the_cl
     assert_eq!(stage.passes(), not_started());
     assert!(!stage.is_noted(task, event), "a failed read raises no note");
     locked(&stage.blobs.unread).clear();
-    stage.lease_ends();
-    assert_eq!(stage.passes(), not_started());
+    assert_eq!(stage.wake(), not_started());
     assert!(stage.is_noted(task, event));
     assert_eq!(stage.grants(task), 2, "no note stood ahead of this grant");
-
     locked(&stage.blobs.unread).insert(unread);
-    let line = vec![stage.standing(task, event)];
-    assert_eq!(stage.kernel.unheld_alerts(), Ok(line), "the line stays");
+    let line = Ok(vec![stage.standing(task, event)]);
+    assert_eq!(stage.kernel.unheld_alerts(), line, "the line stays");
     let (asked, failed) = (IndexEntry::PendingEventTask, PortErrorKind::Unavailable);
     stage.store.fail_read_of(asked(task), failed);
     assert_eq!(stage.kernel.unheld_alerts(), Err(KernelError::Unavailable));
-
     stage.lease_ends();
     let sound = [(); 2].map(|()| stage.task());
     let held = sound.map(|task| stage.event(task, b"held", None));
     let foreign = stage.rig.row(&Key::Event(held[0]));
-    stage.store.answer_read_of(asked(task), vec![foreign]);
-    let unlisted = stage.kernel.unheld_alerts();
-    assert_eq!(unlisted, Err(KernelError::Unavailable), "another's event");
+    let mut handled = stage.rig.event(event);
+    handled.status = EventStatus::Handled;
+    for row in [foreign, Versioned::new(Record::Event(handled), 1)] {
+        stage.store.answer_read_of(asked(task), vec![row]);
+        assert_eq!(stage.kernel.unheld_alerts(), Err(KernelError::Unavailable));
+    }
     let listed = stage.kernel.next_work(PageLimit::MAX).unwrap().claimable;
     assert_eq!(listed[0], task, "the noted task stands first");
     stage.store.fail_read_of(asked(task), failed);
@@ -289,7 +346,7 @@ fn a_failed_read_of_a_payload_is_no_loss_at_the_look_and_ends_the_pass_at_the_cl
 }
 
 /// `prepare` ends ahead of `begin_run` for an event whose payload is missing, also where `raise` fails and where its note
-/// stands. A failed commit leaves no note of two losses, and the next one both.
+/// stands. A failed commit leaves no note of two losses. A conflict with a peer's note of the one leaves both.
 #[test]
 fn a_start_over_a_lost_payload_ends_ahead_of_its_run_s_entry_whatever_the_state_of_the_note() {
     let mut stage = Stage::new();
@@ -298,8 +355,9 @@ fn a_start_over_a_lost_payload_ends_ahead_of_its_run_s_entry_whatever_the_state_
     let other = stage.event(task, b"also gone", None);
     stage.lose(&GONE);
     let mut apart = stage.rig.event(event);
-    let scope = ScopeId::mint(stage.rig.at(), 99).unwrap();
-    apart.scope = scope;
+    let [scope, away] = [99, 98].map(|draw| ScopeId::mint(stage.rig.at(), draw).unwrap());
+    let away = CompartmentId::of(away);
+    (apart.scope, apart.compartment) = (scope, away);
     stage.rig.put(Record::Event(apart));
     assert_eq!(stage.worker.pass().did, PassKind::Claimed);
     let made = stage.store.commit_attempts().len();
@@ -309,27 +367,27 @@ fn a_start_over_a_lost_payload_ends_ahead_of_its_run_s_entry_whatever_the_state_
     let noted = |stage: &Stage| [event, other].map(|event| stage.is_noted(task, event));
     assert_eq!(noted(&stage), [false; 2], "neither without the other");
     stage.lease_ends();
-    assert_eq!(stage.passes(), not_started());
+    assert_eq!(stage.worker.pass().did, PassKind::Claimed);
+    let peer = peer_put(&stage.rig, stage.note(task, other));
+    stage.store.before_commit(peer);
+    assert_eq!(stage.passes(), not_started()[1..], "a peer's note between");
     assert_eq!(noted(&stage), [true; 2]);
     let alert = stage.standing(task, event).alert;
     let note = stage.rig.row(&Key::Note(alert.id().unwrap()));
     let Record::Note(note) = note.into_record() else {
         panic!("a note under its key");
     };
-    assert_eq!((note.scope, note.compartment), (scope, stage.home));
-    let text = stage.blobs.get(stage.home, &note.body).unwrap();
+    assert_eq!((note.scope, note.compartment), (scope, away));
+    let text = stage.blobs.get(away, &note.body).unwrap();
     assert_eq!(text.as_deref(), Some(alert.text().as_bytes()));
-    let (mut row, _) = stage.rig.task(task);
-    row.grants_since_step = 0;
-    stage.rig.put(Record::Task(row));
-    stage.lease_ends();
-    assert_eq!(stage.passes(), not_started(), "a standing note");
+    stage.alter(task, |row| row.grants_since_step = 0);
+    assert_eq!(stage.wake(), not_started(), "a standing note");
     assert_eq!(stage.rig.trace_entries(), [], "no entry of a run");
-    let (mut torn, _) = stage.rig.task(task);
-    (torn.state, torn.lease_holder) = (TaskState::Cancelled, None);
-    stage.rig.put(Record::Task(torn));
-    let lines = stage.kernel.unheld_alerts().map(|lines| lines.len());
-    assert_eq!(lines, Ok(2), "half a lease shows no cancel");
+    stage.alter(task, |row| {
+        (row.state, row.lease_holder) = (TaskState::Cancelled, None)
+    });
+    let lines = stage.kernel.unheld_alerts().unwrap();
+    assert_eq!(lines.len(), 2, "half a lease shows no cancel");
 }
 
 #[test]
@@ -356,7 +414,7 @@ fn a_lost_completion_of_a_timed_out_wait_raises_no_note_and_stops_no_session() {
 
 #[test]
 fn a_loss_beside_an_event_that_fails_to_read_has_its_note_in_either_order() {
-    for (lost, fault) in [(0, 0), (1, 0), (1, 1), (1, 2), (2, 2)] {
+    for (lost, fault) in [(0, 0), (1, 0), (1, 1), (1, 2), (2, 1), (2, 2)] {
         let mut stage = Stage::new();
         let task = stage.task();
         let body = |nth| if nth == lost { b"gone" } else { b"held" };
@@ -364,84 +422,99 @@ fn a_loss_beside_an_event_that_fails_to_read_has_its_note_in_either_order() {
         let other = Key::Event(events[usize::from(lost == 0)]);
         let unread = (stage.home, ContentHash::of(b"held"));
         stage.lose(&GONE[..1]);
-        match fault {
-            0 => drop(locked(&stage.blobs.unread).insert(unread)),
-            1 => stage.store.fail_get_of(other, PortErrorKind::Unavailable),
-            _ => stage.store.answer_absent(Some(other)),
-        }
-        let case = format!("the loss at {lost}, the fault {fault}");
-        assert_eq!(stage.passes(), not_started(), "{case}");
-        let noted = events.map(|event| stage.is_noted(task, event));
-        assert_eq!(noted, [lost == 0, lost == 1], "{case}");
-        stage.lease_ends();
         let passed = [&[PassKind::Idle][..], &not_started()][usize::from(lost == 2)].to_vec();
-        assert_eq!(stage.passes(), passed, "{case}");
-        assert_eq!(stage.runner.runs(), [], "{case}");
+        for ended in [not_started(), passed] {
+            match fault {
+                0 => drop(locked(&stage.blobs.unread).insert(unread)),
+                1 => (stage.store).fail_get_of(other.clone(), PortErrorKind::Unavailable),
+                _ => stage.store.answer_absent(Some(other.clone())),
+            }
+            assert_eq!(stage.passes(), ended, "loss {lost}, fault {fault}");
+            let noted = events.map(|event| stage.is_noted(task, event));
+            assert_eq!(noted, [lost == 0, lost == 1], "{lost}, {fault}");
+            stage.lease_ends();
+        }
+        assert_eq!(stage.runner.runs(), [], "{lost}, {fault}");
     }
 }
 
-/// A start settles the hold of a call that was never sent at once, and one of a call with no end at `CALL_BOUND_MS`.
+/// A start settles the hold of a call that was never sent at once, and one of a call with no end at `CALL_BOUND_MS`. It
+/// leaves the hold of a running task's call, and one whose checkpoint or request is not of the run that the hold names.
 #[test]
 fn a_noted_task_that_left_a_hold_or_an_open_effect_is_passed_by_once_a_start_has_settled_it() {
     let mut stage = Stage::new();
-    let (task, scope, home) = (stage.task(), stage.rig.scope, stage.home);
+    let (task, beside) = (stage.task(), stage.granted(1));
+    let [far, past] = [1 << 47, 1 << 48].map(Timestamp::from_millis);
+    stage.alter(beside, |row| row.lease_expires_at = Some(far));
     stage.event(task, b"gone", None);
-    stage.each_run(vec![ASKS]);
-    let begun = stage.passes();
-    assert_eq!(begun[3], PassKind::Ended(EndCause::PeerGone));
-    let (begun, at) = (stage.rig.trace_entries().remove(0), stage.rig.at());
-    let (run, label) = (begun.run, TraceLabel::Request);
-    let (id, kind) = (run_entry_id(run, label, 1), label.kind());
-    stage
-        .rig
-        .put(Record::TraceEntry(TraceEntry { id, kind, ..begun }));
-    let (mut spend, other) = (Spend::new(scope, home, at), RunId::mint(at, 7).unwrap());
-    spend.holds.extend(
-        [(run, 1, 1), (run, 2, 10), (other, 1, 1)].map(|(run, position, cost)| Hold {
-            correlation: stage.rig.correlation(),
-            amount: Cost::from_billionths(cost),
-            reserved_at: stage.rig.observer().now().unwrap(),
-            call: Some((run, position)),
-        }),
-    );
-    stage.rig.put(Record::Spend(spend));
-    let Record::Scope(mut capped) = stage.rig.row(&Key::Scope(scope)).into_record() else {
-        panic!("the rig's scope");
-    };
-    capped.budget = Budget::capped_at(Cost::from_billionths(15));
-    stage.rig.put(Record::Scope(capped));
-    stage.lose(&GONE[..1]);
-    let is_admitted = |stage: &Stage| {
-        let (beside, id) = (stage.task(), stage.rig.correlation());
-        let lease = stage.kernel.claim(beside).unwrap();
-        let call = stage
-            .kernel
-            .reserve_spend(&lease, id, Cost::from_billionths(10));
-        stage.kernel.cancel_task(beside).unwrap();
-        call.is_ok()
-    };
-    assert!(!is_admitted(&stage), "a sound task's call");
-    for hold in ["the hold of 1 is young", "and now at its bound"] {
-        stage.lease_ends();
-        assert_eq!(stage.passes(), not_started(), "{hold}");
+    let begun = stage.died();
+    let run = begun.run;
+    let [other, bent] = [7, 8].map(|draw| RunId::mint(stage.rig.at(), draw).unwrap());
+    let (checkpoint, request) = (TraceLabel::Checkpoint, TraceLabel::Request);
+    for (run, label, position, kind, task) in [
+        (run, request, 1, request, task),
+        (run, request, 3, request, beside),
+        (other, checkpoint, 0, checkpoint, beside),
+        (bent, checkpoint, 0, request, task),
+    ] {
+        let mut entry = begun.clone();
+        (entry.id, entry.kind) = (run_entry_id(run, label, position), kind.kind());
+        (entry.run, entry.task) = (run, task);
+        stage.rig.put(Record::TraceEntry(entry));
     }
-    assert!(is_admitted(&stage), "the same call");
+    let calls = [(run, 2), (run, 1), (other, 1), (bent, 1), (run, 3)];
+    stage.hold(&calls);
+    stage.lose(&GONE);
+    assert_eq!(stage.wake(), not_started(), "the hold of run 1 is young");
+    assert_eq!(stage.spent(), (0, calls[1..].to_vec()));
+    let peer = Key::TraceEntry(run_entry_id(other, checkpoint, 0));
+    stage.store.fail_get_of(peer, PortErrorKind::Unavailable);
+    assert_eq!(stage.wake(), not_started(), "and now at its bound");
+    assert_eq!(stage.spent(), (1, calls[2..].to_vec()));
 
-    let (kind, body) = (EffectKind::new("comment").unwrap(), b"sent");
-    let id = OperationId::derive(home, task, Serves::Goal, &kind, &tracker());
-    let hash = ContentHash::of(body);
-    let mut operation = Operation::new(id, task, hash, tracker(), scope, home, at);
-    operation.state = OperationState::Unknown;
-    stage.rig.put(Record::Operation(operation.clone()));
-    stage.rig.destination.deliver(&operation, body).unwrap();
-    stage.lease_ends();
-    assert_eq!(stage.passes(), not_started(), "the effect is looked up");
+    let id = stage.unknown(task);
+    assert_eq!(stage.wake(), not_started(), "the effect is looked up");
     assert_eq!(stage.rig.operation(id).state, OperationState::Confirmed);
-    stage.lease_ends();
-    assert_eq!(stage.passes(), [PassKind::Idle], "nothing is left");
+    assert_eq!(stage.wake(), [PassKind::Idle], "nothing is left");
+    assert_eq!(stage.spent(), (1, calls[2..].to_vec()));
     let mut entries = stage.rig.trace_entries();
-    entries.retain(|entry| entry.kind == TraceLabel::Checkpoint.kind());
+    entries.retain(|entry| entry.kind == checkpoint.kind() && entry.run != other);
     assert_eq!((entries.len(), stage.runner.runs().len()), (1, 1));
+
+    let foreign = Key::Operation(stage.unknown(beside));
+    let (asked, row) = (IndexEntry::OperationTask(task), stage.rig.row(&foreign));
+    stage.store.answer_read_of(asked.clone(), vec![row.clone()]);
+    let answer = stage.kernel.reconcile_task(task);
+    assert_eq!(answer, Err(KernelError::Unavailable), "another's effect");
+    assert_eq!(stage.rig.row(&foreign), row);
+    stage.store.answer_read_of(asked, vec![row]);
+    assert_eq!(stage.passes(), [PassKind::Idle], "and no grant for it");
+
+    let late = stage.event(task, b"also gone", None);
+    stage.unknown(task);
+    stage.hold(&calls[..1]);
+    (stage.rig.destination.is_deaf).store(true, Ordering::SeqCst);
+    stage.rig.ports.clock().set(past);
+    assert_eq!(stage.wake(), not_started(), "no answer, no id");
+    assert!(stage.is_noted(task, late));
+    assert_eq!(stage.spent(), (0, vec![]));
+}
+
+/// 66 of 129 losses have no note, and two commits take them.
+#[test]
+fn a_commit_of_notes_is_filled_with_the_missing_ones() {
+    let mut stage = Stage::new();
+    let task = stage.task();
+    let events = [(); 129].map(|()| stage.event(task, b"gone", None));
+    for event in &events[..63] {
+        stage.rig.put(stage.note(task, *event));
+    }
+    stage.lose(&GONE[..1]);
+    assert_eq!(stage.worker.pass().did, PassKind::Claimed);
+    let made = stage.store.commit_attempts().len();
+    assert_eq!(stage.passes(), not_started()[1..]);
+    assert_eq!(stage.store.commit_attempts().len(), made + 2);
+    assert_eq!(stage.kernel.unheld_alerts().unwrap().len(), 129);
 }
 
 /// The case holds the finding 507.
@@ -466,11 +539,9 @@ fn a_payload_that_goes_behind_the_look_is_noted_by_the_refused_step() {
     let noted = events.map(|event| stage.is_noted(task, event));
     assert_eq!(noted, [false, true, true, false], "each that it lists");
     for _ in 0..2 {
-        stage.lease_ends();
-        assert_eq!(stage.passes(), [PassKind::Idle]);
+        assert_eq!(stage.wake(), [PassKind::Idle]);
     }
     assert_eq!((stage.grants(task), stage.runner.runs().len()), (1, 1));
-
     locked(&stage.blobs.unread).clear();
     for body in GONE {
         stage.blobs.put(stage.home, body).unwrap();
@@ -478,16 +549,18 @@ fn a_payload_that_goes_behind_the_look_is_noted_by_the_refused_step() {
     assert_eq!(context(&mut stage)[..], finished()[..3]);
     stage.lose(&GONE);
     let planned = stage.store.commit_attempts().len();
+    let row = Key::Event(events[1]);
+    let before = stage.store.reads(&row);
     assert_eq!(stage.worker.pass().did, refused);
-    let attempts = stage.store.commit_attempts().len();
-    assert_eq!(attempts, planned, "a standing note plans no commit");
+    assert_eq!(stage.store.reads(&row), before + 2, "the step and the look");
+    assert_eq!(stage.store.commit_attempts().len(), planned, "no commit");
 }
 
 #[test]
 fn a_full_page_of_noted_tasks_ends_no_walk() {
     let mut stage = Stage::new();
     stage.lose(&GONE[..1]);
-    let noted: Vec<_> = (0..4 * 64).map(|_| stage.noted()).collect();
+    let noted: Vec<_> = (0..4 * 64).map(|_| stage.noted(GONE[0])).collect();
     stage.lease_ends();
     let sound = stage.task();
     let listed = stage.kernel.next_work(PageLimit::MAX).unwrap().claimable;
@@ -500,7 +573,7 @@ fn a_full_page_of_noted_tasks_ends_no_walk() {
 #[test]
 fn a_walk_behind_an_unread_task_comes_round_as_a_new_walk() {
     let mut stage = Stage::new();
-    stage.noted();
+    stage.noted(GONE[0]);
     let ended = [(); 3 * 64 + 1].map(|()| stage.granted(RESTART_BOUND))[192];
     let event = stage.event(ended, b"held", None);
     let unread = (stage.home, ContentHash::of(b"gone"));
@@ -510,9 +583,10 @@ fn a_walk_behind_an_unread_task_comes_round_as_a_new_walk() {
     assert_eq!([(); 2].map(|()| stage.worker.pass().did), idle[1..]);
     let pages = stage.store.due_reads(DueIndex::ClaimableFrom);
     assert_eq!(pages, 1 + 4 + 1, "the second pass comes round");
-    let (mut row, _) = stage.rig.task(ended);
-    (row.state, row.lease_holder, row.lease_expires_at) = (TaskState::Cancelled, None, None);
-    stage.rig.put(Record::Task(row));
+    stage.alter(ended, |row| {
+        row.state = TaskState::Cancelled;
+        (row.lease_holder, row.lease_expires_at) = (None, None);
+    });
     assert_eq!([(); 3].map(|()| stage.worker.pass().did), idle);
     assert_eq!(stage.rig.event_status(event), EventStatus::Handled);
 }
@@ -526,15 +600,13 @@ fn a_kept_task_s_claim_leaves_the_walk_behind_an_unread_task() {
     stage.each_run(vec![ASKS, wait, Step::Handle(StepEnd::Park)]);
     let parked = [(); 5].map(|()| stage.worker.pass().did);
     assert_eq!(parked[4], PassKind::Ended(EndCause::Parked));
-    stage.noted();
+    stage.noted(GONE[0]);
     stage.rig.observer().advance(2);
     let sound = stage.task();
     let unread = (stage.home, ContentHash::of(b"gone"));
     locked(&stage.blobs.unread).insert(unread);
     assert_eq!(stage.worker.pass().did, PassKind::Idle, "the unread task");
-    let (mut row, _) = stage.rig.task(kept);
-    row.state = TaskState::Pending;
-    stage.rig.put(Record::Task(row));
+    stage.alter(kept, |row| row.state = TaskState::Pending);
     let run = [(); 6].map(|()| stage.worker.pass().did);
     assert_eq!([&run[0], &run[5]], [&PassKind::Claimed; 2], "{run:?}");
     assert_eq!(stage.grants(sound), 1, "behind the kept task's run");

@@ -582,12 +582,12 @@ impl Worker {
     /// Submission retries reuse the submit's id and the rule that `prepare` makes with the run's id and the
     /// worker's policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
-        self.kernel.reconcile_task(lease.task)?;
+        let sent = self.kernel.reconcile_task(lease.task);
         let owner = {
             let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
-            if let Err(error) = self.kernel.payloads_stand(lease, &wake.pending_events) {
-                let run_id = self.kernel.mint(RunId::mint)?;
-                let _ = self.kernel.clear_dead_holds(lease, run_id);
+            let stand = self.kernel.payloads_stand(lease, &wake.pending_events);
+            if let Err(error) = sent.and(stand) {
+                let _ = self.kernel.clear_dead_holds(lease, None);
                 return Err(error);
             }
             wake.task
@@ -601,7 +601,7 @@ impl Worker {
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
-        let _ = self.kernel.clear_dead_holds(lease, run_id);
+        let _ = self.kernel.clear_dead_holds(lease, Some(run_id));
         Ok((run, relay::Rule::new(run_id, self.policy.clone())))
     }
 
