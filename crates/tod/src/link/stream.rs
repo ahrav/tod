@@ -15,13 +15,11 @@ const CUT: &str = r#"{"type":"error","error":{"type":"invalid_request_error","me
 /// `withheld` returns the error document for an answer that holds an incomplete, a repeated or a cut tool call. It
 /// judges every copy of a repeated member, and each list of `content` for itself, since two readers can take different
 /// copies. `None` hands the answer on and vouches for no call: an answer that is no JSON object in UTF-8 goes on
-/// unjudged, and so does one that holds a `type`, `error` in each `type` it holds, and no `usage`.
+/// unjudged, and so does one that holds a `type` and `error` in each `type` it holds. `events` makes no stream of it.
 #[must_use]
 pub fn withheld(answer: &[u8]) -> Option<&'static str> {
     let message = readable(std::str::from_utf8(answer).ok()?);
-    let error = |kind: &str| text(kind).as_deref() == Some("error");
-    // `events` reads no `type` of the answer, so an error that holds a `usage` can still go out as a message's stream.
-    if each(&message, "type", error) && value(&message, "usage").is_none() {
+    if fails(&message) {
         return None;
     }
     let limit = |reason| text(reason).is_some_and(|reason| LIMITS.contains(&&*reason));
@@ -30,6 +28,11 @@ pub fn withheld(answer: &[u8]) -> Option<&'static str> {
     let found: Vec<_> = lists.filter_map(|list| fault(&list, limited)).collect();
     let order = [INCOMPLETE, REPEATED, CUT];
     order.into_iter().find(|document| found.contains(document))
+}
+
+fn fails(answer: &[Member<'_>]) -> bool {
+    let error = |kind: &str| text(kind).as_deref() == Some("error");
+    each(answer, "type", error)
 }
 
 fn fault(list: &[&str], limited: bool) -> Option<&'static str> {
@@ -68,7 +71,7 @@ fn text(value: &str) -> Option<String> {
 pub fn events(answer: &[u8]) -> Option<String> {
     let message = members(std::str::from_utf8(answer).ok()?)?;
     let usage = members(value(&message, "usage")?)?;
-    if repeats(&message, &REBUILT) || repeats(&usage, &["output_tokens"]) {
+    if fails(&message) || repeats(&message, &REBUILT) || repeats(&usage, &["output_tokens"]) {
         return None;
     }
     let tokens = value(&usage, "output_tokens")?;

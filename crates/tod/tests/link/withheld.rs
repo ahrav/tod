@@ -86,7 +86,6 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             r#"incomplete tool_use "id":"sound-id","name":"n","input":{}},{"type":"tool_use","id":"bad-id""#,
             r#"incomplete tool_use "id":"sound-id","name":"n","input":{}}],"content":[{"type":"tool_use","id":"bad-id""#,
             r#"incomplete max_tokens "id":"bad-id"}],"content":[{"type":"tool_use","id":"t","name":"n","input":{}"#,
-            r#"incomplete tool_use "id":"bad-id"}],"type":"error","a":[{"b":1"#,
             r#"incomplete tool_use "id":"bad-id"}],"type":"message","a":[{"b":1"#,
             r#"incomplete tool_use "id":"bad-id"}],"\ud83d":[{"b":1"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name"}],"content":[{"type":"text""#,
@@ -177,12 +176,22 @@ fn every_other_answer_goes_on_byte_for_byte() {
             let made = agent::framed("200 OK", "text/event-stream", &pinned(data));
             assert_eq!(read, made);
         }
-        let error =
-            r#"{"type":"error","error":{"type":"api_error"},"content":[{"type":"tool_use"}]}"#;
-        let no_json = r#"{1:2,"content":[{"type":"tool_use"}]}"#;
-        for whole in [error, no_json] {
+        let mut wholes = vec![r#"{1:2,"content":[{"type":"tool_use"}]}"#.to_owned()];
+        for usage in [
+            "",
+            r#","usage":null"#,
+            r#","usage":{"input_tokens":9}"#,
+            r#","usage":{"output_tokens":9}"#,
+        ] {
+            for ahead in ["", "7,"] {
+                let content = format!(r#"[{ahead}{{"type":"tool_use"}}]"#);
+                let error = r#""type":"error","error":{"type":"api_error"}"#;
+                wholes.push(format!(r#"{{{error},"content":{content}{usage}}}"#));
+            }
+        }
+        for whole in wholes {
             for streamed in [true, false] {
-                let stream = answered(&mut listening, streamed, whole);
+                let stream = answered(&mut listening, streamed, &whole);
                 assert_answer(&stream, "200 OK", whole.as_bytes());
             }
         }

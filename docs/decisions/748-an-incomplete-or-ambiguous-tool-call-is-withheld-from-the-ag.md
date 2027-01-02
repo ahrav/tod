@@ -17,9 +17,12 @@ element that is no object hides no call beside it. Of a repeated member every co
 different ones. Where `content` stands twice, each list is judged for itself, and the first rule that holds for any list
 gives the reason. A text with an unpaired surrogate reads as no text. A key with one equals no field's name, so the
 judgment passes over that member, of the answer or of a block, and reads the rest: a text block with such a key goes on,
-and a call is judged by its own fields. An answer that names itself an `error` in each `type` it holds and has no
-`usage` is no message and goes on unjudged, and so does one that is no JSON object in UTF-8. With a `usage` it is
-judged, since `events` reads no `type` of an answer and can make a stream with calls from it.
+and a call is judged by its own fields. An answer that is no JSON object in UTF-8 goes on unjudged.
+
+**An error is no message.** An answer that names itself an `error` in each `type` it holds goes out whole with status
+200, for a stream request too, and `events` makes no stream of it. The issue says "An answer that is no message stays
+as it is today." This does not keep one state: an error with a `usage` and a `content` that `events` can read was a
+stream for a program that asked for one, and is the whole document now. No such answer was seen from a provider.
 
 **Withheld on purpose:** a complete last call behind an output limit. The link cannot tell it from a cut one.
 
@@ -50,7 +53,7 @@ stands twice inside a call's own `input` is a limit: two readers can get two dif
 and no check of inputs is added for it.
 
 **The sentences that end,** each in a run with the limit word, are of 546, and where the row says so of
-`512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`. The maker `events` itself is as it was.
+`512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`. The maker `events` changes for that error alone.
 
 | The sentence | Now |
 |---|---|
