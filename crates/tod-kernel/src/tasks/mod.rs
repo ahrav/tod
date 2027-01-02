@@ -800,6 +800,26 @@ impl Kernel {
     }
 }
 
+impl Kernel {
+    /// `Kernel::audit` reads the `audits` link of the `Done` task's finding and preserves the task record and
+    /// store version. The caller's loop selects the tasks to audit.
+    pub fn audit(&self, task: TaskId) -> Result<AuditOutcome, KernelError> {
+        self.attempt(|| {
+            let (stored, version) = self.fetch::<Task>(Key::Task(task))?;
+            if stored.state != TaskState::Done {
+                return Err(KernelError::IllegalTransition);
+            }
+            let Serves::Finding(finding) = stored.serves else {
+                return Ok(Plan::Done(AuditOutcome::Due));
+            };
+            match self.audit_finding(finding)? {
+                Some(answer) => self.answer_under(task, version, Ok(answer)),
+                None => Ok(Plan::Retry),
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tod_core::port_error::PortError;
@@ -1203,25 +1223,5 @@ mod tests {
         let control = Kernel::new(ports.ports(), worker);
         assert_eq!(control.holds_unconfirmed(&finisher, [].iter()), Ok(false));
         assert_eq!(control.completion_of(&wait, Reach::ToEnd), Ok(None));
-    }
-}
-
-impl Kernel {
-    /// `Kernel::audit` reads the `audits` link of the `Done` task's finding and preserves the task record and
-    /// store version. The caller's loop selects the tasks to audit.
-    pub fn audit(&self, task: TaskId) -> Result<AuditOutcome, KernelError> {
-        self.attempt(|| {
-            let (stored, version) = self.fetch::<Task>(Key::Task(task))?;
-            if stored.state != TaskState::Done {
-                return Err(KernelError::IllegalTransition);
-            }
-            let Serves::Finding(finding) = stored.serves else {
-                return Ok(Plan::Done(AuditOutcome::Due));
-            };
-            match self.audit_finding(finding)? {
-                Some(answer) => self.answer_under(task, version, Ok(answer)),
-                None => Ok(Plan::Retry),
-            }
-        })
     }
 }
