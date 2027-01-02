@@ -9686,11 +9686,11 @@ mod directory_sync {
             let file = ShortFile::default();
             let frame = 4_096 + 24;
             let end = 32 + 600 * frame;
-            let sum = crate::rewrite_prefix(&file, end, frame, &[0; 8]);
+            let sum = crate::rewrite_prefix(&file, end, frame, &[0; 8], &mut Default::default());
             let sum = sum.expect("rewrite with short writes");
             assert_eq!(
                 sum,
-                Some([[0; 2]; 2]),
+                Some([0, 0]),
                 "the sum over a header and 600 frames of zeros"
             );
             assert_eq!((file.read.get(), file.written.get()), (end, end));
@@ -9764,7 +9764,8 @@ mod directory_sync {
                     fails,
                     written: Cell::new(0),
                 };
-                let answer = crate::rewrite_prefix(&file, end, frame, &[0; 8]);
+                let answer =
+                    crate::rewrite_prefix(&file, end, frame, &[0; 8], &mut Default::default());
                 let answer = answer.map_err(|error| error.raw_os_error());
                 assert_eq!(answer, Err(Some(5)), "the answer; {fails:?}");
                 assert_eq!(
@@ -9777,9 +9778,9 @@ mod directory_sync {
                 fails: ("none", 0),
                 written: Cell::new(0),
             };
-            let answer = crate::rewrite_prefix(&file, end, frame, &[0; 8]);
+            let answer = crate::rewrite_prefix(&file, end, frame, &[0; 8], &mut Default::default());
             let answer = answer.map_err(|error| error.raw_os_error());
-            assert_eq!(answer, Ok(Some([[0; 2]; 2])), "the control with no failure");
+            assert_eq!(answer, Ok(Some([0, 0])), "the control with no failure");
             assert_eq!(file.written.get(), end, "the control writes the range");
         }
 
@@ -11432,8 +11433,8 @@ mod directory_sync {
                 fs::write(&path, bytes).expect("write the log");
                 let file = File::options().read(true).write(true).open(&path);
                 let file = file.expect("open the log");
-                let sum = crate::rewrite_prefix(&file, 64, 32, &[0; 8]);
-                assert_eq!(sum.ok(), Some(Some([[41, 64], [u32::MAX; 2]])), "{leg}");
+                let sum = crate::rewrite_prefix(&file, 64, 32, &[0; 8], &mut Default::default());
+                assert_eq!(sum.ok(), Some(Some([41, 64])), "the sum; {leg}");
                 let back = fs::read(&path).ok();
                 assert_eq!(back, Some(bytes.to_vec()), "the bytes written back; {leg}");
             }
@@ -11457,7 +11458,7 @@ mod directory_sync {
                 bytes[31] = last;
                 fs::write(&path, bytes).expect("write the log");
                 let file = File::open(&path).expect("open the log for reads alone");
-                let read = crate::rewrite_prefix(&file, 64, 32, &salts);
+                let read = crate::rewrite_prefix(&file, 64, 32, &salts, &mut Default::default());
                 assert_eq!(read.map_err(|error| error.raw_os_error()), answer, "{leg}");
             }
             remove(&dir);
@@ -12814,8 +12815,14 @@ mod directory_sync {
                         fails,
                         reads,
                     };
-                    let answer =
-                        crate::later_commit(&file, 32..log.len() as u64, 4_120, &head, sums[0]);
+                    let answer = crate::later_commit(
+                        &file,
+                        32..log.len() as u64,
+                        4_120,
+                        &head,
+                        sums[0],
+                        false,
+                    );
                     (answer, file.reads.into_inner())
                 };
                 let pieces = [(0, 254), (254, 254), (508, 92)];
@@ -12931,7 +12938,7 @@ mod directory_sync {
                 let head = made.first_chunk().expect("the log's header");
                 let span = (1 << 20) / FRAME * FRAME;
                 let passes = over_a_hole(&path, span, |log, behind| {
-                    crate::later_commit(log, behind, FRAME as u64, head, [0, 0])
+                    crate::later_commit(log, behind, FRAME as u64, head, [0, 0], false)
                 });
                 let commits = &made[at(3)..];
                 let end = DATA + commits.len() as u64;
@@ -12967,7 +12974,7 @@ mod directory_sync {
                     let (made, _) = made(false, frame, "");
                     let head = made.first_chunk().expect("the log's header");
                     let passes = over_a_hole(&path, (1 << 20) / frame * frame, |log, behind| {
-                        crate::later_commit(log, behind, frame as u64, head, [1, 2])
+                        crate::later_commit(log, behind, frame as u64, head, [1, 2], false)
                     });
                     let end = BEHIND + both.len() as u64;
                     passes(end, &[(BEHIND, &both)], Ok(true), &read);
@@ -13012,7 +13019,7 @@ mod directory_sync {
                     let walked = crate::past_zeros(&log(), 32..END);
                     let walked = walked.map_err(|error| error.kind());
                     assert_eq!(walked, first, "the first-block test; asks: {asks}");
-                    let walked = crate::later_commit(&log(), 32..END, 536, &head, [0, 0]);
+                    let walked = crate::later_commit(&log(), 32..END, 536, &head, [0, 0], false);
                     assert_eq!(walked, later, "the walk for a later commit; asks: {asks}");
                 }
                 remove(&dir);
@@ -13085,7 +13092,8 @@ mod directory_sync {
                         crate::past_zeros(log, 32..end).expect("read the log") == end - 1
                     }),
                     (254 * FRAME as u64, &made[32..], &|log, end| {
-                        let walked = crate::later_commit(log, 32..end, FRAME as u64, head, [0, 0]);
+                        let walked =
+                            crate::later_commit(log, 32..end, FRAME as u64, head, [0, 0], false);
                         walked.expect("read the log")
                     }),
                 ];
@@ -13156,7 +13164,7 @@ mod directory_sync {
                             reads,
                         };
                         let within = 32..behind + 2 * size;
-                        let walked = crate::later_commit(&log, within, size, head, [0, 0]);
+                        let walked = crate::later_commit(&log, within, size, head, [0, 0], false);
                         assert_eq!(walked, Ok(stands), "{} frames, {data:?}", bytes.len());
                         let read: Vec<_> = read.iter().map(|n| 32 + n * each).collect();
                         assert_eq!(log.reads.into_inner(), read, "the reads, {data:?}");

@@ -394,13 +394,13 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     have ended. Run the word or the start again once. At the same line again, stop. Leave a `spool.lock` that
     stands as it is: the name does not show that a program still holds the file or that a start can use it, and the remedy
     was read with the name absent alone.
-- It ends with `set synchronous to FULL failed: busy error, code 5` (`first_setting`, `crates/tod-store-sqlite/src/lib.rs`).
+- It ends with `set synchronous to FULL failed: busy error, code 5` (`enter_by`, `crates/tod-store-sqlite/src/lib.rs`).
   Another process has the record store open by the engine, and the service takes that file for itself alone. The start or
   the word waited 5 s for it. Read with `tod pause` beside an idle `sqlite3` that had read the store once, on a root of two
   stores: behind that program's end the same word ran to status 0. Read with a start too, outside, once. Run with root's rights
   `fuser -v "${data:?}"/records/*`, end the program that it names by *End*, and run the start or the word again. Where that
   program empties a log that held frames as it ends inside the wait, that start is refused by the second of the eight lines
-  below, `compare the log with the engine's index`, and the next start is served (read outside, once, with no row lost).
+  below, `compare the log with the engine's index`, and that line says when to start again.
 - It ends with `empty the compartment's log failed: busy error, code 5` (`EMPTY`, `crates/tod-blob-fs/src/write.rs`). A lock or a
   read of another process on that compartment gives it. So does the word of an unsynced copy that stands set in the index, or an
   index that does not read behind the second write (`unmarked` and `first_use`, the same file): the line proves no other process.
@@ -438,8 +438,12 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
     log, `records/store.db-wal`, which was gone, empty or cut to 20 bytes in three rows. Or the root holds two lives
     (step 2).
   - `the record store's adapter refused the store: compare the log with the engine's index failed: other error, code 0`
-    (`COMPARE`, `crates/tod-store-sqlite/src/lib.rs`): the header of `records/store.db-wal`. Where an outside program had the
-    record store open at that start, start once more ahead of the stop, as the line on `set synchronous` above says.
+    (`COMPARE`, `crates/tod-store-sqlite/src/lib.rs`): the header of `records/store.db-wal`. Stop, and take the
+    copy aside by step 3 where no copy of these files stands yet. Start once more behind that copy alone, and only where
+    `records/store.db-wal` is gone or holds 0 bytes, and a program that you ended by the line on `set synchronous` above had the record store open at this
+    start: that program emptied the log into the main file. Read so outside, once, and the next start was served with each
+    row. The service that comes up does not prove that, since a start over a shorter log is served too, and the copy is then
+    what is left of the rest. With a byte in that log, or with no such program, the stop stands.
   - `compare the log with the engine's index failed: other error, code 0` on a blob compartment, with no
     `the record store's adapter` ahead of it (`COMPARE`, `crates/tod-blob-fs/src/write.rs`): the header of that
     compartment's log. It opens `tod serve: stores: <data>/blobs: the blob of no bytes does not read back: unavailable: ` (read outside).

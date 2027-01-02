@@ -35,7 +35,8 @@ mod trees;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::ErrorKind;
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{BufReader, ErrorKind, Read};
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::os::fd::OwnedFd;
@@ -117,6 +118,8 @@ const CHUNK: &str = "clear the store file's chunk size";
 const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
 const COMPARE: &str = "compare the log with the engine's index";
+const REFUSED: OpenError = OpenError::setting(COMPARE);
+const ONE_FORM: &str = "check that this process opens the store in one form";
 const PIECE: usize = 1 << 20;
 const ZERO_RUN: usize = PIECE / 4_096;
 const PAIR_FRAMES: u64 = 1 << 20;
@@ -183,8 +186,8 @@ pub enum Shared {}
 
 /// The engine's `unix-excl` file system keeps the log's index in this process's memory and holds an exclusive lock on
 /// the main file from the first read to the close of the process's last connection on it. The close of any other
-/// descriptor of the main file in this process drops that lock. `create`, `open_held` and `open_held_as_found` make
-/// such a handle.
+/// descriptor of the main file in this process drops that lock, so the first open refuses where one stands. `create`
+/// makes such a handle; `open_held` and `open_held_as_found` make one whose commits wait for its `fold`.
 pub enum Sole {}
 
 use mode::Mode;
@@ -221,21 +224,22 @@ struct Inner {
     /// `counted` maps source bytes to pending-event counts.
     counted: BTreeMap<Vec<u8>, Counted>,
     stamp: Option<i64>,
-    /// `holding` holds the store file's path until `fold` clears it, `true` where `fold` raises the form level, and the
-    /// header that `mark` built ahead of the connection's first read for a `Sole` handle.
-    holding: Option<(PathBuf, bool, Option<Header>)>,
+    /// The store file's path until `fold`, `true` where `fold` raises the form level, and the first `Sole` handle's mark.
+    holding: Option<(PathBuf, bool, Option<Mark>)>,
     /// Rust drops a struct's fields in order of declaration, so `connection` closes ahead of this share's drop.
     _share: Option<Share>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        let _turn = TURN.lock();
         if let Some((main, ..)) = self.holding.take()
             && let Some(connection) = self.connection.take()
             && connection.close().is_ok()
         {
             clean_empty_log(&main, &File::sync_all);
         }
+        drop((self.connection.take(), self._share.take()));
     }
 }
 
@@ -248,11 +252,15 @@ struct Counted {
 /// `SHARES` holds one entry per `(device, inode)` pair with a live `Share` in the process. `Share::drop` closes
 /// the entry's index descriptor, if present, under the `SHARES` lock when `count` reaches 0.
 static SHARES: Mutex<BTreeMap<(u64, u64), Entry>> = Mutex::new(BTreeMap::new());
+/// A `Sole` open holds the turn from its share to its first read, and a close from its connection's end to its share's.
+static TURN: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct Entry {
     count: usize,
     index: Option<File>,
+    /// `None` for `Shared` handles. `Some(true)` for `Sole` ones behind the first one's first-use step.
+    sole: Option<bool>,
 }
 
 struct Share((u64, u64));
@@ -262,6 +270,25 @@ impl Share {
         let key = (found.dev(), found.ino());
         shares().entry(key).or_default().count += 1;
         Self(key)
+    }
+
+    /// `enter` returns `true` to the file's first handle. It refuses one beside a handle of the other form, and a
+    /// `Sole` one ahead of the end of the first one's first-use step.
+    fn enter(&self, sole: bool) -> Result<bool, OpenError> {
+        let mut list = shares();
+        let entry = list.entry(self.0).or_default();
+        let first = entry.count == 1;
+        if first {
+            entry.sole = sole.then_some(false);
+        }
+        let stands = first || entry.sole == sole.then_some(true);
+        stands.then_some(first).ok_or(OpenError::setting(ONE_FORM))
+    }
+
+    fn folded<M: Mode>(share: Option<&Self>) {
+        if let (true, Some(share)) = (M::SOLE, share) {
+            shares().entry(share.0).or_default().sole = Some(true);
+        }
     }
 }
 
@@ -338,7 +365,7 @@ impl<M: Mode> Store<M> {
     /// before it creates `store.db`. If the engine answers
     /// "not a database" or "corrupt" at any step, `create` returns `Damaged`. Any other filesystem or engine
     /// error gives `Failed` with its step. A failed call closes its connection without the close checkpoint
-    /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
+    /// and leaves what it made in place, the engine's log and the index of a `Shared` store among it. A handle that cannot be opened is
     /// answered at its sync's step with the open's class and code. After
     /// a failed directory sync the caller removes what the call left only where that call made it and the
     /// caller has had exclusive access since, and creates again.
@@ -381,6 +408,7 @@ impl<M: Mode> Store<M> {
             .map_err(OpenError::io("create the store file"))?;
         let found = file.metadata().map_err(OpenError::io(FILE_METADATA))?;
         let share = Some(Share::take(&found));
+        Share::folded::<M>(share.as_ref());
         file.set_permissions(Permissions::from_mode(OWNER_FILE))
             .map_err(OpenError::io("set the store file's mode"))?;
         file.sync_all()
@@ -393,7 +421,7 @@ impl<M: Mode> Store<M> {
         );
         drop(file);
         let connection = open_file_as::<M>(&path)?;
-        first_setting::<M>(&connection, &path)?;
+        set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
         set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT)?;
         // `query_one` steps the statement to its end, so an error from committing the header reaches `create`.
         let mode: String = connection
@@ -402,7 +430,7 @@ impl<M: Mode> Store<M> {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(OpenError::setting(WAL));
         }
-        // The first read in the log's mode makes the log and its index, so the syncs below cover their names.
+        // The first read in the log's mode makes the log and a `Shared` index, so the syncs below cover their names.
         scalar::<i64>(&connection, "SELECT count(*) FROM main.sqlite_schema", WAL)?;
         held.and_then(|handle| sync(&handle))
             .map_err(OpenError::io("sync the store directory"))?;
@@ -570,7 +598,9 @@ impl<M: Mode> Store<M> {
             validate(&mut connection, steps, older, at, filled, sync, wait)
         });
         let clock = Arc::clone(&self.clock);
-        let folded = Self::settle(connection, clock, false, true, Some(&main), checked, sync)?;
+        let folded = Self::settle(connection, clock, false, true, Some(&main), checked, sync)
+            .inspect_err(|_| inner._share = None)?;
+        Share::folded::<M>(inner._share.as_ref());
         let mut folded = folded.raw();
         inner.connection = folded.connection.take();
         (inner.meta, inner.log) = (folded.meta, folded.log.take());
@@ -669,13 +699,17 @@ impl<M: Mode> Store<M> {
         if let Some(found) = masked_index {
             index_owner_only(&sidecar(&path, "-shm"), &found, file.uid())?;
         }
-        // A further handle joins the index that this process holds, and leaves the first-use step to the first handle.
-        let first = !shares().contains_key(&(file.dev(), file.ino()));
-        let mark = (M::SOLE && first).then(|| mark(&path)).transpose()?;
-        let held = open(dir);
-        let share = Some(Share::take(&file));
+        // A further `Sole` handle joins the index that this process holds, behind the first one's first-use step.
+        let _turn = M::SOLE.then(|| TURN.lock());
+        let share = Share::take(&file);
+        let first = share.enter(M::SOLE)? && M::SOLE;
+        if first && beside(&file).map_err(OpenError::io(ONE_FORM))? {
+            return Err(OpenError::setting(ONE_FORM));
+        }
+        let mark = first.then(|| mark(&path)).transpose()?;
+        let (held, share) = (open(dir), Some(share));
         let mut connection = open_file_as::<M>(&path)?;
-        let checked = first_setting::<M>(&connection, &path)
+        let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
             .and_then(|()| gate(&path, sync))
             .and_then(|filled| {
@@ -844,6 +878,7 @@ impl Store<Shared> {
         };
         let mut full = false;
         let checked = admit(&connection, &mut full, &mut share).and_then(|main| {
+            share.as_ref().map(|one| one.enter(false)).transpose()?;
             let filled = gate(&main, sync)?;
             if !main.as_os_str().is_empty() {
                 connection
@@ -851,10 +886,8 @@ impl Store<Shared> {
                     .map_err(OpenError::engine(CHUNK))?;
             }
             let older = Older::Migrate;
-            let at = At {
-                main: &main,
-                mark: None,
-            };
+            let (main, mark) = (&*main, None);
+            let at = At { main, mark };
             validate(&mut connection, steps, older, at, filled, sync, None)
         });
         Self::settle(connection, clock, keep, full, None, checked, sync)
@@ -1047,7 +1080,8 @@ fn validate(
             } else if filled {
                 // `migrate` refuses a layout 1 store that contains a record.
                 let wal = sidecar(main, "-wal");
-                let raises = meta.level < layout::FORM_LEVEL;
+                // A mark binds the whole prefix ahead of the commit behind which it is made anew.
+                let raises = at.mark.is_some() || meta.level < layout::FORM_LEVEL;
                 let (log, _) = first_byte(&wal, raises).map_err(OpenError::io(SYNC_LOG))?;
                 if raises {
                     rewrite(connection, at, &log, sync)?;
@@ -1488,63 +1522,70 @@ fn prefix(at: At<'_>, log: &File, frame: u64, back: &impl FileExt) -> Result<boo
     let Some((end, salts, sum)) = inspect(at, log, frame)? else {
         return Ok(false);
     };
-    let read = rewrite_prefix(back, end, frame, &salts).map_err(OpenError::io(SYNC_LOG))?;
-    let stands = |stored| at.mark.is_none() || stored == sum;
-    if !read.is_some_and(|[reckoned, stored]| reckoned == sum && stands(stored)) {
-        return Err(OpenError::setting(COMPARE));
+    let digest = &mut DefaultHasher::new();
+    let read = rewrite_prefix(back, end, frame, &salts, digest).map_err(OpenError::io(SYNC_LOG))?;
+    if read != Some(sum) || at.mark.is_some_and(|mark| mark.3 != digest.finish()) {
+        return Err(REFUSED);
     }
     Ok(true)
 }
 
-/// `main` is the store file's path. `mark` holds the index header that `inspect` reads in place of the `-shm` file's.
+/// `main` is the store file's path. `mark` stands in the place of the `-shm` file's header.
 #[derive(Clone, Copy)]
 struct At<'a> {
     main: &'a Path,
-    mark: Option<Header>,
+    mark: Option<Mark>,
 }
 
 impl At<'_> {
     /// `counted` requires the engine's count of admitted frames to equal the count in `mark`.
     fn counted(self, connection: &Connection) -> Result<(), OpenError> {
-        let Some(mark) = self.mark else {
+        let Some((frames, ..)) = self.mark else {
             return Ok(());
         };
         let counts = store::row(connection, store::NOOP).map_err(OpenError::engine(EMPTY_LOG))?;
-        let same = u32::try_from(counts.1).is_ok_and(|count| mark[16..20] == count.to_ne_bytes());
-        same.then_some(()).ok_or(OpenError::setting(COMPARE))
+        (counts.1 == i64::from(frames)).then_some(()).ok_or(REFUSED)
     }
 }
 
-/// `mark` reads the log once and builds an index header with the count, the salts and the sum that a recovery over those
-/// bytes would put there. A log that `marked` answers with `None` gives a count of 0.
-fn mark(main: &Path) -> Result<Header, OpenError> {
-    let read = held_log(main)?.and_then(|log| marked(&log));
-    let (frames, salts, sum) = read.unwrap_or_default();
-    let mut header = [0; 100];
-    header[..4].copy_from_slice(&3_007_000_u32.to_ne_bytes());
-    header[12] = 1;
-    header[16..20].copy_from_slice(&frames.to_ne_bytes());
-    header[24..32].copy_from_slice(sum.map(u32::to_ne_bytes).as_flattened());
-    header[32..40].copy_from_slice(&salts);
-    let seal = checksum([0, 0], &header[..40], cfg!(target_endian = "big"));
-    header[40..48].copy_from_slice(seal.map(u32::to_ne_bytes).as_flattened());
-    header.copy_within(..48, 48);
-    Ok(header)
+/// The last whole commit: the number of its last frame, the log's salts, that frame's sum, a digest of the log up to it.
+type Mark = (u32, [u8; 8], [u32; 2], u64);
+
+fn mark(main: &Path) -> Result<Mark, OpenError> {
+    let read = held_log(main)?.map_or(Ok(Mark::default()), |log| marked(&log));
+    read.map_err(OpenError::io(SYNC_LOG))
 }
 
-/// `marked` returns the number of the last frame of the log's last whole commit, the salts of the log's header and the
-/// sum stored in that frame.
-fn marked(log: &File) -> Option<(u32, [u8; 8], [u32; 2])> {
-    let (mut size, mut sum) = ([0; 4], [[0; 4]; 2]);
-    log.read_exact_at(&mut size, 8).ok()?;
-    let size = u32::from_be_bytes(size);
-    let known = (512..=65_536).contains(&size) && size.is_power_of_two();
-    let Walked { salts, valid, .. } = known.then(|| walk(log, size.into(), u64::MAX))??;
-    if let Some((_, image)) = valid.frames.last() {
-        log.read_exact_at(sum.as_flattened_mut(), image - 8).ok()?;
+/// `marked` reads the log up to the first frame that a recovery would not admit, each frame once. Under a header that a
+/// recovery passes over, and in a log shorter than one, the count is 0.
+fn marked(log: &File) -> std::io::Result<Mark> {
+    let (mut log, mut head) = (BufReader::with_capacity(PIECE, log), [0; 32]);
+    let mut whole = |piece: &mut [u8]| match log.read_exact(piece) {
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        read => read.map(|()| true),
+    };
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes.as_chunks::<4>().0[at / 4]);
+    let read = whole(&mut head)? && word(&head, 0) & !1 == 0x377f_0682 && whole_header(&head);
+    let (size, salts, big) = (word(&head, 8), head.as_chunks::<8>().0[2], head[3] & 1 == 1);
+    if !(read && (512..=65_536).contains(&size) && size.is_power_of_two()) {
+        return Ok(Mark::default());
     }
-    let frames = u32::try_from(valid.committed).ok()?;
-    Some((frames, salts, sum.map(u32::from_be_bytes)))
+    let (mut sum, mut digest) = (checksum([0, 0], &head[..24], big), DefaultHasher::new());
+    digest.write(&head);
+    let (mut each, mut count) = (vec![0; size as usize + 24], 0);
+    let mut marked = (0, salts, [0; 2], 0);
+    while whole(&mut each)? {
+        (sum, count) = (frame_sum(sum, &each, big), count + 1);
+        digest.write(&each);
+        let stored = [16, 20].map(|at| word(&each, at));
+        if word(&each, 0) == 0 || each[8..16] != salts || stored != sum {
+            break;
+        }
+        if word(&each, 4) > 0 {
+            marked = (count, salts, sum, digest.finish());
+        }
+    }
+    Ok(marked)
 }
 
 /// `Unwritten` reads the log and answers each write with its length, so the log keeps its bytes.
@@ -1561,12 +1602,9 @@ impl FileExt for Unwritten<'_> {
 }
 
 type Prefix = (u64, [u8; 8], [u32; 2]);
-type Header = [u8; 100];
 
-fn inspect(at: At<'_>, log: &File, frame: u64) -> Result<Option<Prefix>, OpenError> {
-    const REFUSED: OpenError = OpenError::setting(COMPARE);
-    let header = at.mark.map_or_else(|| index_header(at.main), Ok);
-    let header = header.map_err(|_| REFUSED)?;
+fn indexed(main: &Path) -> Result<Mark, OpenError> {
+    let header = index_header(main).map_err(|_| REFUSED)?;
     let word = |at: usize| u32::from_ne_bytes(header.as_chunks::<4>().0[at / 4]);
     let (frames, copied) = (word(16), word(96));
     let sealed =
@@ -1574,9 +1612,16 @@ fn inspect(at: At<'_>, log: &File, frame: u64) -> Result<Option<Prefix>, OpenErr
     if header[..48] != header[48..96] || header[12] == 0 || !sealed || word(0) != 3_007_000 {
         return Err(REFUSED);
     }
+    let (salts, sum) = (header.as_chunks::<8>().0[4], [word(24), word(28)]);
+    let whole = frames == 0 || copied <= frames;
+    whole.then_some((frames, salts, sum, 0)).ok_or(REFUSED)
+}
+
+fn inspect(at: At<'_>, log: &File, frame: u64) -> Result<Option<Prefix>, OpenError> {
+    let (frames, salts, sum, _) = at.mark.map_or_else(|| indexed(at.main), Ok)?;
     let length = log.metadata().map_err(OpenError::io(SYNC_LOG))?.len();
     let end = u64::from(frames).saturating_mul(frame).saturating_add(32);
-    if frames > 0 && (copied > frames || length < end) {
+    if frames > 0 && length < end {
         return Err(REFUSED);
     }
     if frames == 0 && length < 32 {
@@ -1585,7 +1630,6 @@ fn inspect(at: At<'_>, log: &File, frame: u64) -> Result<Option<Prefix>, OpenErr
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0)
         .map_err(OpenError::io(SYNC_LOG))?;
-    let salts = header.as_chunks::<8>().0[4];
     let other_salts = head[16..24] != salts;
     if !whole_header(&head) || (frames > 0 && other_salts) {
         return Err(REFUSED);
@@ -1593,14 +1637,14 @@ fn inspect(at: At<'_>, log: &File, frame: u64) -> Result<Option<Prefix>, OpenErr
     if not_as_written(log, end..length, frame, &head)? {
         return Err(OpenError::FirstBlockNotAsWritten);
     }
-    if other_salts {
+    if other_salts && at.mark.is_none() {
         return Ok(None);
     }
     let sum = match frames {
         0 => [24, 28].map(|at| u32::from_be_bytes(head.as_chunks::<4>().0[at / 4])),
-        _ => [word(24), word(28)],
+        _ => sum,
     };
-    if later_commit(log, end..length, frame, &head, sum)? {
+    if later_commit(log, end..length, frame, &head, sum, at.mark.is_some())? {
         return Err(OpenError::CommitsBehindFailingFrame);
     }
     Ok((frames > 0).then_some((end, salts, sum)))
@@ -1717,12 +1761,14 @@ enum OnMark {
 /// After a zero piece, `later_commit` resumes at the offset returned by `next_piece` and can skip whole pieces within a
 /// file-system-reported hole. See
 /// `docs/decisions/657-an-open-of-each-store-passes-a-hole-of-its-log-by-the-file-s.md`.
+/// Where `marked` holds, a commit that continues the log at the start of `behind` counts as a later one.
 fn later_commit(
     log: &impl Log,
     behind: Range<u64>,
     frame: u64,
     header: &[u8; 32],
     sum: [u32; 2],
+    marked: bool,
 ) -> Result<bool, OpenError> {
     let big = header[3] & 1 == 1;
     let end = behind.end - (behind.end - behind.start) % frame;
@@ -1730,7 +1776,8 @@ fn later_commit(
     let span = (PIECE / frame).max(1) * frame;
     let mut piece = vec![0; span];
     let (mut stored_sum, mut computed_sum, mut carried_sum) = (sum, sum, sum);
-    let mut on_mark = OnMark::Ignore;
+    let (ignored, later) = (OnMark::Ignore, OnMark::LaterCommit);
+    let mut on_mark = if marked { later } else { ignored };
     let (blank, mut at) = (vec![0; span], behind.start);
     while at < end {
         piece.truncate(usize::try_from(end - at).unwrap_or(span));
@@ -1794,22 +1841,23 @@ fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
 
 /// `rewrite_prefix` checksums complete frames in each buffer, then writes the entire buffer back at its original
 /// offset. If `header[16..24]` differs from `*salts` or `whole_header` refuses `header`, `rewrite_prefix` returns
-/// `Ok(None)` before writing. Otherwise it returns the running checksum and the sum stored in the last frame.
+/// `Ok(None)` before writing. `digest` takes each byte of each buffer.
 fn rewrite_prefix(
     log: &impl FileExt,
     end: u64,
     frame: u64,
     salts: &[u8],
-) -> std::io::Result<Option<[[u32; 2]; 2]>> {
+    digest: &mut DefaultHasher,
+) -> std::io::Result<Option<[u32; 2]>> {
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0)?;
     if header[16..24] != *salts || !whole_header(&header) {
         return Ok(None);
     }
     log.write_all_at(&header, 0)?;
+    digest.write(&header);
     let big = header[3] & 1 == 1;
     let mut sum = checksum([0, 0], &header[..24], big);
-    let mut stored = [0; 2];
     let frame = usize::try_from(frame).unwrap_or(PIECE);
     let span = (PIECE / frame).max(1) * frame;
     let mut piece = vec![0; span];
@@ -1818,11 +1866,11 @@ fn rewrite_prefix(
         log.read_exact_at(&mut piece, at)?;
         for each in piece.chunks_exact(frame) {
             sum = frame_sum(sum, each, big);
-            stored = [4, 5].map(|at| u32::from_be_bytes(each.as_chunks::<4>().0[at]));
         }
+        digest.write(&piece);
         log.write_all_at(&piece, at)?;
     }
-    Ok(Some([sum, stored]))
+    Ok(Some(sum))
 }
 
 fn frame_sum(sum: [u32; 2], each: &[u8], big: bool) -> [u32; 2] {
@@ -2260,29 +2308,17 @@ fn writable(connection: &Connection, step: &'static str) -> Result<(), OpenError
     Ok(())
 }
 
-/// `mapped` returns `Ok(true)` where a descriptor of this process is open on the `-shm` file: the engine holds one while
-/// a connection of the process maps that file.
-fn mapped(main: &Path) -> std::io::Result<bool> {
-    let index = match fs::symlink_metadata(sidecar(main, "-shm")) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        found => found?,
-    };
-    for entry in fs::read_dir("/proc/self/fd")? {
-        let held = fs::metadata(entry?.path());
-        if held.is_ok_and(|held| (held.dev(), held.ino()) == (index.dev(), index.ino())) {
-            return Ok(true);
+/// `beside` returns `Ok(true)` where a descriptor of this process stands on `file`, as that of each open connection does.
+fn beside(file: &fs::Metadata) -> std::io::Result<bool> {
+    let linux = cfg!(target_os = "linux");
+    for entry in fs::read_dir(if linux { "/proc/self/fd" } else { "/dev/fd" })? {
+        match fs::metadata(entry?.path()) {
+            Ok(held) if (held.dev(), held.ino()) == (file.dev(), file.ino()) => return Ok(true),
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
     }
     Ok(false)
-}
-
-fn first_setting<M: Mode>(connection: &Connection, main: &Path) -> Result<(), OpenError> {
-    const STEP: &str = "check that this process maps no index file";
-    set_pragma(connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
-    if M::SOLE && mapped(main).map_err(OpenError::io(STEP))? {
-        return Err(OpenError::setting(STEP));
-    }
-    Ok(())
 }
 
 fn open_file(path: &Path) -> Result<Connection, OpenError> {
@@ -2294,8 +2330,10 @@ fn open_file_as<M: Mode>(path: &Path) -> Result<Connection, OpenError> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let system = if M::SOLE { "unix-excl" } else { "unix" };
-    let opened = Connection::open_with_flags_and_vfs(path, flags, system);
+    let opened = match M::SOLE {
+        true => Connection::open_with_flags_and_vfs(path, flags, "unix-excl"),
+        false => Connection::open_with_flags(path, flags),
+    };
     let mut connection = opened.map_err(OpenError::engine(OPEN_FILE))?;
     hold(&connection)?;
     writable(&connection, OPEN_FILE)?;

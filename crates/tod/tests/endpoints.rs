@@ -555,7 +555,7 @@ fn act(word: &str, rest: &str) {
                 .join("records")
                 .join(tod_store_sqlite::FILE_NAME);
             let store = rusqlite::Connection::open(main).expect("a connection");
-            store.execute_batch(rest).expect("the statement");
+            assert_eq!(store.execute(rest, []), Ok(1), "one row");
         }
         _ => {
             let byte = |at| u8::from_str_radix(&rest[at..at + 2], 16).expect("a byte");

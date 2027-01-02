@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -203,7 +203,7 @@ pub fn open_records(layout: &Layout, clock: &StoreClock) -> Store<Sole> {
 }
 
 /// A handle on a copy of the record store's file and log, which a process beside the live owner can read.
-pub struct Image(Option<Store<Sole>>, PathBuf);
+pub struct Image(Option<Store<Sole>>, Option<case::Case>);
 
 impl std::ops::Deref for Image {
     type Target = Store<Sole>;
@@ -216,7 +216,8 @@ impl std::ops::Deref for Image {
 impl Image {
     /// The frames that the engine admits of the copied log.
     pub fn admitted(&self) -> i64 {
-        let main = self.1.join(tod_store_sqlite::FILE_NAME);
+        let case = self.1.as_ref().expect("the copy's directory");
+        let main = case.root().join(tod_store_sqlite::FILE_NAME);
         let engine = rusqlite::Connection::open(main).expect("a connection to the copy");
         let count = "PRAGMA wal_checkpoint(NOOP)";
         let count = engine.query_row(count, [], |row| row.get(1));
@@ -227,18 +228,12 @@ impl Image {
 impl Drop for Image {
     fn drop(&mut self) {
         self.0 = None;
-        fs::remove_dir_all(&self.1).expect("the copy goes");
+        self.1.take().expect("the copy's directory").finish();
     }
 }
 
 pub fn image(layout: &Layout, clock: &StoreClock) -> Image {
-    static COPIES: AtomicU64 = AtomicU64::new(0);
-    let name = (std::process::id(), COPIES.fetch_add(1, Ordering::SeqCst));
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("image-{}-{}", name.0, name.1));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .expect("the copy's directory");
+    let case = case::Case::new("image");
     let main = layout
         .data()
         .join(stores::RECORDS)
@@ -248,12 +243,12 @@ pub fn image(layout: &Layout, clock: &StoreClock) -> Image {
             let ran = Command::new("/bin/cp")
                 .arg("-p")
                 .arg(&file)
-                .arg(&dir)
+                .arg(case.root())
                 .status();
             assert!(ran.expect("cp starts").success(), "{}", file.display());
         }
     }
-    Image(Store::open_held(&dir, clock.host()).ok(), dir)
+    Image(Store::open_held(case.root(), clock.host()).ok(), Some(case))
 }
 
 pub fn rows(records: &dyn RecordStore, kind: RecordKind) -> Vec<Record> {

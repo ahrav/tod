@@ -1,17 +1,18 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use tod_core::ports::record_store::{Expect, RecordKind, RecordStore, Transaction};
 
 use super::{clock, connect, fresh, live, remove, subject};
 use crate::{
-    At, ErrorClass, FILE_NAME, Mode, Older, OpenError, Shared, Sole, Store, checksum,
-    first_setting, frame_sum, layout, marked, open_file_as, sidecar, store, validate,
+    At, ErrorClass, FILE_NAME, Mark, Mode, ONE_FORM, Older, OpenError, REFUSED, Shared, Sole,
+    SqliteStore, Store, checksum, frame_sum, layout, marked, open_file_as, sidecar, store,
+    validate,
 };
 
 type Form = Store<Sole>;
@@ -43,6 +44,20 @@ fn count<M: Mode>(store: &Store<M>) -> usize {
     store.scan(RecordKind::Subject).expect("a scan").len()
 }
 
+/// The index file that the shared form's recovery makes over a copy of the store's two files.
+fn recovered_index(dir: &Path) -> Vec<u8> {
+    let [main, log] = ["", "-wal"].map(|end| fs::read(file(dir, end)).expect("a file"));
+    let copy = fresh("sole-index");
+    drop(Store::<Shared>::create(&copy, clock()).expect("create"));
+    lay(&copy, &main, &log);
+    let reader = connect(&copy);
+    rows(&reader).expect("the recovery");
+    let index = fs::read(file(&copy, "-shm")).expect("the index");
+    drop(reader);
+    remove(&copy);
+    index
+}
+
 /// The records behind a new open, where bytes `laid` of an older index lay under a live handle at its pass.
 fn play<M: Mode>(pass: &str, laid: std::ops::Range<usize>, more: bool) -> usize {
     let dir = fresh("sole-play");
@@ -52,13 +67,21 @@ fn play<M: Mode>(pass: &str, laid: std::ops::Range<usize>, more: bool) -> usize 
     (1..=3).for_each(commit);
     let index = file(&dir, "-shm");
     assert_eq!(index.exists(), !M::SOLE, "an index file");
-    let old = fs::read(&index).unwrap_or_else(|_| vec![0; 1 << 15]);
+    let image = || match M::SOLE {
+        true => recovered_index(&dir),
+        false => fs::read(&index).expect("the live index"),
+    };
+    let old = image();
+    (4..=10).for_each(commit);
+    let now = image();
+    assert!(old[..136] != now[..136] && old[136..] != now[136..]);
     let mut options = File::options();
     let options = options.write(true).create(true).truncate(false).mode(0o600);
     let index = options.open(&index).expect("the index's name");
-    (4..=10).for_each(commit);
     let at = laid.start as u64;
-    index.write_all_at(&old[laid], at).expect("older bytes");
+    let bytes = index.write_all_at(&now, 0);
+    let bytes = bytes.and_then(|()| index.write_all_at(&old[laid], at));
+    bytes.expect("older bytes");
     let mut inner = store.raw();
     let connection = inner.connection.as_mut().expect("a live connection");
     let passed = store::checkpoint(connection, pass, true, None);
@@ -94,10 +117,16 @@ const CASE: &str = "tests::sole::another_process_and_the_one_owner_each_wait_for
 
 type Outside = (Child, BufReader<ChildStdout>);
 
+/// The value of `CHILD` for a child of this process: the process's number, and the directory of the store.
+fn role(parent: u32, dir: &Path) -> String {
+    format!("{parent} {}", dir.display())
+}
+
 /// A process that reads the store once in each form, prints the two answers and holds its last connection.
 fn outside(dir: &Path) -> (Outside, String) {
     let mut child = Command::new(std::env::current_exe().expect("the test binary"));
-    let child = child.args(["--exact", CASE, "--nocapture"]).env(CHILD, dir);
+    let child = child.args(["--exact", CASE, "--nocapture"]);
+    let child = child.env(CHILD, role(std::process::id(), dir));
     let child = child.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = child.spawn().expect("a child");
     let mut output = BufReader::new(child.stdout.take().expect("its output"));
@@ -122,9 +151,14 @@ fn ended((mut child, mut output): Outside) {
 
 #[test]
 fn another_process_and_the_one_owner_each_wait_for_the_other_s_end() {
-    if let Some(dir) = std::env::var_os(CHILD) {
+    if let Ok(named) = std::env::var(CHILD) {
+        let (_, dir) = named.split_once(' ').expect("a parent and a directory");
+        let parent = std::os::unix::process::parent_id();
+        assert_eq!(named, role(parent, Path::new(dir)), "this child's parent");
         let read = |mode: &str| {
-            let connection = Connection::open(Path::new(&dir).join(FILE_NAME)).expect("no read");
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+            let main = Path::new(dir).join(FILE_NAME);
+            let connection = Connection::open_with_flags(main, flags).expect("no read");
             connection
                 .busy_timeout(std::time::Duration::ZERO)
                 .expect("no wait");
@@ -166,9 +200,11 @@ fn another_process_and_the_one_owner_each_wait_for_the_other_s_end() {
     let (child, answer) = outside(&dir);
     assert_eq!(answer, "read:Ok(2) Ok(2)", "behind the owner's end");
     let (step, class) = (crate::SET_SYNCHRONOUS, ErrorClass::Busy);
+    let began = std::time::Instant::now();
     let held = Form::open_held(&dir, clock()).map(drop);
     let code = rusqlite::ffi::SQLITE_BUSY;
     assert_eq!(held, Err(OpenError::Failed { step, class, code }));
+    assert!(began.elapsed() >= crate::BUSY_TIMEOUT, "the whole wait");
     let child = std::cell::Cell::new(Some(child));
     let open = |path: &Path| {
         let child = child.take().expect("one open of the directory");
@@ -191,26 +227,31 @@ fn rows(connection: &Connection) -> rusqlite::Result<Rows> {
     Ok((mark, all.collect::<Result<_, _>>()?))
 }
 
-/// The rows that the engine read at its recovery and the answer of the held look, where `look` holds, or of the fold.
-/// `fall` runs at 0 ahead of the first reading, at 1 ahead of the recovery and at 2 ahead of the judged step.
+/// The rows that the engine read at its recovery, the answer of the held look, where `look` holds, or of the fold, and
+/// the count of syncs in that step. `fall` runs at 0 ahead of the first reading, at 1 ahead of the recovery and at 2
+/// ahead of the judged step.
 fn step(
     dir: &Path,
     (look, raises): (bool, bool),
     fall: &dyn Fn(usize),
-) -> (Option<Rows>, Result<(), OpenError>) {
-    let (older, sync) = (Older::Held { raises }, &File::sync_all);
+) -> (Option<Rows>, Result<(), OpenError>, usize) {
+    let syncs = Cell::new(0);
+    let sync = &|file: &File| {
+        syncs.set(syncs.get() + 1);
+        file.sync_all()
+    };
+    let older = Older::Held { raises };
     fall(0);
     if look {
         let main = &file(dir, "");
         let mark = Some(crate::mark(main).expect("the first reading"));
         fall(1);
         let mut connection = open_file_as::<Sole>(main).expect("the store file");
-        first_setting::<Sole>(&connection, main).expect("the recovery");
         let read = rows(&connection).ok();
         fall(2);
         let (steps, at) = (layout::STEPS, At { main, mark });
         let judged = validate(&mut connection, steps, older, at, true, sync, None);
-        return (read, judged.map(drop));
+        return (read, judged.map(drop), syncs.get());
     }
     let open = |path: &Path| {
         fall(1);
@@ -218,11 +259,13 @@ fn step(
     };
     let store = match Form::enter_by(dir, clock(), older, &open, sync) {
         Ok(store) => store,
-        Err(error) => return (None, Err(error)),
+        Err(error) => return (None, Err(error), syncs.get()),
     };
     let read = rows(live(&store.raw())).ok();
     fall(2);
-    (read, store.fold())
+    syncs.set(0);
+    let folded = store.fold_by(sync);
+    (read, folded, syncs.get())
 }
 
 /// A store's file, and its log at the end of a first filling and at four moments of the next: behind a commit, behind
@@ -254,8 +297,8 @@ fn moments(name: &str) -> (PathBuf, Vec<u8>, [Vec<u8>; 5]) {
     (dir, main, logs)
 }
 
-/// Lays both files and answers the number of the last frame of the log's last whole commit, its salts and its sum.
-fn lay(dir: &Path, main: &[u8], log: &[u8]) -> (u32, [u8; 8], [u32; 2]) {
+/// Lays both files and answers the mark of the log.
+fn lay(dir: &Path, main: &[u8], log: &[u8]) -> Mark {
     for (suffix, bytes) in [("", main), ("-wal", log), ("-shm", &[])] {
         let mut options = File::options();
         let options = options.write(true).create(true).truncate(true).mode(0o600);
@@ -286,6 +329,17 @@ fn cancelling(frame: &[u8], at: usize, before: [u32; 2], after: [u32; 2]) -> [u8
     (u64::from(first) | u64::from(second) << 32).to_le_bytes()
 }
 
+/// The frame at `at` with one bit at `bit` changed, under the sum that it then has, and the sum ahead of it.
+fn other_frame(log: &[u8], at: usize, bit: usize) -> ([u32; 2], Vec<u8>) {
+    let word = |at: usize| u32::from_be_bytes(log[at..at + 4].try_into().expect("a word"));
+    let before = [16, 20].map(|stored| word(at - FRAME + stored));
+    let mut frame = log[at..at + FRAME].to_vec();
+    frame[bit] ^= 1;
+    let sum = frame_sum(before, &frame, false).map(u32::to_be_bytes);
+    frame[16..24].copy_from_slice(&sum.concat());
+    (before, frame)
+}
+
 #[test]
 fn a_log_that_falls_back_behind_the_first_reading_is_refused_with_both_files_untouched() {
     let (dir, main, logs) = moments("sole-falls");
@@ -300,49 +354,81 @@ fn a_log_that_falls_back_behind_the_first_reading_is_refused_with_both_files_unt
     // change in the reckoned sum.
     let at = place(long.0);
     let cut = at.next_multiple_of(PAGE) - at;
-    let stored = |at: usize| {
-        [16, 20]
-            .map(|word| at + word)
-            .map(|at| last[at..at + 4].try_into())
-    };
-    let before = stored(at - FRAME).map(|word| u32::from_be_bytes(word.expect("a word")));
-    let mut frame = last[at..at + FRAME].to_vec();
-    assert!(frame[1_000..1_008] == [0; 8] && frame[cut..cut + 8] == [0; 8]);
-    frame[1_000] = 1;
-    let other = frame_sum(before, &frame, false)
-        .map(u32::to_be_bytes)
-        .concat();
-    frame[16..24].copy_from_slice(&other);
+    let (before, frame) = other_frame(last, at, 1_000);
     let cancel = cancelling(&frame, cut, before, long.2).to_vec();
-    let first = frame[..cut].to_vec();
-    let unsealed = (1, place(2) + 8, vec![0; 16]);
+    let (first, unsealed) = (frame[..cut].to_vec(), vec![0; 16]);
+    let cancels = cancelling(&frame, 1_008, before, long.2);
+    let other_row = [&frame[1_000..1_008], &cancels].concat();
+    // A log whose last commit fails at one byte, and one of other salts whose first frame fails.
+    let (mut cut_off, mut unnamed) = (last.clone(), last.clone());
+    cut_off[at + 2_000] ^= 1;
+    (unnamed[16], unnamed[2_000]) = (last[16] ^ 1, last[2_000] ^ 1);
+    let sum = checksum([0, 0], &unnamed[..24], false).map(u32::to_be_bytes);
+    unnamed[24..32].copy_from_slice(&sum.concat());
+    let behind = OpenError::CommitsBehindFailingFrame;
     let cases = [
         (
             "a spilled frame in the last one's place",
             over,
             vec![(2, place(short.0), spill)],
+            REFUSED,
         ),
         (
             "another last frame ahead of the recovery",
             last,
             vec![(1, at, first.clone())],
+            REFUSED,
         ),
         (
             "another last frame of the same number",
             last,
             vec![(2, at, first.clone())],
+            REFUSED,
         ),
         (
             "two pages at two moments",
             last,
             vec![(1, at, first), (2, at + cut, cancel)],
+            REFUSED,
         ),
-        ("a middle frame's salts and sum", last, vec![unsealed]),
+        (
+            "a middle frame's salts and sum",
+            last,
+            vec![(1, place(2) + 8, unsealed.clone())],
+            REFUSED,
+        ),
+        (
+            "a middle frame's salts and sum behind the recovery",
+            last,
+            vec![(2, place(2) + 8, unsealed)],
+            REFUSED,
+        ),
+        (
+            "another row under each sum",
+            last,
+            vec![(2, at + 1_000, other_row)],
+            REFUSED,
+        ),
+        (
+            "a commit that turns whole behind the recovery",
+            &cut_off,
+            vec![(2, at + 2_000, vec![last[at + 2_000]])],
+            behind.clone(),
+        ),
+        (
+            "another header ahead of the recovery, no frame admitted",
+            &unnamed,
+            vec![(1, 0, last[..32].to_vec())],
+            behind,
+        ),
     ];
-    for (what, log, falls) in cases {
+    for (what, log, falls, refusal) in cases {
         for road in [(true, true), (true, false), (false, true), (false, false)] {
             lay(&dir, &main, log);
-            assert_eq!(step(&dir, road, &|_| ()).1, Ok(()), "{what}: no fall");
+            let (_, answer, syncs) = step(&dir, road, &|_| ());
+            let folds = usize::from(!road.0);
+            assert_eq!(answer, Ok(()), "{what}: no fall");
+            assert_eq!(syncs.min(1), folds, "{what}: a fold syncs the log");
             lay(&dir, &main, log);
             let left = RefCell::new(log.clone());
             let fall = |moment| {
@@ -352,9 +438,9 @@ fn a_log_that_falls_back_behind_the_first_reading_is_refused_with_both_files_unt
                     left.borrow_mut()[*at..at + bytes.len()].copy_from_slice(bytes);
                 }
             };
-            let (_, answer) = step(&dir, road, &fall);
-            let refused = Err(OpenError::setting(crate::COMPARE));
-            assert_eq!(answer, refused, "{what}: {road:?}");
+            let (_, answer, syncs) = step(&dir, road, &fall);
+            assert_eq!(answer, Err(refusal.clone()), "{what}: {road:?}");
+            assert_eq!(syncs, 0, "{what}: {road:?}: no sync");
             let stands = [("", &main), ("-wal", &*left.borrow())];
             let same = |(end, bytes)| fs::read(file(&dir, end)).ok().as_ref() == Some(bytes);
             assert!(stands.into_iter().all(same), "{what}: {road:?}");
@@ -363,25 +449,27 @@ fn a_log_that_falls_back_behind_the_first_reading_is_refused_with_both_files_unt
     remove(&dir);
 }
 
-/// Ahead of each sync a fold refuses a log whose header fell to other salts, where a later page hides it from the sum.
+/// Ahead of each sync a fold refuses a log whose header fell to other salts or to another page size, where a later page
+/// hides it from the sum.
 #[test]
 fn a_log_of_other_salts_under_the_same_sum_is_refused_ahead_of_each_sync() {
     let (dir, main, logs) = moments("sole-salts");
-    let (frames, _, sum) = lay(&dir, &main, &logs[4]);
-    let mut head = logs[4][..32].to_vec();
-    let (ahead, last) = logs[4][32..].split_at((frames as usize - 1) * FRAME);
-    head[16] ^= 1;
-    let other = checksum([0, 0], &head[..24], false);
-    head[24..].copy_from_slice(&other.map(u32::to_be_bytes).concat());
-    let chain = |sum, each: &[u8]| frame_sum(sum, each, false);
-    let before = ahead.chunks(FRAME).fold(other, chain);
-    let hides = cancelling(&last[..FRAME], 1_000, before, sum);
-    let store = Form::open_held(&dir, clock()).expect("a held handle");
-    write_over(&dir, &head, 0);
-    write_over(&dir, &hides, 32 + ahead.len() + 1_000);
-    let refused = store.fold_by(&|_| panic!("a sync ahead of the refusal"));
-    assert_eq!(refused, Err(OpenError::setting(crate::COMPARE)));
-    drop(store);
+    for (at, bits) in [(16, 1), (10, 0x30)] {
+        let (frames, _, sum, _) = lay(&dir, &main, &logs[4]);
+        let mut head = logs[4][..32].to_vec();
+        let (ahead, last) = logs[4][32..].split_at((frames as usize - 1) * FRAME);
+        head[at] ^= bits;
+        let other = checksum([0, 0], &head[..24], false);
+        head[24..].copy_from_slice(&other.map(u32::to_be_bytes).concat());
+        let chain = |sum, each: &[u8]| frame_sum(sum, each, false);
+        let before = ahead.chunks(FRAME).fold(other, chain);
+        let hides = cancelling(&last[..FRAME], 1_000, before, sum);
+        let store = Form::open_held(&dir, clock()).expect("a held handle");
+        write_over(&dir, &head, 0);
+        write_over(&dir, &hides, 32 + ahead.len() + 1_000);
+        let refused = store.fold_by(&|_| panic!("a sync ahead of the refusal"));
+        assert_eq!(refused, Err(REFUSED), "byte {at} of the header");
+    }
     remove(&dir);
 }
 
@@ -419,18 +507,26 @@ fn where_the_step_passes_the_rows_behind_it_are_those_of_the_recovery_in_400_dra
             (if still { 0 } else { draw(3) }, at, bytes)
         });
         let falls: Vec<_> = falls.collect();
+        let (fell, left) = (Cell::new(0), RefCell::new(live.clone()));
         let fall = |moment| {
             let now = falls.iter().filter(|(at, ..)| *at == moment);
-            now.for_each(|(_, at, bytes)| write_over(&dir, bytes, *at));
+            for (_, at, bytes) in now {
+                write_over(&dir, bytes, *at);
+                left.borrow_mut()[*at..at + bytes.len()].copy_from_slice(bytes);
+                fell.set(moment);
+            }
         };
         let raises = draw(2) == 0;
         lay(&dir, &main, live);
-        let (read, answer) = step(&dir, (false, raises), &fall);
-        let moment = falls.iter().map(|fall| fall.0).max().expect("a fall");
-        ended[moment][usize::from(answer.is_ok())] += 1;
+        let (read, answer, syncs) = step(&dir, (false, raises), &fall);
+        ended[fell.get()][usize::from(answer.is_ok())] += 1;
         if answer.is_ok() {
             let behind = rows(&connect(&dir)).expect("the rows behind the step");
             assert_eq!(Some(behind), read, "history {history}");
+        } else {
+            let stands = ["", "-wal"].map(|end| fs::read(file(&dir, end)).expect("a file"));
+            let same = stands[0] == main && stands[1] == *left.borrow();
+            assert!(same && syncs == 0, "history {history}: both files");
         }
         if still {
             lay(&dir, &main, live);
@@ -443,33 +539,140 @@ fn where_the_step_passes_the_rows_behind_it_are_those_of_the_recovery_in_400_dra
     remove(&dir);
 }
 
+/// The store is of layout 1 at the current form level, and its log holds three commits.
 #[test]
-fn beside_a_connection_of_this_process_that_maps_the_index_file_the_one_owner_is_refused() {
-    let dir = fresh("sole-mapped");
+fn a_last_frame_that_falls_ahead_of_a_layout_step_is_refused_ahead_of_the_step_s_commit() {
+    let dir = fresh("sole-layout");
+    drop(Store::<Shared>::create(&dir, clock()).expect("create"));
+    lay(&dir, &[], &[]);
+    let writer = connect(&dir);
+    let kept = writer.set_db_config(crate::NO_CHECKPOINT, true);
+    kept.expect("the close checkpoint is off");
+    writer
+        .execute_batch("PRAGMA journal_mode = WAL")
+        .expect("a log");
+    let begun = rusqlite::TransactionBehavior::Immediate;
+    let made = crate::transaction(&writer, begun, "layout 1", |guard| {
+        layout::apply(guard, &layout::STEPS[..1], 0).map_err(OpenError::engine("layout 1"))
+    });
+    made.expect("layout 1");
+    let marks = "UPDATE meta SET clock_mark = 1; UPDATE meta SET clock_mark = 2";
+    writer.execute_batch(marks).expect("two commits");
+    drop(writer);
+    let [main, log] = ["", "-wal"].map(|end| fs::read(file(&dir, end)).expect("a file"));
+    let mark = lay(&dir, &main, &log);
+    let (_, answer, _) = step(&dir, (false, true), &|_| ());
+    assert_eq!(answer, Ok(()), "no fall");
+    let at = 32 + (mark.0 as usize - 1) * FRAME;
+    let (_, frame) = other_frame(&log, at, 2_000);
+    lay(&dir, &main, &log);
+    let fall = |moment| {
+        if moment == 2 {
+            write_over(&dir, &frame, at);
+        }
+    };
+    let (_, answer, syncs) = step(&dir, (false, true), &fall);
+    assert_eq!((answer, syncs), (Err(REFUSED), 0));
+    let fallen = [&log[..at], &frame].concat();
+    let stands = ["", "-wal"].map(|end| fs::read(file(&dir, end)).expect("a file"));
+    assert!(stands == [main, fallen], "both files");
+    remove(&dir);
+}
+
+#[test]
+fn a_mark_takes_an_error_of_the_log_for_no_empty_log_and_a_short_log_for_one() {
+    let (dir, main, logs) = moments("sole-unread");
+    lay(&dir, &main, &logs[4]);
+    let writes = File::options().write(true).open(file(&dir, "-wal"));
+    let read = marked(&writes.expect("the log for writes alone"));
+    assert_eq!(read.map_err(|error| error.raw_os_error()), Err(Some(9)));
+    let short = lay(&dir, &main, &logs[4][..31]);
+    assert_eq!(short, Mark::default(), "31 bytes");
+    remove(&dir);
+}
+
+#[test]
+fn beside_another_connection_of_this_process_the_first_handle_of_the_one_owner_is_refused() {
+    let dir = fresh("sole-beside");
     drop(Form::create(&dir, clock()).expect("create"));
+    let (main, index) = (file(&dir, ""), file(&dir, "-shm"));
+    let refused = || {
+        let held = Form::open_held(&dir, clock()).map(drop);
+        assert_eq!(held, Err(OpenError::setting(ONE_FORM)));
+    };
     let other = connect(&dir);
+    refused();
     let mark = other.execute_batch("UPDATE meta SET clock_mark = 788");
     mark.expect("a commit");
-    let step = "check that this process maps no index file";
-    let refused = Form::open_held(&dir, clock()).map(drop);
-    assert_eq!(refused, Err(OpenError::setting(step)));
+    refused();
+    fs::remove_file(&index).expect("the index's name goes");
+    refused();
     assert_eq!(rows(&other).expect("the other connection reads").0, 788);
     drop(other);
+    let own = open_file_as::<Sole>(&main).expect("a connection of the owner's file system");
+    assert_eq!(rows(&own).expect("its recovery").0, 788);
+    refused();
+    drop(own);
+    let owner = opened::<Sole>(&dir);
+    let other = connect(&dir);
+    drop(owner);
+    assert_eq!(rows(&other).expect("a first read behind the owner").0, 788);
+    refused();
+    drop(other);
+    let mut options = File::options();
+    let earlier = options.write(true).create(true).truncate(true).mode(0o600);
+    earlier
+        .open(&index)
+        .expect("an index file of an earlier build");
+    let unused = File::open(&index).expect("a descriptor on it");
+    let owner = opened::<Sole>(&dir);
+    let (child, answer) = outside(&dir);
+    ended(child);
+    let busy = "Err(Some(DatabaseBusy))";
+    assert_eq!(answer, format!("read:{busy} {busy}"));
+    drop((owner, unused));
+    remove(&dir);
+}
+
+#[test]
+fn the_handles_of_one_process_on_a_file_are_of_one_form() {
+    let dir = fresh("sole-forms");
+    drop(Form::create(&dir, clock()).expect("create"));
+    let refusal = Err(OpenError::setting(ONE_FORM));
+    let owner = opened::<Sole>(&dir);
+    for held in [SqliteStore::open, SqliteStore::open_held] {
+        assert_eq!(held(&dir, clock()).map(drop), refusal);
+    }
+    let adopted = SqliteStore::from_connection(connect(&dir), clock());
+    assert_eq!(adopted.map(drop), refusal);
+    drop(owner);
+    let shared = SqliteStore::open(&dir, clock()).expect("the shared form");
+    let second = SqliteStore::open(&dir, clock()).expect("a second one");
+    assert_eq!(Form::open_held(&dir, clock()).map(drop), refusal);
+    drop((shared, second));
     assert_eq!(count(&opened::<Sole>(&dir)), 0);
     remove(&dir);
 }
 
 #[test]
-fn a_further_handle_of_this_process_leaves_the_first_use_step_to_the_first_one() {
+fn a_further_handle_of_this_process_waits_for_the_first_use_step_of_the_first_one() {
     let (dir, main, logs) = moments("sole-further");
-    lay(&dir, &main, &logs[4]);
-    let log = || fs::metadata(file(&dir, "-wal")).expect("the log").len();
+    let mark = lay(&dir, &main, &logs[4]);
+    let further = || Form::open_held(&dir, clock()).map(drop);
+    let refusal = Err(OpenError::setting(ONE_FORM));
     let first = Form::open_held(&dir, clock()).expect("the first handle");
+    assert_eq!(further(), refusal, "ahead of its fold");
+    write_over(&dir, &[0xff; 8], 32 + (mark.0 as usize - 1) * FRAME + 16);
+    let stands = || ["", "-wal"].map(|end| fs::read(file(&dir, end)).expect("a file"));
+    let fallen = stands();
+    assert_eq!(first.fold(), Err(REFUSED));
+    let again = Form::open_held(&dir, clock()).expect("a handle beside the failed one");
+    assert_eq!(further(), refusal, "ahead of the next one's fold");
+    assert!(stands() == fallen, "both files");
+    again.fold().expect("the step over the shorter log");
     let further = opened::<Sole>(&dir);
-    assert_eq!(log(), logs[4].len() as u64, "behind the further one's fold");
-    assert_eq!(rows(live(&further.raw())), rows(live(&first.raw())));
-    first.fold().expect("the first one's fold");
-    assert_eq!(log(), 0, "behind the first one's fold");
-    drop((first, further));
+    assert_eq!(rows(live(&further.raw())), rows(live(&again.raw())));
+    further.commit(put(1)).expect("a commit");
+    drop((first, again, further));
     remove(&dir);
 }

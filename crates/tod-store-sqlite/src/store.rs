@@ -473,6 +473,7 @@ impl Inner {
             Err(error) => Fault::engine(Phase::Rollback, &error),
         };
         if !connection.is_autocommit() {
+            let _turn = crate::TURN.lock();
             let closed = self.connection.take().map(Connection::close);
             self.log = None;
             // If `Connection::close` returns `Err`, `_share` stays until `Inner` drops.

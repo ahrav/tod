@@ -859,12 +859,17 @@ mod dr_4_one_line_and_status {
     fn a_run_whose_last_state_is_unread_behind_a_seen_kill_names_it_on_the_error_writer() {
         const FILL: &str = "TOD_DRILL_FILL";
         const BUDGET: i64 = 8 << 20;
-        if let Some(store) = std::env::var_os(FILL) {
-            let store = rusqlite::Connection::open(store).expect("the killed holder's store");
+        if let Ok(named) = std::env::var(FILL) {
+            let (_, store) = named.split_once(' ').expect("a parent and a store");
+            let parent = std::os::unix::process::parent_id();
+            assert_eq!(named, format!("{parent} {store}"), "this child's parent");
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+            let store = rusqlite::Connection::open_with_flags(store, flags);
+            let store = store.expect("the killed holder's store");
             let size = "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()";
             let size = || store.query_row(size, [], |row| row.get::<_, i64>(0));
-            let row = "INSERT INTO record (kind, key, version, body) \
-                       VALUES (200, randomblob(16), 1, zeroblob(4000))";
+            let row = "INSERT INTO record (kind, key, version, body) SELECT 200, \
+                       CAST(printf('%016d', max(rowid)) AS BLOB), 1, zeroblob(4000) FROM record";
             while size().expect("the file's size") < BUDGET {
                 assert_eq!(store.execute(row, []), Ok(1));
             }
@@ -888,7 +893,7 @@ mod dr_4_one_line_and_status {
                 "'{holder}' \"$@\" < /dev/null > \"$0.report\"\n",
                 "[ $? -eq 3 ] || exit 1\n",
                 "store=\"$2/{store}\"\n",
-                "{fill}=\"$store\" '{image}' --exact '{test}' > \"$0.filled\" || exit 1\n",
+                "{fill}=\"$$ $store\" '{image}' --exact '{test}' > \"$0.filled\" || exit 1\n",
                 "cat \"$0.report\"\n",
                 "read end\n",
             ),
@@ -1239,6 +1244,40 @@ mod dr_7_kill_after_accept_one_write {
         assert_eq!(judged.verdict(), Verdict::Invalid, "{judged:?}");
         assert_eq!((played.seen.reported, played.seen.signal), (false, None));
         assert!(played.seen.successor.is_empty());
+        case.finish();
+    }
+
+    /// A planted holder that reports and is killed, behind which the world finds no store that it can open.
+    #[test]
+    fn a_killed_holder_is_read_where_the_world_s_store_does_not_open_behind_it() {
+        let case = Case::new("drill-kill-no-store");
+        let (data, planted) = (
+            case.layout().data().to_path_buf(),
+            case.root().join("holder"),
+        );
+        let data = data.strip_prefix(case.root()).expect("the data directory");
+        let store = data.join(tod::stores::RECORDS);
+        let store = store.join(tod_store_sqlite::FILE_NAME);
+        let over = drill::world::START.as_millis();
+        for (n, act) in [": >", "truncate -s 8388609"].into_iter().enumerate() {
+            let runs = dir(&case, &format!("runs-{n}"), 0o700);
+            let (store, report) = (store.display(), kill::REPORT.trim_end());
+            let lines = format!("#!/bin/sh\n{act} \"$2/{store}\"\necho {report}\nread end\n");
+            fs::write(&planted, lines).expect("a planted holder");
+            fs::set_permissions(&planted, Permissions::from_mode(0o700)).expect("the mode is set");
+            let drill = Drill::KillAfterAccept;
+            let played = drill::world::play(drill, over, &runs, Recovery::Played, &planted);
+            let played = played.expect("the world builds");
+            assert!(played.facts.missed && played.facts.unseen, "{act}");
+            let seen = (played.seen.reported, played.seen.signal);
+            assert_eq!(seen, (true, Some(kill::SIGKILL)), "{act}");
+            assert!(played.world.snapshot().is_err(), "{act}: no store");
+            let run = &support::listing(&runs)[0].0;
+            let data = runs.join(run).join(data);
+            assert!(tod::stores::lock(&data).is_err(), "{act}: the lease");
+            drop(played);
+            assert!(tod::stores::lock(&data).is_ok(), "{act}: the world's end");
+        }
         case.finish();
     }
 
@@ -1716,7 +1755,17 @@ mod dr_1_the_hidden_word {
         let log = records.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
         let aside = elsewhere.root().join("log-aside");
         fs::rename(&log, &aside).expect("the log is moved aside");
-        refused(live.root(), &tmp, &cwd);
+        let main = fs::metadata(records.join(tod_store_sqlite::FILE_NAME)).expect("the store");
+        let (own, other) = (format!("{} {}", main.dev(), main.ino()), "1 1".to_owned());
+        for name in [String::new(), other, format!("{own}0"), own.repeat(1_000)] {
+            fs::write(&marker, name).expect("a marker");
+            refused(live.root(), &tmp, &cwd);
+        }
+        fs::write(&marker, own).expect("the store's own marker");
+        let passed = passing.output().expect("the binary runs");
+        let read = (passed.status.code(), passed.stdout, passed.stderr);
+        let silent = (Some(1), Vec::new(), Vec::new());
+        assert_eq!(read, silent, "the layout passes with no log");
         std::os::unix::fs::symlink(&aside, &log).expect("a link named as the log");
         let before = tree(live.root());
         unopened(live.root(), &end, || refused(live.root(), &tmp, &cwd));

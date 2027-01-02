@@ -152,8 +152,7 @@ pub(super) fn script(
     let task = bound?.ok_or(Missed)?;
     world.mark()?;
     let at = Clock::now(&*world.clock);
-    let killed = world.apart(|root| killed(run.holder, root, at, run.seed));
-    (seen.reported, seen.signal) = killed?;
+    world.apart(|root| (seen.reported, seen.signal) = killed(run.holder, root, at, run.seed))?;
     recover(world, judge, schedule, run, &Cut { task, at }, facts, seen)
 }
 
@@ -347,7 +346,7 @@ fn opened(
     let uid = stores::run_user().map_err(failed)?;
     let root = stores::resolve(dir).map_err(failed)?;
     let layout = Layout::new(&root).map_err(failed)?;
-    if !confined(&root, &layout, uid) || budgeted(layout.data()).is_err() {
+    if !confined(&root, &layout, uid) || budgeted(layout.data(), false).is_err() {
         return Err(Held::Usage);
     }
     let entropy = Arc::new(InMemoryEntropy::new(seed));
@@ -395,11 +394,16 @@ fn confined(dir: &Path, layout: &Layout, uid: u32) -> bool {
         (sink.clone(), false),
     ];
     let private = |(path, dir): &(PathBuf, bool)| setup::private(path, *dir, uid);
-    let logged = match stores::stands(&log) {
-        Ok(false) => fs::read_to_string(dir.join(MARKER)).ok() == identity(data).ok(),
+    let named = |main: String| {
+        let (marker, mut held) = (fs::File::open(dir.join(MARKER))?, Vec::new());
+        let read = marker.take(64).read_to_end(&mut held);
+        read.map(|_| held == main.as_bytes())
+    };
+    let logged = || match stores::stands(&log) {
+        Ok(false) => identity(data).and_then(named).unwrap_or(false),
         stands => stands.is_ok() && private(&(log, false)),
     };
-    logged && parts.iter().all(private) && stores::refused(&sink, dir, uid).is_none()
+    parts.iter().all(private) && stores::refused(&sink, dir, uid).is_none() && logged()
 }
 
 fn one_task(records: &dyn RecordStore) -> Result<TaskId, Held> {

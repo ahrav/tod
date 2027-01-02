@@ -647,6 +647,11 @@ impl Lock {
         Ok(Self::matches_identity(&held, (named.dev(), named.ino())))
     }
 
+    /// The second value holds the same lock. The system releases it once both are dropped.
+    pub(crate) fn again(&self) -> io::Result<Self> {
+        self.dir.try_clone().map(|dir| Self { dir })
+    }
+
     fn matches_identity(held: &Metadata, named: (u64, u64)) -> bool {
         (held.dev(), held.ino()) == named
     }

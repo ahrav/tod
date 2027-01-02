@@ -59,6 +59,7 @@ pub struct World {
     /// reference keeps the `HookedDestination` alive.
     pub(super) hook: Arc<HookedDestination>,
     opened: Open,
+    lease: stores::Lock,
     entropy: Arc<InMemoryEntropy>,
     pub(super) worker: WorkerId,
     pub(super) holder_send: Option<OperationId>,
@@ -115,6 +116,7 @@ impl World {
             layout,
             kernel: kernel(&opened, &clock, &entropy, &hook, worker),
             clock,
+            lease: opened.lease.again().ok()?,
             opened: Open(Some(opened)),
             entropy,
             worker,
@@ -131,12 +133,13 @@ impl World {
         self.run.path()
     }
 
-    /// `apart` closes the world's record store while `run` runs, and opens it again.
+    /// `apart` closes the world's record store while `run` runs, and opens it again. The world keeps its lease throughout.
     pub fn apart<T>(&mut self, run: impl FnOnce(&Path) -> T) -> Result<T, Missed> {
         self.kernel = Kernel::new(InMemoryPorts::new(0).ports(), self.worker);
         let opened = self.opened.0.take().ok_or(Missed)?;
         drop(opened.records);
         let (ran, read) = (run(self.root()), self.clock.clone());
+        budgeted(self.layout.data(), false)?;
         let stores = stores::open_on(self.layout.data(), Arc::new(move || read.now()))?;
         let records = Arc::new(stores.records);
         let opened = Opened { records, ..opened };
@@ -149,20 +152,20 @@ impl World {
         self.run.path().join(kill::MARKER)
     }
 
-    /// On Linux the marker's name resolves in the directory that the handle `dir` holds.
+    /// On Linux the marker and the store's identity stand in the directories that `dir` and `lease` hold.
     pub(super) fn mark(&mut self) -> Result<(), Missed> {
         let held = format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), kill::MARKER);
-        let place = match cfg!(target_os = "linux") {
-            true => PathBuf::from(held),
-            false => self.marker(),
+        let (place, data) = match cfg!(target_os = "linux") {
+            true => (PathBuf::from(held), self.lease.path()),
+            false => (self.marker(), self.layout.data().to_path_buf()),
         };
+        let main = kill::identity(&data)?;
         let made = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(place);
         self.marked |= made.is_ok();
-        let main = kill::identity(self.layout.data()).unwrap_or_default();
         made?.write_all(main.as_bytes()).map_err(|_| Missed)
     }
 
@@ -222,7 +225,7 @@ impl World {
         scanned: &dyn Fn(),
         overrun: &mut dyn FnMut(&Snapshot),
     ) -> Result<Snapshot, Missed> {
-        budgeted(self.layout.data())?;
+        budgeted(self.layout.data(), true)?;
         self.opened.0.as_ref().ok_or(Missed)?;
         let records = &*self.opened.records;
         let at = records.now()?;
@@ -302,7 +305,7 @@ impl World {
 
     pub fn remove(self) -> bool {
         let marker = Vec::from_iter(self.marked.then(|| self.marker()));
-        drop((self.kernel, self.hook, self.opened, self.dir));
+        drop((self.kernel, self.hook, self.opened, self.lease, self.dir));
         let unmarked = self.run.remove(&marker, &[]);
         unmarked.is_ok() && load::removed(&self.run, self.compartment).is_ok()
     }
@@ -321,11 +324,13 @@ fn kernel(
     Kernel::new(ports, worker)
 }
 
-pub(super) fn budgeted(data: &Path) -> Result<(), Missed> {
+/// The log of a `live` store stands. One that no process holds open can lack it.
+pub(super) fn budgeted(data: &Path, live: bool) -> Result<(), Missed> {
     let store = data.join(RECORDS);
     let log = store.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
     let store = store.join(tod_store_sqlite::FILE_NAME);
-    let log = stores::stamp_of(&log)?.map_or(0, |(_, length, ..)| length);
+    let log = (live || stores::stands(&log)?).then(|| fs::metadata(log));
+    let log = log.transpose()?.map_or(0, |log| log.len());
     if fs::metadata(store)?.len() + log > STORE_BUDGET {
         return Err(Missed);
     }
@@ -795,6 +800,10 @@ mod tests {
         fs::create_dir(&run).unwrap();
         world.mark().expect("the marker");
         let marker = fs::symlink_metadata(moved.join(MARKER)).expect("the marker's entry");
+        let named = fs::read_to_string(moved.join(MARKER)).ok();
+        let data = world.layout.data().strip_prefix(&run).expect("its data");
+        let own = crate::drill::kill::identity(&moved.join(data)).ok();
+        assert!(named.is_some() && named == own, "the store's own identity");
         assert!(marker.is_file(), "in the directory the world built");
         assert_eq!(marker.mode() & 0o777, 0o600);
         let placed = fs::read_dir(&run).unwrap().count();
@@ -825,6 +834,10 @@ mod tests {
         assert_eq!(read.err(), Some(Missed), "a byte past the budget");
         assert_eq!(scans.get(), 0, "the read ended ahead of its scans");
         file.set_len(logged).unwrap();
+        let aside = store.join("aside");
+        fs::rename(&log, &aside).unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "no name of the log");
+        fs::rename(&aside, &log).unwrap();
         assert_eq!(world.snapshot(), Ok(first), "every row again");
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
@@ -1354,11 +1367,12 @@ mod tests {
             layout,
             clock,
             opened,
+            lease,
             kernel,
             compartment,
             ..
         } = world;
-        drop((kernel, opened));
+        drop((kernel, opened, lease));
         let read = clock.clone();
         let store_clock: HostClock = Arc::new(move || read.now());
         let entropy = InMemoryEntropy::new(8);

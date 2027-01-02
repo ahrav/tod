@@ -3281,7 +3281,6 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     use tod_core::ports::intake::{Batch, Intake};
     use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Transaction};
     use tod_core::records::{EventStatus, Position, SourceId};
-    use tod_core::records::{Key, SubjectId, Timestamp};
 
     struct Down(Arc<AtomicUsize>);
 
@@ -3349,24 +3348,13 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         support::repaired(layout);
     }
 
-    fn damaged() -> Key {
-        Key::Subject(SubjectId::mint(Timestamp::from_millis(START), 1).expect("an id"))
-    }
-
-    /// A root that one start built, with a body under `damaged` that no record decodes from.
-    fn planted(case: &Case, clock: &StoreClock) {
-        drop(support::wired(case, clock));
-        let records = case.layout().data().join("records");
-        let store = Connection::open(records.join(tod_store_sqlite::FILE_NAME));
-        let sql = "INSERT INTO record (kind, key, version, body) VALUES (?1, ?2, 1, x'00')";
-        let row = rusqlite::params![damaged().kind().code(), damaged().to_bytes()];
-        store
-            .and_then(|store| store.execute(sql, row))
-            .expect("the damaged row");
-    }
-
     fn quarantine(store: &tod_store_sqlite::Store<tod_store_sqlite::Sole>) {
-        assert!(store.get(&damaged()).is_err(), "the read meets the damage");
+        let hooked = store.with_connection(|db| db.commit_hook(Some(|| true)));
+        hooked.expect("the commit hook");
+        assert!(
+            store.commit(Transaction::new()).is_err(),
+            "the refused commit"
+        );
         assert!(store.fault().is_some(), "the handle is quarantined");
     }
 
@@ -3374,7 +3362,6 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     /// Answers the loop's status, its waits and its steps.
     fn looped(case: &Case, plant: Plant) -> (u8, usize, usize) {
         let clock = StoreClock::at(START);
-        planted(case, &clock);
         let Wired {
             lock: _lock,
             layout,
@@ -3502,7 +3489,6 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     fn the_first_faulted_handle_in_the_loop_s_order_is_named_with_its_part() {
         let case = Case::new("serve-fault-order-named");
         let clock = StoreClock::at(START);
-        planted(&case, &clock);
         let Wired {
             lock,
             layout,
@@ -3546,7 +3532,10 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             at("blobs", "commit the payload failed: other error, code 531")
         );
         quarantine(&opened.records);
-        assert_eq!(named(), at("records", "read failed: corrupt error, code 0"));
+        assert_eq!(
+            named(),
+            at("records", "commit failed: other error, code 531")
+        );
         assert!(faults.any(), "the loop's read of the same handles");
         drop((faults, producer, opened, lock));
         case.finish();
