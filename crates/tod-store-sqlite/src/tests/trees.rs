@@ -20,7 +20,9 @@ use tod_core::records::{
 use super::{clock, connect, fresh, remove, subject};
 use crate::trees::seam::{READS, Read};
 use crate::{BODY_COLUMN, KIND_COLUMN, Value};
-use crate::{FILE_NAME, NotJudged, SqliteStore, TreeFault, Trees, checksum, frame_sum, read_trees};
+use crate::{
+    FILE_NAME, NotJudged, Rows, SqliteStore, TreeFault, Trees, checksum, frame_sum, read_trees,
+};
 
 const PAGE: usize = 4_096;
 const AT: u64 = 1_700_000_000_000;
@@ -2706,4 +2708,152 @@ fn a_value_of_a_type_that_the_file_format_keeps_back_is_unread() {
         }
     }
     remove(&moments.dir);
+}
+
+/// More rows than one page of the table or of its index holds.
+const KEYED: u128 = 400;
+
+/// A store at `layout` beside a writer that leaves its log, with the cursor of `intake` and its scope.
+fn registered(layout: i64) -> (std::path::PathBuf, Connection, [Record; 2]) {
+    let dir = super::adapter::layout_subjects("trees-keyed", layout as usize, KEYED, "");
+    let writer = connect(&dir);
+    let kept = writer.execute_batch("PRAGMA wal_autocheckpoint = 0");
+    kept.expect("a log that stays");
+    let scope = made(RecordKind::Scope, 7, 7);
+    let at = Timestamp::from_millis(AT);
+    let id = ScopeId::mint(at, 7).expect("the scope's id");
+    let (source, own) = (SourceId::new("intake"), CompartmentId::of(id));
+    let cursor = SourceCursor::new(source.expect("a source"), 60_000, id, own, at);
+    let records = [Record::SourceCursor(cursor), scope];
+    for record in &records {
+        put(&writer, 1, &record.key(), &encode(record).expect("a body"));
+    }
+    (dir, writer, records)
+}
+
+fn put(writer: &Connection, version: i64, key: &tod_core::records::Key, body: &[u8]) {
+    let sql = "INSERT OR REPLACE INTO record (kind, key, version, body) VALUES (?1, ?2, ?3, ?4)";
+    let row = rusqlite::params![key.kind().code(), key.to_bytes(), version, body];
+    assert_eq!(writer.execute(sql, row), Ok(1));
+}
+
+fn held(dir: &Path) -> Root {
+    let [main, log] = ["", "-wal"].map(|end| fs::read(dir.join(format!("{FILE_NAME}{end}"))));
+    Root::new(&main.expect("the main file"), log.ok())
+}
+
+impl Root {
+    fn by_key(&self, key: &tod_core::records::Key) -> Result<Option<Record>, NotJudged> {
+        self.within(|dir| {
+            let open = |end| File::open(dir.join(format!("{FILE_NAME}{end}")));
+            let (main, log) = (open("").expect("the main file"), open("-wal").ok());
+            Rows::of(&main, log.as_ref())?.get(key)
+        })
+    }
+
+    /// `as_the_engine` compares the answer with the body that the engine reads over a copy of the two files.
+    fn as_the_engine(&self, key: &tod_core::records::Key, record: Option<&Record>, what: &str) {
+        let sql = "SELECT body FROM record WHERE kind = ?1 AND key = ?2";
+        let body = self.within(|dir| {
+            let engine = Connection::open(dir.join(FILE_NAME)).expect("a connection to the copy");
+            let bound = rusqlite::params![key.kind().code(), key.to_bytes()];
+            let body = engine.query_row(sql, bound, |row| row.get::<_, Vec<u8>>(0));
+            rusqlite::OptionalExtension::optional(body).expect("the engine's read")
+        });
+        let own = record.map(|record| encode(record).expect("a body"));
+        assert_eq!(body, own, "{what}");
+        assert_eq!(self.by_key(key), Ok(record.cloned()), "{what}");
+    }
+}
+
+#[test]
+fn a_record_by_its_key_is_the_engine_s_at_each_layout_in_the_log_and_in_the_main_file() {
+    for layout in 2..=crate::LAYOUT {
+        let (dir, writer, [cursor, scope]) = registered(layout);
+        let key = cursor.key();
+        let same = |cursor: &Record, place: &str| {
+            let (root, what) = (held(&dir), format!("{place} at layout {layout}"));
+            for record in [cursor, &scope, &subject(KEYED / 2), &subject(KEYED)] {
+                root.as_the_engine(&record.key(), Some(record), &what);
+            }
+            root.as_the_engine(&subject(KEYED + 1).key(), None, &what);
+            root
+        };
+        let root = same(&cursor, "in the log alone");
+        Root::new(&root.main, None).as_the_engine(&key, None, "the main file beside it");
+        let folded = writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+        assert_eq!(folded, Ok(0));
+        let root = same(&cursor, "in the main file alone");
+        assert_eq!(root.log.map(|log| log.len()), Some(0));
+        let Record::SourceCursor(mut moved) = cursor.clone() else {
+            panic!("a cursor");
+        };
+        moved.position = tod_core::records::Position::new(5).expect("a position");
+        let moved = Record::SourceCursor(moved);
+        put(&writer, 2, &key, &encode(&moved).expect("a body"));
+        let root = same(&moved, "in both with the newer one in the log");
+        let log = root.log.expect("the log");
+        let mut flipped = log.clone();
+        *flipped.last_mut().expect("a frame") ^= 1;
+        for torn in [None, Some(log[..log.len() - 1].to_vec()), Some(flipped)] {
+            let root = Root::new(&root.main, torn);
+            root.as_the_engine(&key, Some(&cursor), "a commit that is not whole");
+        }
+        drop(writer);
+        remove(&dir);
+    }
+}
+
+#[test]
+fn a_store_that_is_cut_or_broken_on_the_way_to_a_row_answers_no_record() {
+    for layout in 2..=crate::LAYOUT {
+        let (dir, writer, [cursor, scope]) = registered(layout);
+        let key = cursor.key();
+        for body in [encode(&scope).expect("a body"), vec![7; PAGE]] {
+            put(&writer, 2, &key, &body);
+            let answer = held(&dir).by_key(&key);
+            assert!(matches!(answer, Err(NotJudged::Page(_))), "{answer:?}");
+        }
+        put(&writer, 3, &key, &encode(&cursor).expect("a body"));
+        let main = File::open(dir.join(FILE_NAME)).expect("the main file");
+        let log = dir.join(format!("{FILE_NAME}-wal"));
+        let log = File::options().read(true).write(true).open(log);
+        let log = log.expect("the log");
+        log.set_len(32 + 4_120 * ((1 << 20) + 1))
+            .expect("a longer log");
+        let answer = Rows::of(&main, Some(&log)).and_then(|mut rows| rows.get(&key));
+        assert_eq!(answer, Ok(Some(cursor.clone())), "a log past 2^20 frames");
+        writer.close().expect("the close folds the log");
+        let main = held(&dir).main;
+        let ask = |main: &[u8]| Root::new(main, None).by_key(&key);
+        let led = |page: u32, at: usize, bytes: &[u8]| {
+            let mut led = main.clone();
+            led[start(page) + at..][..bytes.len()].copy_from_slice(bytes);
+            ask(&led)
+        };
+        READS.take();
+        assert_eq!(ask(&main), Ok(Some(cursor)));
+        let pages = READS.take().into_iter().filter_map(|read| match read {
+            Read::Main(page) if page > 1 => Some(page),
+            _ => None,
+        });
+        let pages: Vec<_> = pages.collect();
+        assert_eq!(pages.len(), if layout == 2 { 2 } else { 4 }, "{pages:?}");
+        for page in &pages {
+            assert_eq!(led(*page, 0, &[0; PAGE]), Err(NotJudged::Page(*page)));
+        }
+        let (at, found) = (28, (main.len() / PAGE) as u32);
+        let cut = ask(&main[..main.len() - PAGE]);
+        assert_eq!(cut, Err(NotJudged::Header { at, found }));
+        if layout > 2 {
+            let mut names = of(&main, pages[1]).windows(6);
+            let entry = names.position(|bytes| bytes == b"intake");
+            let rowid = entry.expect("the cursor's entry") + 6;
+            for other in [[0x7f, 0xff], [0, 5]] {
+                let answer = led(pages[1], rowid, &other);
+                assert_eq!(answer, Err(NotJudged::Page(pages[1])), "{other:?}");
+            }
+        }
+        remove(&dir);
+    }
 }

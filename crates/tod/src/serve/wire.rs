@@ -141,11 +141,16 @@ pub fn wire(
     };
     let clock = Arc::new(OsClock::system());
     layout.triage_cap = args.agent.as_ref().map(|(agent, _)| agent.cap);
+    let held = args.root.map(|name| setup::look(&layout, name, fns));
+    let Ok(held) = held.transpose().map_err(super::said) else {
+        return None;
+    };
+    let (lock, lease) = held.unzip();
     if let Err((dir, error)) = layout.made() {
         let (entry, found) = setup::unmade(dir, &error);
         return said(entry, found);
     }
-    let lock = match stores::lock(layout.tod()) {
+    let lock = match lock.map_or_else(|| stores::lock(layout.tod()), Ok) {
         Ok(lock) => lock,
         Err(Unlocked::Held) => {
             super::said("another process holds the root");
@@ -162,7 +167,8 @@ pub fn wire(
     #[cfg(feature = "agent")]
     let program = reads.client.clone();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
-    let started = open(args, &layout, store_clock, &clock, stops, fns, &mut health).and_then(
+    let host = (stops, fns);
+    let started = open(args, &layout, store_clock, &clock, host, &mut health, lease).and_then(
         // When both bindings remain in scope, Rust drops `producer` before `opened`.
         |(opened, entropy, producer, differs)| {
             let client = layout.client().display();
@@ -330,14 +336,15 @@ fn open(
     layout: &Layout,
     store_clock: &HostClock,
     clock: &Arc<OsClock>,
-    stops: &Stops,
-    fns: HostFns,
+    (stops, fns): (&Stops, HostFns),
     health: &mut HealthFile,
+    lease: Option<Lock>,
 ) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool, Option<String>), Refusal> {
     let device = tod_host_os::RANDOM_DEVICE;
     let entropy = Arc::new(OsEntropy::system().map_err(refused(Reason::Stores, device))?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
-    let steps = setup::set_up_held(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
+    let none = BTreeSet::new();
+    let steps = setup::set_up_held(layout, store_clock, &none, ids, stops, fns, lease)?;
     let (data, records) = (layout.data(), &steps.stores.records);
     let spool = data.join(SPOOL);
     let producer =

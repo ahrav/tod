@@ -282,7 +282,8 @@ passed. It opens with five acts, in this order, with `data` still the recorded p
 
    Good end: `started_at_ms` and `pid` equal the two that point 3 wrote down last, and the newest start line is older than
    the `at` of that stop. Each start that takes the root's lock writes the file anew ahead of its stores, under any unit
-   and by hand (`wire`, `crates/tod/src/serve/wire.rs`). Compare the times in one zone: `at` is UTC, and `short-iso`
+   and by hand (`wire`, `crates/tod/src/serve/wire.rs`), but for one that the name of a root refuses ("Name the root"
+   below). Compare the times in one zone: `at` is UTC, and `short-iso`
    prints the local time with its offset. No start line is a stop, since that unit did start before. At a process, another
    value, a newer line, an order that you cannot tell, a file that does not read, or a restart of the host since that
    stop, the drain and the compare count no longer: stop. These reads tell nothing of a word of `tod` said on `<root>`,
@@ -345,6 +346,24 @@ row 3, or send nothing there and stop: a later try takes another root.
 The play at `6df62ae314a5` typed the word's command with `"$data"` and the start line with `date '+%F %T'`: with `data`
 set both forms of the word's command run the same command, and the form with `date -u` reads the same window on a host in
 another zone too (step 7, not played at a start).
+
+**Name the root,** once it has started healthy as configured. Until then the unit sets no `TOD_ROOT`, since a start under
+that name makes no root. From then on an absent `data` says that the disk of the root is not there, and a start with no
+name makes a fresh root over an empty mount point and reads healthy. With `TOD_ROOT` set a start serves the named root
+alone. Read the name once, from this good root, with its unit stopped by step 1, by a start under 32 digits `f`, which no
+root has. Take the `tod` that this unit starts, and a shell in which none of the ten names is set:
+
+    : "${data:?}" && (cd "${data%/var/tod/data}" && TOD_ROOT=ffffffffffffffffffffffffffffffff tod serve --mode shadow --port 0 --destination private --region any)
+
+Good end: status 1 with `tod serve: stores: <data>/records: TOD_ROOT differs from the stored root, <id>`. It writes
+nothing. At any other end, stop. Write `<id>` into the deployment's record, off the volume that holds the root, set
+`TOD_ROOT=<id>` in the unit's lines, and start it by step 7. A whole copy of the root keeps the id, so the name does not
+tell which of two copies serves, or how old one is. Two more lines are of the name, and a start that ends with one leaves
+`health.json` as the process before it wrote it: `<path>: absent, and TOD_ROOT names a root that stands`, and `root:
+TOD_ROOT: outside its form`. At the first, and at another `<id>` than the record holds, stop: the disk or the path is not
+the root's. Never take a name over from the refusal of a takeover: it is the id of whatever stands there. A build from
+ahead of `docs/decisions/844-a-start-that-is-told-which-root-it-serves-refuses-every-othe.md` passes over the name (read in
+the code; a landed case reads each line, and the command was not typed here).
 
 **A refused start or a stop.** Behind a refused start, and at each stop behind the lift of the hold, take step 1 on the
 new unit. Lay its hold of point 1 again and read it as standing, whichever root is to serve. At `gate` while the process

@@ -142,7 +142,9 @@ fn main() -> ExitCode {
                 std::env::var_os("TOD_PRICE_OUT"),
                 std::env::var_os("TOD_PROJECTS"),
             ];
-            return ExitCode::from(tod::serve::start(words, &root, values, agent));
+            let name = std::env::var_os("TOD_ROOT");
+            let status = tod::serve::start_named(words, &root, values, agent, name);
+            return ExitCode::from(status);
         }
         Ok(Line::Version) => {
             let line = format!(

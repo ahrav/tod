@@ -2,7 +2,8 @@ use std::fs::File;
 
 use super::Value::{self, Integer, Text};
 use super::{DEPTH, INDEX_INTERIOR, INDEX_LEAF, TABLE_INTERIOR, TABLE_LEAF};
-use super::{Judged, Laid, NotJudged, fields, four, lay, leading, packed, pointers, varint};
+use super::{Judged, Laid, NotJudged, PAIR_FRAMES, fields, four, lay, leading};
+use super::{packed, pointers, varint};
 
 const SCHEMA: u32 = 1;
 const FIRST_VALUES: usize = 4;
@@ -55,7 +56,7 @@ fn read_named(
     each_cell: &mut dyn FnMut(usize, &[Value<'_>]) -> bool,
 ) -> Judged<()> {
     let takes = |size: usize| size.is_power_of_two() && size >= 512;
-    let (mut laid, first) = lay(main, log, application_id_and_layout, takes)?;
+    let (mut laid, first) = lay(main, log, application_id_and_layout, PAIR_FRAMES, takes)?;
     let (mut roots, mut other) = (Vec::from_iter(trees.iter().map(|tree| (0, tree.1))), 0);
     let mut each = |row: &[Value<'_>]| {
         let [Text(kind), Text(name), _, Integer(root), _, _] = row else {

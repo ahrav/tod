@@ -13,8 +13,8 @@ use tod::serve::wire::{self, Wired};
 use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::ports::runner::{PeerMove, ScriptedPeer};
 use tod_core::records::{
-    CancelRule, CorrelationId, EventId, Key, Scope, SourceCursor, SourceId, Timestamp, Trigger,
-    WaitState,
+    CancelRule, CorrelationId, EventId, Key, Scope, ScopeId, SourceCursor, SourceId, Timestamp,
+    Trigger, WaitState,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, WaitRequest};
@@ -237,11 +237,17 @@ pub fn wait(keys: &Keys, phases: Vec<Phase<'static>>) -> tod::serve::run::Wait {
 }
 
 pub fn wired(case: &Case, names: Names, launch: OnLaunch) -> Option<Wired> {
+    wired_as(None, case, names, launch)
+}
+
+/// `id` is the value of `TOD_ROOT`.
+pub fn wired_as(id: Option<ScopeId>, case: &Case, names: Names, launch: OnLaunch) -> Option<Wired> {
     let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
     let stand_in = StandIn::serving(&support::keys());
     let (clock, stops) = (StoreClock::at(START), support::no_stops());
     let agent = agent::judged(names).expect("each name stands in its form");
     args.agent = agent.map(|agent| (agent, launch));
+    args.root = id;
     let (reads, fns) = (support::reads(&stand_in), support::fns());
     wire::wire(&args, case.root(), &clock.host(), &stops, reads, fns)
 }
