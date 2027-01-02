@@ -52,20 +52,20 @@ or a pending event names the task, and let go by the next look at it if the row 
 
 ## Set aside
 
-`Kernel::cancel` returns what it did, and `cancel_task` is the same act with that answer left out. Each plan reads the root first.
-For an undecoded root it cancels the open waits and then marks each bound pending event `Handled`, in commits of at most 63 puts
-beside the check `Expect::Undecoded`: the row stands at the version that was read, and its body still does not decode. So a mend
-behind that read is judged anew, also one of the bytes alone, and the last plan reads the row again. A commit ahead of a mend
-stands: where the mended task is done, the word says that the cancel may stand in part. By invariant I3 an event whose correlation
-id names no settled wait stays pending, and the word ends at status 1 and says so. No shipped source sends one, and box 5 is not
-kept there. The last plan also reads each wait of the task by `WaitTask`, page by page. Where one is `Open`, its `open_wait_task`
-cell null, the word ends at status 1 with `an open wait of the task stands`, and the same look keeps the health mark. A sound
-task's cancel has no such look. Else it prints `task id=<id> state=undecoded` at status 0. A second call changes no row. A sound
-body that breaks behind its cancel is status 1. Each verb that adds an open wait loads the task and refuses an undecoded one. The
-take-in binds a completion with no such load and marks it `Handled` by a second commit, since its wait is settled. Where that
-second act fails, by a lost payload or a failed read, the event stays bound and pending until a later take-in or a second cancel.
-A pending completion of one of its waits that is bound to no task stays pending behind the cancel, and the first take-in of a
-start that reaches it marks it. `tod check` counts it for no task. On a stopped root box 5's "No event is pending" is not kept.
+Each plan of `Kernel::cancel`, and so of `cancel_task`, reads the root first. For an undecoded root it cancels the open waits and
+then marks each bound pending event `Handled`, in commits of at most 63 puts beside the check `Expect::Undecoded`: the row stands
+at the version that was read, and its body still does not decode. So a mend behind that read is judged anew, also one of the bytes
+alone, and the last plan reads the row again. A commit ahead of a mend stands: where the mended task is done, the word says that
+the cancel may stand in part. Ahead of the events each plan reads the task's waits by `WaitTask`, page by page, up to the first
+`Open` one. Where the row is mended by then, or the index lists a wait, it begins anew. Else that wait's `open_wait_task` cell is
+null: the word moves no event and ends at status 1 with `an open wait of the task stands`, ahead of the next refusal. A page that
+fails is a failed cancel. A sound task's cancel has no such look. By invariant I3 an event whose correlation id names no settled
+wait stays pending, and the word ends at status 1 and says so. No shipped source sends one, and box 5 is not kept there. Else it
+prints `task id=<id> state=undecoded` at status 0. A second call changes no row. A sound body that breaks behind its cancel is
+status 1. Each verb that adds an open wait refuses an undecoded task. The take-in binds a completion with no load of the task and
+marks it `Handled` by a second commit. Where that fails, by a lost payload or a failed read, the event stays pending until a later
+take-in or a second cancel. A completion of one of its waits that is bound to no task stays pending until a take-in of a start
+reaches it, and `tod check` counts it for no task. On a stopped root box 5's "No event is pending" is not kept.
 
 Set aside is a derived state: no open wait and no pending event names the task. Their rows stay, cancelled and handled. A stored
 state needs a body to be written, and the row's own bytes are the only evidence of what broke. Three acts do not keep them: the
@@ -75,19 +75,19 @@ cancel of a sound task, a claim and the settlement of a wait each write the row 
 
 - A job that the task had submitted runs on, and its result is taken in. A hold of spend that its run left stays reserved. An
   operation that was sent may have been carried out. A child keeps its state. Box 5 names none of these, and the row tells none.
-- A bad task with no pending event and no open wait is passed by with no line of the service. So is one that a paused service did
-  not meet: it reads a bounded count of pending events a step, and the waits due. `tod check` names both. This does not keep box 4.
+- A bad task with no pending event and no open wait has no line of the service. Nor has one that a paused service did not meet: it
+  reads a bounded count of pending events a step, and the waits due. Nor has one whose one open wait has a null `open_wait_task`
+  cell: the cancel tells it. `tod check` names each. This does not keep box 4, nor item 4's "no open wait names it".
 - A task set aside that had an entry in the claimable index keeps it, and each walk passes over it. Box 1 stands.
-- The cancel of a parent ends at a child that does not decode, as before, and the look by `WaitTask`, also the service's, at a
-  wait that does not. Damage there quarantines the handle. This does not keep box 5. No shipped code makes a child task.
+- The cancel of a parent ends at a child that does not decode, as before, and that of an undecoded task at a wait that does not,
+  also a settled one. Damage there quarantines the handle. This does not keep box 5. No shipped code makes a child task.
 - `tod check` with a sender's record refuses such a root, as before: with `class=task`, or, where no event waits, as `not judged`
   with `a stored project` where that holds and else with `a stored body`. Box 5's pass of the word this does not keep there.
-- A body that breaks between a run's read of its lease and its fenced commit is damage of the guard, and ends the service: then
-  this does not keep the goal, that such a row stops its own task alone. `Kernel::next_work`, which no part of the service calls,
-  still ends at such a row: this does not keep item 3 there.
+- A body that breaks between a run's lease read and fenced commit ends the service as damage of the guard: this does not keep the
+  goal that it stops its own task alone. `Kernel::next_work`, which no service calls, ends at one, so item 3 is not kept.
 - On a root at form level 1, which no start of this build has raised, the store takes no event (`RecordStore::takes`). The word
   writes nothing for a task that a pending one is bound to, and its line has the act: a start raises the root, and the same word
-  then sets the task aside. Until then this does not keep box 5. A task with open waits alone is set aside there too.
+  then sets the task aside. Until then box 5 is not kept. A task with open waits alone, all in the index, is set aside there too.
 - The line `alert kind=unheld` of a task leaves also where the task's own body breaks, since that read of the alerts passes the
   task by. The payload stays lost, and the service names the task as undecoded.
 - Three states stand as on the default branch, for a later ticket. `tod check` reads as whole a root where a completion names an

@@ -153,7 +153,7 @@ pub enum KernelError {
     NotCorrelated,
     /// A cancel of a task whose body does not decode left a pending event whose correlation id names an open wait or none.
     WaitUnsettled,
-    /// A cancel of a task whose body does not decode found a wait of it that reads `Open` behind its last group.
+    /// A cancel of a task whose body does not decode found a wait of it that reads `Open` outside `OpenWaitTask`.
     WaitOpen,
     /// The record store takes no put of a kind that the call has to write, and the call wrote nothing.
     FormLevel,

@@ -772,9 +772,9 @@ impl Kernel {
     ///
     /// For a `task` whose stored body does not decode, `cancel` cancels its open waits and then marks its bound pending
     /// events `Handled`, in groups. It returns `SetAside`, and writes neither the row nor a descendant. An event whose
-    /// `correlation_id` names no settled wait stays pending, and the answer is then `WaitUnsettled`. It is `WaitOpen` where a
-    /// wait of the task still reads `Open`, since its `OpenWaitTask` entry is missing. Where the store takes no
-    /// put of an event and one is pending for `task`, the answer is `FormLevel` and no row is written.
+    /// `correlation_id` names no settled wait stays pending, and the answer is then `WaitUnsettled`. It is `WaitOpen`, with
+    /// no event marked, where a wait of the task still reads `Open`, since its `OpenWaitTask` entry is missing. Where the store
+    /// takes no put of an event and one is pending for `task`, the answer is `FormLevel` and no row is written.
     pub fn cancel(&self, task: TaskId) -> Result<CancelOutcome, KernelError> {
         let mut nodes = vec![(task, true)];
         let mut visited = BTreeSet::new();

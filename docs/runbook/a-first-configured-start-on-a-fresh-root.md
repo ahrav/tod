@@ -493,7 +493,9 @@ waits for the recorded word of whoever owns the deployment.
   last one, and the member stands while another id is held. A stopped service prints no such line. Behind the last id, on a
   root that fails no other class,
   `tod check` ends at status 0 with `pending_undecoded=0`, and the lines `check task=<id> undecoded pending=no` still stand ahead
-  of its own. The cancel ends the task's open waits and the events bound to it, and the row keeps its bytes. On a stopped root a
+  of its own. One exception: a completion that a take-in bound to the task behind the cancel, and whose settlement then failed,
+  stays pending, and the word still ends at status 1 with that id. Say `tod cancel` of it again. The cancel ends the task's open
+  waits and the events bound to it, and the row keeps its bytes. On a stopped root a
   completion of one of its waits that is bound to no task stays pending, and a take-in of the next start ends it. A job that the
   task had submitted
   runs on, a hold of its spend stays reserved, and an operation may have been sent: nothing tells these from the row. At status 1
