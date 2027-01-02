@@ -9,6 +9,7 @@ const SERVES_GOAL: u8 = 0;
 /// The tag byte of `Serves::Finding`, which the subject id's 16 bytes follow.
 const SERVES_FINDING: u8 = 1;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 /// The id of one logical action on a destination: a BLAKE3 digest of five inputs, the compartment, the task's
 /// id, the task's `serves` value, the effect kind and the destination. A goal-serving task's operation id takes
 /// the task's id: where `serves` is `Goal`, the encoded field is the goal tag byte followed by the task id's 16
@@ -37,10 +38,27 @@ impl OperationId {
         destination: &DestinationId,
     ) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(&[ENCODING_VERSION]);
-        let mut field = |bytes: &[u8]| {
-            hasher.update(&(bytes.len() as u64).to_le_bytes());
+        let (kind, destination) = (kind.as_str().as_bytes(), destination.as_str().as_bytes());
+        Self::encode(compartment, task, serves, kind, destination, |bytes| {
             hasher.update(bytes);
+        });
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    /// Feeds `emit` the input that `derive` hashes: the version byte, then each of four encoded fields as its
+    /// length in 8 little-endian bytes and its bytes.
+    pub(crate) fn encode(
+        compartment: CompartmentId,
+        task: TaskId,
+        serves: Serves,
+        kind: &[u8],
+        destination: &[u8],
+        mut emit: impl FnMut(&[u8]),
+    ) {
+        emit(&[ENCODING_VERSION]);
+        let mut field = |bytes: &[u8]| {
+            emit(&(bytes.len() as u64).to_le_bytes());
+            emit(bytes);
         };
         field(&compartment.scope().to_bytes());
         let (tag, id) = match serves {
@@ -51,15 +69,18 @@ impl OperationId {
         tagged[0] = tag;
         tagged[1..].copy_from_slice(&id);
         field(&tagged);
-        field(kind.as_str().as_bytes());
-        field(destination.as_str().as_bytes());
-        Self(*hasher.finalize().as_bytes())
+        field(kind);
+        field(destination);
     }
 
     /// The digest's 32 bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
+    }
+
+    pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
     }
 }
 

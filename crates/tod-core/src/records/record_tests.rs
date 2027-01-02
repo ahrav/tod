@@ -1,12 +1,14 @@
 use super::{
-    Alias, Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CommitId, CompartmentId,
-    ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey, DestinationId, EffectKind, Event,
-    EventId, EventKind, EventStatus, EvidenceRef, FencingToken, GoalVersion, InstructionVersion,
-    IntakeFailure, Key, Link, LinkId, LinkKind, Locator, ModelVersion, Note, NoteId, Operation,
-    OperationId, OperationState, Origin, PayloadRef, Position, Receipt, RunId, SchemaVersion,
-    Scope, ScopeId, Serves, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait, WaitState,
-    WorkerId,
+    Alias, AliasSet, Authority, Budget, CancelRule, Cause, Claim, ClaimId, ClaimState, CommitId,
+    CompartmentId, Component, ComponentName, ComponentVersion, Connection, ConnectionId,
+    ConnectionState, ContentHash, CorrelationId, Cost, DeliveredBy, DeliveryId, DeliveryKey,
+    DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, EvidenceRef, FaultClass,
+    FaultCode, FencingToken, GoalVersion, Hold, InstructionVersion, IntakeFailure, Key, Link,
+    LinkId, LinkKind, Locator, ModelVersion, Note, NoteId, Operation, OperationId, OperationState,
+    Origin, Outcome, PayloadRef, Position, Purpose, Receipt, RunId, SchemaVersion, Scope, ScopeId,
+    ScopeName, ScopeState, Serves, SourceCursor, SourceId, Spend, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, TaskState, Timestamp, TraceEntry, TraceId, TraceKind, Trigger, Wait,
+    WaitState, WorkerId,
 };
 use crate::port_error::{PortError, PortErrorKind};
 
@@ -44,6 +46,11 @@ fn scope_builds_empty_and_full() {
         goal_version: GoalVersion::INITIAL,
         authority,
         budget,
+        name: ScopeName::of(id),
+        aliases: AliasSet::empty(),
+        purpose: None,
+        state: ScopeState::Active,
+        paused_at: None,
         scope: id,
         compartment,
         created_at,
@@ -57,6 +64,55 @@ fn scope_builds_empty_and_full() {
     scope.parent = Some(parent);
     assert_eq!(scope.parent, Some(parent));
     assert!(scope.is_well_formed());
+}
+
+/// The four fields grant nothing: a scope with each set and `Archived` is well-formed.
+#[test]
+fn a_full_archived_scope_is_well_formed() {
+    let (other, compartment, created_at) = common();
+    let id = ScopeId::mint(at(1), 7).unwrap();
+    let budget = Budget::capped_at(Cost::from_billionths(5));
+    let built = Scope::new(id, Authority::empty(), budget, compartment, created_at);
+    let scope = Scope {
+        parent: Some(ScopeId::mint(at(0), 9).unwrap()),
+        name: ScopeName::new("builds").unwrap(),
+        aliases: AliasSet::new([Alias::new("CI").unwrap(), Alias::new("nightly").unwrap()])
+            .unwrap(),
+        purpose: Some(Purpose::new("Keep the build green.").unwrap()),
+        state: ScopeState::Archived,
+        ..built.clone()
+    };
+    assert!(scope.is_well_formed());
+    let default_name = ScopeName::of(id);
+    let named_twice = ["builds", default_name.as_str()].map(|text| Alias::new(text).unwrap());
+    for setting in 0..16u8 {
+        for parent in [None, Some(ScopeId::mint(at(0), 9).unwrap())] {
+            for (own, well_formed) in [(id, true), (other, false)] {
+                let mut scope = Scope {
+                    parent,
+                    scope: own,
+                    ..built.clone()
+                };
+                if setting & 1 != 0 {
+                    scope.name = ScopeName::new("builds").unwrap();
+                }
+                if setting & 2 != 0 {
+                    scope.aliases = AliasSet::new(named_twice.clone()).unwrap();
+                }
+                if setting & 4 != 0 {
+                    scope.purpose = Some(Purpose::new("Keep the build green.").unwrap());
+                }
+                if setting & 8 != 0 {
+                    scope.state = ScopeState::Archived;
+                }
+                assert_eq!(
+                    scope.is_well_formed(),
+                    well_formed,
+                    "setting {setting:#06b} under {parent:?} with scope {own:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -126,16 +182,22 @@ fn event_builds_empty_and_full() {
         scope,
         compartment,
         created_at,
-        schema_version: SchemaVersion::INITIAL,
+        schema_version: SchemaVersion::new(2).unwrap(),
+        delivered_by: DeliveredBy::Unrecorded,
     };
     assert_eq!(event, expected);
     let correlation_id = CorrelationId::mint(at(5), 1).unwrap();
     event.subjects = vec![subject(1), subject(2)];
     event.task = Some(task_id());
     event.correlation_id = Some(correlation_id);
+    event.delivered_by = DeliveredBy::Connection(ConnectionId::new("intake").unwrap());
     assert_eq!(event.subjects, [subject(1), subject(2)]);
     assert_eq!(event.task, Some(task_id()));
     assert_eq!(event.correlation_id, Some(correlation_id));
+    assert_eq!(
+        event.delivered_by,
+        DeliveredBy::Connection(ConnectionId::new("intake").unwrap())
+    );
 }
 
 #[test]
@@ -151,6 +213,10 @@ fn task_builds_empty_and_full() {
         fencing_token: FencingToken::INITIAL,
         state: TaskState::Pending,
         lease_expires_at: None,
+        exposed: false,
+        read_private: false,
+        woken: false,
+        grants_since_step: 0,
         scope,
         compartment,
         created_at,
@@ -297,7 +363,14 @@ fn trace_entry_builds_empty_and_full() {
         scope,
         compartment,
         created_at,
-        schema_version: SchemaVersion::INITIAL,
+        schema_version: SchemaVersion::new(2).unwrap(),
+        trace: None,
+        cause: Cause::Unrecorded,
+        inputs: Vec::new(),
+        started_at: None,
+        ended_at: None,
+        component: None,
+        outcome: None,
     };
     assert_eq!(entry, expected);
     let fetchable = PayloadRef::Fetchable {
@@ -332,6 +405,40 @@ fn trace_entry_builds_empty_and_full() {
         entry.instruction_version,
         Some(InstructionVersion::new("v3").unwrap())
     );
+    let first = TraceId::mint(at(7), 3).unwrap();
+    let component = Component::new(
+        ComponentName::new("kernel").unwrap(),
+        ComponentVersion::new("0.1.0").unwrap(),
+    );
+    let failed = Outcome::failed(
+        FaultClass::UnknownOutcome,
+        FaultCode::new("lost-response").unwrap(),
+    );
+    entry.trace = Some(first);
+    entry.cause = Cause::By(Key::TraceEntry(first));
+    entry.inputs = vec![Key::Task(task_id()), Key::TraceEntry(first)];
+    entry.started_at = Some(at(8));
+    entry.ended_at = Some(at(9));
+    entry.component = Some(component.clone());
+    entry.outcome = Some(failed.clone());
+    assert_eq!(entry.trace, Some(first));
+    assert_eq!(entry.cause, Cause::By(Key::TraceEntry(first)));
+    assert_eq!(entry.inputs, [Key::Task(task_id()), Key::TraceEntry(first)]);
+    assert_eq!(
+        (entry.started_at, entry.ended_at),
+        (Some(at(8)), Some(at(9)))
+    );
+    assert_eq!(component.name().as_str(), "kernel");
+    assert_eq!(component.version().as_str(), "0.1.0");
+    assert_eq!(entry.component, Some(component));
+    assert_eq!(
+        failed,
+        Outcome::Failed {
+            class: FaultClass::UnknownOutcome,
+            code: FaultCode::new("lost-response").unwrap(),
+        }
+    );
+    assert_eq!(entry.outcome, Some(failed));
 }
 
 #[test]
@@ -465,13 +572,15 @@ fn claim_builds_empty_and_full() {
 fn source_cursor_builds_empty_and_full() {
     let (scope, compartment, created_at) = common();
     let source = SourceId::new("ci").unwrap();
-    let mut cursor = SourceCursor::new(source.clone(), 60_000, scope, compartment, created_at);
+    let mut cursor = SourceCursor::new(source.clone(), 45_000, scope, compartment, created_at);
     let expected = SourceCursor {
         source,
         position: Position::START,
         checked_at: None,
         last_failure: None,
-        stale_after_ms: 60_000,
+        stale_after_ms: 45_000,
+        pending_after_ms: 60_000,
+        pending_alert_at: None,
         scope,
         compartment,
         created_at,
@@ -538,6 +647,8 @@ fn keys_order_by_kind_then_identity() {
         Key::Claim(ClaimId::mint(late, 0).unwrap()),
         Key::SourceCursor(SourceId::new("zz").unwrap()),
         Key::Note(NoteId::mint(at(0), 0).unwrap()),
+        Key::Spend(ScopeId::mint(late, u128::MAX).unwrap()),
+        Key::Connection(ConnectionId::new("a").unwrap()),
     ];
     for (i, earlier) in in_kind_order.iter().enumerate() {
         for later in &in_kind_order[i + 1..] {
@@ -584,5 +695,55 @@ fn records_and_key_derive_debug_clone_and_eq() {
     derives::<Claim>();
     derives::<SourceCursor>();
     derives::<Note>();
+    derives::<Connection>();
     derives::<Key>();
+}
+
+#[test]
+fn connection_state_derives_as_its_sibling_states_do() {
+    fn derives<T: core::fmt::Debug + Copy + Eq + core::hash::Hash>() {}
+    derives::<ConnectionState>();
+}
+
+#[test]
+fn spend_builds_empty_and_full() {
+    let (scope, compartment, created_at) = common();
+    let mut spend = Spend::new(scope, compartment, created_at);
+    let expected = Spend {
+        settled: Cost::from_billionths(0),
+        holds: Vec::new(),
+        scope,
+        compartment,
+        created_at,
+        schema_version: SchemaVersion::new(3).unwrap(),
+    };
+    assert_eq!(spend, expected);
+    let correlation = CorrelationId::mint(at(4), 1).unwrap();
+    let hold = Hold::new(correlation, Cost::from_billionths(5), at(150));
+    assert_eq!(
+        (hold.correlation, hold.amount, hold.reserved_at),
+        (correlation, Cost::from_billionths(5), at(150))
+    );
+    assert_eq!(hold.call, None);
+    spend.settled = Cost::from_billionths(9);
+    spend.holds = vec![hold.clone()];
+    assert_eq!(spend.sum(), Some(Cost::from_billionths(14)));
+    assert_eq!(spend.holds, [hold]);
+}
+
+#[test]
+fn spend_key_sorts_after_note_and_derives() {
+    fn derives<T: core::fmt::Debug + Clone + Eq>() {}
+    derives::<Spend>();
+    derives::<Hold>();
+    let late = at((1 << 48) - 1);
+    let note = Key::Note(NoteId::mint(late, u128::MAX).unwrap());
+    let spend = Key::Spend(ScopeId::mint(at(0), 0).unwrap());
+    assert!(note < spend, "{note:?} < {spend:?}");
+    let scope = ScopeId::mint(at(1), 1).unwrap();
+    let record = Spend::new(scope, CompartmentId::of(scope), at(2));
+    assert_eq!(
+        crate::ports::record_store::Record::Spend(record).key(),
+        Key::Spend(scope)
+    );
 }

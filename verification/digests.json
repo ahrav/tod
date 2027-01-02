@@ -1,0 +1,19 @@
+[
+["kani-i2", "claim", "formal: kani-i2 kani exhaustive-within-bounds [identity, every id, both tags, texts of 0 to 4 bytes, unwind 75, 2 assumptions; state, all 15 pairs; 8 covers] kani 0.68.0 cbmc 6.11.0: "],
+["kani-i2", "crates/tod-core/src/machines.rs", "0e64d4659a74cf4aaf54d1447597b4dc2145cd204f204c6d0e424c0b02d60e8f"],
+["kani-i2", "crates/tod-core/src/proofs.rs", "c4fc4ef7609a2e9c1bf0ec9136ba419289b99dcff75162182d52918fef29843e"],
+["kani-i2", "crates/tod-core/src/records/ids.rs", "7d618a7e0b63ea23381784866ccc82cff0e7bfbe4f599dd349a4a6ef507d72c9"],
+["kani-i2", "crates/tod-core/src/records/operation.rs", "df9b2cb4c7a2ad9fd0baef97ad081dbb8fd93b688c3e45cdbfc81cd107b57fba"],
+["kani-i2", "crates/tod-core/src/records/refs.rs", "308d3761a12c1d331c14a65aa77794a3c3c3a6a20b908ec4752e888c5800f9a0"],
+["kani-i2", "crates/tod-core/src/records/states.rs", "4974c0ab4af0459e3547157cd6b2ee799c6d703def7f6d586650852389c4a8c3"],
+["kani-i2", "crates/tod-core/src/records/values.rs", "1a4331119bbc83553a0ea2e2451e17c8b358943f9cbac9c757e2407981902cd3"],
+["kani-i3", "claim", "formal: kani-i3 kani exhaustive-within-bounds [all 16 pairs, no loop, no assumption; 7 covers] kani 0.68.0 cbmc 6.11.0: "],
+["kani-i3", "crates/tod-core/src/machines.rs", "0e64d4659a74cf4aaf54d1447597b4dc2145cd204f204c6d0e424c0b02d60e8f"],
+["kani-i3", "crates/tod-core/src/proofs.rs", "c4fc4ef7609a2e9c1bf0ec9136ba419289b99dcff75162182d52918fef29843e"],
+["kani-i3", "crates/tod-core/src/records/states.rs", "4974c0ab4af0459e3547157cd6b2ee799c6d703def7f6d586650852389c4a8c3"],
+["kani-i6", "claim", "formal: kani-i6 kani exhaustive-within-bounds [every pair of 64-bit tokens and row presence, no loop, no assumption; 6 covers] kani 0.68.0 cbmc 6.11.0: "],
+["kani-i6", "crates/tod-core/src/proofs.rs", "c4fc4ef7609a2e9c1bf0ec9136ba419289b99dcff75162182d52918fef29843e"],
+["kani-i6", "crates/tod-core/src/records/values.rs", "1a4331119bbc83553a0ea2e2451e17c8b358943f9cbac9c757e2407981902cd3"],
+["model", "claim", "formal: model quint-tlc exhaustive-within-bounds [2 workers, 1 task, 1 wait, 1 action, tokens to 3, 1 kill, 1 send and 1 read a worker, start bound, commits as one step; i2 i3 i6; 5690695 distinct states] quint 0.35.0 apalache 0.63.0: "],
+["model", "quint/tod_kernel.qnt", "8370da5c66ce9391a5c67dfd97a1da519b0a99c8d6a3ef01f39dab0828ca048e"]
+]

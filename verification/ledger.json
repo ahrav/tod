@@ -1,0 +1,368 @@
+{
+ "schema": 1,
+ "system": "tod",
+ "rows": [
+  {
+   "id": "i3-wait-settles-once",
+   "property": {
+    "text": "completion, timeout and cancel settle a wait once; the first settlement stands.",
+    "agreed": "panel",
+    "source": {
+     "kind": "module documentation",
+     "ref": "the enrollment panel of the first formal enrollment; the companion issue of its specification. Further citations: docs/DECISIONS.md, lines 945 to 948, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd",
+     "path": "crates/tod-core/tests/invariants.rs",
+     "commit": "328b109540e775befff09b80ada3accd4f082881",
+     "quote": "completion, timeout and cancel settle a wait once; the first settlement stands."
+    }
+   },
+   "kind": "harness",
+   "artifact": "source",
+   "statement": {
+    "path": "crates/tod-core/src/proofs.rs",
+    "text": "use crate::machines::{self, Refused};\nuse crate::records::WaitState::{self, Cancelled, Completed, Open, TimedOut};\nlet wait_state = |n: u8| -> WaitState {\n    match n % 4 {\n        0 => Open,\n        1 => Completed,\n        2 => TimedOut,\n        _ => Cancelled,\n    }\n};\nlet from = wait_state(kani::any::<u8>());\nlet to = wait_state(kani::any::<u8>());\nlet got = machines::wait(from, to);\nlet settled = |s: WaitState| matches!(s, Completed | TimedOut | Cancelled);\nif settled(from) {\n    assert!(\n        got == Err(Refused { from, to }),\n        \"i3: settled wait refuses every move\"\n    );\n} else {\n    let expected = if settled(to) {\n        Ok(to)\n    } else {\n        Err(Refused { from, to })\n    };\n    assert!(\n        got == expected,\n        \"i3: open wait accepts exactly its three settlements\"\n    );\n}"
+   },
+   "judge": "verification/judges/formal.sh i3-wait-settles-once",
+   "bounds": "independent symbolic bytes, all 4 × 4 pairs, including self-pairs; one wait call, no setup transitions, no loop or unwind override.",
+   "assumptions": [
+    "zero `kani::assume` calls.",
+    "The assertion assumes no caller or store behavior."
+   ],
+   "strength": "exhaustive-within-bounds",
+   "witness": {
+    "check": "7 covers: `from == Open && to == s && got == Ok(s)` separately for Completed, TimedOut and Cancelled (3); `from == s && got.is_err()` for each of the same three sources (3); `from == Open && to == Open && got.is_err()` (1). Expect `7 of 7 cover properties satisfied`.",
+    "expect": "7 of 7 cover properties satisfied"
+   },
+   "mutant": {
+    "path": "crates/tod-core/src/machines.rs",
+    "old": "Completed | TimedOut | Cancelled => false,",
+    "new": "Completed | TimedOut | Cancelled => to == Cancelled,",
+    "expect": "i3: settled wait refuses every move"
+   },
+   "oracle": "the three terminal variants and the requested target, independent of `machines::wait`. Compare the returned state on success and the supplied pair on refusal.",
+   "depends_on": [],
+   "status": "open"
+  },
+  {
+   "id": "i2-operation-identity",
+   "property": {
+    "text": "one logical action keeps one operation id across attempts, replacement workers and new wording; no two different inputs share an encoding",
+    "agreed": "panel",
+    "source": {
+     "kind": "module documentation",
+     "ref": "the enrollment panel of the first formal enrollment; the companion issue of its specification. Further citations: crates/tod-core/src/records/operation.rs, lines 15 to 18 and 25 to 31, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd",
+     "path": "crates/tod-core/tests/invariants.rs",
+     "commit": "328b109540e775befff09b80ada3accd4f082881",
+     "quote": "one logical action keeps one operation id across attempts, replacement workers and new wording"
+    }
+   },
+   "kind": "harness",
+   "artifact": "source",
+   "statement": {
+    "path": "crates/tod-core/src/proofs.rs",
+    "text": "use crate::records::{\n    CompartmentId, OperationId, ScopeId, Serves, SubjectId, TaskId, Timestamp,\n};\nlet [ca, cb, ta, tb, sa, sb] = kani::any::<[u128; 6]>();\nlet [fa, fb] = kani::any::<[bool; 2]>();\nlet [ka, da, kb, db] = kani::any::<[[u8; 4]; 4]>();\nlet [ak, ad, bk, bd] = kani::any::<[u8; 4]>();\nkani::assume(ak <= 4 && ad <= 4);\nkani::assume(bk <= 4 && bd <= 4);\nlet at = |b: u128| Timestamp::from_millis((b >> 80) as u64);\nlet scope = |b| CompartmentId::of(ScopeId::mint(at(b), b).unwrap());\nlet task = |b| TaskId::mint(at(b), b).unwrap();\nlet serves = |f: bool, b| {\n    if f {\n        Serves::Finding(SubjectId::mint(at(b), b).unwrap())\n    } else {\n        Serves::Goal\n    }\n};\nlet (k1, d1) = (&ka[..usize::from(ak)], &da[..usize::from(ad)]);\nlet (k2, d2) = (&kb[..usize::from(bk)], &db[..usize::from(bd)]);\nlet key_equal =\n    ca == cb && fa == fb && (if fa { sa == sb } else { ta == tb }) && k1 == k2 && d1 == d2;\nlet stream = |c: CompartmentId, t: TaskId, s: Serves, k: &[u8], d: &[u8]| {\n    let mut out = [0u8; 74];\n    let mut n = 0usize;\n    OperationId::encode(c, t, s, k, d, |piece: &[u8]| {\n        out[n..n + piece.len()].copy_from_slice(piece);\n        n += piece.len();\n    });\n    (n, out)\n};\nlet (na, a) = stream(scope(ca), task(ta), serves(fa, sa), k1, d1);\nlet (nb, b) = stream(scope(cb), task(tb), serves(fb, sb), k2, d2);\nlet encoded_equal = a[..na] == b[..nb];\nassert!(\n    !key_equal || encoded_equal,\n    \"i2: equal action keys keep one encoding\"\n);\nassert!(\n    key_equal || !encoded_equal,\n    \"i2: distinct action keys have distinct encodings\"\n);"
+   },
+   "judge": "verification/judges/formal.sh i2-operation-identity",
+   "bounds": "two calls of `encode`. All 128-bit IDs (48-bit time and 80-bit draw), both tags, each of four independent text lengths 0..4 and every byte. Actual maximum kind/destination lengths are 64/256. Maximum stream 74 bytes (1 version + 32 prefixes + 16 scope + 17 tagged ID + 8 text). Unwind 75, including copy/compare. One independent edge call, candidate 3, in the same harness. `encode` takes a final `impl FnMut(&[u8])` argument as in the factoring.",
+   "assumptions": [
+    "exactly two `kani::assume` calls in the entire shared harness, both shown; neither restricts IDs, tags, content, equality or edges.",
+    "For the digest interpretation, `derive` hashes exactly this stream and BLAKE3 gives different digests for the compared different inputs.",
+    "Collision resistance is assumed, not a mathematical injectivity result for BLAKE3."
+   ],
+   "strength": "exhaustive-within-bounds",
+   "witness": {
+    "check": "six independent covers here, two in candidate 3. (1) `fa && fb && ta != tb && key_equal && encoded_equal`; (2) `!fa && !fb && ca == cb && ta != tb && k1 == k2 && d1 == d2 && !encoded_equal`; (3) same scope, same goal task, `(k1,d1)=(b\"ab\",b\"c\")`, `(k2,d2)=(b\"a\",b\"bc\")`, distinct streams; (4) `!fa && fb && ca == cb && ta == sb && k1 == k2 && d1 == d2 && !encoded_equal`; (5) all four lengths 4; (6) a length 0. Require `8 of 8 cover properties satisfied` on the one invocation.",
+    "expect": "8 of 8 cover properties satisfied"
+   },
+   "mutant": {
+    "path": "crates/tod-core/src/records/operation.rs",
+    "old": "emit(&(bytes.len() as u64).to_le_bytes());",
+    "new": "/* omit field length */",
+    "expect": "i2: distinct action keys have distinct encodings"
+   },
+   "oracle": "compare the caller's symbolic IDs, tag and active text slices; for a finding compare subjects, for a goal compare tasks. No call to the encoder, hash or stored ID computes the expected equality.",
+   "depends_on": [],
+   "status": "open"
+  },
+  {
+   "id": "i2-operation-state",
+   "property": {
+    "text": "`Unknown` to `Confirmed` or `Failed`. `Confirmed` and `Failed` are final, and `Unknown` refuses dispatch",
+    "agreed": "panel",
+    "source": {
+     "kind": "module documentation",
+     "ref": "the enrollment panel of the first formal enrollment; the companion issue of its specification. Further citations: docs/DECISIONS.md, lines 949 to 951, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd",
+     "path": "crates/tod-core/tests/invariants.rs",
+     "commit": "328b109540e775befff09b80ada3accd4f082881",
+     "quote": "An outcome that is not established is `Unknown`, never /// `Failed`, and is never resent blindly."
+    }
+   },
+   "kind": "harness",
+   "artifact": "source",
+   "statement": {
+    "path": "crates/tod-core/src/proofs.rs",
+    "text": "use crate::records::OperationState::{Confirmed, Dispatched, Failed, Intended, Unknown};\nlet op_from = match kani::any::<u8>() % 3 {\n    0 => Unknown,\n    1 => Confirmed,\n    _ => Failed,\n};\nlet op_to = match kani::any::<u8>() % 5 {\n    0 => Intended,\n    1 => Dispatched,\n    2 => Confirmed,\n    3 => Failed,\n    _ => Unknown,\n};\nlet edge = crate::machines::operation(op_from, op_to);\nlet allowed = op_from == Unknown && matches!(op_to, Confirmed | Failed);\nlet want = if allowed {\n    Ok(op_to)\n} else {\n    Err(crate::machines::Refused {\n        from: op_from,\n        to: op_to,\n    })\n};\nassert!(\n    edge == want,\n    \"i2: unknown settles only to confirmed or failed and both are final\"\n);"
+   },
+   "judge": "verification/judges/formal.sh i2-operation-state",
+   "bounds": "one edge, all 3 × 5 pairs, no state loop. Same invocation, bounds and unwind 75 as candidate 2.",
+   "assumptions": [
+    "zero additional `kani::assume` calls.",
+    "Exactly two in the harness, both for the unrelated lengths."
+   ],
+   "strength": "exhaustive-within-bounds",
+   "witness": {
+    "check": "two covers: `op_from == Unknown && op_to == Confirmed && edge == Ok(Confirmed)`; `op_from == Unknown && op_to == Dispatched && edge.is_err()`. Six other covers belong to candidate 2; 8 of 8 required. Checking the exact result prevents “refuse everything” from satisfying the statement.",
+    "expect": "8 of 8 cover properties satisfied"
+   },
+   "mutant": {
+    "path": "crates/tod-core/src/machines.rs",
+    "old": "Unknown => matches!(to, Confirmed | Failed),",
+    "new": "Unknown => matches!(to, Confirmed | Failed | Dispatched),",
+    "expect": "i2: unknown settles only to confirmed or failed and both are final"
+   },
+   "oracle": "the documented edge list evaluated on independent input states; neither `Confirmed` nor `Failed` may have any successor. Requiring only that an accepted target is terminal would miss a move between terminal states.",
+   "depends_on": [],
+   "status": "open"
+  },
+  {
+   "id": "i6-fencing",
+   "property": {
+    "text": "a `Fence` holds when the task exists and its `fencing_token` equals the token; The next value, greater than this one, or `None` at the largest value.",
+    "agreed": "panel",
+    "source": {
+     "kind": "module documentation",
+     "ref": "the enrollment panel of the first formal enrollment; the companion issue of its specification. Further citations: crates/tod-core/tests/invariants.rs, lines 5660 to 5661, commit 328b109540e775befff09b80ada3accd4f082881; docs/DECISIONS.md, line 368, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; crates/tod-core/src/records/values.rs, line 86, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd",
+     "path": "crates/tod-core/tests/invariants.rs",
+     "commit": "328b109540e775befff09b80ada3accd4f082881",
+     "quote": "each grant raises /// the fencing token"
+    }
+   },
+   "kind": "harness",
+   "artifact": "source",
+   "statement": {
+    "path": "crates/tod-core/src/proofs.rs",
+    "text": "use crate::records::FencingToken;\nlet x: u64 = kani::any();\nlet y: u64 = kani::any();\nlet present: bool = kani::any();\nlet after_grant: bool = kani::any();\nlet offered = FencingToken::new(x).unwrap();\nlet other = FencingToken::new(y).unwrap();\nlet next = offered.successor();\nlet expect_next = if x == u64::MAX { None } else { Some(x + 1) };\nassert!(\n    next.map(FencingToken::get) == expect_next,\n    \"i6: successor is the next value or none at maximum\"\n);\nif after_grant && x != u64::MAX {\n    assert!(\n        !offered.passes(next),\n        \"i6: earlier token fails after one grant\"\n    );\n} else {\n    let stored = present.then_some(other);\n    assert!(\n        offered.passes(stored) == (present && x == y),\n        \"i6: fence requires present equal token\"\n    );\n}"
+   },
+   "judge": "verification/judges/formal.sh i6-fencing",
+   "bounds": "every pair of 64-bit integers, present/absent, direct test or the actual result of one successor as the stored token. One successor and one fence call per path; no loop or unwind override.",
+   "assumptions": [
+    "zero `kani::assume` calls.",
+    "`FencingToken::new` starts at zero and is defined for every `u64`."
+   ],
+   "strength": "exhaustive-within-bounds",
+   "witness": {
+    "check": "6 covers: `!after_grant && present && x < y`, `!after_grant && present && x == y`, `!after_grant && present && x > y`, `!after_grant && !present && x == u64::MAX`, `!after_grant && x == 0`, `after_grant && x != u64::MAX && next.is_some()`. Expect `6 of 6 cover properties satisfied`.",
+    "expect": "6 of 6 cover properties satisfied"
+   },
+   "mutant": {
+    "path": "crates/tod-core/src/records/values.rs",
+    "old": "Some(s) => self.get() == s.get(),",
+    "new": "Some(s) => self.get() <= s.get(),",
+    "expect": "i6: fence requires present equal token"
+   },
+   "oracle": "the independent numbers, explicit maximum and presence bit. The composed path presents the old token to the new stored token; it does not merely assert `x < x+1`.",
+   "depends_on": [],
+   "status": "open"
+  },
+  {
+   "id": "model-i2",
+   "property": {
+    "text": "one logical action keeps one operation id across attempts, replacement workers and new wording, and the destination holds at most one write for it. An outcome that is not established is `Unknown`, never `Failed`, and is never resent blindly.",
+    "agreed": "panel",
+    "source": {
+     "kind": "module documentation",
+     "ref": "the enrollment panel of the first formal enrollment; the companion issue of its specification. Further citations: docs/DECISIONS.md, lines 1082 to 1085, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; docs/DECISIONS.md, lines 143 to 145, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; docs/DECISIONS.md, lines 950 to 951, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd",
+     "path": "crates/tod-core/tests/invariants.rs",
+     "commit": "328b109540e775befff09b80ada3accd4f082881",
+     "quote": "one logical action keeps one operation id across attempts, replacement workers and new wording, and /// the destination holds at most one write for it. An outcome that is not established is `Unknown`, never /// `Failed`, and is never resent blindly."
+    }
+   },
+   "kind": "model",
+   "artifact": "model",
+   "statement": {
+    "path": "quint/tod_kernel.qnt",
+    "text": "pure val WORKERS = Set(\"w1\", \"w2\")\npure val LOGICAL_ACTION = \"effect\"\npure val MAX_TOKEN = 3\ntype OpId = { act: str, salt: str }\ntype OpRow = { state: str, version: int }\ntype TaskRow = { state: str, holder: str, token: int, expired: bool, ver: int }\ntype PendingRead = { phase: str, taskV: int, waitV: int, baseToken: int, src: str, pick: str, wake: bool }\ntype Worker = { alive: bool, held: int, flight: str, id: OpId, admitted: int, p: PendingRead }\ntype History = { admits: Set[str], uncertain: Set[str], first: str, appliedTwice: bool, fenced: Set[(int, int)], grants: Set[(int, int)], killedHolder: int, refused: bool, resettled: bool, late: bool }\npure val initialHistory: History = { admits: Set(), uncertain: Set(), first: \"Open\", appliedTwice: false, fenced: Set(), grants: Set(), killedHolder: 0, refused: false, resettled: false, late: false }\nvar task: TaskRow\nvar wait: str\nvar waitV: int\nvar ops: OpId -> OpRow\nvar writes: Set[OpId]\nvar wk: str -> Worker\nvar hist: History\nvar verdict: str\ndef me(w: str): Worker = wk.get(w)\ndef fencePasses(w: str): bool = me(w).held == task.token\ndef leased(w: str): bool = me(w).alive and me(w).held > 0\ndef oneVerb(w: str): bool = me(w).flight == \"idle\" and me(w).p.phase == \"idle\"\npure def opId(act: str, worker: str): OpId = { act: act, salt: \"\" }\npure def destinationKey(i: OpId, worker: str): OpId = i\npure def opEdge(src: str, dst: str): bool = or {\n  src == \"Intended\" and dst == \"Dispatched\",\n  src == \"Dispatched\" and Set(\"Confirmed\", \"Failed\", \"Unknown\").contains(dst),\n  src == \"Unknown\" and Set(\"Confirmed\", \"Failed\").contains(dst),\n}\npure def markSource(s: str): bool = Set(\"Intended\", \"Dispatched\").contains(s)\npure def refusedTarget(firstVersion: int, storedVersion: int): str = if (firstVersion == storedVersion) \"Failed\" else \"Unknown\"\npure val uncertainDeliveryTarget = \"Unknown\"\nval oneRow = ops.keys().filter(i => i.act == LOGICAL_ACTION).size() <= 1\nval oneWrite = writes.filter(i => i.act == LOGICAL_ACTION).size() <= 1\nval noMarkFromUnknown = not(hist.admits.contains(\"Unknown\"))\nval unknownIfUnestablished = hist.uncertain.subseteq(Set(\"Unknown\"))\nval noFalseFailure = ops.keys().forall(i => ops.get(i).state == \"Failed\" implies not(writes.contains(i)))\nval i2 = and { oneRow, oneWrite, noMarkFromUnknown, unknownIfUnestablished, noFalseFailure }\ndef markObserved(oldState: str): Set[str] = hist.admits.union(Set(oldState))\ndef outcomeObserved(w: str, pre: OpRow, post: str): Set[str] =\n  if (Set(\"Dispatched\", \"Unknown\").contains(pre.state) and\n      (Set(\"lost\", \"dropped\").contains(me(w).flight) or\n       (me(w).flight == \"refused\" and me(w).admitted != pre.version)))\n    hist.uncertain.union(Set(post)) else hist.uncertain\ndef receiptObserved(pre: str, post: str): bool = hist.late or\n  (task.state == \"Cancelled\" and Set(\"Unknown\", \"Dispatched\").contains(pre) and post == \"Confirmed\")"
+   },
+   "judge": "verification/judges/formal.sh model-i2",
+   "bounds": "shared finite instance for 5 to 7: workers w1,w2, one task, wait and action, 0..3 stored/held fencing tokens, at most three advances by grants and cancels together, at most one permanent kill; one dispatch in flight per worker, one outstanding read per worker. Domain of flight: idle, marked, delivered, lost, dropped, refused. Only finite subsets of the stated ghost domains. All reachable states, no trace-length cutoff, TLC deadlock checking off. No artificial cap on the number of retries or put opportunities. Task version tags and snapshots are specified in candidate 7. Operation versions start at 1 and rise on each put, including retry marks. In the ordinary model no worker can make another mark while its flight is outstanding, and an outcome from `Dispatched` leaves that state; retries cannot grow versions forever. Do not stop the ordinary exploration early. INTRODUCED instance bound for candidates 5–8: `oneVerb(w)` is required at `claimRead`, `settleRead`, `staleCommit`, `renew`, `registerWait`, `park`, `finish`, `requestEffect` and `mark`. It restricts starts by the same worker; it does not bar the other worker’s read or an outstanding verb’s commit, send or outcome.",
+   "assumptions": [
+    "common to 5 to 7: a commit tests its guards and applies all its puts in one step.",
+    "Read and commit can be interleaved.",
+    "The destination retains the first write per operation ID; modeled errors are those above.",
+    "`expire` admits every clock.",
+    "INTRODUCED representations: empty holder/salt, zero/null-version sentinels, a set for held keys, and monotone ghost observations.",
+    "Model state and history must not be trimmed to pass a check."
+   ],
+   "strength": "exhaustive-within-bounds",
+   "witness": {
+    "check": "separately negate and violate (1) `Unknown` stored, e.g. dropped request and outcome, (2) `hist.admits.contains(\"Dispatched\")`, a successor marks again after lookup misses an outstanding first send, (3) `hist.late`, a held write is confirmed by `recordReceipt` after `cancelTask`. Reach a legitimate first refusal on its own version (`Failed`, no write), and a refusal of a superseded mark (`Unknown`, including before the other delivery lands). Read the outcome and write from the trace. These are existential witnesses; the late receipt is not a progress assertion. For `noMarkFromUnknown`, negate `WORKERS.exists(w => leased(w) and oneVerb(w) and fencePasses(w) and task.state != \"Cancelled\" and ops.keys().contains(me(w).id) and ops.get(me(w).id).state == \"Unknown\" and not(writes.contains(destinationKey(me(w).id,w))))`. A first mark, dropped send and outcome leave an idle live holder, the unknown row and an empty lookup. Require a counterexample to the negation. For `oneRow`, require a directed witness: w1 claims and requests the effect; expire; w2 claims. At w2’s request lookup, require `task.holder == \"w2\" and leased(\"w2\") and oneVerb(\"w2\") and fencePasses(\"w2\") and ops.keys() == Set(opId(LOGICAL_ACTION,\"w2\"))`. Check the trace shows the row was created by w1 before w2 took over. This observes the hit on w2’s derived key; `requestEffect` is the absent-key put, so the hit adds no second action or put.",
+    "expect": "[violation]"
+   },
+   "mutant": {
+    "path": "quint/tod_kernel.qnt",
+    "old": "pure def opId(act: str, worker: str): OpId = { act: act, salt: \"\" }",
+    "new": "pure def opId(act: str, worker: str): OpId = { act: act, salt: worker }",
+    "expect": "i2/oneRow"
+   },
+   "oracle": "count store keys and destination keys independently by the *logical action*, inspect the actual pre-mark state, compare the raw flight and saved version to the actual post-outcome row. The ghost does not call either target classifier. A set of writes assumes idempotency per ID; counting action keys tests whether that suffices for one logical action.",
+   "depends_on": [],
+   "status": "open"
+  },
+  {
+   "id": "model-i3",
+   "property": {
+    "text": "completion, timeout and cancel settle a wait once; the first settlement stands.",
+    "agreed": "panel",
+    "source": {
+     "kind": "module documentation",
+     "ref": "the enrollment panel of the first formal enrollment; the companion issue of its specification. Further citations: docs/DECISIONS.md, lines 367 to 369, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; docs/DECISIONS.md, lines 947 to 948, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd",
+     "path": "crates/tod-core/tests/invariants.rs",
+     "commit": "328b109540e775befff09b80ada3accd4f082881",
+     "quote": "completion, timeout and cancel settle a wait once; the first settlement stands."
+    }
+   },
+   "kind": "model",
+   "artifact": "model",
+   "statement": {
+    "path": "quint/tod_kernel.qnt",
+    "text": "pure def waitEdge(src: str, dst: str): bool = src == \"Open\" and Set(\"Completed\", \"TimedOut\", \"Cancelled\").contains(dst)\npure val idleRead = { phase: \"idle\", taskV: 0, waitV: 0, baseToken: 0, src: \"\", pick: \"\", wake: false }\ndef canReadSettle(w: str, pick: str): bool = me(w).alive and me(w).p.phase == \"idle\" and wait != \"Absent\" and Set(\"Completed\", \"TimedOut\").contains(pick)\ndef settleEligible(pick: str): bool = waitEdge(wait, pick)\ndef readSettle(pick: str): PendingRead = { phase: \"settle\", taskV: task.ver, waitV: waitV, baseToken: 0, src: wait, pick: pick, wake: task.state == \"Waiting\" }\ndef settleWaitVersionOK(w: str): bool = me(w).p.waitV == waitV\ndef settleCommitOK(w: str): bool = me(w).p.phase == \"settle\" and me(w).alive and settleWaitVersionOK(w) and me(w).p.taskV == task.ver\ndef settleReadSlot(pick: str): PendingRead = if (settleEligible(pick)) readSettle(pick) else idleRead\ndef settlePutState(w: str): str = me(w).p.pick\ndef waitAfterSettleCommit(w: str): str = if (settleCommitOK(w)) settlePutState(w) else wait\ndef versionAfterSettleCommit(w: str): int = if (settleCommitOK(w)) waitV + 1 else waitV\ndef taskAfterSettleCommit(w: str): TaskRow = if (settleCommitOK(w) and me(w).p.wake) { state: \"Pending\", holder: task.holder, token: task.token, expired: task.expired, ver: newTaskVersion } else task\ndef firstObserved(dst: str): str = if (hist.first == \"Open\") dst else hist.first\nval twiceObserved = hist.appliedTwice or hist.first != \"Open\"\ndef settleRefusalObserved(pick: str): bool = hist.resettled or (wait != \"Absent\" and not(waitEdge(wait, pick)))\nval firstStands = if (hist.first == \"Open\") Set(\"Absent\", \"Open\").contains(wait) else wait == hist.first\nval i3 = firstStands and not(hist.appliedTwice)"
+   },
+   "judge": "verification/judges/formal.sh model-i3",
+   "bounds": "candidate 5 instance, independent reads of the same wait by both workers, one pending read each, two read targets plus cancellation through `cancelWaits`, three possible first settlements, no elapsed-time constraint. In the original instance wait versions are 0, 1 or 2. This is a consequence of at most one settlement, not a guard forbidding a failing third put.",
+   "assumptions": [
+    "candidate 5; INTRODUCED wait-version sentinel and ghost bits record observations only.",
+    "No serialization of the two reads, fairness or eventual settlement assumption."
+   ],
+   "strength": "exhaustive-within-bounds",
+   "witness": {
+    "check": "violate each negated predicate separately: `hist.first == s && wait == s` for each of the three settlements; `hist.resettled` (read again after settlement and refuse). For the split, reach distinct workers holding `phase=\"settle\"`, the same wait and task versions, and different picks. From that state commit one, then reach `settleCommit`/`Conflict` for the other with the winner's state and versions unchanged. Require `[violation]` for `not(wSettleRace)` with `val wSettleRace = verdict == \"SettleConflict\" and waitV == 2 and hist.first == wait and wait != \"Cancelled\" and task.state == \"Running\" and task.token == 1 and not(task.expired) and ops.keys() == Set()`. Require the trace to show both workers read the same `Open` wait and task versions before either commits, with one applying its saved pick and the loser returning `SettleConflict` without changing either row. If the reported counterexample takes a different path to this predicate, exhibit the required trace by a directed run. A conflict caused by `park` after just one read does not qualify. Repeat the attempted commits with equal picks to exercise the write-count distinction.",
+    "expect": "[violation]"
+   },
+   "mutant": {
+    "path": "quint/tod_kernel.qnt",
+    "old": "def settleEligible(pick: str): bool = waitEdge(wait, pick)",
+    "new": "def settleEligible(pick: str): bool = true",
+    "expect": "i3/firstStands"
+   },
+   "oracle": "actual first applied settlement and whether another actually applied, recorded independently of the read predicate and version guard. An implementation that assigns `hist.first` on every put would conceal an overwrite.",
+   "depends_on": [],
+   "status": "open"
+  },
+  {
+   "id": "model-i6",
+   "property": {
+    "text": "One holder at a time has the lease, each grant raises the fencing token; a stale holder's fenced commit applies nothing",
+    "agreed": "panel",
+    "source": {
+     "kind": "module documentation",
+     "ref": "the enrollment panel of the first formal enrollment; the companion issue of its specification. Further citations: crates/tod-core/tests/invariants.rs, lines 5660 to 5661, commit 328b109540e775befff09b80ada3accd4f082881; docs/DECISIONS.md, line 368, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; docs/DECISIONS.md, lines 367 to 369, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd",
+     "path": "crates/tod-core/tests/invariants.rs",
+     "commit": "328b109540e775befff09b80ada3accd4f082881",
+     "quote": "One holder at a time has the lease, each grant raises /// the fencing token"
+    }
+   },
+   "kind": "model",
+   "artifact": "model",
+   "statement": {
+    "path": "quint/tod_kernel.qnt",
+    "text": "pure def taskEdge(src: str, dst: str, opened: bool): bool = or {\n  src == \"Pending\" and Set(\"Running\", \"Cancelled\").contains(dst),\n  src == \"Running\" and (Set(\"Running\", \"Done\", \"Cancelled\").contains(dst) or (dst == \"Waiting\" and opened)),\n  src == \"Waiting\" and Set(\"Running\", \"Pending\", \"Cancelled\").contains(dst),\n}\nval occupiedVersions = Set(task.ver, me(\"w1\").p.taskV, me(\"w2\").p.taskV)\nval newTaskVersion = if (not(occupiedVersions.contains(1))) 1 else if (not(occupiedVersions.contains(2))) 2 else if (not(occupiedVersions.contains(3))) 3 else 4\ndef canReadClaim(w: str): bool = and { me(w).alive, me(w).p.phase == \"idle\", task.token < MAX_TOKEN, taskEdge(task.state, \"Running\", false), task.holder == \"\" or task.holder == w or task.expired }\nval readClaim = { phase: \"claim\", taskV: task.ver, waitV: 0, baseToken: task.token, src: task.state, pick: \"Running\", wake: false }\ndef claimVersionOK(w: str): bool = me(w).p.taskV == task.ver\ndef claimCommitOK(w: str): bool = me(w).p.phase == \"claim\" and me(w).alive and claimVersionOK(w)\ndef grantToken(w: str): int = me(w).p.baseToken + 1\npure def tokenDelivered(n: int): int = n\ndef taskAfterClaimCommit(w: str): TaskRow = if (claimCommitOK(w)) { state: \"Running\", holder: w, token: grantToken(w), expired: false, ver: newTaskVersion } else task\ndef heldAfterClaimCommit(w: str): int = if (claimCommitOK(w)) tokenDelivered(taskAfterClaimCommit(w).token) else me(w).held\nval distinctGrants = WORKERS.forall(a => WORKERS.forall(b => (a != b and me(a).held > 0) implies me(a).held != me(b).held))\nval grantsRise = hist.grants.forall(pair => pair._2 > pair._1)\nval fencedPuts = hist.fenced.forall(pair => pair._1 == pair._2)\nval i6 = and { distinctGrants, grantsRise, fencedPuts }\ndef grantObserved(actualNew: int): Set[(int, int)] = hist.grants.union(Set((task.token, actualNew)))\ndef fenceObserved(w: str): Set[(int, int)] = hist.fenced.union(Set((me(w).held, task.token)))\ndef killedObserved(w: str): int = if (task.holder == w and me(w).held == task.token) me(w).held else 0\ndef staleRefusalObserved(w: str): bool = hist.refused or (me(w).held > 0 and me(w).held != task.token)"
+   },
+   "judge": "verification/judges/formal.sh model-i6",
+   "bounds": "candidate 5's finite instance; present task; task equality tags 1..4, read slots 0..4, one plan per worker; fault budget at most one kill; no rollover of modeled fence token, cap 3 on the correct path. `cancelTask` raises the stored fence too. No stale worker is assumed dead, and an expired lease alone does not make its token unequal.",
+   "assumptions": [
+    "atomic compare-and-put as in candidate 5; INTRODUCED equality-tag encoding justified above."
+   ],
+   "strength": "exhaustive-within-bounds",
+   "witness": {
+    "check": "negate and violate each: (1) `hist.killedHolder > 0` and a live other holder has a larger current token (trace: claim w1, kill w1 while current, expire, claim w2); (2) `hist.refused` (claim w1, expire, claim w2, old w1's fenced attempt, zero puts); (3) `hist.fenced` contains a positive equal pair from an applied fenced put; (4) both workers have claim plans for the same version/base, commit one, then reach `verdict == \"ClaimConflict\"` on the loser's attempt with no second grant. Inspect the trace for that schedule and use a directed witness if a shorter conflict could stand in for it. A second claim by the same worker must also be reachable (strict rise). Require a counterexample to `not(wClaimRace)`, where `val wClaimRace = verdict == \"ClaimConflict\" and task.state == \"Running\" and task.token == 1 and not(task.expired) and hist.grants == Set((0, 1)) and hist.fenced == Set() and WORKERS.forall(w => me(w).alive and me(w).p.phase == \"idle\") and WORKERS.exists(w => me(w).held == 0)`. Inspect the trace for the two reads of version 1 at base token 0, one grant, then the conflict with no puts. A conflict from a single reader is insufficient.",
+    "expect": "[violation]"
+   },
+   "mutant": {
+    "path": "quint/tod_kernel.qnt",
+    "old": "def fencePasses(w: str): bool = me(w).held == task.token",
+    "new": "def fencePasses(w: str): bool = true",
+    "expect": "i6/fencedPuts"
+   },
+   "oracle": "the two actual worker tokens, the store before and after each grant, and the pair carried/held at each applied fenced put. The fence observation neither retests `fencePasses` nor compares against the read snapshot in place of the actual store.",
+   "depends_on": [],
+   "status": "open"
+  },
+  {
+   "id": "model-code-link",
+   "property": {
+    "text": "Each takes the stored state and the state a verb moves the record to, and returns the new state or `Refused { from, to }`; a `Fence` holds when the task exists and its `fencing_token` equals the token",
+    "agreed": "panel",
+    "source": {
+     "kind": "decision record",
+     "ref": "the enrollment panel of the first formal enrollment; the companion issue of its specification. Further citations: docs/DECISIONS.md, lines 942 to 955, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; docs/DECISIONS.md, line 368, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; crates/tod-core/src/records/values.rs, line 86, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; crates/tod-core/src/records/day_one.rs, line 283, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; docs/DECISIONS.md, lines 309 to 311, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; docs/DECISIONS.md, lines 87 to 89, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; docs/DECISIONS.md, line 1048, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; docs/DECISIONS.md, lines 1079 to 1081, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; crates/tod-core/src/records/operation.rs, lines 17 to 18, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd; crates/tod-core/src/records/operation.rs, lines 29 to 30, commit 2a2f0b0f654ddc83a6b2b91a01560899ccd616dd",
+     "path": "docs/DECISIONS.md",
+     "commit": "2a2f0b0f654ddc83a6b2b91a01560899ccd616dd",
+     "quote": "Each takes the stored state and the state a verb moves the record to, and returns the new state or `Refused { from, to }`:"
+    }
+   },
+   "kind": "conformance",
+   "artifact": "source",
+   "statement": {
+    "path": "verification/statements.md",
+    "text": "1. Compare initial projected state (Pending, token 0, no wait, operation or held write; initial workers). On each step dispatch by `mbt::actionTaken` and its recorded nondeterministic picks. Use the driver's previous state in core types, its own snapshots and picks as inputs. Compare its core verdict (`Ok` and the returned state, `Refused` with both ends, or `Fenced`) and all projected post-fields with the trace's verdict and post-state. Never obtain the target, return value, first state or proposed token by copying the state being compared. Compare unchanged fields on refusal. Match version **equality**, not the numeric magnitude of abstract task version tags. Version conflicts are distinct from machine refusals.\n2. `claimRead`: from the driver's current task, `machines::task(from, Running, false)`, compute `successor` from the read token, save the observed version and proposal under the worker; compare the pending read, zero puts. `claimCommit`: consume the saved proposal, comparing version equality; `Ok` checks the post-task state, holder, token and worker token, `ClaimConflict` leaves persistent state unchanged. `renew`: `passes` on the stored token; compare verdict and unchanged token on renewal. `staleCommit`: same comparison on the old token; compare `Fenced` and unchanged store.\n3. `registerWait`: `passes`; a new wait starts Open; with `early` use `machines::wait(Open,Completed)`. `park` and `finish`: `passes` then `machines::task` into Waiting with the actual open-wait bit or into Done with no open wait. `settleRead`: `machines::wait` on the read state and picked target; save accepted result, wait/task versions and the wake decision; a retry on a settled wait compares a real refused edge. `settleCommit`: either conflict and zero puts, or apply the saved result, with `machines::task(Waiting,Pending,false)` if a wake was planned. The model’s accepted commit writes the saved wake to Pending; the driver compares the core call’s result to that field. The model does not recheck a task or wait edge on the current rows at commit. `cancelTask`: task edge into Cancelled and token successor. `cancelWaits`: `machines::wait(Open,Cancelled)`. Compare the task/wait states, version matches and tokens affected by each step.\n4. `requestEffect`: `passes`; establish a per-trace correspondence between the model action key and `OperationId::derive` using fixed compartment, task, serves, kind and destination; look up the same correspondence for both workers. Compare the projected Intended row. This is a key mapping, not evidence of injectivity of a hash. `mark`: `passes`; only a first mark calls `machines::operation(Intended,Dispatched)`; retry after a lookup miss keeps the operation state and changes the version. Compare row state and saved first-mark version. `send`: count the modeled outcome, advance the flight/write projection from the picks, no destination or core call. `outcome`, `reconcile`, `recordReceipt`: `machines::operation` from the driver's actual row to the target determined by the flight/picks or receipt; compare accepted state or refused edge with row unchanged. On `kill`/`expire`, advance only modeled environment/volatile fields from the pick. Count both as excluded from **code** coverage."
+   },
+   "judge": "verification/judges/formal.sh model-code-link",
+   "bounds": "Quint 0.35.0, `--main main --backend rust --mbt --seed 0x42 --max-steps 30 --max-samples 20000 --n-traces 200 --out-itf 'run_{seq}.itf.json'`, Rust evaluator v0.8.0; candidate 5's instance. Require 200 kept traces of 30 transitions (initial state counted separately); publish observed lengths and counts. Longest retained passing traces are biased. Do not silently replace missing traces or pad a short one. INTRODUCED coverage bounds of this draw: `init` on all 200 traces; each of the 19 action names, all four mandatory verdict pairs, and an accepted `Open→TimedOut` read at least once across the 200. Keep the model’s repeated refused reads enabled. Count transitions, not initial states. Regenerate with the pinned command and fail `UNCOVERED` on a zero required count; no reseeding, trace substitution or cherry-picking to pass.",
+   "assumptions": [
+    "each mapped core call uses the same read snapshot as its modeled edge; explicit caller-side guards and the environment/flight projection are in the trusted replay code.",
+    "A claim or settlement commit is atomic as modeled.",
+    "INTRODUCED: compare only equality relations for task version tags and the per-trace ID mapping.",
+    "No independence or statistical coverage assumption about the 200 traces."
+   ],
+   "strength": "sampled",
+   "witness": {
+    "check": "state 0 reached; require positive counts for all 19 actions and the four mandatory verdict pairs. Print the counts for successful and conflicted split commits, including zero conflicts. On the split, directed model witnesses in 6 and 7 distinguish “read accepted” from “put applied.” Repeat with identical seed/pins and compare counts; control must identify the baseline stale step. Show an accepted `Open→TimedOut` in the replay to qualify the wait control below.",
+    "expect": "0 mismatches"
+   },
+   "mutant": {
+    "path": "crates/xtask/src/link.rs",
+    "old": "const SKIP_FENCE_BY_DEFAULT: bool = false;",
+    "new": "const SKIP_FENCE_BY_DEFAULT: bool = true;",
+    "expect": "staleCommit: verdict model=Fenced code=Ok"
+   },
+   "oracle": "the independently defined model verdict, snapshot and post-state for this trace, compared with the core call's own result and the driver's own state. No driver change is needed to make an ordinary source mutant fail.",
+   "depends_on": [
+    "model-i2",
+    "model-i3",
+    "model-i6"
+   ],
+   "status": "open"
+  }
+ ],
+ "excluded": [
+  {
+   "property": "on these pure functions: deciding that an observed outcome is unestablished, storing it as `Unknown` rather than `Failed`, and refusing a send **in the verb**",
+   "reason": "no-lane",
+   "detail": "The Kani edge harness is passed only state pairs. It cannot tell what the caller observed or whether it sent without an edge. It checks decision 9; the model checks modeled admissions and outcomes only."
+  },
+  {
+   "property": "at the running-system level: the destination's actual single write across faults, the real stale transaction's zero puts, store-clock expiry, the early completion retained as a pending event, and a killed worker's task finished by another with the records exactly once",
+   "reason": "no-lane",
+   "detail": "They have prior sources (`crates/tod-core/tests/invariants.rs`, `328b109`, lines 1701 to 1703, 5660 to 5662 and 2670 to 2671); none of these rows exercises the actual ports, time, event store or liveness. A late receipt after cancellation and takeover after a kill are reachability witnesses, not universal completion promises."
+  },
+  {
+   "property": "as a separate Kani claim: substituting worker, attempt or wording **as an argument to** `encode`",
+   "reason": "no-mutant",
+   "detail": "None is an argument. The executable identity checks compare actual encoded fields in both directions; treating two invocations with exactly the same arguments as a separate check of worker independence offers no source-line control. The kernel's mapping of requests to those arguments is outside the harness."
+  },
+  {
+   "property": "distinct BLAKE3 inputs *always* have distinct digest bytes",
+   "reason": "hypothesis",
+   "detail": "`crates/tod-core/src/records/operation.rs`, `2a2f0b0`, lines 25 to 31, states uniqueness of the encoding. Collision resistance is a trusted premise in interpreting the bounded check, not a proved property of a 256-bit digest."
+  },
+  {
+   "property": "`safeMarks` as a whole, including its ban on a mark from `Confirmed` or `Failed` (row model-i2)",
+   "reason": "hypothesis",
+   "detail": "What the property is: `safeMarks` as a whole, including its ban on a mark from `Confirmed` or `Failed`, a conjunct of row `model-i2` (the conjunct whole; its part on `Confirmed` and `Failed` has no source). Auditor 1: accept with `machines.rs` line 46 and `DECISIONS.md` lines 950 to 951 added. Auditor 2: hypothesis for the part on `Confirmed` and `Failed`. The arbiter excluded this conjunct. Left out of the rows by the working assumption of the campaign's lead, which the campaign's final report lists: no sentence written before the enrollment states it in its own words. A row gains the conjunct only at a new freeze of the ledger, by a ruling the lead records."
+  },
+  {
+   "property": "`withinStore`, that no worker holds a token above the stored token (row model-i6)",
+   "reason": "hypothesis",
+   "detail": "What the property is: `withinStore`, that no worker holds a token above the stored token, a conjunct of row `model-i6` (no worker holds a token above the stored one). Auditor 1: accept, as stated by two clauses of invariant 6 together. Auditor 2: hypothesis. The arbiter excluded the conjunct and its control. Left out of the rows by the working assumption of the campaign's lead, which the campaign's final report lists: no sentence written before the enrollment states it in its own words. A row gains the conjunct only at a new freeze of the ledger, by a ruling the lead records."
+  }
+ ]
+}

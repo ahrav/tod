@@ -1,0 +1,24 @@
+{
+  "maps": [
+    {"kind": "hunt ledger", "files": ["formal/ledger.json"]},
+    {"kind": "Verus inventory", "files": ["**/verus/inventory.json"]},
+    {"kind": "model links", "files": ["**/models/links.json", "**/model-links.json"]},
+    {"kind": "model links", "files": ["verification/conformance/*.json"]},
+    {"kind": "Kani proof list", "files": ["**/kani/expected.json", "**/kani/harnesses.json", "**/kani/subjects.json"]},
+    {"kind": "Kani harness", "files": ["**/*.rs"], "holds": "#\\[(cfg_attr\\(kani, *)?kani::proof", "listed_in": ["**/kani/subjects.json"]},
+    {"kind": "Verus proof", "files": ["**/*.rs"], "holds": "^[[:space:]]*verus! *\\{"},
+    {"kind": "Stateright model", "files": ["**/*.rs"], "holds": "stateright::"},
+    {"kind": "TLA+ module", "files": ["**/*.tla"]},
+    {"kind": "Quint model", "files": ["**/*.qnt"]}
+  ],
+  "records": [
+    {"kind": "statement ledger", "files": ["verification/ledger.json"]},
+    {"kind": "verification record", "files": ["verification/**", "formal/**"]},
+    {"kind": "model record", "files": ["tla/**", "quint/**"]},
+    {"kind": "digest record", "files": ["verification/digests.json"]}
+  ],
+  "tools": [
+    {"kind": "judge", "files": ["verification/judges/**"], "judges": ["statement ledger"]},
+    {"kind": "formal runner", "files": ["crates/xtask/**", ".cargo/config.toml"], "judges": ["Kani harness", "Kani proof list", "Quint model", "model links", "digest record"]}
+  ]
+}

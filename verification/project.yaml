@@ -1,0 +1,40 @@
+# Enrollment contract of Tod's first formal enrollment: invariants 2, 3 and 6 of the M0 contract.
+system: tod
+scope:
+  - crates/tod-core/src/machines.rs, the functions wait and operation
+  - crates/tod-core/src/records/operation.rs, the function OperationId::encode
+  - crates/tod-core/src/records/values.rs, the functions FencingToken::passes and FencingToken::successor
+  - quint/tod_kernel.qnt, a model of the kernel's verbs on one task, one wait and one operation
+  - the replay of that model's traces against those functions and machines::task
+out_of_scope:
+  - the kernel's verbs and their own guards
+  - the record store adapters, the destination and every other port
+  - invariants 1, 4, 5 and 7 to 10
+  - liveness
+fault_model:
+  - the harnesses state pure functions and take no fault
+  - the model takes two workers, one kill, a takeover, a lease expiry at any step, a lost response, a dropped request, a refused send and two readers of one stored version
+  - a commit tests its guards and applies its puts as one step
+tools:
+  - kani 0.68.0
+  - cbmc 6.11.0
+  - quint 0.35.0
+  - apalache 0.63.0
+  - quint-evaluator 0.8.0
+trusted_base:
+  - Kani 0.68.0, CBMC 6.11.0 and the solver Kani selects
+  - Quint 0.35.0, its translation to TLA+ through Apalache 0.63.0, and the TLC of that distribution on Java 21
+  - the Quint Rust evaluator v0.8.0, which draws the link's traces
+  - the Rust compiler that builds the shipped crates, and the toolchain Kani builds with
+  - BLAKE3 gives different digests for different inputs
+  - the runner under crates/xtask and the launcher under verification/judges, with their reading of tool output
+  - the link's driver, which holds its own copy of the rules that choose an outcome's target
+  - the statement texts in verification/ledger.json and verification/statements.md
+  - the model, whose commits are single steps; no row links the kernel's verbs or a store to it
+frozen_paths:
+  - verification/ledger.json
+  - verification/statements.md
+  - verification/project.yaml
+  - verification/findings-policy.md
+  - verification/judges/
+freeze: the lead's approval of the specification, then the first commit of the first ticket

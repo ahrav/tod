@@ -1,5 +1,6 @@
-//! The checks live in `tests/` because their literals would violate C6 in `src/`. `mod records` puts them
-//! under the filter `records::`.
+//! The source-scan checks live in `tests/` because their literals would violate C6 in `src/`. `mod records` puts
+//! them under the filter `records::`. The `IdTextError` message test lives in `tests/` because
+//! `verification/digests.json` holds the hash of `src/records/ids.rs`.
 
 mod records {
     use std::path::{Path, PathBuf};
@@ -21,7 +22,9 @@ mod records {
     const DAY_ONE_FIELDS: [(&str, &str); 9] = [
         (
             "Scope",
-            "id: ScopeId; parent: Option<ScopeId>; goal_version: GoalVersion; authority: Authority; budget: Budget",
+            "id: ScopeId; parent: Option<ScopeId>; goal_version: GoalVersion; authority: Authority; budget: Budget; \
+             name: ScopeName; aliases: AliasSet; purpose: Option<Purpose>; state: ScopeState; \
+             paused_at: Option<Timestamp>",
         ),
         (
             "Event",
@@ -32,7 +35,8 @@ mod records {
         (
             "Task",
             "id: TaskId; parent_task: Option<TaskId>; serves: Serves; lease_holder: Option<WorkerId>; \
-             fencing_token: FencingToken; state: TaskState; lease_expires_at: Option<Timestamp>",
+             fencing_token: FencingToken; state: TaskState; lease_expires_at: Option<Timestamp>; \
+             exposed: bool; read_private: bool; woken: bool; grants_since_step: u32",
         ),
         (
             "Wait",
@@ -62,6 +66,15 @@ mod records {
             "Claim",
             "id: ClaimId; subject: SubjectId; statement: Statement; origin_run: RunId; \
              evidence: Vec<EvidenceRef>; untrusted_origin: bool; state: ClaimState",
+        ),
+    ];
+
+    const LATER_FIELDS: [(&str, &str); 2] = [
+        ("Event", "delivered_by: DeliveredBy"),
+        (
+            "TraceEntry",
+            "trace: Option<TraceId>; cause: Cause; inputs: Vec<Key>; started_at: Option<Timestamp>; \
+             ended_at: Option<Timestamp>; component: Option<Component>; outcome: Option<Outcome>",
         ),
     ];
 
@@ -135,12 +148,32 @@ mod records {
             let head = format!("#[derive(Debug, Clone, PartialEq, Eq)]\n{declaration} {{\n");
             let start = source.find(&head).expect("derive line above a plain head") + head.len();
             let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+            let later = LATER_FIELDS
+                .iter()
+                .filter(|(of, _)| *of == name)
+                .flat_map(|(_, fields)| fields.split("; "));
             let expected: Vec<String> = own
                 .split("; ")
                 .chain(common.split("; "))
+                .chain(later)
                 .map(|field| format!("    pub {field},"))
                 .collect();
             assert_eq!(body.lines().collect::<Vec<_>>(), expected, "{name}");
         }
+        let named = LATER_FIELDS.map(|(name, _)| name);
+        assert!(
+            named
+                .iter()
+                .all(|name| DAY_ONE_FIELDS.iter().any(|(day_one, _)| day_one == name)),
+            "each record with fields behind schema_version is a day-one record"
+        );
+    }
+
+    #[test]
+    fn an_id_errors_text_states_the_form_of_an_id() {
+        assert_eq!(
+            tod_core::records::IdTextError.to_string(),
+            "an id's text is 32 lowercase hexadecimal digits"
+        );
     }
 }

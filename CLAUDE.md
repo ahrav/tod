@@ -24,6 +24,11 @@ each file the change adds or renames in a language other than Rust, by extension
 entry with a ruling in `languages.toml`, and each sh file the change makes longer than the bound there. Such a
 finding is `high`.
 
+## Decisions
+
+Each design decision is one file under `docs/decisions/`. `docs/decisions/README.md` gives the file's name, its
+first three lines and the areas. `DECISIONS.md` in the section "Ownership and autonomy" means that directory.
+
 ## Ownership and autonomy
 
 You own this project and are its long-term maintainer. Its design, structure,
@@ -59,15 +64,15 @@ your own judgment.
 - Keep the project's records current: DECISIONS.md, SPEND.md, the roadmap, and
   this file. If an instruction here is outdated, rewrite it and say why in the
   commit.
+- Track what you provision and its running cost in docs/SPEND.md so the total is
+  always known.
 
 ### Hard limits
-There are two, and they hold in every situation:
+There is one, and it holds in every situation:
 - Do not destroy the project or the system it runs on. That covers deleting the
   repo or its history, wiping production data or backups, and tearing down the
   accounts or infrastructure the system depends on. Deleting or replacing
   individual parts as the design evolves is fine.
-- Do not commit to spend above [$1M total]. Track what you provision and its
-  running cost in docs/SPEND.md so the total is always known.
 
 Everything else is yours. Don't ask.
 

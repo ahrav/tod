@@ -1,0 +1,23 @@
+tod-sim: case sim::i4::a_size_refusal_rests_on_one_state_of_the_chain failed at seed 134
+failure: unclassified-error: TooLarge
+words: duplicate,reorder,skew
+digest: 4335fc813ca550051c14a24cf483e475b2abbda4d60dfb7d1efabab29b71915f
+the last 16 of 1196 decisions, oldest first:
+  #1180 kind=274 slot=1 call=146 value=22
+  #1181 kind=272 slot=1 call=147 value=14
+  #1182 kind=273 slot=1 call=147 value=23
+  #1183 kind=274 slot=1 call=147 value=562949953421313
+  #1184 kind=272 slot=1 call=148 value=28
+  #1185 kind=273 slot=1 call=148 value=58
+  #1186 kind=274 slot=1 call=148 value=39
+  #1187 kind=272 slot=1 call=149 value=43
+  #1188 kind=273 slot=1 call=149 value=59
+  #1189 kind=274 slot=1 call=149 value=33
+  #1190 kind=272 slot=1 call=150 value=13
+  #1191 kind=273 slot=1 call=150 value=562949953421313
+  #1192 kind=274 slot=1 call=150 value=0
+  #1193 kind=272 slot=1 call=151 value=20
+  #1194 kind=273 slot=1 call=151 value=49
+  #1195 kind=274 slot=1 call=151 value=26
+replay: TOD_SEED=134 cargo test -p tod-sim -- sim::i4::a_size_refusal_rests_on_one_state_of_the_chain --exact
+replay: cargo run --release --locked --bin tod-sim -- --seed 134 --case sim::i4::a_size_refusal_rests_on_one_state_of_the_chain
