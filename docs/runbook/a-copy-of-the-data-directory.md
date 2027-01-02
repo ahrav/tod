@@ -90,7 +90,8 @@ step 1 again. Where neither reads so, stop.
 
 Finish the flush ahead of point 3. Where the flush ended in an error, was cut or was not read, record the copy as
 discarded (point 5) and stop, as step 3 says: no later flush, read back or start makes up for it. A later try is a new
-copy with a new `at`.
+copy with a new `at`. Behind a failed write-back the first flush ended so in 6 of 6 runs, and the next copy's passed
+(`docs/decisions/749-what-an-answer-202-is-worth-where-the-host-loses-its-power.md`).
 
 "A copy of a spool directory carries `spool.lock` or a new empty file of that name."
 (`docs/decisions/161-an-opener-holds-spool-lock-for-the-length-of-open.md`). The command copies `spool/spool.lock` where
@@ -142,6 +143,10 @@ a fed root. "Set the names" of the first procedure says what to do where the she
   it does not say that the directory was sound.
 - **Status 1,** with a line `Only in ...` or `Files ... differ`: record the copy as discarded (point 5), set a new `at`,
   write it down, and take points 1 and 2 again.
+  Behind a failed write-back, an I/O error in the unit's journal, the file that failed can differ again in each new copy: the
+  kernel's cache holds bytes that the volume does not, and a copy by shared blocks holds the volume's. Then, with root's
+  rights, say `sync && echo 1 > /proc/sys/vm/drop_caches` once and read back again. At status 0 the copy holds what the
+  volume holds: in the runs of decision file 749 each post that was answered 202. At a line that stays, lay no such copy and stop.
 - **Any other end,** or a word or a start that ran between the copy and this command: stop, and keep the copy. Behind
   the first word that opens the stores this command tells nothing of it: it then ended at status 1 on a copy that had read
   status 0 (played).
