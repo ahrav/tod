@@ -94,6 +94,8 @@ impl Unit<'_> {
         property(&format!("RuntimeMaxSec={}ms", self.run_max_ms));
         property("KillSignal=SIGKILL");
         property(&format!("MemoryMax={MEMORY_MAX}"));
+        // Behind a kill at `MemoryMax` the unit's other processes run on, so the command can say how its program ended.
+        property("OOMPolicy=continue");
         property(&format!("TasksMax={TASKS_MAX}"));
         property("LimitCORE=0");
         words.push("--".into());

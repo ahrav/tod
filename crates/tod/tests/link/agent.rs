@@ -376,8 +376,7 @@ pub fn judge_descriptors(report: &Report, held: &[u32], fifo: &Path) {
     let (listing, fifo) = (format!("/proc/{}/fd", report.pid), shown(fifo));
     for (number, target) in &report.descriptors {
         let expected = match number {
-            0 | 9 => target.starts_with("pipe:"),
-            1 | 2 => target == "/dev/null",
+            0 | 1 | 2 | 9 => target.starts_with("pipe:"),
             _ => held.contains(number) || *target == fifo || *target == listing,
         };
         assert!(expected, "descriptor {number} of the program is {target}");

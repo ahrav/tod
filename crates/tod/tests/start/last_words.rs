@@ -1,0 +1,221 @@
+use std::os::unix::fs::PermissionsExt;
+
+use tod::cli::Inputs;
+use tod::peer::{LinkProcess, host};
+
+use super::*;
+
+const CANARY: &[u8] = b"canary-745";
+const KEPT: usize = 2_048;
+const OLDER: &[u8] = b"an older session's";
+
+struct Failing(Sessions);
+
+impl Failing {
+    fn new(name: &str, acts: &[Act]) -> Self {
+        let sessions = Sessions::new(name, acts);
+        fs::write(file(&sessions), bundled().1.into_bytes()).expect("the inputs file");
+        let dir = sessions.settings.sessions.with_file_name("errors");
+        fs::create_dir(dir).expect("the directory of the error streams");
+        Self(sessions)
+    }
+
+    fn beside(&self, name: &str) -> PathBuf {
+        self.0.settings.sessions.with_file_name(name)
+    }
+
+    fn says(&self, word: &str) {
+        let mut peer = arm(&self.0);
+        assert_eq!(asked(&mut peer), Some(RunRequest::WakeContext));
+        reply(&mut peer, &RunReply::WakeContext(bundled().0));
+        assert!(matches!(asked(&mut peer), Some(RunRequest::Read(_))));
+        reply(&mut peer, &RunReply::Refused(RunRefusal::Denied));
+        assert_eq!(asked(&mut peer), None, "no step");
+        assert_eq!(ended(peer), (Some(1), line(task(), word)));
+    }
+
+    /// `script` reads the path `word` as `$0`.
+    fn runs(&mut self, script: &str, word: &Path, says: &str) {
+        let word = word.to_str().expect("a UTF-8 path");
+        self.0.settings.program = ["/bin/sh", "-c", script, word].map(str::to_owned).into();
+        self.says(says);
+    }
+
+    fn kept(&self) -> Option<Vec<u8>> {
+        fs::read(errors(&self.0)).ok()
+    }
+}
+
+/// Findings 617 and 619: each of these ends gave the one line `failed`.
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn the_line_of_a_failed_session_says_how_its_program_ended() {
+    guarded("the built peer", || {
+        let mut failing = Failing::new("words-ends", &[]);
+        let none = Path::new("/");
+        for status in [3; 100].into_iter().chain([4]) {
+            let says = format!("failed program=exit-{status}");
+            failing.runs(&format!("exit {status}"), none, &says);
+        }
+        // The program's output stays open until the program is a zombie, so the link's look finds it ended.
+        let killed =
+            "read -r ask; (until grep -q '^State:.Z' /proc/$$/status; do :; done) & kill -9 $$";
+        failing.runs(killed, none, "failed program=signal-9");
+        let stays = "echo a line of plain text; exec sleep 600";
+        failing.runs(stays, none, "failed program=killed");
+        failing.0.finish();
+    });
+}
+
+/// Finding 620: the last words of a program stood nowhere.
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn the_last_2048_bytes_of_the_error_stream_take_the_place_of_the_task_s_older_file() {
+    guarded("the built peer", || {
+        let mut failing = Failing::new("words-file", &[Act::End("max_tokens".to_owned())]);
+        let (file, spoken) = (errors(&failing.0), failing.beside("spoken"));
+        fs::write(&file, OLDER).expect("the older file");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("its mode");
+        let older = File::open(&file).expect("the older file");
+        failing.says("max_tokens");
+        assert_eq!(failing.kept().as_deref(), Some(OLDER));
+        let mut bytes: Vec<u8> = (0..=u8::MAX).cycle().take(5_000).collect();
+        let cut = bytes.len() - KEPT;
+        bytes[cut - 5..][..CANARY.len()].copy_from_slice(CANARY);
+        fs::write(&spoken, &bytes).expect("the program's words");
+        let (speaks, ended) = ("cat \"$0\" >&2; exit 3", "failed program=exit-3");
+        failing.runs(speaks, &spoken, ended);
+        assert_eq!(failing.kept().as_deref(), Some(&bytes[cut..]));
+        let mode = fs::metadata(&file).expect("the file").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let older = std::io::read_to_string(older).expect("the older file reads");
+        assert_eq!(older.as_bytes(), OLDER, "the words stand in a new file");
+        failing.runs("exit 3", &spoken, ended);
+        assert!(!file.exists(), "no file of an earlier session");
+        fs::create_dir(&file).expect("a directory in the file's place");
+        failing.runs(speaks, &spoken, ended);
+        assert!(file.is_dir(), "a failed write changes nothing else");
+        failing.0.finish();
+    });
+}
+
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_full_pipe_stops_no_program_and_a_process_left_behind_holds_no_link() {
+    guarded("the built peer", || {
+        let mut failing = Failing::new("words-stays", &[]);
+        let (spoken, gate) = (failing.beside("spoken"), failing.beside("gate"));
+        // A pipe of 16 pages of 64 KiB holds 1,048,576 bytes.
+        let bytes: Vec<u8> = (0..=250).cycle().take(2_000_000).collect();
+        fs::write(&spoken, &bytes).expect("the program's words");
+        let ended = "failed program=exit-3";
+        failing.runs("cat \"$0\" >&2; echo >wrote; exit 3", &spoken, ended);
+        let place = failing.0.settings.working.join(task().to_string());
+        assert!(place.join("wrote").exists(), "the program went on");
+        let last = Some(&bytes[bytes.len() - KEPT..]);
+        assert_eq!(failing.kept().as_deref(), last);
+        let made = Command::new("mkfifo").arg(&gate).status();
+        assert!(made.expect("the program mkfifo").success());
+        let silent = "echo last >&2; cat \"$0\" </dev/null >/dev/null & exit 3";
+        failing.runs(silent, &gate, ended);
+        let released = File::options().write(true).open(&gate);
+        drop(released.expect("the process left behind"));
+        // The process left behind has written ahead of the program's end, and it writes until the link's exit closes the
+        // pipe.
+        let writes = "while echo y; do echo >spoke; done </dev/null >&2 & until test -e spoke; do :; done; exit 3";
+        failing.runs(writes, &gate, ended);
+        assert!(failing.kept().is_some_and(|kept| kept.starts_with(b"y\n")));
+        failing.0.finish();
+    });
+}
+
+/// A link that stands at the file's name is replaced and never followed.
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_link_at_the_file_s_name_is_never_followed() {
+    let mut failing = Failing::new("words-link", &[]);
+    let other = failing.beside("other");
+    std::os::unix::fs::symlink(&other, errors(&failing.0)).expect("a link");
+    failing.runs("echo last >&2; exit 3", &other, "failed program=exit-3");
+    assert!(!other.exists(), "the words stand behind the link");
+    failing.0.finish();
+}
+
+/// The image of the peer's link is a script that writes the frames of `<image>.frames` and ends by `<image>.end`.
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file() {
+    let name = "triage_arm::last_words::a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file";
+    if let Some((role, _)) = support::role() {
+        if role == "full" {
+            let (rlim_cur, rlim_max) = (1_000, 1_000);
+            let most = libc::rlimit { rlim_cur, rlim_max };
+            // SAFETY: `signal` takes the system's own ignoring action.
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+            // SAFETY: `setrlimit` reads `most` alone.
+            let set = unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const most) };
+            assert_eq!(set, 0, "a write past 1,000 bytes of a file fails");
+        } else if role == "unwaited" {
+            // SAFETY: `signal` takes the system's own ignoring action, under which `wait` finds no child.
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        }
+        let root = std::env::current_dir().expect("the case's root");
+        let (image, words) = (root.join("link"), Vec::new());
+        let inputs = Inputs {
+            file: root.join("inputs"),
+            task: task(),
+            errors: Some(root.join("errors")),
+        };
+        let ended = host::run(LinkProcess { image, words }, None, Some(inputs), true);
+        eprintln!("{}", ended.line().expect("an ending with no step"));
+        exit(0);
+    }
+    let case = Case::new("words-frame");
+    let at = |name: &str| case.root().join(name);
+    fs::write(at("inputs"), bundled().1.into_bytes()).expect("the inputs file");
+    let script = "#!/bin/sh\ncat \"$0.frames\"\n. \"$0.end\"\n";
+    fs::write(at("link"), script).expect("the link's script");
+    fs::set_permissions(at("link"), fs::Permissions::from_mode(0o700)).expect("its mode");
+    let replies = [
+        RunReply::WakeContext(bundled().0),
+        RunReply::Refused(RunRefusal::Denied),
+    ];
+    let replies = replies.map(|reply| wire::reply_frame(&reply).expect("the reply encodes"));
+    fs::write(at("replies"), replies.concat()).expect("the peer's input");
+    let frame = |kind: u8, words: &[u8]| {
+        let length = u32::try_from(5 + words.len()).expect("a length of 32 bits");
+        [&[5], &length.to_le_bytes()[..], &[kind, 3, 0, 0, 0], words].concat()
+    };
+    let (trailed, stopped) = (
+        [&frame(0, CANARY)[..], b"x"].concat(),
+        b"\x02\x01\0\0\0\x02",
+    );
+    let (stays, exited) = (Some(OLDER), "failed program=exit-3");
+    let short = frame(0, CANARY)[..12].to_vec();
+    for (role, frames, end, word, file) in [
+        ("peer", frame(0, &[7; KEPT + 1]), "exit", "frame", stays),
+        ("peer", frame(3, CANARY), "exit", "frame", stays),
+        ("peer", trailed, "exit", "frame", stays),
+        ("peer", vec![5], "exit", "frame", stays),
+        ("peer", short, "exit", "frame", stays),
+        ("peer", frame(0, CANARY), "exit 1", "frame", stays),
+        ("peer", frame(0, CANARY), "kill -9 $$", "frame", stays),
+        ("unwaited", frame(0, CANARY), "exit", "frame", stays),
+        // The status of a link decides nothing behind a frame of another kind.
+        ("peer", stopped.to_vec(), "exit 1", "max_tokens", stays),
+        ("peer", frame(0, CANARY), "exit", exited, Some(CANARY)),
+        ("full", frame(0, &[7; KEPT]), "exit", exited, None),
+    ] {
+        fs::write(at("link.frames"), frames).expect("the link's frames");
+        fs::write(at("link.end"), end).expect("the link's end");
+        fs::write(at("errors"), OLDER).expect("the older file");
+        let mut peer = support::rerun(name, role, case.root(), &[]);
+        peer.stdin(File::open(at("replies")).expect("the peer's input"));
+        let ran = guarded("the peer", move || peer.stdout(Stdio::null()).output());
+        let errors = String::from_utf8(ran.expect("the peer's exit").stderr);
+        assert_eq!(errors.expect("a text"), line(task(), word), "{end}");
+        assert_eq!(fs::read(at("errors")).ok().as_deref(), file, "{word} {end}");
+        assert_eq!(at("errors").exists(), file.is_some(), "{role} {end}");
+    }
+    case.finish();
+}
