@@ -362,7 +362,7 @@ fn served(
     let policy = wired.agent.map(|made| {
         (ports.model_access, runner) = (made.model_access, made.runner);
         (made.on_ready)(host.wake.clone());
-        (made.policy, Some((made.room, made.on_excess)))
+        (made.policy, Some(made.room))
     });
     let sources = args.projects.iter().map(projects::Project::source);
     let mut stepper = match Stepper::for_projects(ports.clone(), runner, policy, sources.collect())

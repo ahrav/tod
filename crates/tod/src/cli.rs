@@ -7,6 +7,7 @@ use tod_core::records::{TaskId, Timestamp};
 use crate::drill::{DESTINATION, Drill};
 use crate::load::Load;
 use crate::triage::projects::{named, worded};
+use crate::triage::route::Source;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
@@ -74,11 +75,13 @@ pub struct Inputs {
     pub errors: Option<PathBuf>,
 }
 
+/// `ResumeProject` holds the `<owner>/<name>` of a stored project, or `triage` for the triage root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Status { root: PathBuf },
     Pause { root: PathBuf },
     Resume { root: PathBuf },
+    ResumeProject(PathBuf, String),
     Cancel { root: PathBuf, task: TaskId },
 }
 
@@ -89,6 +92,7 @@ impl Command {
             Self::Status { root }
             | Self::Pause { root }
             | Self::Resume { root }
+            | Self::ResumeProject(root, _)
             | Self::Cancel { root, .. } => root,
         }
     }
@@ -98,7 +102,7 @@ impl Command {
         match self {
             Self::Status { .. } => "status",
             Self::Pause { .. } => "pause",
-            Self::Resume { .. } => "resume",
+            Self::Resume { .. } | Self::ResumeProject(..) => "resume",
             Self::Cancel { .. } => "cancel",
         }
     }
@@ -358,14 +362,22 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
 /// # Errors
 ///
 /// `parse` returns `Usage` for a missing or extra argument, an unknown command word, or an invalid `TaskId`.
+/// `resume` takes a name behind the root, which `USAGE` does not show.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Usage> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().fuse();
     let word = args.next().ok_or(Usage)?;
     let root = PathBuf::from(args.next().ok_or(Usage)?);
     let command = match word.to_str().ok_or(Usage)? {
         "status" => Command::Status { root },
         "pause" => Command::Pause { root },
-        "resume" => Command::Resume { root },
+        "resume" => match args.next() {
+            None => Command::Resume { root },
+            Some(name) => {
+                let own = |name: &&str| named(name) || *name == Source::Triage.name();
+                let name = name.to_str().filter(own).ok_or(Usage)?;
+                Command::ResumeProject(root, name.to_owned())
+            }
+        },
         "cancel" => {
             let id = args.next().ok_or(Usage)?;
             let task = id.to_str().ok_or(Usage)?.parse().map_err(|_| Usage)?;
@@ -879,6 +891,20 @@ mod tests {
         ];
         for (line, command) in cases {
             assert_eq!(parse(line), Ok(command));
+        }
+    }
+
+    #[test]
+    fn the_word_resume_takes_a_project_s_name_or_triage_and_no_other_word() {
+        for name in ["acme/alpha", "triage"] {
+            let command = Command::ResumeProject("r".into(), name.to_owned());
+            assert_eq!(parse(args(&["resume", "r", name])), Ok(command), "{name}");
+            assert_eq!(parse(args(&["pause", "r", name])), Err(Usage), "{name}");
+        }
+        for name in ",intake,acme,acme/,acme/alpha x,acme/alpha/x".split(',') {
+            let line = args(&["resume", "r"]).into_iter();
+            let line = line.chain(name.split(' ').map(OsString::from));
+            assert_eq!(parse(line), Err(Usage), "{name:?}");
         }
     }
 

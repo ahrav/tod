@@ -6,12 +6,17 @@ use std::sync::{Arc, Mutex};
 use support::{Hooked, Rig, START, arrival, locked, wait_on};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
-use tod_core::ports::model_access::{ModelError, ModelFault, ModelRecovery};
-use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
+use tod_core::ports::model_access::{
+    InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery,
+    ModelRequest, ProviderRequest, Submitted, Usage,
+};
+use tod_core::ports::record_store::{
+    Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
+};
 use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::records::{
-    Budget, CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Key, ModelVersion,
-    PayloadRef, RunId, ScopeId, TaskId, Timestamp, WaitState,
+    Budget, CompartmentId, ContentHash, CorrelationId, Cost, EvidenceRef, InstructionVersion, Key,
+    ModelVersion, PayloadRef, RunId, Scope, ScopeId, TaskId, Timestamp, WaitState,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{Manifest, TraceError, TraceLabel, run_entry_id};
@@ -51,6 +56,8 @@ struct Blobs {
     refused: Mutex<Option<ContentHash>>,
     harmed: Mutex<Option<(ContentHash, Harm)>>,
     lasting: Mutex<bool>,
+    /// The last entry is for the next `put`, and `true` refuses it.
+    unput: Mutex<Vec<bool>>,
 }
 
 impl Blobs {
@@ -61,6 +68,7 @@ impl Blobs {
             refused: Mutex::default(),
             harmed: Mutex::default(),
             lasting: Mutex::default(),
+            unput: Mutex::default(),
         })
     }
 
@@ -104,6 +112,9 @@ impl BlobStore for Blobs {
     fn put(&self, home: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
         let hash = ContentHash::of(bytes);
         locked(&self.calls).push(BlobCall::Put(hash));
+        if locked(&self.unput).pop() == Some(true) {
+            return Err(PortError::new(PortErrorKind::Refused, "an armed refusal"));
+        }
         self.refuse(&[hash])?;
         let stored = self.inner.put(home, bytes)?;
         self.mend(&[stored]);
@@ -144,6 +155,33 @@ impl BlobStore for Blobs {
     }
 }
 
+type Answered = Result<ModelAnswer, ModelError>;
+
+/// The stand-in, which bills every answer at one price of its own.
+struct Billed(Arc<InMemoryModelAccess>, Cost);
+
+impl ModelAccess for Billed {
+    fn submit(&self, id: CorrelationId, request: &[u8]) -> Result<Submitted, PortError> {
+        self.0.submit(id, request)
+    }
+
+    fn quote(&self, model: &ModelVersion, len: u64, max_output: u32) -> Cost {
+        self.0.quote(model, len, max_output)
+    }
+
+    fn billed(&self, _: Usage) -> Option<Cost> {
+        Some(self.1)
+    }
+
+    fn call(&self, id: CorrelationId, asked: &ModelRequest<'_>) -> Answered {
+        self.0.call(id, asked)
+    }
+
+    fn forward(&self, id: CorrelationId, asked: &ProviderRequest<'_>) -> Answered {
+        self.0.forward(id, asked)
+    }
+}
+
 struct Relay {
     rig: Rig,
     store: Arc<Hooked>,
@@ -169,6 +207,11 @@ fn asks(call: usize) -> RunRequest {
 
 impl Relay {
     fn new(requests: Vec<RunRequest>) -> Self {
+        Self::billing(requests, None)
+    }
+
+    /// With `billed` the port bills each answer at that price.
+    fn billing(requests: Vec<RunRequest>, billed: Option<u64>) -> Self {
         let rig = Rig::new();
         let Record::Scope(mut scope) = rig.row(&Key::Scope(rig.scope)).into_record() else {
             panic!("a scope row")
@@ -184,6 +227,10 @@ impl Relay {
         let blobs = Blobs::over(ports.blob_store.clone());
         ports.record_store = store.clone();
         ports.blob_store = blobs.clone();
+        if let Some(price) = billed {
+            let model = rig.ports.model_access().clone();
+            ports.model_access = Arc::new(Billed(model, Cost::from_billionths(price)));
+        }
         let runner = Arc::new(InMemoryRunner::default());
         runner.on_submit(Box::new(move |_| {
             Box::new(Asks(requests.clone().into_iter()))
@@ -825,4 +872,152 @@ fn the_next_run_of_a_worker_starts_at_its_first_position_with_nothing_kept() {
     };
     let id = run_entry_id(entry.run, TraceLabel::Request, 0);
     assert_eq!(entry.id, id, "the next run's first position");
+}
+
+impl Relay {
+    fn scope_row(&self, scope: ScopeId) -> Scope {
+        match self.rig.row(&Key::Scope(scope)).into_record() {
+            Record::Scope(scope) => scope,
+            other => panic!("{other:?} under a scope key"),
+        }
+    }
+
+    /// The time and the version of the scope's pause, and the count of its notes.
+    fn pause(&self) -> (Option<u64>, u64, usize) {
+        let own = [Key::Scope(self.rig.scope)];
+        let mut notes = self.rig.observer().scan(RecordKind::Note).unwrap();
+        notes.retain(|row| matches!(row.record(), Record::Note(note) if note.sources == own));
+        let at = self.scope_row(self.rig.scope).paused_at;
+        let version = self.rig.row(&own[0]).version();
+        (at.map(Timestamp::as_millis), version, notes.len())
+    }
+
+    fn set_pause(&self, scope: ScopeId, at: Option<u64>) -> impl FnOnce() + Send + 'static {
+        let mut scope = self.scope_row(scope);
+        scope.paused_at = at.map(Timestamp::from_millis);
+        support::peer_put(&self.rig, Record::Scope(scope))
+    }
+
+    /// Puts the row of `key` again under its next version.
+    fn touch(&self, key: &Key) -> impl FnOnce() + Send + 'static {
+        let (store, key) = (self.rig.worker_store(), key.clone());
+        move || {
+            let row = store.get(&key).unwrap().unwrap();
+            let at = Expect::Version(row.version());
+            let put = Transaction::new().put(row.into_record(), at);
+            store.commit(put).unwrap();
+        }
+    }
+
+    /// Puts `hook` ahead of the commit that `ahead` others precede.
+    fn hook(&self, ahead: usize, hook: impl FnOnce() + Send + 'static) {
+        self.store.before_commit(hook);
+        (0..ahead).for_each(|_| self.store.before_commit(|| {}));
+    }
+}
+
+/// A row: what goes wrong at the commit behind the answer, and then the pause's time, what the scope's version grew by and
+/// the pause's notes. The charge and the pause stand in one commit, and the next call of the run asks nothing.
+#[test]
+fn an_answer_billed_above_its_hold_pauses_its_scope_once_in_each_way_that_its_commit_goes() {
+    const EIGHT: &str = "eight moved spends";
+    type Arrange<'a> = &'a dyn Fn(&Relay);
+    let own = Rig::new().scope;
+    let (scope, spend, len) = (Key::Scope(own), Key::Spend(own), body(0).len() as u64);
+    let moved = |relay: &Relay, key: &Key| relay.hook(2, relay.touch(key));
+    let eight = |relay: &Relay| {
+        (0..7).for_each(|_| relay.hook(0, relay.touch(&spend)));
+        moved(relay, &spend);
+    };
+    let no_reply = |relay: &Relay| relay.store.lose_commit_reply_after(2);
+    let no_answer = |relay: &Relay| *locked(&relay.blobs.unput) = vec![true];
+    let no_text = |relay: &Relay| *locked(&relay.blobs.unput) = vec![true, false];
+    let paused = |relay: &Relay| relay.hook(2, relay.set_pause(own, Some(5)));
+    let rows: [(&str, Arrange<'_>, (u64, u64, usize)); 8] = [
+        ("nothing", &|_| {}, (START, 1, 1)),
+        ("moved scope", &|r| moved(r, &scope), (START, 2, 1)),
+        ("moved spend", &|r| moved(r, &spend), (START, 1, 1)),
+        (EIGHT, &eight, (START, 1, 1)),
+        ("lost reply", &no_reply, (START, 1, 1)),
+        ("unstored answer", &no_answer, (START, 1, 1)),
+        ("unstored text", &no_text, (START, 1, 0)),
+        ("pause ahead", &paused, (5, 1, 0)),
+    ];
+    for (row, arrange, (time, grown, notes)) in rows {
+        let mut relay = Relay::billing((0..3).map(asks).collect(), Some(u64::MAX));
+        assert_eq!(relay.did(), PassKind::Started);
+        let before = relay.pause().1;
+        arrange(&relay);
+        let commits = Arc::new(Mutex::new(Vec::new()));
+        let kept = commits.clone();
+        relay.store.record_commits(move |put| {
+            locked(&kept).push(put.puts().iter().map(|put| put.key()).collect::<Vec<_>>());
+        });
+        let PassKind::Relayed(turn) = relay.did() else {
+            panic!("{row}: no turn")
+        };
+        assert_eq!(turn.refused.is_some(), row == "unstored answer", "{row}");
+        let pause = (Some(time), before + grown, notes);
+        assert_eq!(relay.pause(), pause, "{row}");
+        let settled = (0, 1_000 * len + 128_000);
+        let charged = if row == EIGHT { (1, 0) } else { settled };
+        assert_eq!(relay.spent(), charged, "{row}");
+        let apart = |keys: &&Vec<Key>| keys.contains(&scope) && !keys.contains(&spend);
+        let apart = locked(&commits).iter().filter(apart).count();
+        assert_eq!(apart, usize::from(row == EIGHT), "{row}: one commit");
+        let (refused, blobs) = relay.during(Relay::refused);
+        assert_eq!((refused, blobs), (KernelError::Paused, vec![]), "{row}");
+        assert_eq!((relay.sent(), relay.spent()), ((0, 1), charged), "{row}");
+        relay.set_pause(own, None)();
+        relay.did();
+        let again = (Some(START), pause.1 + 2, notes + 1);
+        assert_eq!(relay.pause(), again, "{row}: the next excess");
+        assert_eq!(relay.sent(), (0, 2), "{row}");
+    }
+}
+
+#[test]
+fn an_answer_billed_at_its_hold_pauses_nothing() {
+    let quote = 1_000 * body(0).len() as u64 + 256_000;
+    let mut relay = Relay::billing((0..2).map(asks).collect(), Some(quote));
+    assert_eq!(relay.did(), PassKind::Started);
+    relay.answered(0);
+    relay.answered(0);
+    assert_eq!((relay.pause().0, relay.pause().2), (None, 0));
+}
+
+/// The pause of the task's scope, and that of the scope above it. The third row's pause commits behind the call's reads.
+#[test]
+fn a_pause_in_the_task_s_chain_refuses_a_call_of_a_run_with_nothing_sent_or_held() {
+    for (above, late) in [(false, false), (true, false), (false, true)] {
+        let mut relay = Relay::new((0..2).map(asks).collect());
+        let (rig, own) = (&relay.rig, relay.rig.scope);
+        let root = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        rig.put(Record::Scope(rig.scope_record(root, None, &[own])));
+        let mut scope = relay.scope_row(own);
+        scope.parent = Some(root);
+        rig.put(Record::Scope(scope));
+        assert_eq!(relay.did(), PassKind::Started);
+        let paused = if above { root } else { own };
+        let pause = relay.set_pause(paused, Some(START));
+        let want = if late {
+            relay.hook(1, pause);
+            KernelError::Contended
+        } else {
+            pause();
+            KernelError::Paused
+        };
+        assert_eq!(relay.refused(), want, "{above} {late}");
+        assert_eq!((relay.sent(), relay.requests()), ((0, 0), vec![]));
+        let spend = relay.rig.observer().get(&Key::Spend(own)).unwrap();
+        assert_eq!(spend.is_some(), late, "{above} {late}");
+        if late {
+            assert_eq!(relay.spent(), (0, 0), "the hold is released");
+            assert_eq!(relay.refused(), KernelError::Paused);
+        } else {
+            relay.set_pause(paused, None)();
+            relay.did();
+            assert_eq!(relay.sent(), (0, 1), "{above}: behind the resume");
+        }
+    }
 }

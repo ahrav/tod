@@ -27,6 +27,8 @@ struct Request {
     command: Word,
     #[serde(default, deserialize_with = "present")]
     task: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    project: Option<String>,
 }
 
 fn present<'de, D: Deserializer<'de>>(task: D) -> Result<Option<String>, D::Error> {
@@ -84,17 +86,18 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
     }
 }
 
-/// `words` returns `None` for a body outside the closed request: `v` 1, `command`, and `task` for `cancel` alone.
+/// `words` returns `None` for a body outside the closed request: `v` 1, `command`, `task` for `cancel` alone, and
+/// `project` for a `resume` that names one.
 fn words(bytes: &[u8], root: &Path) -> Option<Vec<OsString>> {
     let request: Request = super::object(bytes)?;
-    let word = match (request.v, request.command, &request.task) {
-        (1, Word::Cancel, Some(_)) => "cancel",
-        (1, Word::Pause, None) => "pause",
-        (1, Word::Resume, None) => "resume",
-        (1, Word::Status, None) => "status",
+    let word = match (request.v, request.command, &request.task, &request.project) {
+        (1, Word::Cancel, Some(_), None) => "cancel",
+        (1, Word::Pause, None, None) => "pause",
+        (1, Word::Resume, None, _) => "resume",
+        (1, Word::Status, None, None) => "status",
         _ => return None,
     };
     let mut words = vec![OsString::from(word), root.into()];
-    words.extend(request.task.map(OsString::from));
+    words.extend(request.task.or(request.project).map(OsString::from));
     Some(words)
 }

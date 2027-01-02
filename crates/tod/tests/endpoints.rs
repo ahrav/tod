@@ -4045,6 +4045,23 @@ mod held_words_go_through_the_front {
     }
 
     #[test]
+    fn a_resume_with_a_name_goes_through_the_front_as_the_member_project() {
+        let (case, clock) = (Case::new("forward-named"), StoreClock::at(START));
+        settle(&case);
+        let (served, front) = (Served::new(&case, &clock, quiet()), Front::new());
+        let words = ["resume", &case.root().display().to_string(), "acme/alpha"];
+        let (mut sent, given) = (Vec::new(), (named(case.root()), front.client()));
+        let ran = front.ran(&word(&words), given, forwarded(&served, &mut sent));
+        let request = r#"{"v":1,"command":"resume","project":"acme/alpha"}"#;
+        assert_eq!(sent.last().map(String::as_str), Some(request));
+        let none = "tod resume: the root holds no project of that name\n".to_owned();
+        assert_eq!(ran, (Exit::Failed, String::new(), none), "no triage root");
+        front.finish();
+        served.close();
+        case.finish();
+    }
+
+    #[test]
     fn a_denied_caller_runs_nothing() {
         let case = Case::new("forward-denied");
         let clock = StoreClock::at(START);

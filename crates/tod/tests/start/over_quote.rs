@@ -1,13 +1,14 @@
-use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 
+use tod::operator::Exit;
 use tod::serve::agent::{FRAMING, MAX_OUTPUT, Values};
-use tod_core::ports::model_access::ModelFault;
+use tod::serve::stop::Stop;
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    AlertKind, Authority, Budget, CompartmentId, ContentHash, Cost, ModelVersion, PayloadRef,
-    RunId, Scope, ScopeId, Serves, TaskId, WorkerId,
+    AliasSet, Authority, Budget, CompartmentId, ContentHash, Cost, ModelVersion, PayloadRef, RunId,
+    Scope, ScopeId, Serves, TaskId, WorkerId,
 };
-use tod_core::verbs::{LEASE_TERM_MS, ModelOutcome, ModelPolicy, ProviderPolicy};
+use tod_core::verbs::{LEASE_TERM_MS, ModelOutcome, ProviderPolicy, REST_TERMS};
 use tod_kernel::{DenialKind, Kernel, KernelError};
 use tod_model_cli::{Ending, Exchange, ModelCli};
 
@@ -31,7 +32,7 @@ fn answers(client: &Client, from: &str, to: &str) {
 }
 
 type Inside = Option<Box<dyn FnOnce() + Send>>;
-type Call = Box<dyn FnOnce(bool) -> Result<ModelOutcome, KernelError> + Send>;
+type Call = Box<dyn FnOnce() -> Result<ModelOutcome, KernelError> + Send>;
 
 /// The first attempt runs the hook inside its send.
 #[derive(Clone, Default)]
@@ -49,7 +50,7 @@ impl tod_model_cli::Client for Hooked {
     }
 }
 
-/// The calls of two kernels under one scope at `cap`, each in a begun run: `provider_call`, or `model_call` with `false`.
+/// The provider calls of two kernels under one scope at `cap`, each in a begun run.
 fn calls(ports: &Ports, cap: u64) -> [Call; 2] {
     let at = Timestamp::from_millis(0);
     let id = ScopeId::mint(at, 1).expect("an id");
@@ -67,16 +68,13 @@ fn calls(ports: &Ports, cap: u64) -> [Call; 2] {
         kernel.begin_run(&lease, run, &[]).expect("a begun run");
         let (body, limit) = (BODY.as_bytes(), Cost::from_billionths(u64::MAX));
         let model = ModelVersion::new(configured::MODEL).expect("a model");
-        let policy = ProviderPolicy::new(model.clone(), agent::version(b"", 0), MAX_OUTPUT);
-        let prompted = ModelPolicy::new(model, agent::version(b"", 0), Vec::new(), MAX_OUTPUT);
-        Box::new(move |forwards| match forwards {
-            true => kernel.provider_call(&lease, run, &policy, body, limit),
-            false => kernel.model_call(&lease, run, &prompted, body, limit),
-        })
+        let policy = ProviderPolicy::new(model, agent::version(b"", 0), MAX_OUTPUT);
+        Box::new(move || kernel.provider_call(&lease, run, &policy, body, limit))
     })
 }
 
-/// The settled sum and the count of holds of the one spend row, the entries that hold `answer`, and the notes of a pause.
+/// The settled sum and the count of holds of the one spend row, the entries that hold `answer`, and the notes of a pause
+/// of that row's scope.
 fn stands(records: &dyn RecordStore, answer: &str) -> (u64, [usize; 3]) {
     let rows = support::rows(records, RecordKind::Spend);
     let [Record::Spend(spend)] = &rows[..] else {
@@ -85,8 +83,10 @@ fn stands(records: &dyn RecordStore, answer: &str) -> (u64, [usize; 3]) {
     let answer = PayloadRef::Stored(ContentHash::of(answer.as_bytes()));
     let mut entries = support::rows(records, RecordKind::TraceEntry);
     entries.retain(|row| matches!(row, Record::TraceEntry(entry) if entry.payload_ref == answer));
-    let notes = crate::intake_paths::alerts(records, AlertKind::Pause).len();
-    let counts = [spend.holds.len(), entries.len(), notes];
+    let mut notes = support::rows(records, RecordKind::Note);
+    let own = [Key::Scope(spend.scope)];
+    notes.retain(|row| matches!(row, Record::Note(note) if note.sources == own));
+    let counts = [spend.holds.len(), entries.len(), notes.len()];
     (spend.settled.billionths(), counts)
 }
 
@@ -106,9 +106,9 @@ fn overlapping_calls_at_a_cap_admit_one_and_its_price_stays_under_the_cap() {
     let cap = 2 * quote(2);
     let [first, second] = calls(&ports, cap);
     let (send, inner) = mpsc::channel();
-    let inside = move || send.send(second(true).map(drop)).expect("the case goes on");
+    let inside = move || send.send(second().map(drop)).expect("the case goes on");
     *client.0.lock().expect("the hook") = Some(Box::new(inside));
-    let outcomes = [first(true).map(drop), inner.recv().expect("the second")];
+    let outcomes = [first().map(drop), inner.recv().expect("the second")];
     let admitted = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
     let (priced, (booked, _)) = (admitted as u64 * quote(3), stands(&*ports.record_store, ""));
     println!("cap={cap} admitted={admitted} priced={priced} booked={booked}");
@@ -117,149 +117,247 @@ fn overlapping_calls_at_a_cap_admit_one_and_its_price_stays_under_the_cap() {
     assert!(booked == priced && priced <= cap);
 }
 
-/// The directory of the blobs takes no file at the answer and in the step behind it, so neither pause puts its text. A
-/// step that finds the store paused is no pass.
-#[test]
-fn a_pause_that_does_not_commit_is_made_by_the_next_step_and_stands_over_two_windows() {
-    let mut world = World::new("start-held", UNITS, &[&[LEN]]);
-    let over = counted(FRAMING + 9, 1);
-    answers(&world.client, ANSWER, &over);
-    assert_eq!(world.did(), PassKind::Idle);
-    let blobs = world.case.layout().data().join(tod::stores::BLOBS);
-    let mode = |bits| std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(bits));
-    mode(0o500).expect("no new file");
-    let first = forwarded(&world.made, 1);
-    let tried = (first, world.did(), forwarded(&world.made, 2));
-    mode(0o700).expect("a new file");
-    assert_eq!(tried, (Ok(()), PassKind::Idle, Err(ModelFault::Invalid)));
-    assert_eq!(world.did(), PassKind::Idle, "no pause stands yet");
-    sent(&world.wired.producer, &[("triage", "a")]);
-    for _ in (0..=2 * WINDOW_MS).step_by(5_000) {
-        world.clock.advance(5_000);
-        world.account.advance(5_000);
-        assert!(matches!(world.stepper.step(), Stepped::Paused(_)));
+const PAUSED: PassKind = PassKind::Relayed(Turn {
+    request: RequestKind::ProviderCall,
+    refused: Some(KernelError::Paused),
+    dispatched: false,
+});
+
+impl World {
+    /// What `tod <word> <root> [<name>]` ends with and prints, over the stores of this service.
+    fn says(&self, word: &str, name: Option<&str>) -> (Exit, String, String) {
+        let words: Vec<_> = [word, "r"].into_iter().chain(name).collect();
+        let word = tod::cli::parse(support::words(&words)).expect("the word");
+        let opened = &self.wired.opened;
+        let ports = tod::operator::ports(opened.records.clone(), opened.blobs.clone());
+        let spooled = Some(tod::serve::status::read(&opened.spool, None, None));
+        let beside = tod::operator::Beside {
+            spooled,
+            ..Default::default()
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let exit = tod::operator::run_with(&word, &ports, &beside, &mut out, &mut err);
+        let text = |bytes| String::from_utf8(bytes).expect("UTF-8");
+        (exit, text(out), text(err))
     }
-    assert_eq!((world.runner.runs().len(), world.marks().2), (0, 1));
+}
+
+fn ended(name: &str) -> (Exit, String, String) {
+    let line = format!("resume project={name} paused=no was_paused_at_ms={START}\n");
+    (Exit::Ran, line, String::new())
+}
+
+/// Each session of the paused scope ends at its first call, up to the restart bound. Behind the word the rested task calls.
+#[test]
+fn a_paused_scope_s_task_makes_no_call_up_to_the_restart_bound_and_one_behind_the_word() {
+    const ONE: &[usize] = &[LEN];
+    const TERM: u64 = LEASE_TERM_MS + 1;
+    let bound = u64::from(RESTART_BOUND);
+    let mut world = World::new("start-held", 9 * UNITS, &[ONE; RESTART_BOUND as usize + 1]);
+    let over = counted(FRAMING + 9, 1).replace(r#""ok""#, r#""no""#);
+    answers(&world.client, ANSWER, &over);
+    sent(&world.wired.producer, &[("triage", "a")]);
+    world.until(&GONE);
     answers(&world.client, &over, ANSWER);
-    support::resume(&world.case.layout(), &world.clock);
+    let (_, spent, calls, _) = world.marks();
+    for grant in 1..bound {
+        assert_eq!(world.at(grant * TERM), PassKind::Claimed);
+        world.until(&PAUSED);
+        world.until(&GONE);
+    }
+    assert_eq!(world.at(bound * TERM), PassKind::Idle, "the bound");
+    let marks = world.marks();
+    assert_eq!((marks.1, marks.2), (spent, calls), "no charge and no call");
+    let line = format!("\nalert kind=restarts subject={} ", world.tasks()[0].id);
+    let (_, out, _) = world.says("status", None);
+    assert!(out.contains(&line), "{out}");
+    assert_eq!(world.says("resume", Some("triage")), ended("triage"));
+    world.at((bound + REST_TERMS) * TERM);
     world.until(&FINISHED);
-    assert_eq!(world.marks().2, 2, "a call is made");
+    assert_eq!(world.marks().2, calls + 1, "behind the rest a call is made");
     world.finish(1);
 }
 
-/// The line says that the service paused itself, so a pause that does not commit has none.
+/// Each answer above its quote pauses its scope, also one behind a resume with no restart, and each pause has its note.
 #[test]
-fn a_line_is_said_once_its_pause_has_committed() {
-    let case = Case::new("start-over-once");
-    let name = "room::over_quote::a_pause_that_does_not_commit_is_made_by_the_next_step_and_stands_over_two_windows";
-    let ran = support::rerun(name, "", case.root(), &[]);
-    let ran = support::ran_with(ran, "the stepper", "");
-    let said = String::from_utf8_lossy(&ran.stderr);
-    assert!(ran.status.success(), "{said}");
-    assert_eq!(said.matches("the service paused itself").count(), 1);
-    case.finish();
+fn a_second_answer_above_its_quote_pauses_its_scope_again() {
+    let mut world = World::new("start-again", 9 * UNITS, &[&[LEN], &[LEN]]);
+    answers(&world.client, ANSWER, &counted(FRAMING + 9, 1));
+    for id in ["a", "b"] {
+        sent(&world.wired.producer, &[("triage", id)]);
+        world.until(&CALLED);
+        assert_eq!(world.says("resume", Some("triage")), ended("triage"));
+        world.until(&FINISHED);
+    }
+    assert_eq!(stands(&*world.wired.opened.records, "").1[2], 2);
+    world.finish(2);
 }
 
-/// Each answer above its quote pauses the service, also one behind a resume with no restart.
+/// A changed share moves the row that the note's id names, and the line stands behind each change. Projects that do not
+/// read give a line of their own.
 #[test]
-fn a_second_answer_above_its_quote_pauses_the_service_again() {
-    let mut world = World::new("start-again", 2 * UNITS, &[]);
+fn a_paused_project_s_line_stands_behind_a_changed_share_and_keeps_its_figures_over_eight() {
+    let mut world = World::new("start-share", 9 * UNITS, &[&[LEN]]);
     answers(&world.client, ANSWER, &counted(FRAMING + 9, 1));
-    for call in [1, 2] {
-        assert_eq!(forwarded(&world.made, call), Ok(()));
-        world.stepper.step();
-        assert!(matches!(world.stepper.step(), Stepped::Paused(_)));
-        support::resume(&world.case.layout(), &world.clock);
+    sent(&world.wired.producer, &[(ALPHA, "a")]);
+    world.until(&CALLED);
+    let line = || {
+        let (_, out, _) = world.says("status", None);
+        let own = format!("alert kind=pause subject=acme/alpha onset_ms={START} recorded=");
+        let mut lines = out.lines().filter_map(|line| line.strip_prefix(&own));
+        lines.next().expect("the paused project's line").to_owned()
+    };
+    let (stood, records) = (line(), &world.wired.opened.records);
+    assert!(stood.starts_with("yes reason=billed_above_its_quote task="));
+    let put = |change: &dyn Fn(&mut Scope)| {
+        let (_, mut scope) = configured::registered(&**records, ALPHA);
+        change(&mut scope);
+        let row = records.get(&Key::Scope(scope.id)).expect("a read");
+        let at = Expect::Version(row.expect("a row").version());
+        let put = Transaction::new().put(Record::Scope(scope), at);
+        records.commit(put).expect("another row");
+    };
+    for change in 1..=9 {
+        let share = Cost::from_billionths(configured::CAP + change);
+        put(&|scope| scope.budget = Budget::capped_at(share));
+        let none = "no reason=billed_above_its_quote - resume=";
+        let kept = if change < 9 { &*stood } else { none };
+        assert!(line().starts_with(kept), "{change}: {}", line());
     }
+    put(&|scope| scope.aliases = AliasSet::new([]).expect("no alias"));
+    let (exit, out, _) = world.says("status", None);
+    let unread = "\nalert kind=pause subject=- reason=the_projects_did_not_read\n";
+    assert!(exit == Exit::Ran && out.contains(unread), "{out}");
     world.finish(0);
 }
 
-/// The first process is killed once its kernel has the answer, ahead of a further step. Its role names the port's call.
-#[test]
-fn a_service_that_dies_behind_an_answer_above_its_quote_starts_again_paused() {
-    let name = "room::over_quote::a_service_that_dies_behind_an_answer_above_its_quote_starts_again_paused";
-    let clock = StoreClock::at(START);
-    if let Some((verb, client)) = support::role() {
-        let root = tod::serve::layout::Layout::new(".".as_ref()).expect("the root");
-        let mut ports = support::operator_ports(&root, &clock);
-        configured::close_inherited();
-        let agent = agent::judged(configured::names()).expect("the names stand");
-        let (agent, own) = (agent.expect("an agent"), ports.clone());
-        let (path, time) = (client[0].clone().into(), own.clock.clone());
-        let made = agent.made(|_| unreachable!(), path, root.client(), time, own);
-        ports.model_access = made.expect("the site makes its values").model_access;
-        let [call, _] = calls(&ports, u64::MAX);
-        call(verb == "forward").expect("an answer");
-        crate::peer::kill9_self();
-    }
-    for (verb, answer) in [("forward", &*counted(FRAMING, 1)), ("call", "ok")] {
-        let (case, names) = (Case::new("start-dies"), configured::names);
-        let served = |phases| configured::served(&case, &clock, "calls 1", names(), phases);
-        let client = served(Vec::new());
-        answers(&client, ANSWER, &counted(FRAMING, 1));
-        let path = client.program().display().to_string();
-        let ran = support::rerun(name, verb, case.root(), &[&path]);
-        let ran = support::ran_with(ran, "the service", "");
-        assert_eq!(ran.status.signal(), Some(9), "{ran:?}");
-        client.finish();
-        let post = |door: &Door| door.accept(crate::replay::EMPTY);
-        let client = served(vec![Box::new(post), Box::new(|_| {})]);
-        assert_eq!(client.read("calls"), "", "{verb}: the second process");
-        client.finish();
-        let found = stands(&support::open_records(&case.layout(), &clock), answer);
-        assert_eq!(found, (quote(3), [0, 1, 1]), "{verb}");
-        case.finish();
-    }
-}
-
 const FIRST: &str =
-    "room::over_quote::the_first_answer_above_its_quote_pauses_the_service_over_a_restart";
+    "room::over_quote::the_first_answer_above_its_quote_pauses_its_scope_over_a_death";
 
-/// The service runs in a process of its own, whose standard error the case reads whole.
+/// The service runs in a process of its own, whose standard error the case reads whole. Signal 9 ends the first one at the
+/// end of the step that read the answer, and the second at the end of the step that refused the next session's call.
 #[test]
-fn the_first_answer_above_its_quote_pauses_the_service_over_a_restart() {
-    if support::role().is_none() {
-        let case = Case::new("start-over-line");
-        let command = support::rerun(FIRST, "over", case.root(), &[]);
-        let ran = support::ran_with(command, "the service", "");
-        assert!(ran.status.success(), "{ran:?}");
-        let (input, quote) = (3 * LEN as u64 + FRAMING + 5, quote(3));
-        let line = format!(
-            "tod serve: an answer of {input} input tokens to a body of {LEN} bytes priced at {} billionths, above its quote of {quote}: the service paused itself, and tod resume ends the pause\n",
-            quote + 1
-        );
-        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-        return case.finish();
+fn the_first_answer_above_its_quote_pauses_its_scope_over_a_death() {
+    if let Some((at, client)) = support::role() {
+        let clock = StoreClock::at(at.parse().expect("a time"));
+        let stops = support::stops(|stop| {
+            let did = |did: &PassKind| *did == CALLED || *did == PAUSED;
+            if matches!(stop, Stop::Stepped(Stepped::Passed(pass)) if did(&pass.did)) {
+                crate::peer::kill9_self();
+            }
+        });
+        let wait = Box::new(|_| {
+            std::thread::yield_now();
+            Woke::Again
+        });
+        let mut host = support::host(&clock, wait, stops);
+        host.on_launch = configured::child("calls 1");
+        let names = configured::names();
+        let status = configured::entry(".".as_ref(), host, client[0].as_ref(), names);
+        panic!("no call is answered: {status}");
     }
     let (case, clock) = (Case::new("start-over"), StoreClock::at(START));
-    let (keys, log) = (support::keys(), Log::default());
-    let client = Client::new(&keys);
-    answers(&client, ANSWER, &counted(FRAMING, 1));
-    let post = |door: &Door| door.accept(crate::replay::EMPTY);
-    let wait = configured::wait(&keys, vec![Box::new(post), Box::new(|_| {})]);
-    let mut host = support::host(&clock, wait, log.stops());
-    host.on_launch = configured::child("calls 2");
-    let status = configured::entry(case.root(), host, &client.program(), configured::names());
-    assert_eq!(status, 0);
-    let called = |step: &&Stepped| matches!(step, Stepped::Passed(pass) if pass.did == CALLED);
-    assert_eq!(log.steps().iter().filter(called).count(), 1, "an answer");
-    assert_eq!(client.read("calls").lines().count(), 1);
-    client.finish();
+    configured::served(&case, &clock, "fixed", configured::names(), Vec::new()).finish();
+    let spool = case.layout().data().join(tod::serve::layout::SPOOL);
+    let spool = tod_intake_spool::IntakeSpool::open(&spool);
+    sent(&spool.expect("the spool"), &[("triage", "a")]);
+    let died = |at: u64, calls: usize| {
+        let client = Client::new(&support::keys());
+        answers(&client, ANSWER, &counted(FRAMING, 1));
+        let path = client.program().display().to_string();
+        let ran = support::rerun(FIRST, &at.to_string(), case.root(), &[&path]);
+        let ran = support::ran_with(ran, "the service", "");
+        assert_eq!(ran.status.signal(), Some(9), "{ran:?}");
+        assert_eq!(client.read("calls").lines().count(), calls, "{at}");
+        client.finish();
+        String::from_utf8(ran.stderr).expect("UTF-8")
+    };
+    let said = died(START, 1);
     let records = support::open_records(&case.layout(), &clock);
     let found = stands(&records, &counted(FRAMING, 1));
     assert_eq!(found, (quote(3), [0, 1, 1]));
+    let (task, input) = (support::tasks(&records)[0].id, 3 * LEN as u64 + FRAMING + 5);
+    let (price, quote) = (quote(3) + 1, quote(3));
+    let line = format!(
+        "alert kind=pause subject=triage onset_ms={START} recorded=yes reason=billed_above_its_quote task={task} \
+         input_tokens={input} body_bytes={LEN} price_billionths={price} quote_billionths={quote} \
+         resume=tod_resume_with_this_subject_behind_the_root"
+    );
     drop(records);
-    clock.advance(LEASE_TERM_MS + 1);
+    assert_eq!(said, format!("tod serve: {line}\n"));
+    assert_eq!(died(START + LEASE_TERM_MS + 1, 0), "", "it is said once");
+    clock.advance(2 * LEASE_TERM_MS + 2);
     let (layout, time) = (case.layout(), clock.clone());
     let resumed = move |door: &Door| {
-        assert_eq!(door.health()["paused"], true);
+        let health = door.health();
+        let states = (&health["paused"], &health["sources"][0]["state"]);
+        assert_eq!(states, (&false.into(), &"paused".into()));
         let tasks = support::tasks(&support::open_records(&layout, &time));
-        assert_eq!(tasks[0].fencing_token.get(), 1, "no session starts");
-        support::resume(&layout, &time);
+        assert_eq!(tasks[0].fencing_token.get(), 3, "a session started");
+        let word = |word: &str| {
+            let body = format!(r#"{{"v":1,"command":{word}}}"#);
+            door.post("/v1/operator", body.as_bytes())
+        };
+        let status = support::document(&word(r#""status""#));
+        let lines = status["out"].as_array().expect("the lines");
+        assert!(lines.contains(&line.clone().into()), "{status}");
+        let refused = support::parts(&word(r#""pause","project":"triage""#)).0;
+        assert_eq!(refused, "HTTP/1.1 400 Bad Request", "it takes no project");
+        let ran = support::document(&word(r#""resume","project":"triage""#));
+        assert_eq!(ran["out"][0], ended("triage").1.trim_end(), "{ran}");
+        time.advance(LEASE_TERM_MS + 1);
     };
     let phases: Vec<configured::Phase<'static>> = vec![Box::new(|_| {}), Box::new(resumed)];
     let client = configured::served(&case, &clock, "calls 1", configured::names(), phases);
-    assert_eq!(client.read("calls").lines().count(), 1, "a call is made");
+    assert_eq!(client.read("calls").lines().count(), 1, "behind the word");
     client.finish();
     case.finish();
+}
+
+/// Both projects have a session at work: BETA's is parked behind its first call as ALPHA's first call is answered.
+#[test]
+fn a_call_billed_above_its_quote_pauses_its_own_project_alone_until_the_word_with_its_name() {
+    let runs: &[&[usize]] = &[&[LEN, PARK], &[LEN, LEN], &[LEN, LEN], &[LEN]];
+    let mut world = World::new("start-scope", 9 * UNITS, runs);
+    sent(&world.wired.producer, &[(BETA, "b")]);
+    world.until(&PassKind::Ended(EndCause::Parked));
+    sent(&world.wired.producer, &[(ALPHA, "a")]);
+    let over = counted(FRAMING + 9, 1);
+    answers(&world.client, ANSWER, &over);
+    world.until(&CALLED);
+    answers(&world.client, &over, ANSWER);
+    let marks = world.marks();
+    assert_eq!(world.did(), PAUSED);
+    assert!(world.refused(3, RunRefusal::Denied));
+    assert_eq!(world.marks(), marks, "nothing is asked and nothing held");
+    world.until(&GONE);
+    assert_eq!(world.at(5_000), PassKind::Claimed, "BETA's wait ended");
+    world.until(&FINISHED);
+    sent(&world.wired.producer, &[(BETA, "c")]);
+    world.until(&FINISHED);
+    let marks = world.marks();
+    assert_eq!(marks.2, 5, "two calls more, and one of the next post");
+    let mut world = world.restarted(9 * UNITS, &[&[LEN], &[LEN]]);
+    assert_eq!(world.at(5_000 + LEASE_TERM_MS), PassKind::Claimed);
+    world.until(&PAUSED);
+    world.until(&GONE);
+    let (entries, spent, calls, _) = world.marks();
+    assert_eq!((spent, calls), (marks.1, marks.2), "behind a restart");
+    assert_eq!(entries, marks.0 + 1, "the checkpoint of the run");
+    let layout = world.case.layout();
+    support::pause(&layout, &world.clock);
+    support::resume(&layout, &world.clock);
+    support::pause(&layout, &world.clock);
+    let none = "tod resume: the root holds no project of that name\n".to_owned();
+    let refused = (Exit::Failed, String::new(), none);
+    assert_eq!(world.says("resume", Some("acme/gamma")), refused);
+    let ran = world.says("resume", Some("acme/alpha"));
+    assert_eq!(ran, ended("acme/alpha"));
+    assert!(matches!(world.stepper.step(), Stepped::Paused(_)));
+    support::resume(&layout, &world.clock);
+    assert_eq!(world.at(5_001 + 2 * LEASE_TERM_MS), PassKind::Claimed);
+    world.until(&CALLED);
+    world.until(&FINISHED);
+    assert_eq!(world.marks().2, calls + 1, "the next call goes out");
+    world.finish(3);
 }

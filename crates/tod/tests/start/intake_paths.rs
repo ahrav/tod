@@ -593,7 +593,7 @@ fn a_project_scope_given_a_second_read_grant_behind_the_start_launches_no_sessio
     service.finish();
 }
 
-pub fn alerts(records: &dyn RecordStore, kind: AlertKind) -> Vec<Vec<Key>> {
+fn alerts(records: &dyn RecordStore, kind: AlertKind) -> Vec<Vec<Key>> {
     let text = ContentHash::of(kind.text().as_bytes());
     let rows = support::rows(records, RecordKind::Note).into_iter();
     let sources = rows.filter_map(|row| match row {

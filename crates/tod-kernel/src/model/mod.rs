@@ -62,11 +62,14 @@ fn malformed(error: ManifestError) -> KernelError {
     KernelError::Trace(TraceError::MalformedManifest(error))
 }
 
+/// The snapshot of a task and its chain, and whether a scope of that chain is paused.
+type Admitted = (Transaction, bool);
+
 impl Kernel {
     /// The final scope read defines the snapshot. Each earlier row must still have its observed
     /// version after that read, so the task and grants held together at that instant.
     /// `reads_own` returns `Contended` when a scope row moved and `None` when only the task row moved.
-    fn reads_own(&self, task: &Task, version: u64) -> Result<Option<Transaction>, KernelError> {
+    fn reads_own(&self, task: &Task, version: u64) -> Result<Option<Admitted>, KernelError> {
         let mut rows = vec![(Key::Task(task.id), Some(version))];
         let chain = self.scope_chain(task.scope, &mut rows)?;
         let chain = chain
@@ -82,10 +85,11 @@ impl Kernel {
         let guarded = Transaction::new()
             .fence(task.id, task.fencing_token)
             .check(Key::Task(task.id), Expect::Version(version));
+        let paused = chain.iter().any(|(scope, _)| scope.paused_at.is_some());
         let checked = chain.into_iter().fold(guarded, |tx, (scope, version)| {
             tx.check(Key::Scope(scope.id), Expect::Version(version))
         });
-        Ok(Some(checked))
+        Ok(Some((checked, paused)))
     }
 
     /// `admitted` returns the task read by `running` and the snapshot transaction from `reads_own` for that task.
@@ -95,7 +99,7 @@ impl Kernel {
         &self,
         lease: &Lease,
         mut held: (Task, u64),
-    ) -> Result<(Task, Transaction), KernelError> {
+    ) -> Result<(Task, Admitted), KernelError> {
         for attempt in 1..=ATTEMPTS {
             if let Some(admission) = self.reads_own(&held.0, held.1)? {
                 return Ok((held.0, admission));
@@ -116,21 +120,26 @@ impl Kernel {
         &self,
         lease: &Lease,
         held: (Task, u64),
-    ) -> Result<(Task, Transaction), KernelError> {
+    ) -> Result<(Task, Admitted), KernelError> {
         let (task, admission) = self.admitted(lease, held)?;
-        if admission.len() + INPUT_ROOM > TRANSACTION_BOUND {
+        if admission.0.len() + INPUT_ROOM > TRANSACTION_BOUND {
             return Err(KernelError::TooLarge);
         }
         Ok((task, admission))
     }
 
+    /// With `by_chain` a pause of a scope of the task's chain refuses as the store's does.
     fn begun(
         &self,
         lease: &Lease,
         run: RunId,
+        by_chain: bool,
     ) -> Result<(Task, Transaction, Expect, TraceEntry), KernelError> {
-        let (task, admission) = self.turn_admission(lease, self.running(lease)?)?;
+        let (task, (admission, paused)) = self.turn_admission(lease, self.running(lease)?)?;
         let store = self.unpaused_store()?;
+        if paused && by_chain {
+            return Err(KernelError::Paused);
+        }
         let id = run_entry_id(run, TraceLabel::Checkpoint, 0);
         let checkpoint = self.run_entry(id, &task, run, TraceLabel::Checkpoint)?;
         let checkpoint = checkpoint.ok_or(KernelError::NotFound(Key::TraceEntry(id)))?;
@@ -295,7 +304,7 @@ impl Kernel {
         limit: Option<Cost>,
         (charged, input): &mut (Cost, bool),
     ) -> Result<ModelOutcome, KernelError> {
-        let (task, mut admission, store, checkpoint) = self.begun(lease, run)?;
+        let (task, mut admission, store, checkpoint) = self.begun(lease, run, false)?;
         let history = self.history(&task, run, &checkpoint)?;
         let last = self.last_request(&task, run, history.position, &policy.instruction_text)?;
         let mut hasher = ContentHasher::default();
@@ -338,6 +347,7 @@ impl Kernel {
             store,
             scope,
             hold,
+            quoted_len: len,
         };
         let sent = turn.send(&mut admission, history, append, len, hash, input);
         turn.close(sent, &admission, charged)
@@ -369,6 +379,7 @@ struct Turn<'a> {
     store: Expect,
     scope: ScopeId,
     hold: Hold,
+    quoted_len: u64,
 }
 
 impl Turn<'_> {
@@ -410,7 +421,7 @@ impl Turn<'_> {
                     if (held.0.scope, held.0.compartment) != (task.scope, task.compartment) {
                         return Err(KernelError::Contended);
                     }
-                    let fresh = kernel.turn_admission(self.lease, held)?.1;
+                    let fresh = kernel.turn_admission(self.lease, held)?.1.0;
                     if fresh.guards().get(2..) != admission.guards().get(2..) {
                         return Err(KernelError::Contended);
                     }
@@ -459,7 +470,7 @@ impl Turn<'_> {
             return Err(KernelError::OutcomeUnknown);
         }
         let fresh = match self.kernel.admitted(self.lease, held) {
-            Ok((_, fresh)) => fresh,
+            Ok((_, (fresh, _))) => fresh,
             Err(KernelError::Contended) => return Err(KernelError::OutcomeUnknown),
             Err(error) => return Err(error),
         };
@@ -552,7 +563,7 @@ impl Turn<'_> {
             Err(error) => {
                 let _ = self.kernel.settle_applied(
                     self.scope,
-                    Settlement::Reserved(&self.hold),
+                    Settlement::Reserved(&self.hold, None),
                     NOTHING,
                 );
                 Err(error)
@@ -567,17 +578,19 @@ impl Turn<'_> {
     /// If `Err(failed)` reaches the `attempt == 1` check, `end` returns `Err(failed)` on the first attempt and calls
     /// `alone()` on later attempts.
     ///
-    /// See `docs/decisions/563-a-call-s-end-entry-commits-with-the-settle-of-its-hold.md`.
+    /// See `docs/decisions/563-a-call-s-end-entry-commits-with-the-settle-of-its-hold.md`. Each commit takes `over` through
+    /// `Kernel::with_pause`, and a conflict on the scope's row replans too.
     fn end(
         &self,
         label: TraceLabel,
         context: &TraceContext,
         payload: &[u8],
         absent: &[TraceId],
+        over: Option<&str>,
     ) -> Result<EndWrite, KernelError> {
         let (kernel, id) = (self.kernel, self.id(label));
         let stored = self.put(payload)?;
-        let hold = Settlement::Reserved(&self.hold);
+        let hold = Settlement::Reserved(&self.hold, over);
         let commit = |row: Transaction, applied: EndWrite| {
             let guarded = absent
                 .iter()
@@ -590,7 +603,10 @@ impl Turn<'_> {
                 Written::Fenced => EndWrite::Refused(None),
             })
         };
-        let alone = || commit(Transaction::new(), EndWrite::Alone);
+        let alone = || {
+            let row = kernel.with_pause(self.scope, Transaction::new(), over)?;
+            commit(row, EndWrite::Alone)
+        };
         let released = || {
             let row = kernel.load::<Spend>(&Key::Spend(self.scope));
             matches!(row, Ok(Some((row, _))) if !row.holds.contains(&self.hold))
@@ -600,7 +616,7 @@ impl Turn<'_> {
                 break;
             };
             let failed = match commit(row, EndWrite::Settled) {
-                Ok(EndWrite::Refused(Some(Key::Spend(_)))) => continue,
+                Ok(EndWrite::Refused(Some(Key::Spend(_) | Key::Scope(_)))) => continue,
                 Ok(wrote) => return Ok(wrote),
                 Err(failed) => failed,
             };
@@ -634,6 +650,15 @@ impl Turn<'_> {
         alone()
     }
 
+    /// The figures of an answer whose counts price above the hold.
+    fn over(&self, sent: &Reply) -> Option<String> {
+        let usage = sent.as_ref().ok()?.usage;
+        let price = self.kernel.ports.model_access.billed(usage)?;
+        let (task, input, len) = (self.task.id, usage.input, self.quoted_len);
+        let [price, quote] = [price, self.hold.amount].map(Cost::billionths);
+        (price > quote).then(|| format!("task={task} input_tokens={input} body_bytes={len} price_billionths={price} quote_billionths={quote}"))
+    }
+
     fn settle(
         &self,
         sent: Reply,
@@ -657,7 +682,9 @@ impl Turn<'_> {
             }
         };
         let asked = context.cost;
-        let write = |label, absent: &[TraceId]| self.end(label, &context, payload, absent);
+        let over = self.over(&sent);
+        let over = over.as_deref();
+        let write = |label, absent: &[TraceId]| self.end(label, &context, payload, absent, over);
         // The output write requires the fault id, the late-output id and the next input's id to be absent.
         // The fault write requires the output id and the late-output id to be absent.
         // A conflict on the next input's id triggers the late-output write.
@@ -678,7 +705,7 @@ impl Turn<'_> {
             Ok(EndWrite::Settled) => true,
             Ok(EndWrite::Alone | EndWrite::ReadBack) => false,
             Ok(EndWrite::Refused(_)) | Err(_) => {
-                let hold = Settlement::Reserved(&self.hold);
+                let hold = Settlement::Reserved(&self.hold, over);
                 matches!(kernel.settle_applied(self.scope, hold, asked), Ok(true))
             }
         };

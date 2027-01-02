@@ -15,7 +15,7 @@ pub enum AlertKind {
     StaleIntake,
     /// A pending event of a source older than its old-work threshold.
     OldWork,
-    /// The store's pause.
+    /// The pause of the store, or of the scope of a call that was billed above its quote.
     Pause,
     /// The scope denies a reservation that would exceed its cap.
     Budget,
@@ -39,7 +39,7 @@ impl AlertKind {
         }
     }
 
-    /// The kind's one text, which names no evaluation time. An alert note holds its hash as `body`.
+    /// The kind's one text, which names no evaluation time. Its hash is an alert note's `body`, but for one scope's pause.
     #[must_use]
     pub const fn text(self) -> &'static str {
         match self {
@@ -54,7 +54,7 @@ impl AlertKind {
 }
 
 /// One onset of an alert's condition. A stale-intake and an old-work alert are about a source's cursor; a pause
-/// is about the store's scope, and `expected` is the store version that the pause's commit expects of that
+/// is about the store's scope or a task's, and `expected` is the store version that the pause's commit expects of that
 /// scope's record, 0 where the record is absent. For a budget alert, `version` is the store version of the scope
 /// row that the refusing plan read. A restart alert is about a task, and `token` is the fencing token of the
 /// task's last grant, so each stand of a task at the bound has its own alert. An unheld alert is about the task of

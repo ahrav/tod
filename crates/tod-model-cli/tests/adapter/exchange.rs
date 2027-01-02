@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 use tod_core::ports::model_access::{
     ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRequest, StopReason, Usage,
 };
-use tod_core::records::InstructionVersion;
+use tod_core::records::{Cost, InstructionVersion};
 use tod_core::run::RunReply;
 use tod_model_cli::{Ending, Exchange, MAX_ANSWER_LEN, ModelCli};
 
@@ -233,10 +233,9 @@ fn an_answer_counts_every_input_and_costs_at_most_its_quote() {
 }
 
 #[test]
-fn an_answer_at_its_quote_sets_no_mark_and_one_above_it_refuses_each_call_until_the_mark_leaves() {
+fn an_answer_at_its_quote_and_one_above_it_cost_the_quote_and_the_counts_alone_show_the_excess() {
     let client = Scripted::new();
     let adapter = adapter(&client, &REGIONS);
-    let send = |draw| forward(&adapter, draw, NEEDED.as_bytes());
     let counts = |read: u64| {
         let input = format!(r#""input_tokens":0,"cache_read_input_tokens":{read}"#);
         let rest = r#""cache_creation_input_tokens":1,"output_tokens":16"#;
@@ -244,43 +243,30 @@ fn an_answer_at_its_quote_sets_no_mark_and_one_above_it_refuses_each_call_until_
     };
     let input = 3 * NEEDED.len() as u64 + 64;
     let quote = 15_000 * input + 75_000 * u64::from(LIMIT);
-    counts(input - 1);
-    assert_eq!(send(1).unwrap().cost.billionths(), quote);
-    assert_eq!(adapter.excess(), None);
-    counts(input);
-    assert_eq!(send(2).unwrap().cost.billionths(), quote, "a call is made");
-    let over = format!(
-        "an answer of {} input tokens to a body of {} bytes priced at {} billionths, above its quote of {quote}",
-        input + 1,
-        NEEDED.len(),
-        quote + 15_000
-    );
-    for refused in [send(3), called(&adapter, 4, b"", &[])] {
-        let error = refused.expect_err("no call");
-        let detail = "an earlier answer was billed above its quote";
-        assert_eq!(
-            (error.fault(), error.detail()),
-            (ModelFault::Invalid, detail)
-        );
+    for (draw, above) in [(1, 0), (2, 1)] {
+        counts(input - 1 + above);
+        let read = forward(&adapter, draw, NEEDED.as_bytes()).unwrap();
+        assert_eq!(read.cost.billionths(), quote, "{above}");
+        let billed = Cost::from_billionths(quote + 15_000 * above);
+        assert_eq!(adapter.billed(read.usage), Some(billed), "{above}");
     }
-    assert_eq!(client.sent().len(), 2);
-    assert_eq!(adapter.excess(), Some(over));
-    adapter.clear_excess();
-    let cost = called(&adapter, 5, b"", &[]).unwrap().cost;
+    let read = called(&adapter, 3, b"", &[]).unwrap();
     let empty = adapter.quote(&model(), 0, LIMIT);
-    assert_eq!(cost, empty, "a call above its quote is held to it too");
-    assert!(adapter.excess().is_some());
+    assert_eq!(read.cost, empty, "a call above its quote is held to it too");
+    assert!(adapter.billed(read.usage) > Some(empty));
 }
 
-/// A price under the quote sets no mark, also where the answer counts more input than the quote allows.
+/// A price under the quote is no excess, also where the answer counts more input than the quote allows.
 #[test]
 fn more_input_than_allowed_at_a_price_under_the_quote_sets_no_mark() {
     let (client, input) = (Scripted::new(), 3 * NEEDED.len() + 65);
     let counts = format!(r#""input_tokens":{input},"output_tokens":1"#);
     client.ends(answer("end_turn", "", &counts));
     let adapter = adapter(&client, &REGIONS);
-    assert!(forward(&adapter, 1, NEEDED.as_bytes()).is_ok());
-    assert_eq!(adapter.excess(), None);
+    let read = forward(&adapter, 1, NEEDED.as_bytes()).unwrap();
+    let quote = adapter.quote(&model(), NEEDED.len() as u64, LIMIT);
+    assert_eq!(adapter.billed(read.usage), Some(read.cost));
+    assert!(read.cost < quote);
 }
 
 #[test]

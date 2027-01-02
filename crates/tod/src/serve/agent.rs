@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::runner::Runner;
-use tod_core::ports::wiring::Ports;
 use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion};
 use tod_core::verbs::{LEASE_TERM_MS, ProviderPolicy};
 use tod_kernel::Look;
@@ -39,9 +38,6 @@ const _: () = assert!(super::run::LIMITS.turns > TRIAGE_REQUESTS);
 /// `output`, `projects`.
 pub type Names = [Option<OsString>; 10];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
-/// `Made::model_access` calls `OnExcess` ahead of handing an outcome on, and `Stepper::step` behind its pass. Where
-/// `ModelCli::excess` stands it runs `operator::pause`, and once that has committed it clears the excess and says the line.
-pub type OnExcess = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(not(feature = "agent"))]
 pub use std::convert::{Infallible as Launch, Infallible as UnitDirectory, Infallible as Values};
@@ -61,7 +57,6 @@ pub struct Made {
     pub policy: ProviderPolicy,
     /// The look that `Worker::with_room` takes beside `policy`.
     pub room: Look,
-    pub on_excess: OnExcess,
     pub model_access: Arc<dyn ModelAccess>,
     pub on_ready: Box<dyn FnOnce(Wake) + Send>,
     pub jobs: Option<Arc<UnitDirectory>>,
@@ -97,12 +92,9 @@ mod configured {
     use super::super::launch::hosted;
     use super::*;
     use crate::descriptors::{Refusal, child_runner};
-    use crate::operator;
     use crate::triage::session::GOAL;
 
     const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";
-    #[cfg(feature = "listener-https")]
-    const PAUSED: &str = "the service paused itself, and tod resume ends the pause";
 
     pub fn judged(names: &Names) -> Result<Agent, String> {
         let [agent, env, wrap, model, cap, regions, units, input, out, _] = names;
@@ -179,7 +171,6 @@ mod configured {
             client: PathBuf,
             home: &Path,
             clock: Arc<dyn Clock>,
-            stores: Ports,
         ) -> Result<Made, Refusal> {
             let starts_no_program = Launch::new("");
             let runner = Arc::new(child_runner(starts_no_program)?);
@@ -205,20 +196,11 @@ mod configured {
                 let now = account.now().as_millis();
                 full && end.is_none_or(|end| now < *end.get_or_insert(now.saturating_add(window)))
             };
-            let marked = Arc::clone(&model);
-            let on_excess: OnExcess = Arc::new(move || {
-                let over = marked.excess().filter(|_| operator::pause(&stores).is_ok());
-                if over.is_some() && marked.clear_excess() {
-                    #[cfg(feature = "listener-https")]
-                    super::super::said(format!("{}: {PAUSED}", over.unwrap_or_default()));
-                }
-            });
             Ok(Made {
                 runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
                 room: Arc::new(room),
-                model_access: Arc::new(tod_model_cli::Followed(model, on_excess.clone())),
-                on_excess,
+                model_access: model,
                 on_ready: Box::new(move |wake| hooked.on_ready(move || wake())),
                 jobs: None,
             })

@@ -207,8 +207,9 @@ impl Door {
 }
 
 fn settled(health: &serde_json::Value) -> bool {
-    let rested = health["sources"][0]["pending"] == 0 && health["leases_held"] == 0;
-    rested || health["paused"] == true
+    let (source, free) = (&health["sources"][0], health["leases_held"] == 0);
+    let rested = source["pending"] == 0 || source["state"] == "paused";
+    rested && free || health["paused"] == true
 }
 
 pub type Phase<'a> = Box<dyn FnOnce(&Door) + Send + 'a>;

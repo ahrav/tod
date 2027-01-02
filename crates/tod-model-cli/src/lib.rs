@@ -8,7 +8,7 @@ mod form;
 
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::json;
@@ -102,7 +102,6 @@ pub struct ModelCli {
     values: Values,
     client: Box<dyn Client>,
     budget: Budget,
-    excess: Mutex<Option<String>>,
     spent: Mutex<BTreeSet<CorrelationId>>,
     submitted: Mutex<BTreeSet<CorrelationId>>,
 }
@@ -124,25 +123,9 @@ impl ModelCli {
             values,
             client,
             budget: Budget::new(clock),
-            excess: Mutex::default(),
             spent: Mutex::default(),
             submitted: Mutex::default(),
         }
-    }
-
-    fn mark(&self) -> MutexGuard<'_, Option<String>> {
-        self.excess.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The figures of the first answer whose counts priced above its quote since the last `clear_excess`. While they
-    /// stand, `forward` and `call` return `ModelFault::Invalid` and send nothing.
-    #[must_use]
-    pub fn excess(&self) -> Option<String> {
-        self.mark().clone()
-    }
-
-    pub fn clear_excess(&self) -> bool {
-        self.mark().take().is_some()
     }
 
     fn price(&self, input: u64, output: u64) -> Cost {
@@ -157,9 +140,6 @@ impl ModelCli {
     }
 
     fn admit(&self, model: &ModelVersion, len: u64, max_output: u32) -> Result<&str, ModelError> {
-        if self.excess().is_some() {
-            return Err(unsent("an earlier answer was billed above its quote"));
-        }
         if !child::fits_model(model.as_str()) {
             return Err(unsent("the model reference is outside its form"));
         }
@@ -196,15 +176,7 @@ impl ModelCli {
         (region, quote): (&str, Cost),
     ) -> Result<(ModelAnswer, Vec<C>), ModelError> {
         let exchange = self.client.attempt(region, model, body);
-        let cost = |usage: Usage| {
-            let price = self.price(usage.input, usage.output);
-            if price > quote {
-                let (input, len) = (usage.input, body.len());
-                let (price, quote) = (price.billionths(), quote.billionths());
-                self.mark().get_or_insert_with(|| format!("an answer of {input} input tokens to a body of {len} bytes priced at {price} billionths, above its quote of {quote}"));
-            }
-            price.min(quote)
-        };
+        let cost = |usage: Usage| self.price(usage.input, usage.output).min(quote);
         match exchange.ending {
             Ending::Exited(0) => ended::answer(exchange.output, model, cost),
             _ => None,
@@ -215,32 +187,6 @@ impl ModelCli {
                 exchange.error.as_deref().unwrap_or_default(),
             )
         })
-    }
-}
-
-type Outcome = Result<ModelAnswer, ModelError>;
-/// `call` and `forward` run `.1` behind the attempt of `.0` and hand its outcome on once `.1` has returned.
-pub struct Followed(pub Arc<ModelCli>, pub Arc<dyn Fn() + Send + Sync>);
-
-impl ModelAccess for Followed {
-    fn submit(&self, id: CorrelationId, request: &[u8]) -> Result<Submitted, PortError> {
-        self.0.submit(id, request)
-    }
-
-    fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
-        self.0.quote(model, prompt_len, max_output)
-    }
-
-    fn call(&self, id: CorrelationId, request: &ModelRequest<'_>) -> Outcome {
-        let outcome = self.0.call(id, request);
-        (self.1)();
-        outcome
-    }
-
-    fn forward(&self, id: CorrelationId, request: &ProviderRequest<'_>) -> Outcome {
-        let outcome = self.0.forward(id, request);
-        (self.1)();
-        outcome
     }
 }
 
@@ -276,6 +222,10 @@ impl ModelAccess for ModelCli {
         let input = prompt_len.saturating_mul(TOKENS_A_BYTE);
         let input = input.saturating_add(self.values.framing);
         self.price(input, u64::from(max_output))
+    }
+
+    fn billed(&self, usage: Usage) -> Option<Cost> {
+        Some(self.price(usage.input, usage.output))
     }
 
     fn call(

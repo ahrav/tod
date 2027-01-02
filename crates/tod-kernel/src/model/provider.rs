@@ -101,6 +101,8 @@ impl Kernel {
     ///
     /// `model_call`, `provider_call`, and `run_tool` return `KernelError::Paused` when a read of the store scope finds
     /// `paused_at` set: `docs/decisions/243-model-call-provider-call-and-run-tool-refuse-under-the-store.md`.
+    /// The relay reads the pause of the task's chain as the store's. A bill above the quote pauses the task's scope:
+    /// `docs/decisions/787-a-quote-allows-three-tokens-a-byte-and-an-answer-above-it-pa.md`.
     ///
     /// After `ModelAccess::forward` runs, `provider_call` returns `KernelError::OutcomeUnknown` where `Turn::close`
     /// returns `KernelError::Contended`:
@@ -142,7 +144,7 @@ impl Kernel {
         kept: &mut KeptRun,
     ) -> Result<Classed, KernelError> {
         let (run, mut wait_end) = (kept.run, kept.wait_end.take());
-        let (task, mut admission, store, checkpoint) = self.begun(lease, run)?;
+        let (task, mut admission, store, checkpoint) = self.begun(lease, run, kept.retains)?;
         if (checkpoint.scope, checkpoint.compartment) != (task.scope, task.compartment) {
             return Err(KernelError::Contended);
         }
@@ -176,6 +178,7 @@ impl Kernel {
             store,
             scope,
             hold,
+            quoted_len: body.len() as u64,
         };
         let recorded = turn.record_body(&mut admission, body, kept);
         let sent = recorded.map(|()| {

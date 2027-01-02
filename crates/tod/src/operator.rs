@@ -21,6 +21,7 @@ use tod_kernel::{Kernel, KernelError};
 
 use crate::cli::Command;
 use crate::render;
+use crate::triage::pause as scope_pause;
 use crate::triage::route::Source;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,9 +178,13 @@ pub fn run_over(
 ) -> Exit {
     let print_header = |head: Header| print(out, render::header(head.at, head.paused_at, None));
     let result = match command {
-        Command::Status { .. } => status(&kernel(ports), beside, projects, out),
+        Command::Status { .. } => status(&kernel(ports), ports, beside, projects, out),
         Command::Pause { .. } => pause(ports).and_then(print_header),
         Command::Resume { .. } => resume(ports).and_then(print_header),
+        Command::ResumeProject(_, project) => {
+            let ended = scope_pause::resume(&*ports.record_store, project);
+            ended.map_err(failure).and_then(|line| print(out, line))
+        }
         Command::Cancel { task, .. } => cancel(ports, *task).and_then(|line| print(out, line)),
     };
     match result {
@@ -227,6 +232,7 @@ fn print(out: &mut dyn Write, mut text: String) -> Result<(), Failure> {
 /// before returning an error.
 fn status(
     kernel: &Kernel,
+    ports: &Ports,
     beside: &Beside,
     projects: &Projects,
     out: &mut dyn Write,
@@ -270,6 +276,8 @@ fn status(
         }
         lines.push(render::store(spooled.form_level, spooled.records_layout));
         lines.extend(listing.spend_lines.iter().cloned());
+        let paused = scope_pause::lines(&*ports.record_store, &*ports.blob_store);
+        lines.extend(paused.unwrap_or_else(|| vec![scope_pause::UNLISTED.to_owned()]));
     }
     if let Some(word) = &beside.service {
         lines.push(render::service(word, host));

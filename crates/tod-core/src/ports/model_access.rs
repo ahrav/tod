@@ -196,6 +196,13 @@ pub trait ModelAccess: Send + Sync {
     #[must_use = "a quote is the bound of the cost a caller reserves"]
     fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost;
 
+    /// `billed` returns the price of an answer's counts. Where it is above the request's quote, the answer's `cost` is
+    /// that quote, and the kernel pauses the scope of the task. An adapter that answers `None` gives up that pause: a bill
+    /// above its quote is then seen by nobody.
+    fn billed(&self, _usage: Usage) -> Option<Cost> {
+        None
+    }
+
     /// 1. The first `call` under a correlation id makes one synchronous attempt. It returns an answer or a
     ///    fault classified by the adapter, including `Unknown` if the request may have reached the provider and
     ///    no valid reply arrived. An answer costs at most its request's quote. An adapter reports a failed

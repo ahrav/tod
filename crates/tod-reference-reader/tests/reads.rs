@@ -1474,7 +1474,7 @@ fn operate_writes_the_model_where_the_client_looks_and_removes_it() {
     assert_eq!(names("/operations"), ["Operator"]);
     assert_eq!(
         names("/shapes/OperatorRequest/members"),
-        ["command", "task", "v"]
+        ["command", "project", "task", "v"]
     );
     assert_eq!(
         names("/shapes/OperatorAnswer/members"),

@@ -159,8 +159,7 @@ fn made(case: &Case, client: std::path::PathBuf, clock: &Arc<Stepping>) -> agent
     configured::close_inherited();
     let agent = agent::judged(configured::names()).expect("the names stand");
     let agent = agent.expect("a configured service");
-    let own = tod_core::ports::wiring::InMemoryPorts::new(0).ports();
-    let made = agent.made(|_| unreachable!(), client, case.root(), clock.clone(), own);
+    let made = agent.made(|_| unreachable!(), client, case.root(), clock.clone());
     made.expect("the site makes its three values")
 }
 

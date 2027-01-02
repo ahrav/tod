@@ -788,8 +788,7 @@ fn a_body_that_the_link_shapes_passes_the_adapter_s_check_and_is_refused_unshape
     let agent = agent.expect("a configured service");
     let clock = Arc::new(tod_host_os::OsClock::system());
     configured::close_inherited();
-    let db = tod_core::ports::wiring::InMemoryPorts::new(0).ports();
-    let made = agent.made(|_| unreachable!(), client.program(), case.root(), clock, db);
+    let made = agent.made(|_| unreachable!(), client.program(), case.root(), clock);
     let model_access = made.expect("the site makes its values").model_access;
     let model = ModelVersion::new(MODEL).expect("a model");
     let forward = |draw, body: &[u8]| {

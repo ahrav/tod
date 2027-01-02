@@ -18,7 +18,8 @@ const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
 
 pub(crate) enum Settlement<'a> {
     Correlation(CorrelationId),
-    Reserved(&'a Hold),
+    /// The text holds the figures of a call that was billed above its hold. Its settlement also pauses the scope.
+    Reserved(&'a Hold, Option<&'a str>),
     Dead(&'a Hold, &'a Lease),
 }
 
@@ -223,7 +224,7 @@ impl Kernel {
         };
         let correlation = match target {
             Settlement::Correlation(id) => *id,
-            Settlement::Reserved(hold) | Settlement::Dead(hold, _) => {
+            Settlement::Reserved(hold, _) | Settlement::Dead(hold, _) => {
                 let mut named = row
                     .holds
                     .iter()
@@ -243,10 +244,44 @@ impl Kernel {
                 let put = Transaction::new().put(Record::Spend(next), Expect::Version(version));
                 Ok(Some(match target {
                     Settlement::Dead(_, lease) => put.fence(lease.task, lease.token),
-                    _ => put,
+                    Settlement::Reserved(_, over) => self.with_pause(scope, put, *over)?,
+                    Settlement::Correlation(_) => put,
                 }))
             }
         }
+    }
+
+    /// With `over`, `row` gains the pause of `scope` and its alert's note, whose text is the kind's with `over` behind it.
+    /// A scope that is paused already keeps its time, and `row` gains a check of it. Where the blob store refuses the text,
+    /// the pause has no note.
+    pub(crate) fn with_pause(
+        &self,
+        scope: ScopeId,
+        row: Transaction,
+        over: Option<&str>,
+    ) -> Result<Transaction, KernelError> {
+        let Some(figures) = over else { return Ok(row) };
+        let key = Key::Scope(scope);
+        let (mut held, expected) = self.fetch::<Scope>(key.clone())?;
+        let at = Expect::Version(expected);
+        if held.paused_at.is_some() {
+            return Ok(row.check(key, at));
+        }
+        let onset = self.now()?;
+        held.paused_at = Some(onset);
+        let alert = Alert::Pause {
+            scope,
+            onset,
+            expected,
+        };
+        let (home, text) = (held.compartment, format!("{}\n{figures}", alert.text()));
+        let paused = row.put(Record::Scope(held), at);
+        let body = self.ports.blob_store.put(home, text.as_bytes()).ok();
+        let note = alert.note(scope, home, onset).zip(body);
+        let noted = |row: Transaction, (note, body)| {
+            row.put(Record::Note(Note { body, ..note }), Expect::Absent)
+        };
+        Ok(note.into_iter().fold(paused, noted))
     }
 
     /// `run` is the run that starts under `lease`. A failed read or commit ends the pass, and each hold settled ahead

@@ -99,6 +99,9 @@ pub fn held(
     };
     let request = match command {
         Command::Cancel { task, .. } => format!(r#"{{"v":1,"command":"cancel","task":"{task}"}}"#),
+        Command::ResumeProject(_, project) => {
+            format!(r#"{{"v":1,"command":"resume","project":"{project}"}}"#)
+        }
         _ => format!(r#"{{"v":1,"command":"{word}"}}"#),
     };
     let mut ended = None;

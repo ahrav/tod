@@ -17,7 +17,7 @@ use tod_kernel::{
 use tod_store_sqlite::SqliteStore;
 
 use super::Stops;
-use super::agent::{OnExcess, UnitDirectory};
+use super::agent::UnitDirectory;
 use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
 use super::layout::{SANDBOX, SPOOL};
 use super::projects;
@@ -25,6 +25,7 @@ use super::setup::{Opened, root_of, scope_of};
 use super::stop::Stop;
 use crate::operator;
 use crate::stores::{BLOBS, RECORDS};
+use crate::triage::pause;
 use crate::triage::route::Source;
 
 pub const IDLE: Duration = Duration::from_millis(5_000);
@@ -72,7 +73,6 @@ pub struct Stepper {
     seeking: bool,
     passes: u64,
     pass_held: Vec<CompartmentId>,
-    on_excess: Option<OnExcess>,
     pub(super) jobs: Option<Arc<UnitDirectory>>,
 }
 
@@ -107,7 +107,7 @@ impl Stepper {
     pub fn for_projects(
         ports: Ports,
         runner: Arc<dyn Runner>,
-        policy: Option<(ProviderPolicy, Option<(Look, OnExcess)>)>,
+        policy: Option<(ProviderPolicy, Option<Look>)>,
         mut projects: Vec<SourceId>,
     ) -> Result<Self, KernelError> {
         projects.sort_unstable();
@@ -116,9 +116,7 @@ impl Stepper {
         let sources: Vec<_> = triage.into_iter().chain([Source::Held]).collect();
         let worker_sources: Vec<_> = [sources[0].id()].into_iter().chain(projects).collect();
         let mut worker = Worker::new(ports.clone(), runner, worker_sources.clone(), LIMITS)?;
-        let (policy, own) = policy.unzip();
-        let (room, on_excess) = own.flatten().unzip();
-        if let Some(policy) = policy {
+        if let Some((policy, room)) = policy {
             worker = worker.with_room(policy, super::agent::WAIT_BUDGET, room);
         }
         Ok(Self {
@@ -133,18 +131,11 @@ impl Stepper {
             seeking: true,
             passes: 0,
             pass_held: Vec::new(),
-            on_excess,
             jobs: None,
         })
     }
 
     pub fn step(&mut self) -> Stepped {
-        let stepped = self.stepped();
-        self.on_excess.iter().for_each(|on_excess| on_excess());
-        stepped
-    }
-
-    fn stepped(&mut self) -> Stepped {
         self.passes = self.passes.saturating_add(1);
         self.took = false;
         for held in &self.sources[1..] {
@@ -498,6 +489,8 @@ pub fn run(
     let streak = &mut (health.layout.data().join(SANDBOX), false);
     let mut seen = vec![None; stepper.worker_sources.len()];
     let mut told = Vec::new();
+    let pauses = || pause::lines(&*store, &*faults.blobs);
+    let mut told_pauses = pauses().unwrap_or_default();
     loop {
         if stop_asked() {
             return 0;
@@ -520,6 +513,13 @@ pub fn run(
             faults.blobs.arrivals();
         }
         faults.counted(&stepped);
+        if let Stepped::Passed(pass) = &stepped
+            && let PassKind::Relayed(turn) = &pass.did
+            && turn.request == tod_kernel::RequestKind::ProviderCall
+            && let Some(now) = pauses()
+        {
+            tell_pauses(&mut told_pauses, now);
+        }
         if let Ok(now) = store.now()
             && due(called, now)
         {
@@ -560,6 +560,15 @@ pub fn run(
             }
         }
     }
+}
+
+/// A line that `told` holds was said ahead, or its pause stood at the start.
+fn tell_pauses(told: &mut Vec<String>, now: Vec<String>) {
+    #[cfg(all(feature = "host-os", feature = "listener-https"))]
+    for line in now.iter().filter(|line| !told.contains(line)) {
+        super::said(line);
+    }
+    *told = now;
 }
 
 /// `told` stores a copy of the previous `now` so `turned` can identify compartments that entered or left the covered

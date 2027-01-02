@@ -32,6 +32,8 @@ mod over_quote;
 const ALPHA: &str = "p-e34aecf15fe84f1e11c304b7";
 const BETA: &str = "p-91f7cf5e76b86afaf1a0b29a";
 const LEN: usize = BODY.len();
+/// The bytes of `ANSWER` ahead of its counts.
+const SPOKEN: &[u8] = ANSWER.as_bytes().split_at(66).0;
 const UNITS: u64 = configured::UNITS + 9;
 const FINISHED: PassKind = PassKind::Ended(EndCause::Finished);
 const GONE: PassKind = PassKind::Ended(EndCause::PeerGone);
@@ -70,7 +72,7 @@ impl ScriptedPeer for Session {
             None => RunRequest::WakeContext,
             Some(RunReply::Effect(..)) => step(vec![], StepEnd::Finish),
             Some(RunReply::Refused(_)) => return PeerMove::Exit,
-            Some(RunReply::Model(answer)) if answer != ANSWER.as_bytes() => return PeerMove::Exit,
+            Some(RunReply::Model(answer)) if !answer.starts_with(SPOKEN) => return PeerMove::Exit,
             Some(_) => match self.0.next() {
                 None => RunRequest::RequestEffect(report),
                 Some(&OPEN) => RunRequest::RegisterWait(wait),
@@ -95,6 +97,14 @@ struct World {
     case: Case,
 }
 
+type Kept = (Case, StoreClock, Arc<InMemoryClock>, Client, Wired);
+
+fn names(budget: u64) -> agent::Names {
+    let mut names = configured::names();
+    (names[5], names[6]) = (Some("region-a".into()), Some(budget.to_string().into()));
+    names
+}
+
 impl World {
     /// A region admits `budget` units a window, at a framing 9 above the service's. Run `n` makes the calls `runs[n]`.
     fn new(name: &str, budget: u64, runs: Runs) -> Self {
@@ -106,14 +116,36 @@ impl World {
         configured::close_inherited();
         let (case, clock) = (Case::new(name), StoreClock::at(START));
         let client = Client::new(&support::keys());
-        let mut names = configured::names();
-        (names[5], names[6]) = (Some("region-a".into()), Some(budget.to_string().into()));
-        let agent = agent::judged(names.clone()).expect("the names stand");
+        let account = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
+        let wired = configured::wired_at(&case, &clock, names(budget), configured::child("fixed"));
+        let wired = wired.expect("the configured root wires");
+        gained(&*wired.opened.records, ALPHA, 1);
+        gained(&*wired.opened.records, BETA, 2);
+        Self::over(
+            (case, clock, account, client, wired),
+            budget,
+            runs,
+            settings,
+        )
+    }
+
+    /// A further start's own parts, over what stands: the adapter, the kernel and the worker. The files stay open.
+    fn restarted(self, budget: u64, runs: Runs) -> Self {
+        drop((self.stepper, self.made));
+        let kept = (self.case, self.clock, self.account, self.client, self.wired);
+        Self::over(kept, budget, runs, None)
+    }
+
+    fn over(
+        (case, clock, account, client, wired): Kept,
+        budget: u64,
+        runs: Runs,
+        settings: Option<Settings>,
+    ) -> Self {
+        configured::close_inherited();
+        let agent = agent::judged(names(budget)).expect("the names stand");
         let mut agent = agent.expect("an agent");
         agent.values.framing += 9;
-        let account = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
-        let wired = configured::wired_at(&case, &clock, names, configured::child("fixed"));
-        let wired = wired.expect("the configured root wires");
         let (program, own, hosted) = (client.program(), account.clone(), settings.is_some());
         let stores = (wired.opened.records.clone(), wired.opened.blobs.clone());
         let launch = move |id| {
@@ -121,11 +153,8 @@ impl World {
             let stores = (&*stores.0 as _, &*stores.1 as _);
             Ok(ended_session::launch(settings, stores, id))
         };
-        let paused = tod::operator::ports(wired.opened.records.clone(), wired.opened.blobs.clone());
-        let made = agent.made(launch, program, case.root(), own, paused);
+        let made = agent.made(launch, program, case.root(), own);
         let made = made.expect("the site makes its values");
-        gained(&*wired.opened.records, ALPHA, 1);
-        gained(&*wired.opened.records, BETA, 2);
         let (own, entropy) = (wired.clock.clone(), wired.entropy.clone());
         let mut ports = service_ports(&wired.opened, &wired.fixed, own, entropy);
         ports.model_access = made.model_access.clone();
@@ -143,7 +172,7 @@ impl World {
             seen.fetch_or(call && full, Ordering::SeqCst);
             full
         });
-        let policy = Some((made.policy.clone(), Some((look, made.on_excess.clone()))));
+        let policy = Some((made.policy.clone(), Some(look)));
         let own = made.runner.clone();
         let runs_by = if hosted { own } else { runner.clone() };
         let stepper = Stepper::for_projects(ports, runs_by, policy, listed.into());

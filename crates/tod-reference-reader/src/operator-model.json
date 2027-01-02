@@ -24,6 +24,7 @@
       "members": {
         "v": {"shape": "Integer"},
         "command": {"shape": "String"},
+        "project": {"shape": "String"},
         "task": {"shape": "String"}
       }
     },
