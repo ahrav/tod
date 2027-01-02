@@ -96,3 +96,31 @@ fn a_store_that_fails_under_the_rule_leaves_the_task_s_line_and_the_next_grant_e
         case.finish();
     }
 }
+
+/// Each `submit` of `peer::by_rule` runs `granted` ahead of `snapshot` and reads the task's rows anew.
+#[test]
+fn each_run_by_the_rule_reads_the_authority_and_then_the_task_s_rows() {
+    use tod_core::ports::{blob_store::InMemoryBlobStore, runner::Runner};
+    use tod_core::{ports::record_store::InMemoryRecordStore, records::*};
+    let (at, seen) = (Timestamp::from_millis(START), Calls::default());
+    let (id, scope) = (TaskId::mint(at, 7).unwrap(), ScopeId::mint(at, 1).unwrap());
+    let (home, sink) = (CompartmentId::of(scope), DestinationId::new("private"));
+    let (own, cap) = (Authority::empty().with_read(home), Cost::from_billionths(9));
+    let (own, cap) = (own.with_publish(sink.unwrap()), Budget::capped_at(cap));
+    let row = Record::Scope(Scope::new(scope, own, cap, home, at));
+    let task = Record::Task(Task::new(id, Serves::Goal, scope, home, at));
+    let rows = Transaction::new().put(row, Expect::Absent);
+    let inner: Arc<dyn RecordStore> = Arc::new(InMemoryRecordStore::new());
+    inner.commit(rows.put(task, Expect::Absent)).unwrap();
+    let (calls, blobs) = (seen.clone(), Arc::new(InMemoryBlobStore::new()));
+    let stores = (Arc::new(Counted { inner, calls }) as _, blobs as _);
+    let runner = peer::by_rule(stores, Rule { replay: None }, Arc::new(|_| {}));
+    let reads = |draw| {
+        let run = CorrelationId::mint(at, draw).unwrap();
+        runner.submit(run, id).map(|_| seen.count())
+    };
+    let first = reads(8).unwrap();
+    assert_eq!(reads(9), Ok(2 * first), "the second run's reads");
+    seen.fail_get(Key::Scope(scope));
+    assert_eq!(reads(10), Ok(2 * first + 2));
+}

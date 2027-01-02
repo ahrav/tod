@@ -324,3 +324,15 @@ fn each_of_86_bundles_posted_with_no_wait_for_a_judgment_is_reported() {
     assert_eq!((judged.len(), keys.len()), (86, 86), "one report a key");
     case.finish();
 }
+
+/// `Rule::line` writes the digits of `seed` at each `{seed}`, and the bundle's other words stay out of `replay`.
+#[test]
+fn a_line_takes_the_digits_of_the_seed_at_each_place_and_no_word_of_the_sender() {
+    let (case, line) = (Case::new("rule-line"), "{seed} {build} {invariant} {seed}");
+    let host = host(vec![vec![bundle("new", u64::MAX)]], support::no_stops());
+    assert_eq!(entry(case.root(), host, by_rule(None, Some(line))), 0);
+    let judged = &lines(&case.layout())[0].1;
+    let shown = line.replace("{seed}", "18446744073709551615");
+    assert!(judged.ends_with(&format!(r#""replay":"{shown}"}}"#)));
+    case.finish();
+}
