@@ -96,16 +96,16 @@ pub struct Event {
 /// another worker may claim; the two are set together (see [`Task::is_well_formed`]). `fencing_token` rises
 /// with each grant of the lease, so a commit under an older token applies nothing. `exposed` is true once the
 /// task received untrusted content or committed a tool call that may return untrusted content: `bind` created
-/// the task from an event, `read` served it an event or a claim with `untrusted_origin` set, or `run_tool`
-/// committed its call. `read_private` is true once `read` served it a row whose compartment differs from the
-/// task's own. Both start false, and no kernel commit lowers either. `woken` is true while a wait of the task
+/// the task from an event, `gather` of `Retriever` was about to return a provider's content, `run_tool` committed
+/// its call, or the closure of a `read` held an event or a claim with `untrusted_origin` set. The closure is the row
+/// that `read` serves and each row that a served note's citations reach. `read_private` is true once a closure held a
+/// row whose compartment differs from the task's own. Where a closure holds the row of another task, or a wait, an
+/// operation or a trace entry whose `task` names it, `read` also sets each of the two facts that the other task holds.
+/// Both start false, and no kernel commit lowers either. `woken` is true while a wait of the task
 /// settled as the task ran and no park has answered it: `settle_wait` sets it on a `Running` task, and so does a
 /// continuing step that stores a new wait `Completed` beside a completion it does not list. The next park that
 /// commits stores the task `Pending` and clears it. It starts false, every other commit keeps it as read, and it
 /// names no wait.
-/// `Retriever::gather` also sets `exposed` before it hands on a provider's content. `read` also sets each of the
-/// two facts that another task's row holds, where it serves that row, a wait, an operation or a trace entry whose
-/// `task` names it, or a note whose citations reach one of these.
 /// `grants_since_step` counts lease grants since the task's last committed step: a granted claim stores the
 /// count it read plus one, a committed step stores 0, and every other commit keeps the count it read.
 #[derive(Debug, Clone, PartialEq, Eq)]
