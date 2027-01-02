@@ -429,16 +429,6 @@ fn in_contract<R, T: Ord>(
         })
 }
 
-pub(super) fn due_page(
-    kernel: &Kernel,
-    index: DueIndex,
-    after: Option<&(Timestamp, Key)>,
-    page: PageLimit,
-) -> Result<Vec<Versioned>, KernelError> {
-    let through = kernel.now()?;
-    rows_due(kernel, index, through, after, page)
-}
-
 fn rows_due(
     kernel: &Kernel,
     index: DueIndex,
