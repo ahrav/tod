@@ -351,6 +351,27 @@ fn an_investigation_that_lacks_a_part_or_reaches_further_launches_no_session_and
     room.0.finish();
 }
 
+/// Each launch of a task hands over what the task's own rows name at that launch.
+#[test]
+fn a_launch_hands_over_the_named_delivery_of_the_task_s_finding_and_nothing_of_an_earlier_launch() {
+    let room = Room::new("start-hands-named");
+    let apart = whole().replacen("300", "301", 1);
+    let stores = investigated(&apart, &report(&apart, (OWN.0, 301, OWN.2), ""));
+    room.refuses(stores, &Unlaunched::Bundle);
+    let long = whole().replacen("seed 300", &"x".repeat(65_000), 1);
+    let laid = [OWN_REPORT(), None].map(|row| {
+        let stores = standing(&["private"], &long, &report(&long, OWN, ""), row);
+        let mut verdict = operation(&format!("verdict.{}", task()), task(), "");
+        verdict.state = OperationState::Confirmed;
+        put(&stores.0, Record::Operation(verdict));
+        let launcher = launcher_over(configured::names(), &room.1, stores);
+        launcher.launch(task()).expect("a launch");
+        fs::read(room.0.places()[0].join("evidence.txt")).ok()
+    });
+    assert!(matches!(&laid, [Some(print), None] if print.len() > 65_000));
+    room.0.finish();
+}
+
 #[test]
 fn an_investigation_of_a_project_s_task_lists_the_findings_of_that_project_alone() {
     let (room, name) = (Room::new("start-hands-project"), "acme/alpha");

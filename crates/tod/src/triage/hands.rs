@@ -382,6 +382,14 @@ mod tests {
         }
     }
 
+    /// A line is listed under the whole name of its project alone.
+    #[test]
+    fn a_project_of_the_same_last_name_below_another_owner_is_another_project() {
+        let own = payload(7, "i", OTHER).replacen('{', r#"{"home":"beta/alpha","#, 1);
+        let listed = |home| seeds(&list(&line(&own), Some(home))).len();
+        assert_eq!(["acme/alpha", "beta/alpha"].map(listed), [0, 1]);
+    }
+
     #[test]
     fn the_handed_tree_stands_first_then_the_invariant_then_the_rest_each_newest_first() {
         let rows = [
