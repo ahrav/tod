@@ -157,15 +157,26 @@ fn a_refused_kill_behind_a_refused_status_probe_awaits_no_program_that_still_run
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_status_that_the_wait_alone_reads_says_how_the_program_ended() {
-    let case = Case::new("link-status-of-the-wait");
-    let mut link = word(&case);
-    link.args(["/bin/sh", "-c", "exit 3"]);
-    answer_status_probe(&mut link, 0);
-    let linked = Linked::of(case, link);
-    assert_eq!(linked.failed(), ProgramEnd::Exit(3));
-    closed(&linked.frames);
-    assert_eq!(linked.child.ended().status.code(), Some(0));
-    linked.case.finish();
+    for (errno, script, expected) in [
+        (0, "exit 3", ProgramEnd::Exit(3)),
+        // The system refuses the look, so signal 9 can be the link's own kill.
+        (1, "echo plain; exec sleep 600", ProgramEnd::Killed),
+    ] {
+        let case = Case::new("link-status-of-the-wait");
+        let mut link = word(&case);
+        answer_status_probe(&mut link, errno);
+        let (given, _input) = io::pipe().expect("a pipe");
+        let (mut frames, output) = io::pipe().expect("a pipe");
+        link.args(["/bin/sh", "-c", script]).env(VARIABLE, "1");
+        link.stdin(given).stdout(output);
+        let child = Child::grouped(link, "link");
+        let read = started(move || (read_link(&mut frames), next(&mut frames)));
+        let (frame, behind) = guarded("the failed frame and EOF", &read);
+        let failed = matches!(frame, Ok(LinkFrame::Failed { ended, .. }) if ended == expected);
+        assert!(failed && behind == Ok(None), "{frame:?} {behind:?}");
+        assert_eq!(child.ended().status.code(), Some(0));
+        case.finish();
+    }
 }
 
 const OPEN_FILES: i32 = if cfg!(any(

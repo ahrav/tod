@@ -7,19 +7,24 @@ device. Now the line names the end, and the last 2,048 bytes of the stream stand
 
 ## The frame
 
-The link gives the program a pipe as its error stream. One thread reads it for as long as the program runs and keeps the
-last `WORDS_MAX` bytes, so a program that writes more than the pipe holds goes on. Behind the program's end the link takes
-what the pipe still holds, at most 1 MiB, and waits for no end of the stream: a process that the program left behind can
-hold it open. One row joins the table of `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md`.
+The link gives the program a pipe as its error stream. One thread reads it for as long as the program runs and keeps
+the last `WORDS_MAX` bytes, so a program that writes more than the pipe holds goes on. Behind the program's end the link
+counts once what the pipe holds, takes at most that much and waits for no end of the stream: a process that the program
+left behind can hold it open and write on. No read of the stream waits for a byte, so a process that reads it too holds no
+link. One row joins the table of `512-the-link-and-its-parent-speak-three-kinds-of-frame-with-no-v.md`.
 
 | Direction | Kind byte | Kind | Body | Length in bytes |
 |---|---|---|---|---|
 | link to parent | 5 | a failed turn | one byte (0 a status, 1 a signal, 2 killed), four bytes of the number, the words | 5 to 2,053 |
 
-It is the last frame, in the place of an end frame, where the turn ended `Failed`. Where the system refuses the link its
-kill or its wait, the link knows no end, and the landed end frame `failed` stands with no words. The peer reads the
-frame's form, the end of the link's output and the link's exit ahead of any use. Each fault there is the landed word.
-The course hears `TurnEnd::Failed` with no document, as before.
+It is the last frame, in the place of an end frame, where the turn ended `Failed`. With no end established, the landed
+end frame `failed` stands with no words. The peer uses the frame behind three checks: its form, with a status of 0 to 255
+or a signal of 1 to 64, the end of the link's output, and a link that ended with success. Behind a frame of another kind
+the link's exit status decides nothing, as before. The course hears `TurnEnd::Failed` with no document, as before.
+
+The ticket says of these checks: "Anything else is the landed fault `Frame`." Four states read `link` instead: a frame cut
+inside its body, a read of the output that fails behind the frame, a refused wait, and a link that ended with no success.
+In each the link failed in its last act or its end was not seen. 546 gives that word to the first three.
 
 ## The field and the file
 
@@ -29,32 +34,36 @@ The course hears `TurnEnd::Failed` with no document, as before.
 | `failed program=signal-<number>` | that signal ended it, and for signal 9 the link's look had seen the end |
 | `failed program=killed` | signal 9 ended it, and the look had seen no end: the link ended it, or something else did in that moment |
 
-`Session::end_by_turn` looks with `try_wait`, then kills and waits. A status of a program that was ending stands, since a
-kill behind it changes nothing. The link's own kill is signal 9 too. The ticket's word for the third was `running`. The
-lead ruled `killed`, since under `running` the line would claim what nobody saw.
+`Session::end_by_turn` looks with `try_wait`, then kills and waits. A status of a program that was ending stands, since
+a kill behind it changes nothing. The ticket's word for the third was `running`. The lead ruled `killed`, since under
+`running` the line would claim what nobody saw.
 
-The peer, outside the unit, writes the words as they are to `<root>/var/tod/agent/errors/<task>`, a new file of mode 0600
-in the place of the task's older one. With no words it removes the older one. A start makes `errors` at mode 0700 beside
-`inputs`, and the launch names the file by `--errors`, behind `--inputs` and of the same task. A failed write changes
-neither the line nor the end. The words are a program's text, and they can repeat what the prompt and the bundle hold.
-They enter no line, document, alert, report or prompt, and no file below `sessions`, `work` or `inputs`.
+The peer, outside the unit, writes the words as they are to `<root>/var/tod/agent/errors/<task>`, a new file of mode
+0600 in the place of the task's older one. With no words it removes the older one. A start makes `errors` at mode 0700
+beside `inputs`, and the launch names the file by `--errors`, behind `--inputs`: another path of the same task. Where the
+write fails behind the create, the peer removes the new file. No failure here changes the line or the end. The words are
+a program's text, and they can repeat what the prompt and the bundle hold. They enter no line, document, alert, report
+or prompt, and no file below `sessions`, `work` or `inputs`.
 
 ## The limits
 
-- Each session of this root has a unit that covers `<root>/var/tod/agent` and shows its own session directory alone. Mode
-  0600 alone keeps out no process of the same user. The unit of one root covers no second root under the same user, and a
-  copy of a root carries the files.
-- A task has one file at most, and no rule ends a file by its age. Each other end, a session with its step among them,
-  leaves an older file where it is. So a file belongs to the last line of its task that holds `program=`.
-- A signal 9 from outside, such as a kill by the unit's memory limit, reads `killed` where the program's end is not
-  complete at the look. On one loaded host 37 of 400 programs that ended themselves by it did, and on the idle one none of 800.
-- A program that closes its output, lives on and would have ended by itself reads `killed` where the kill meets it.
-- A process that the program left behind meets a closed pipe at its next write once the link has ended.
+- Each session's unit covers `<root>/var/tod/agent` and shows its own session directory alone. That holds for this path
+  and not for a second mount of the same files, and the controls of a deployment read that none stands. Mode 0600 alone
+  keeps out no process of the same user. The unit covers no second root of that user, and a copied root holds the files.
+- A task has one file at most, and no rule ends a file by its age. Each other end leaves an older file where it is, and
+  so does a refused removal. Else a file belongs to the last line of its task that holds `program=`.
+- Signal 9 from elsewhere reads `killed` where the program's end is not complete at the look: of programs that sent
+  themselves the signal, 37 of 400 on one loaded host and none of 800 on the idle one.
+- A kill by the unit's memory limit ends the whole unit, the link with it. So the line reads `link`, and no file is
+  written: eight of eight plays of a unit with the manager's own `OOMPolicy`, `stop`.
 
 ## The sentences that end
 
-- `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md`: "The link's error stream and the program's stay at
-  the null device." The link's own does.
-- `551-the-launch-hook-the-error-stream-s-setting-and-the-triage-ar.md`: "The peer starts the unit's client, and the link
-  starts the program, each with the null device, so no byte of a link, of a client or of a program reaches it." The
-  client's stays there, and no byte of the three reaches the service's stream.
+- `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md`: "two fresh pipes as its standard input and
+  output, and its error stream dropped" and "Three threads and two locks." A third pipe, a thread and a lock join them.
+- `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md`: "The link's error stream and the program's stay
+  at the null device." The link's own does. That "the program's error stream is dropped" stands, as it says, ends too.
+- `551-the-agent-s-directories-are-fixed-names-under-the-judged-roo.md`: "A configured start makes the four directories
+  where they are absent". It makes five.
+- `551-the-launch-hook-the-error-stream-s-setting-and-the-triage-ar.md`: "the link starts the program, each with the null
+  device". The client's stays there, and no byte of a program reaches the service's stream.

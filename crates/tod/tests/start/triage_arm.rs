@@ -342,6 +342,7 @@ fn served(body: &str, words: &[&str], judge: impl FnOnce(&Path, String, Task, Ev
     let ran = support::ran_with(command, "the service", "");
     assert_eq!(ran.status.code(), Some(0), "{ran:?}");
     let errors = String::from_utf8_lossy(&ran.stderr).into_owned();
+    assert!(!support::found(&ran.stdout, &support::spellings(b"canary")));
     let records = support::open_records(&case.layout(), &StoreClock::at(START));
     let (mut tasks, events) = (support::tasks(&records), support::events(&records));
     assert_eq!((tasks.len(), events.len()), (1, 1), "{tasks:?} {events:?}");

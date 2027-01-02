@@ -43,8 +43,6 @@ sends events to one. One file holds one procedure:
   further `tod status` beside the service, since each can end it again. Stop, and hand over that line with the unit's last.
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or
   the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
-- The same point 10: a line of the service ends with `no result: failed program=exit-<status>`, `program=signal-<number>` or
-  `program=killed`. A session's program failed, and the point names the file that holds its last words.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line
@@ -53,6 +51,9 @@ sends events to one. One file holds one procedure:
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` and
   `the shares sum to more than TOD_SPEND_CAP` lead there too, and no way back is owed. Each of the three goes ahead of the
   entries above. The page reads the stored caps ahead of any setting.
+- `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the service ends with
+  `no result: failed program=exit-<status>`, `program=signal-<number>` or `program=killed`. The line says how a session's
+  program ended, and the point names the file that holds its last words.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses (`events` in `the-carry-word.md`, which works on no root; for
