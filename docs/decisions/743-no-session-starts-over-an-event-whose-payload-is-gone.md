@@ -61,7 +61,7 @@ a cancel of the task. No cancel ends the line of a task that is done: it leaves 
   operations and loads the spend row, a checkpoint for each hold of a call and, for its own, what the sweep loads. The
   counts of entries 473, 500 and 528 grow by these. A listing reads the payload of each needed event of a task with a noted
   loss, twice a `tod status` and once each period of the health document. The simulation's credits `PER_WAKE` and `PER_GRANT`
-  stay: over its seeds 0 to 39,999 no run of its worker cases fails.
+  stay: over its seeds 0 to 39,999 no run of its worker cases fails. This touches "a sound task pays nothing".
 
 **The sentences this ends.** Each keeps its bytes where it stands.
 
