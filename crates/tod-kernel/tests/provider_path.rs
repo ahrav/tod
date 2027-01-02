@@ -174,8 +174,7 @@ impl Relay {
         };
         scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
         rig.put(Record::Scope(scope));
-        let event = rig.take_in(arrival("goal"));
-        let task = rig.kernel.bind(event).unwrap().unwrap();
+        let task = rig.new_task("goal");
         let store = Hooked::over(rig.worker_store());
         let host = rig.ports.worker();
         host.clock().set(rig.at());
@@ -377,6 +376,40 @@ fn a_call_behind_a_fault_takes_the_next_position() {
     );
 }
 
+/// A request, a pointer and an entry under each label of a host cite the first entry of their run's task.
+#[test]
+fn a_request_and_a_pointer_of_the_host_cite_the_first_entry_of_their_task() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use tod_core::records::{Cause, Locator, Outcome, TraceKind};
+    use tod_core::trace::{TraceContext, TracePayload};
+    let rig = Rig::new();
+    let task = rig.leased_task("host").task;
+    let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+    let home = CompartmentId::of(rig.scope);
+    let context = TraceContext::new(task, run, Cost::from_billionths(0), rig.scope, home);
+    let (locator, hash) = (Locator::new("elsewhere/7").unwrap(), ContentHash::of(b""));
+    let pointer = TracePayload::Pointer { locator, hash };
+    let output = TraceLabel::Output.kind();
+    rig.kernel.record_trace(&context, output, pointer).unwrap();
+    let empty = Manifest::new(vec![], vec![], 0, hash).unwrap();
+    rig.kernel.record_model_request(&context, &empty).unwrap();
+    assert_eq!(rig.runs_traced(task, &[]), ["output", "request"]);
+    for label in ["bind", "receipt", "send"] {
+        let (kind, none) = (TraceKind::new(label).unwrap(), TracePayload::Bytes(vec![]));
+        rig.kernel.record_trace(&context, kind, none).unwrap();
+    }
+    let labels = rig.runs_traced(task, &[]).join(" ");
+    assert_eq!(labels, "bind output receipt request send");
+    let refuses = |look: &dyn Fn()| catch_unwind(AssertUnwindSafe(look)).is_err();
+    let twice = || drop(rig.entry(task, "bind", &[]));
+    assert!(refuses(&twice), "two `bind` entries, one with no outcome");
+    let mut sent = rig.entry(task, "send", &[]);
+    (sent.outcome, sent.cause) = (Some(Outcome::Completed), Cause::Unrecorded);
+    rig.put(Record::TraceEntry(sent));
+    let passed = || drop(rig.runs_traced(task, &[]));
+    assert!(refuses(&passed), "a completed `send` of no operation");
+}
+
 #[test]
 fn a_call_behind_a_refusal_takes_the_position_that_stayed_free() {
     let wait = wait_on(Rig::new().correlation(), START + 600_000);
@@ -424,6 +457,48 @@ fn a_call_behind_a_request_whose_commit_lost_its_reply_passes_it_over() {
     assert_eq!((spent.0, relay.spent()), (0, spent));
     relay.answered(1);
     relay.holds(&[0, 1, 2].map(body));
+}
+
+#[test]
+fn an_answered_call_reads_the_spend_row_three_times_and_a_failed_first_read_refuses_it() {
+    let mut relay = Relay::started((0..3).map(asks).collect());
+    let row = Key::Spend(relay.rig.scope);
+    let port_calls = |relay: &Relay| {
+        let store = &relay.store;
+        let commits = store.commit_attempts().len();
+        let (blobs, gets) = (locked(&relay.blobs.calls).len(), store.gets().len());
+        [store.reads(&row), gets, commits, store.clock_reads(), blobs]
+    };
+    for call in 0..2 {
+        let before = port_calls(&relay);
+        relay.answered(0);
+        let made = port_calls(&relay);
+        let made = [0, 1, 2, 3, 4].map(|at| made[at] - before[at]);
+        let rule = "the row's reads, all reads by key, the commits, the store's clock reads, the blob calls";
+        assert_eq!(made, [3, 15, 4, 4, 3], "call {call}: {rule}");
+    }
+    let (spent, sent, before) = (relay.spent(), relay.sent(), port_calls(&relay));
+    let store = relay.store.clone();
+    store.fail_get_of(row.clone(), PortErrorKind::Unavailable);
+    assert_eq!(relay.refused(), KernelError::Unavailable);
+    assert_eq!((relay.spent(), relay.sent()), (spent, sent));
+    let after = port_calls(&relay);
+    let made = [0, 2, 4].map(|at| after[at] - before[at]);
+    assert_eq!(made, [1, 0, 0], "the row, the commits, the blob calls");
+    relay.holds(&[0, 1].map(body));
+}
+
+/// A hold that names no call is of no run, so it leaves the run's first position free.
+#[test]
+fn a_hold_that_names_no_call_leaves_the_first_position_free() {
+    let mut relay = Relay::started(vec![asks(0)]);
+    let row = relay.rig.task(relay.task).0;
+    let lease = Lease::new(row.id, row.fencing_token, row.lease_expires_at.unwrap());
+    let (other, id) = (relay.rig.other_worker(), relay.rig.correlation());
+    let placed = other.reserve_spend(&lease, id, Cost::from_billionths(7));
+    assert_eq!(placed, Ok(()));
+    relay.answered(0);
+    relay.holds(&[body(0)]);
 }
 
 fn long_body() -> (Vec<u8>, Vec<ContentHash>) {

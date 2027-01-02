@@ -17711,6 +17711,79 @@ mod a_seeking_pass_over_the_file_store {
     }
 }
 
+mod a_due_wait_beside_a_planted_failed_read {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tod::serve::{run::Stepper, setup, wire};
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::intake::{Batch, Intake};
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{
+        CancelRule, CompartmentId, CorrelationId, Key, Position, Serves, SourceId, Task, TaskId,
+        TaskState, Timestamp, Trigger, Wait, WaitState,
+    };
+
+    struct FailsFirst(Arc<dyn Intake>, AtomicBool);
+
+    impl Intake for FailsFirst {
+        fn read(&self, source: &SourceId, at: Position, max: usize) -> Result<Batch, PortError> {
+            if self.1.swap(true, Ordering::SeqCst) {
+                return self.0.read(source, at, max);
+            }
+            let kind = PortErrorKind::Unavailable;
+            Err(PortError::new(kind, "the planted first read fails"))
+        }
+
+        fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+            self.0.ack(source, through)
+        }
+
+        fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+            self.0.last(source)
+        }
+    }
+
+    #[test]
+    fn is_completed_by_its_answer_at_the_service_s_next_step() {
+        let case = Case::new("serve-due-beside-unread");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let records = &wired.opened.records;
+        let (at, due) = [START, START + 1_000].map(Timestamp::from_millis).into();
+        let (_, root) = setup::intake_root(&**records).expect("the registration");
+        let (scope, home) = (root.id, CompartmentId::of(root.id));
+        let id = TaskId::mint(at, 0x771).expect("a task id");
+        let awaited = CorrelationId::mint(at, 0x771).expect("a correlation id");
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(awaited, id, trigger, due, rule, scope, home, at);
+        let mut task = Task::new(id, Serves::Goal, scope, home, at);
+        task.state = TaskState::Waiting;
+        let rows = Transaction::new()
+            .put(Record::Task(task), Expect::Absent)
+            .put(Record::Wait(wait), Expect::Absent);
+        records.commit(rows).expect("the parked task and its wait");
+        let answer = support::arrival("answer").with_correlation_id(awaited);
+        let pushed = wired.opened.spool.append(&support::source(), &answer);
+        pushed.expect("the answer stands ahead of the deadline");
+        clock.advance(1_000);
+        let (host_clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+        let mut ports = wire::service_ports(&wired.opened, &wired.fixed, host_clock, entropy);
+        ports.intake = Arc::new(FailsFirst(ports.intake, AtomicBool::new(false)));
+        let mut stepper = Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker");
+        let read = [(); 2].map(|()| {
+            stepper.step();
+            let row = records.get(&Key::Wait(awaited)).expect("a read");
+            match row.expect("the wait's row").into_record() {
+                Record::Wait(wait) => wait.state,
+                other => panic!("{other:?} under a wait's key"),
+            }
+        });
+        assert_eq!(read, [WaitState::Open, WaitState::Completed]);
+        drop((stepper, wired));
+        case.finish();
+    }
+}
+
 mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
     use super::*;
     use std::collections::BTreeSet;

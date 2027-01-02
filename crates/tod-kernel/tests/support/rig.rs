@@ -1,7 +1,8 @@
 //! The base fixture: one scope that reads its own compartment and publishes to `tracker`, one registered
 //! source, a kernel over the store a case passes in, and an observer handle that no case kills.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tod_core::ports::destination::Destination;
@@ -14,8 +15,8 @@ use tod_core::records::{
     Authority, Budget, CancelRule, Cause, CompartmentId, Connection, ConnectionId, ConnectionState,
     ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryKey, DestinationId,
     Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId, Outcome,
-    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, TraceId,
-    Trigger, Wait, WorkerId,
+    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, Trigger,
+    Wait, WorkerId,
 };
 use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
@@ -46,6 +47,7 @@ pub struct Rig {
     pub scope: ScopeId,
     pub source: SourceId,
     draws: Cell<u128>,
+    opened: RefCell<BTreeMap<TaskId, EventId>>,
 }
 
 pub fn arrival(key: &str) -> Arrival {
@@ -100,6 +102,7 @@ impl Rig {
             scope,
             source,
             draws: Cell::new(3),
+            opened: RefCell::default(),
         };
         rig.put(Record::Scope(rig.scope_record(scope, None, &[scope])));
         let compartment = CompartmentId::of(scope);
@@ -189,9 +192,14 @@ impl Rig {
 
     /// A task that `bind` makes for a new goal event, leased by the rig's kernel.
     pub fn leased_task(&self, key: &str) -> Lease {
+        self.kernel.claim(self.new_task(key)).unwrap()
+    }
+
+    pub fn new_task(&self, key: &str) -> TaskId {
         let event = self.take_in(arrival(key));
         let task = self.kernel.bind(event).unwrap().expect("a new task");
-        self.kernel.claim(task).unwrap()
+        self.opened.borrow_mut().insert(task, event);
+        task
     }
 
     /// `leased_apart` stores a task in the rig's home compartment under a new child scope, so the task's
@@ -316,24 +324,28 @@ impl Rig {
         found.remove(0)
     }
 
-    /// Each trace entry of `task` with no `outcome`, apart from those in `old`, must cite the task's `bind` entry,
-    /// whose cause is a stored event of `task`. `runs_traced` returns the sorted labels of the entries it checks.
+    /// Each trace entry of a run of `task` whose key is outside `old` cites the task's first entry and has stored
+    /// inputs. The first entry is a `bind` entry with an `outcome`; it cites the event that `new_task` bound.
+    /// `runs_traced` returns the run entries' labels, sorted.
     #[track_caller]
-    pub fn runs_traced(&self, task: TaskId, old: &[TraceId]) -> Vec<String> {
-        let bind = self.entry(task, "bind", &[]);
-        let Cause::By(event @ Key::Event(_)) = &bind.cause else {
-            panic!("the first entry cites no event: {bind:?}")
-        };
-        let Record::Event(event) = self.row(event).into_record() else {
-            panic!("an event under {event:?}")
-        };
-        assert_eq!(event.task, Some(task), "the event that started the task");
-        let first = Cause::By(Key::TraceEntry(bind.id));
+    pub fn runs_traced(&self, task: TaskId, old: &[Key]) -> Vec<String> {
+        let event = self.opened.borrow()[&task];
+        assert_eq!(self.event(event).task, Some(task), "the event's task");
         let mut entries = self.trace_entries();
-        entries.retain(|entry| entry.task == task && entry.outcome.is_none());
-        entries.retain(|entry| !old.contains(&entry.id));
+        entries.retain(|e| e.task == task && !old.contains(&Key::TraceEntry(e.id)));
+        let is_first = |e: &TraceEntry| e.kind.as_str() == "bind" && e.outcome.is_some();
+        let bind = entries.iter().position(is_first).expect("a first entry");
+        let bind = entries.remove(bind);
+        assert_eq!(bind.cause, Cause::By(Key::Event(event)), "the bound event");
+        let first = Cause::By(Key::TraceEntry(bind.id));
+        let own = |key: &Key| matches!(key, Key::Operation(id) if self.operation(*id).task == task);
+        let failed = |e: &TraceEntry| matches!(e.outcome, Some(Outcome::Failed { .. }));
+        let fact = |e: &TraceEntry| failed(e) || e.kind.as_str() == "receipt";
+        entries.retain(|e| !(fact(e) && e.inputs.iter().any(own)));
         let labels = entries.iter().map(|entry| {
             assert_eq!(entry.cause, first, "the cause of {entry:?}");
+            let stored = |key| self.observer().get(key).unwrap().is_some();
+            assert!(entry.inputs.iter().all(stored), "the inputs of {entry:?}");
             String::from(entry.kind.as_str())
         });
         let mut labels: Vec<String> = labels.collect();

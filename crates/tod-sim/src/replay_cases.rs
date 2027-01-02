@@ -254,8 +254,8 @@ fn put(records: &mut BTreeMap<Key, Versioned>, key: &Key, change: impl FnOnce(&m
     records.insert(key.clone(), Versioned::new(record, version + 1));
 }
 
-/// One edit of a clean value for each of the ten predicate functions, the four end conditions and the two call
-/// rules, each passed through the engine's
+/// One edit of a clean value for each of the ten predicate functions, the four end conditions, the two call rules
+/// and the two rules of `facts.rs`, each passed through the engine's
 /// evaluation entry. Each is rejected with exactly its
 /// clause, and the failure text holds the seed, the words, the clause and both replay commands.
 fn edited_values(seed: u64, _: Oracle) -> Report {
@@ -388,8 +388,10 @@ fn judge_edits(
     let Key::Event(start) = &first else {
         panic!("an event")
     };
+    let first_entry = b.claimed.trace_entries().next().expect("a first entry");
     let started = Paths {
         starts: BTreeMap::from([(task, *start)]),
+        firsts: BTreeMap::from([(task, first_entry.id)]),
         ..Paths::default()
     };
     let none = ExpectedWork::new(Vec::new());
