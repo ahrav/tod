@@ -72,7 +72,7 @@ pub struct Stepper {
     seeking: bool,
     passes: u64,
     pass_held: Vec<CompartmentId>,
-    on_excess: Option<(OnExcess, Ports)>,
+    on_excess: Option<OnExcess>,
     pub(super) jobs: Option<Arc<UnitDirectory>>,
 }
 
@@ -116,10 +116,9 @@ impl Stepper {
         let sources: Vec<_> = triage.into_iter().chain([Source::Held]).collect();
         let worker_sources: Vec<_> = [sources[0].id()].into_iter().chain(projects).collect();
         let mut worker = Worker::new(ports.clone(), runner, worker_sources.clone(), LIMITS)?;
-        let mut on_excess = None;
-        if let Some((policy, own)) = policy {
-            let (room, excess) = own.unzip();
-            on_excess = excess.map(|excess| (excess, ports.clone()));
+        let (policy, own) = policy.unzip();
+        let (room, on_excess) = own.flatten().unzip();
+        if let Some(policy) = policy {
             worker = worker.with_room(policy, super::agent::WAIT_BUDGET, room);
         }
         Ok(Self {
@@ -141,9 +140,7 @@ impl Stepper {
 
     pub fn step(&mut self) -> Stepped {
         let stepped = self.stepped();
-        if let Some((excess, ports)) = &self.on_excess {
-            excess(ports);
-        }
+        self.on_excess.iter().for_each(|on_excess| on_excess());
         stepped
     }
 

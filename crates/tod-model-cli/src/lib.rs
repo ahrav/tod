@@ -141,8 +141,8 @@ impl ModelCli {
         self.mark().clone()
     }
 
-    pub fn clear_excess(&self) {
-        *self.mark() = None;
+    pub fn clear_excess(&self) -> bool {
+        self.mark().take().is_some()
     }
 
     fn price(&self, input: u64, output: u64) -> Cost {
@@ -215,6 +215,32 @@ impl ModelCli {
                 exchange.error.as_deref().unwrap_or_default(),
             )
         })
+    }
+}
+
+type Outcome = Result<ModelAnswer, ModelError>;
+/// `call` and `forward` run `.1` behind the attempt of `.0` and hand its outcome on once `.1` has returned.
+pub struct Followed(pub Arc<ModelCli>, pub Arc<dyn Fn() + Send + Sync>);
+
+impl ModelAccess for Followed {
+    fn submit(&self, id: CorrelationId, request: &[u8]) -> Result<Submitted, PortError> {
+        self.0.submit(id, request)
+    }
+
+    fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+        self.0.quote(model, prompt_len, max_output)
+    }
+
+    fn call(&self, id: CorrelationId, request: &ModelRequest<'_>) -> Outcome {
+        let outcome = self.0.call(id, request);
+        (self.1)();
+        outcome
+    }
+
+    fn forward(&self, id: CorrelationId, request: &ProviderRequest<'_>) -> Outcome {
+        let outcome = self.0.forward(id, request);
+        (self.1)();
+        outcome
     }
 }
 

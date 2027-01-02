@@ -185,8 +185,9 @@ pub fn wire(
                     });
                     Ok(on_launch(launched?))
                 };
+                let stores = crate::operator::ports(opened.records.clone(), opened.blobs.clone());
                 agent
-                    .made(launch, program, layout.client(), Arc::new(steady()))
+                    .made(launch, program, layout.client(), Arc::new(steady()), stores)
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
