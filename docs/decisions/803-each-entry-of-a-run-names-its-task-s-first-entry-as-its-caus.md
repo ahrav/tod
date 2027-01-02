@@ -8,8 +8,8 @@ Issue 803 carries out W2 of `190-what-the-level-2-fields-of-event-and-traceentry
   gains a read, a put or a commit.
 - **A call that nobody ended.** `settle_unended` copies the call's `request` entry. It sets `cause` from that entry's own task,
   since a request that an earlier build stored names no cause. `inputs` holds the request's key, as before.
-- **What stands.** No stored entry is written again. An entry of an earlier build keeps `Cause::Unrecorded` or
-  `Cause::Legacy`, which tells it from a new one.
+- **What stands.** No stored entry is written again. An entry of an earlier build keeps `Cause::Unrecorded` or `Cause::Legacy`,
+  which tells it from a new one. The cause of a dead call's fault rests on the rule that an entry is put once and never again.
 - **The rule of the rig.** `run_paths` stands beside `fact_paths` and reads the same snapshot and the same map. It judges each
   entry of a run whose task the map holds: its cause is the task's first entry, and `causal_root` ends at the task's event. It
   fails as `I11.W2` at the entry. The engine reads the first entry's key from the store at the commit that creates the task,
