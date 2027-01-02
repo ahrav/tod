@@ -563,8 +563,8 @@ rows and the sink stand as they were. Behind another they can have changed. An a
 
 | The line holds | Act |
 |---|---|
-| `holds an open wait, which TOD_TRIAGE=rule does not carry` | a task waits for a replay job. Take the way back and let the agent end it: the wait's deadline alone does not. Begin again at act 1 once `triage` and each project read `pending=0`, by the front or at act 2. That is a sign alone: the next start by the rule tells whether a wait stands |
-| `the open waits did not read` | a stored wait is damaged, or the read failed in passing. Start once more. At the same line stop, and hand it over with what `tod check "$data"` prints (point 4 of `a-copy-of-the-data-directory.md`): that word reads no wait, so `whole` does not clear the line |
+| `holds an open wait, which TOD_TRIAGE=rule does not carry` | a task waits for a replay job. Take the way back and let the agent end it: the wait's deadline alone does not. Where `tod check` prints `check task=<id> undecoded` for that task, no agent ends it: take the act of `undecoded` in point 10, whose cancel ends its open waits. Begin again at act 1 once `triage` and each project read `pending=0`, by the front or at act 2. That is a sign alone: the next start by the rule tells whether a wait stands |
+| `the open waits did not read` | a stored wait is damaged, or the read failed in passing. Start once more. At the same line stop, and hand it over with what `tod check "$data"` prints (point 4 of `a-copy-of-the-data-directory.md`): that word passes over a wait that does not decode, so `whole` does not clear the line |
 | `TOD_TRIAGE: beside <NAME>`, or `TOD_REPLAY: without TOD_TRIAGE` | take `<NAME>` out; set both or neither |
 | `outside its form` or `absent` behind `TOD_TRIAGE`, `TOD_REPLAY` or `TOD_SPEND_CAP` | set it by the forms above, the cap at the stored one |
 

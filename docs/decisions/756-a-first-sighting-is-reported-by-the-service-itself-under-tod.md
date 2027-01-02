@@ -110,3 +110,7 @@ unconfigured start does, by the line on the stored cap. With the agent's names a
   `crates/tod/tests/service/parent_arms.rs`, where `serve.rs` and `serve_parts.rs` each held a copy.
 - `623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`: the order of a start, with a pending layout step
   ahead of the registration and the listener behind the writes, holds for the agent and with no name set.
+- `744-no-session-starts-while-the-window-of-model-calls-has-no-roo.md`: "With no room a pass claims nothing and reads no kept
+  row and no page." That is of the agent. A run of the rule makes no call, so its worker gets no look and waits for no room.
+- `746-a-stored-task-that-does-not-decode-is-passed-by-named-and-se.md`: "The kernel and the two reads of a launch load a task by
+  `task_row`." The rule's peer makes both reads, so it refuses such a task with the line of a launch and the worker passes it by.
