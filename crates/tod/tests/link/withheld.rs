@@ -43,6 +43,13 @@ const CALL: &str = r#"{"type":"message_start","message":{"content":[],"stop_reas
 {"type":"content_block_stop","index":0}
 {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}
 {"type":"message_stop"}"#;
+const SIGNED: &str = r#"{"type":"message_start","message":{"content":[],"stop_reason":null,"usage":{"output_tokens":1}}}
+{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"so"}}
+{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"x"}}
+{"type":"content_block_stop","index":0}
+{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}
+{"type":"message_stop"}"#;
 
 fn answered(listening: &mut Listening, streamed: bool, answer: &str) -> TcpStream {
     let body = format!(r#"{{"stream":{streamed},"max_tokens":7}}"#);
@@ -84,10 +91,13 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             r#"incomplete tool_use "id":"bad-id","name":"bad-name"},7,{"type":"text""#,
             r#"incomplete tool_use "id":"","id":"bad-id","name":"bad-name","input":{}"#,
             r#"incomplete tool_use "id":"bad-id","id":"","name":"bad-name","input":{}"#,
+            r#"incomplete tool_use "id":"bad-id","id":"","id":"bad-id","name":"bad-name","input":{}"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name","name":"","input":{}"#,
             r#"incomplete tool_use "id":"bad-id","name":"","name":"bad-name","input":{}"#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name","name":"","name":"bad-name","input":{}"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":{},"input":null"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":null,"input":{}"#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":{},"input":null,"input":{}"#,
             r#"incomplete tool_use "\ud83d":1,"id":"bad-id","name":"bad-name""#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name"},{"type":"tool_use","id":"t","name":"n","input":{}"#,
             r#"incomplete tool_use "id":"t","name":"n","input":{}},{"typ\u0065":"tool_use","id":"bad-id","name":"bad-name""#,
@@ -96,6 +106,7 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             r#"incomplete tool_use "id":"sound-id","name":"n","input":{}}],"content":[{"type":"tool_use","id":"bad-id""#,
             r#"incomplete max_tokens "id":"bad-id"}],"content":[{"type":"tool_use","id":"t","name":"n","input":{}"#,
             r#"incomplete tool_use "id":"bad-id"}],"type":"message","a":[{"b":1"#,
+            r#"incomplete tool_use "id":"bad-id"}],"type":"message","error":{"type":"api_error"},"a":[{"b":1"#,
             r#"incomplete tool_use "id":"bad-id"}],"\ud83d":[{"b":1"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name"}],"content":[{"type":"text""#,
             r#"repeated tool_use "id":"sound\u002did","name":"bad-name","input":{}"#,
@@ -136,9 +147,11 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             r#""\ud83d":1"#,
         ] {
             let answer = format!(r#"{{{ahead},"content":[{{"type":"tool_use"}}]}}"#);
-            let stream = answered(&mut listening, false, &answer);
             let error = error("a tool call is incomplete");
-            assert_answer(&stream, WITHHELD, error.as_bytes());
+            for streamed in [true, false] {
+                let stream = answered(&mut listening, streamed, &answer);
+                assert_answer(&stream, WITHHELD, error.as_bytes());
+            }
         }
     });
 }
@@ -160,6 +173,13 @@ fn the_scripted_client_takes_the_events_of_a_stream_in_their_order_alone() {
             assert!(folded.is_err(), "{stream}");
         }
     }
+    let signed = agent::pinned(SIGNED);
+    let block = serde_json::json!({"type": "thinking", "thinking": "so", "signature": "x"});
+    assert_eq!(agent::folded(&signed)["content"][0], block);
+    let mut events: Vec<_> = signed.split_inclusive("\n\n").collect();
+    events.swap(2, 3);
+    let folded = std::panic::catch_unwind(|| agent::folded(&events.concat()));
+    assert!(folded.is_err(), "the signature ahead of its thinking");
 }
 
 /// Each row is the answer's content, its stop reason and its stream's data, which is empty for an answer sent whole.

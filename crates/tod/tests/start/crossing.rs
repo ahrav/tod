@@ -272,7 +272,7 @@ fn two_calls_of_one_tool_come_back_each_under_its_own_id_in_either_order() {
 
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
-fn a_withheld_answer_is_stored_whole_and_charged_once_ahead_of_a_second_call() {
+fn a_withheld_answer_and_a_second_call_are_each_stored_whole_and_charged_once() {
     let refused = agent::framed("422 Unprocessable Entity", "application/json", WITHHELD);
     let made = agent::framed("200 OK", "text/event-stream", &agent::pinned(STREAM));
     let acts = vec![
@@ -287,25 +287,31 @@ fn a_withheld_answer_is_stored_whole_and_charged_once_ahead_of_a_second_call() {
     assert_eq!(asked, [&said("one"), &said("two")]);
     let ports = support::operator_ports(&case.layout(), &clock);
     let (records, blobs) = (&*ports.record_store, &ports.blob_store);
-    let mut outputs = Vec::new();
+    let (mut begun, mut outputs) = (Vec::new(), Vec::new());
     for row in support::rows(records, RecordKind::TraceEntry) {
-        if let Record::TraceEntry(entry) = row
-            && entry.kind == TraceLabel::Output.kind()
-        {
+        let Record::TraceEntry(entry) = row else {
+            panic!("a trace entry: {row:?}");
+        };
+        if entry.kind == TraceLabel::Checkpoint.kind() {
+            begun.push(entry.run);
+        } else if entry.kind == TraceLabel::Output.kind() {
             let PayloadRef::Stored(hash) = entry.payload_ref else {
                 panic!("an output that is not stored: {entry:?}");
             };
             let output = blobs.get_within(entry.compartment, &hash, CUT.len() as u64);
-            let id = |turn: &u64| run_entry_id(entry.run, TraceLabel::Output, *turn);
-            let turn = (0..2).find(|turn| id(turn) == entry.id);
-            outputs.push((turn, entry.cost.billionths(), output.expect("a read")));
+            let (place, cost) = ((entry.run, entry.id), entry.cost.billionths());
+            outputs.push((place, cost, output.expect("a read")));
         }
     }
-    outputs.sort_by_key(|(turn, ..)| *turn);
+    let [run] = begun[..] else {
+        panic!("one run begins: {begun:?}");
+    };
+    let [first, second] = [0, 1].map(|turn| (run, run_entry_id(run, TraceLabel::Output, turn)));
+    outputs.sort_by_key(|(place, ..)| *place != first);
     let sound = 2 * PRICE_IN + 5 * PRICE_OUT;
     let withheld = 11 * PRICE_IN + 13 * PRICE_OUT;
     let [cut, answer] = [CUT, ANSWER].map(|whole| BoundedBlob::Within(whole.into()));
-    let turns = [(Some(0), withheld, cut), (Some(1), sound, answer)];
+    let turns = [(first, withheld, cut), (second, sound, answer)];
     assert_eq!(outputs, turns);
     let scope = configured::registered(records, "triage").1.id;
     let spend = records.get(&Key::Spend(scope)).expect("a read");

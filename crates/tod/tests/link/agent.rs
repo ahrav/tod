@@ -444,6 +444,8 @@ impl Fold {
                 Some(said @ ("text_delta" | "thinking_delta" | "signature_delta")),
             ) => {
                 let name = said.strip_suffix("_delta").expect("a delta");
+                let late = name == "thinking" && block["signature"] != "";
+                assert!(!late, "thinking behind its signature: {event}");
                 block[name] = (text(&block[name]) + &text(&delta[name])).into();
             }
             ("content_block_stop", None) => {
