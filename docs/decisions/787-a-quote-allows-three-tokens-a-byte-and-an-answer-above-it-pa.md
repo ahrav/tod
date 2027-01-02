@@ -16,10 +16,15 @@ its output, ahead of holding the cost to the quote. Where that price is above th
 quote and keeps the figures as `ModelCli::excess`. While they stand, `forward` and `call` refuse each call unsent as
 `Invalid`, with its id spent.
 
-**The pause.** `Stepper::step` reads the excess behind its pass and pauses the store by the function of `tod pause`. Once
-the pause has committed, the excess is cleared and one line on standard error gives the input tokens, the bytes of the
-body, the price and the quote. It names no text of the body and no model. Where the pause does not commit, no line is
-said, the adapter goes on refusing, and the next step tries again. The pause outlives a restart and ends by `tod resume`.
+**The pause.** The kernel's port is `tod_model_cli::Followed`, the adapter with one function behind each `call` and
+`forward`. Where an excess stands, that function pauses the store by the function of `tod pause`, and the answer is handed
+on behind it. So the pause outlasts a death or a stop behind the answer, and the next start makes no call. The kernel
+settles under that pause: the answer is stored, its charge is settled and no hold stays. `Stepper::step` calls the same
+function behind its pass, for a pause that did not commit. Once a pause has committed, the excess is cleared and one line
+on standard error gives the input tokens, the bytes of the body, the price and the quote. It names no text of the body and
+no model. Where the pause does not commit, the answer is handed on, no line is said, the adapter goes on refusing, and the
+next step tries again. The pause outlives a restart and ends by `tod resume`. The wrapper stands in the adapter's crate,
+since `655-no-text-under-the-package-tod-s-src-implements-a-port-of-the.md` admits no port under `crates/tod/src`.
 
 **The sentences that end.**
 - `543-a-forwarded-body-is-checked-against-a-closed-form.md`: "A text token covers at least one byte of the body, and
@@ -33,11 +38,12 @@ said, the adapter goes on refusing, and the next step tries again. The pause out
 
 **Limits.** *The cap* is the source's sentence above.
 - The allowance is no proof. This does not keep the cap for the calls in flight when a body is billed above it: one today.
-- A death or a stop between that answer and its pause loses the excess. This does not keep the cap for one more such call.
-- An output that the adapter reads as no answer is not priced, and a price given below the service's rate lowers the
-  quote too. This does not keep the cap for a bill above the quote in either case: no line tells of it.
+- A death inside the call leaves nobody with the answer, and the whole hold is charged. This does not keep the cap for a
+  bill above that hold.
+- An output read as no answer is not priced (issue 817 is to take it), and a price given below the service's rate lowers
+  the quote too. This does not keep the cap for a bill above the quote in either case: no line tells of it.
 - While a pause does not commit, sessions start, lose their call at no charge and end, and no line tells why. It touches
-  the time to a report.
+  the time to a report. A death or a stop in that time loses the excess: this does not keep the cap for one more such call.
 - A call with no answer, or a death inside one, charges the whole hold, whose input part is three times as large now. It
   touches the cost of a report, which can read too high by it. A scope near its cap refuses a call earlier, which touches
   no promise: that refusal is the cap.

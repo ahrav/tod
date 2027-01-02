@@ -54,9 +54,12 @@ sends events to one. One file holds one procedure:
 - No page holds this state: a line of the service ends with `the service paused itself, and tod resume ends the pause`. An
   answer was billed above the quote of its call, and the line gives its input tokens, the bytes of the body, and the price
   and the quote in billionths of a dollar. `tod status` reads `paused=yes` and the health document `"paused":true`, as
-  at every pause: no session starts, no call is made, and posts are taken in. Write the line into the deployment's record,
-  and say `tod resume` on the word of whoever owns the deployment alone, since a resume alone brings the next such call
-  again and its bill can pass the cap. A build raises the allowance (`TOKENS_A_BYTE`, `crates/tod-model-cli/src/lib.rs`).
+  at every pause: no session starts, no call is made, and posts are taken in. The pause is committed ahead of the answer's
+  settling, so a restart or a death of the service behind it leaves the store paused. Where the death came ahead of the
+  line, the pause stands with no line. A death inside a call ahead of the pause brings neither, since nobody has the answer:
+  the call's whole reservation is charged. Write the line into the deployment's record, and say `tod resume` on the word of
+  whoever owns the deployment alone, since a resume alone brings the next such call again and its bill can pass the cap. A
+  build raises the allowance (`TOKENS_A_BYTE`, `crates/tod-model-cli/src/lib.rs`).
   A price is raised by its setting and a start, and a higher `TOD_PRICE_IN` raises the price of such an answer too.
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the service ends with
   `no result: failed program=exit-<status>`, `program=signal-<number>` or `program=killed`. The line says how a session's
