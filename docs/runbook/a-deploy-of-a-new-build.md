@@ -222,6 +222,11 @@ service that has died `tod status` reads the root itself and can end at status 0
    `oldest_pending_age_ms` that rose by less than `at_ms` did, with no `tod cancel` said between. With no such line no session
    was seen: write so, and the deploy ends. Else go to point 9 where no alert `budget` or `restarts` stands and the lines since
    the start say `ended with no result` again and again. At any other end stop; hand over both prints and the alerts of point 2.
+   These two reads are of each source as a whole: they show that the new build works it, and not that the cut bundle ran, since another
+   delivery can lower the count ahead of it. That one shows by a line of its own behind the start: one of `GET /v1/reports` whose `payload`,
+   in hexadecimal, holds the `id` of its posted body as the `key` of `delivery`, or `tod peer: task <id> ended with no result: ` with the task of
+   the pause's line (read in the code). Until then write it down as not yet run, and hand the deploy over with that sentence: it can wait
+   for its lease by the store's clock, which `store_ahead_ms` of the health document shows (point 7), behind a backlog or at a rest.
 4. Where the host was booted for this deploy (not played), run `ss -ltn`. Good end: no row stands on an address other than
    `127.0.0.1` and `[::1]`, but for the service's own at the address of its start line. At one, tell whoever owns the host.
 

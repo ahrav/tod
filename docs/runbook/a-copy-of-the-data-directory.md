@@ -34,11 +34,13 @@ what holds off whatever starts it, and who reads its process id at the stop and 
 Beside a running service each command of this page that runs under the lease ends at status 1 with no line. `tod check`
 ends at status 3 there, and so does `tod status` with no front named. None is a fault of the root: the unit still runs.
 
-Take step 1 to its good end. Then read the holders with root's rights, and end each by *End*, but for the rows that `README.md` sets apart:
+Take step 1 to its good end. Then take *the read of the holders* with root's rights, and end each process that it names by *End*, but for
+the rows that `README.md` sets apart. Its first command:
 
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
-Good end: status 1 with no line, or status 0 with rows of mount points alone. **A mount point at `<data>` or below it** is no stop
+Good end: its second command is good, and this one ends at status 1 with no line, or at status 0 with rows of mount points alone.
+**A mount point at `<data>` or below it** is no stop
 for the copy, which moves no directory. It is one for each start that counts on step 6 to lay this copy, as at a raise, a gain or a
 deploy, since act 2 there moves a directory and no mount: end no process then, make no such start, and hand that over. Write into the
 record of any other copy that step 6 lays it over no such root. One at `<root>/var/tod` alone is no stop. `cp -a` copies what the
