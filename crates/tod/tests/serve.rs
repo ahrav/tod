@@ -3392,7 +3392,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         health.write(Status::Healthy).expect("the settled line");
         let store = opened.records.clone();
         if matches!(plant, Plant::Records) {
-            quarantine(&*store);
+            quarantine(&store);
         }
         let blob_plant = matches!(
             plant,
@@ -3465,7 +3465,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             .then(|| (layout.clone(), opened.spool.clone()));
         let wait = Box::new(move |_| {
             if at_wait || at_done {
-                quarantine(&*store);
+                quarantine(&store);
             }
             if let Some((layout, spool)) = &dying {
                 killed(layout, spool);
@@ -3484,7 +3484,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             if let Stop::Stepped(step) = stop {
                 if at_busy && stepped.load(Ordering::SeqCst) == 0 {
                     assert!(!support::idle(step), "a busy first step: {step:?}");
-                    quarantine(&*busy_store);
+                    quarantine(&busy_store);
                 }
                 stepped.fetch_add(1, Ordering::SeqCst);
             }
@@ -3545,7 +3545,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             named(),
             at("blobs", "commit the payload failed: other error, code 531")
         );
-        quarantine(&*opened.records);
+        quarantine(&opened.records);
         assert_eq!(named(), at("records", "read failed: corrupt error, code 0"));
         assert!(faults.any(), "the loop's read of the same handles");
         drop((faults, producer, opened, lock));
