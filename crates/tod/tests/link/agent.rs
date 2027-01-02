@@ -75,6 +75,7 @@ pub enum Act {
     Last(String),
     Stopped(Option<String>),
     Flood,
+    Left,
 }
 
 struct Fifo(File);
@@ -219,6 +220,11 @@ pub fn play() {
             Act::Flood => io::stderr()
                 .write_all(&[b'e'; 2_000_000])
                 .expect("the error stream takes the words"),
+            Act::Left => {
+                // It holds the protocol's stream and ends with the program's input, which the link holds.
+                let _left = Command::new("/bin/cat").spawn().expect("cat starts");
+                std::process::exit(3);
+            }
             Act::Stopped(reason) => {
                 let line = reason.map(|reason| response(&asked, json!({"stopReason": reason})));
                 helpers.push(helper(BEHIND, &line.unwrap_or_else(|| "plain".to_owned())));

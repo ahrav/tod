@@ -19,7 +19,12 @@ const FAILED: u8 = 5;
 const ENDED: usize = 5;
 
 /// The highest signal that ends a process: Linux numbers 127 of them on MIPS, where a wait tells no end by the last.
-const SIGNAL_MAX: i32 = if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+const SIGNAL_MAX: i32 = if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6"
+)) {
     126
 } else {
     64
@@ -77,8 +82,10 @@ pub fn write_failed(output: &mut impl Write, ended: ProgramEnd, words: &[u8]) ->
         ProgramEnd::Signal(signal) => (1, signal),
         ProgramEnd::Killed => (2, 0),
     };
-    let length = u32::try_from(ENDED + words.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    output.write_all(&header(FAILED, length))?;
+    if words.len() > WORDS_MAX {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    output.write_all(&header(FAILED, (ENDED + words.len()) as u32))?;
     output.write_all(&[kind])?;
     output.write_all(&number.to_le_bytes())?;
     output.write_all(words)?;
@@ -272,6 +279,9 @@ mod tests {
         let mut most = Vec::new();
         write_failed(&mut most, ProgramEnd::Killed, &[7; WORDS_MAX]).expect("a failed frame");
         assert!(read_link(&mut &*most).is_ok(), "words at the bound");
+        let mut past = Vec::new();
+        let written = write_failed(&mut past, ProgramEnd::Killed, &[7; WORDS_MAX + 1]);
+        assert!(written.is_err() && past.is_empty(), "words past the bound");
         for length in 1..12 {
             let read = read_link(&mut &most[..length]);
             assert_eq!(read, Err(FrameFault::FailedCut), "{length} bytes");

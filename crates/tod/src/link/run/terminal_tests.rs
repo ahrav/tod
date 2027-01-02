@@ -1,7 +1,9 @@
 use super::*;
 use crate::link::{LinkFrame, read_link, write_call};
 use std::io::{Seek, SeekFrom};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::{process::CommandExt, thread::JoinHandleExt};
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::sync::{Arc, TryLockError, mpsc};
 use std::time::Duration;
 
@@ -82,7 +84,8 @@ fn signal_9_reads_as_the_links_kill_unless_the_program_had_ended_ahead_of_it() {
     }
 }
 
-/// A program that ended well can have left the turn's last answer to a process of its own.
+/// A program that ended well can have left the turn's last answer to a process of its own. `left` is such a process's end of
+/// the output: it writes at the first look and at the second one, and it stays open.
 #[test]
 fn a_program_has_failed_behind_a_signal_or_a_status_other_than_0_alone() {
     for (script, failed) in [
@@ -94,8 +97,8 @@ fn a_program_has_failed_behind_a_signal_or_a_status_other_than_0_alone() {
         let mut program = Command::new("/bin/sh");
         let program = program.args(["-c", script]).stdin(Stdio::piped());
         let mut program = program.spawn().unwrap();
-        let (output, mut left) = io::pipe().unwrap();
-        left.write_all(b"line").unwrap();
+        let (output, left) = nowait::pipe().unwrap();
+        (&left).write_all(b"ahead").unwrap();
         let session = Arc::new(Session {
             output: Mutex::new(File::open("/dev/null").unwrap()),
             errors: errors(File::open("/dev/null").unwrap()),
@@ -104,20 +107,42 @@ fn a_program_has_failed_behind_a_signal_or_a_status_other_than_0_alone() {
         });
         let input = program.stdin.take();
         let id = program.id();
-        while script != "read -r end" && tod_host_os::sigchld::end_of(id).is_none() {
-            thread::yield_now();
-        }
+        while script != "read -r end" && tod_host_os::sigchld::end_of(id).is_none() {}
         *session.program.lock().unwrap() = Some(program);
         assert_eq!(session.has_failed(), failed, "{script}");
-        if failed {
-            let mut read = String::new();
-            let mut lines = Lines(OwnedFd::from(output).into(), Arc::clone(&session));
-            lines.read_to_string(&mut read).unwrap();
-            assert_eq!(read, "line", "{script}: the bytes ahead of the end");
-        }
-        drop((input, left));
+        let mut says = [&b"between"[..], b"late"].into_iter();
+        let mut looked = Instant::now();
+        let look = || {
+            looked = Instant::now();
+            (&left).write_all(says.next().unwrap_or_default()).unwrap();
+            session.has_failed()
+        };
+        let (mut lines, mut read) = (Lines(output, look, Instant::now(), None), String::new());
+        lines.by_ref().take(16).read_to_string(&mut read).unwrap();
+        let (expected, more) = [("aheadbetweenlate", 4), ("aheadbetween", 0)][usize::from(failed)];
+        assert_eq!(read, expected, "{script}");
+        (&left).write_all(b"late").unwrap();
+        assert_eq!(lines.read(&mut [0; 4]).unwrap(), more, "{script}");
+        assert!(!failed || looked.elapsed() >= STEP, "{script}");
+        drop(input);
         let ended = session.program.lock().unwrap().take();
         ended.unwrap().wait().unwrap();
+    }
+}
+
+/// The system refuses the kill and each look behind a wait of the case's own. The process left behind keeps the group, so
+/// no other process takes the program's number.
+#[test]
+fn a_program_seen_ended_is_waited_for_behind_a_refused_kill_and_a_refused_look() {
+    for before in [true, false] {
+        let mut program = Command::new("/bin/sh");
+        program.args(["-c", "exec 3<&0; cat <&3 & exit 0"]);
+        let program = program.process_group(0).stdin(Stdio::piped()).spawn();
+        let mut held = Some(program.unwrap());
+        let id = held.as_ref().unwrap().id() as i32;
+        // SAFETY: `waitpid` takes a null pointer for the status.
+        assert_eq!(unsafe { libc::waitpid(id, std::ptr::null_mut(), 0) }, id);
+        assert_eq!(reached(&mut held, before).is_some(), before);
     }
 }
 
@@ -157,7 +182,38 @@ fn the_read_behind_the_programs_end_takes_what_the_stream_held_and_no_more() {
     let errors = errors(image);
     let rest = errors.rest();
     assert!(*rest == last, "the last of 2,000,000 bytes");
-    assert!(rest.capacity() < 65_536, "{} bytes", rest.capacity());
+    assert!(rest.capacity() <= 8_192, "{} bytes", rest.capacity());
+}
+
+/// A stream whose read waits stands for one that a signal interrupts. The signal's handler writes the bytes of the next read.
+#[test]
+fn an_interrupted_read_behind_the_programs_end_is_read_again() {
+    static LEFT: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn writes(_: i32) {
+        // SAFETY: `write` is async-signal-safe and reads the five bytes.
+        unsafe { libc::write(LEFT.load(SeqCst), b"ahead".as_ptr().cast(), 5) };
+    }
+    let (waits, left) = io::pipe().unwrap();
+    LEFT.store(left.as_raw_fd(), SeqCst);
+    // SAFETY: All bits zero is a valid `sigaction`, with no `SA_RESTART`.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = writes as extern "C" fn(i32) as usize;
+    // SAFETY: `writes` is a handler of one argument, and a null pointer asks for no older action.
+    unsafe { libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()) };
+    let (sender, reader) = mpsc::channel();
+    let reads = thread::spawn(move || {
+        // SAFETY: `gettid` takes no argument.
+        sender.send(unsafe { libc::gettid() }).unwrap();
+        let errors = errors(waits);
+        errors.drain(&mut errors.kept(), 5);
+        errors.kept().clone()
+    });
+    let call = format!("/proc/self/task/{}/syscall", reader.recv().unwrap());
+    let waiting = format!("{} ", libc::SYS_read);
+    while !fs::read_to_string(&call).unwrap().starts_with(&waiting) {}
+    // SAFETY: The thread of `reads` is not joined, so its name is valid.
+    unsafe { libc::pthread_kill(reads.as_pthread_t(), libc::SIGUSR1) };
+    assert_eq!(reads.join().unwrap(), b"ahead");
 }
 
 #[test]

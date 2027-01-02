@@ -33,7 +33,7 @@ unsafe impl GlobalAlloc for AllocationProbe {
 static ALLOCATOR: AllocationProbe = AllocationProbe;
 
 #[test]
-fn a_failed_frame_is_written_with_no_copy_of_its_words() {
+fn a_failed_frame_is_written_with_no_allocation_on_the_heap() {
     LARGEST.set(Some(0));
     let written = write_failed(&mut std::io::sink(), ProgramEnd::Killed, &[0; WORDS_MAX]);
     assert_eq!(LARGEST.replace(None), Some(0));

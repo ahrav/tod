@@ -41,16 +41,16 @@ mod wire {
         Wire { input, output }
     }
 
-    /// The path starts at the returned handle of the directory, so a rename or a link above the directory moves no write.
+    /// The file stands in the directory of `inputs.errors` under the name of `inputs.task`. Its path starts at the returned
+    /// handle of the directory, so a rename or a link above the directory moves no write.
     /// `None` answers a directory other than the `errors` of `cover`, and a file that is the one of the run's inputs.
     pub(super) fn errors_of(inputs: &Inputs, cover: Option<&Path>) -> Option<(File, PathBuf)> {
-        let errors = inputs.errors.as_ref()?;
         // Behind `.` a name that is no directory fails the open, a FIFO too.
-        let dir = File::open(errors.parent()?.join(".")).ok()?;
+        let dir = File::open(inputs.errors.as_ref()?.parent()?.join(".")).ok()?;
         let held = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-        let (at, name) = (fs::read_link(&held).ok()?, errors.file_name()?);
+        let (at, name) = (fs::read_link(&held).ok()?, inputs.task.to_string());
         let hidden = cover.is_none_or(|cover| at == cover.join(ERRORS));
-        let apart = fs::canonicalize(&inputs.file).ok()? != at.join(name);
+        let apart = fs::canonicalize(&inputs.file).ok()? != at.join(&name);
         (hidden && apart).then(|| (dir, held.join(name)))
     }
 
@@ -67,15 +67,16 @@ mod wire {
             _ => {}
         }
         let task = inputs.as_ref().map(|inputs| inputs.task);
-        let cover = unit.as_ref().map(|unit| &*unit.cover);
-        let errors = inputs.as_ref().and_then(|inputs| errors_of(inputs, cover));
-        let mut course: Box<dyn Course> = match inputs {
+        let mut course: Box<dyn Course> = match &inputs {
             None => Box::new(Plain::default()),
-            Some(Inputs { file, task, .. }) => match Snapshot::read(&file) {
+            Some(Inputs { file, task, .. }) => match Snapshot::read(file) {
                 Ok(inputs) => Box::new(Triage::new(sink(), inputs)),
-                Err(_) => return Ended::NoResult(task, Cause::Host),
+                Err(_) => return Ended::NoResult(*task, Cause::Host),
             },
         };
+        // The run needs its inputs, so their read comes ahead of a handle that the words alone need.
+        let cover = unit.as_ref().map(|unit| &*unit.cover);
+        let errors = inputs.and_then(|inputs| errors_of(&inputs, cover));
         let host = over(io::stdin().lock(), io::stdout().lock());
         let (ended, words) = match unit {
             Some(unit) => {
@@ -129,11 +130,11 @@ mod tests {
         }
         symlink("inputs", root.join("led")).unwrap();
         symlink("../shown", root.join("other/errors")).unwrap();
-        fs::write(root.join("inputs/t"), "").unwrap();
+        let task = TaskId::mint(Timestamp::from_millis(5), 1).unwrap();
+        let given = root.join("inputs").join(task.to_string());
+        fs::write(&given, "").unwrap();
         let taken = |errors: &str, cover: Option<&Path>| {
-            let file = root.join("inputs/t");
-            let task = TaskId::mint(Timestamp::from_millis(5), 1).unwrap();
-            let errors = Some(root.join(errors));
+            let (file, errors) = (given.clone(), Some(root.join(errors)));
             super::wire::errors_of(&Inputs { file, task, errors }, cover).is_some()
         };
         let other = root.join("other");

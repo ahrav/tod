@@ -70,10 +70,10 @@ pub struct UnitSettings {
 pub struct Inputs {
     pub file: PathBuf,
     pub task: TaskId,
-    /// The file that takes the last bytes of a failed session's error stream, in a directory that no session reads and
-    /// under another path than `file`. Behind a whole `LinkFrame::Failed` the peer removes the entry at this path, also
-    /// where the program wrote no byte. `None` leaves every file as it stands. A refused removal or write leaves the run's
-    /// ending as it is.
+    /// A path in the directory that takes the last bytes of a failed session's error stream, which no session reads and
+    /// which is not the one of `file`. The file's name there is `task`, whatever name ends this path. Behind a whole
+    /// `LinkFrame::Failed` the peer removes the entry of that name, also where the program wrote no byte. `None` leaves
+    /// every file as it stands. A refused removal or write leaves the run's ending as it is.
     pub errors: Option<PathBuf>,
 }
 
@@ -735,14 +735,8 @@ mod tests {
             let link = args(&["s", "w", "--", "/bin/p"]);
             let file = PathBuf::from(&file);
             for errors in [None, Some(format!("/e/{task}"))] {
-                let own = [
-                    own,
-                    &errors
-                        .iter()
-                        .flat_map(|file| ["--errors", file])
-                        .collect::<Vec<_>>(),
-                ]
-                .concat();
+                let option = errors.iter().flat_map(|file| ["--errors", file]);
+                let own: Vec<&str> = own.iter().copied().chain(option).collect();
                 let (file, errors) = (file.clone(), errors.as_ref().map(PathBuf::from));
                 let inputs = Inputs { file, task, errors };
                 let read = Line::PeerForTriage(link.clone(), unit.clone(), inputs);

@@ -2,6 +2,8 @@
 use std::io::{self, PipeReader, PipeWriter};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, BorrowedFd};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 pub fn send(socket: BorrowedFd<'_>, bytes: &[u8]) -> io::Result<usize> {
@@ -27,29 +29,33 @@ pub fn send(_: BorrowedFd<'_>, _: &[u8]) -> io::Result<usize> {
 /// Waits for write readiness or a terminal event. The caller's write reports the outcome.
 #[cfg(unix)]
 pub fn wait_writable(fd: BorrowedFd<'_>) -> io::Result<()> {
-    poll(fd, libc::POLLOUT, -1).map(drop)
+    poll(fd, libc::POLLOUT, None).map(drop)
 }
 
 /// Waits for read readiness or a terminal event. The caller's read reports the outcome.
 #[cfg(unix)]
 pub fn wait_readable(fd: BorrowedFd<'_>) -> io::Result<()> {
-    poll(fd, libc::POLLIN, -1).map(drop)
+    poll(fd, libc::POLLIN, None).map(drop)
 }
 
-/// Waits as `wait_readable` does, for `millis` milliseconds at most, and returns whether the caller's read has an outcome.
+/// Waits as `wait_readable` does, for `most` at most, and returns whether the caller's read has an outcome. A signal that
+/// interrupts the wait leaves its deadline where it was.
 #[cfg(unix)]
-pub fn readable_within(fd: BorrowedFd<'_>, millis: libc::c_int) -> io::Result<bool> {
-    poll(fd, libc::POLLIN, millis)
+pub fn readable_within(fd: BorrowedFd<'_>, most: Duration) -> io::Result<bool> {
+    poll(fd, libc::POLLIN, Instant::now().checked_add(most))
 }
 
 #[cfg(unix)]
-fn poll(fd: BorrowedFd<'_>, events: libc::c_short, millis: libc::c_int) -> io::Result<bool> {
+fn poll(fd: BorrowedFd<'_>, events: libc::c_short, until: Option<Instant>) -> io::Result<bool> {
     let mut event = libc::pollfd {
         fd: fd.as_raw_fd(),
         events,
         revents: 0,
     };
     loop {
+        let left = until.map(|until| until.saturating_duration_since(Instant::now()));
+        let millis = left.map(|left| left.as_nanos().div_ceil(1_000_000).try_into());
+        let millis = millis.map_or(-1, |millis| millis.unwrap_or(libc::c_int::MAX));
         // SAFETY: `event` is one writable pollfd and `fd` keeps its descriptor open throughout the call.
         let ready = unsafe { libc::poll(&mut event, 1, millis) };
         if ready >= 0 {
@@ -98,9 +104,28 @@ pub fn open_flag() -> Option<i32> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::io::{ErrorKind, Read, Write};
-    use std::os::fd::AsFd;
-    use std::os::unix::net::UnixStream;
+    use std::os::fd::{AsFd, FromRawFd};
+    use std::os::unix::{net::UnixStream, thread::JoinHandleExt};
     use std::time::Duration;
+
+    /// A build that starts the wait anew at each signal is still in it behind a thousand of them.
+    #[test]
+    fn a_bounded_wait_ends_under_a_stream_of_signals() {
+        extern "C" fn caught(_: libc::c_int) {}
+        let caught = caught as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: `caught` is a handler of one argument that does nothing.
+        unsafe { libc::signal(libc::SIGUSR1, caught) };
+        let (output, _input) = super::pipe().unwrap();
+        let (sender, returned) = std::sync::mpsc::channel();
+        let wait = move || super::readable_within(output.as_fd(), Duration::from_millis(100));
+        let waits = std::thread::spawn(move || sender.send(wait().unwrap()));
+        let ended = (0..1_000).find_map(|_| {
+            // SAFETY: The thread of `waits` is not joined, so its name is valid.
+            unsafe { libc::pthread_kill(waits.as_pthread_t(), libc::SIGUSR1) };
+            returned.recv_timeout(Duration::from_millis(10)).ok()
+        });
+        assert_eq!(ended, Some(false));
+    }
 
     #[test]
     fn a_pipe_counts_what_it_holds_and_its_read_end_waits_for_no_byte() {
@@ -114,10 +139,10 @@ mod tests {
         drop(input);
         super::wait_readable(output.as_fd()).unwrap();
         assert_eq!(output.read(&mut [0]).unwrap(), 0, "the stream's end");
-        // A file counts as a pipe does, and no pipe of a process without a privilege holds 2 GiB.
-        let place = std::env::current_exe().unwrap().with_extension("2-gib");
-        let large = std::fs::File::create(&place).unwrap();
-        std::fs::remove_file(place).unwrap();
+        // A file counts as a pipe does, and no pipe of a process without a privilege holds 2 GiB. This file has no name.
+        // SAFETY: `memfd_create` reads the name, and nothing else owns the descriptor that it returns.
+        let large = unsafe { libc::memfd_create(c"2-gib".as_ptr(), 0) };
+        let large = unsafe { std::fs::File::from_raw_fd(large) };
         large.set_len(1 << 31).unwrap();
         assert_eq!(super::held(large.as_fd()), 1 << 31);
     }

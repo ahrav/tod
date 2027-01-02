@@ -196,6 +196,8 @@ fn a_stop_of_a_program_that_its_link_traces_is_no_end_of_it() {
         closed(&linked.frames);
         Linked::gone(fifo);
         assert_eq!(linked.child.ended().status.code(), Some(0));
+        let seen = fs::read_to_string(place(&linked.case).join(agent::ENDED));
+        assert_eq!(seen.expect("the program's last state"), "stopped");
         linked.case.finish();
     }
 }
@@ -225,6 +227,14 @@ fn a_refused_wait_for_the_write_end_ends_the_link_failed_with_its_end_frame_cut(
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_refused_wait_for_the_error_stream_ends_the_turn_of_a_program_that_writes_on() {
     let acts = [Act::Ask(1), Act::Wait, Act::Flood];
+    refuse_waits(&acts, FrameFault::FailedCut);
+}
+
+/// A process that the program left behind holds its output open and writes nothing.
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_refused_wait_for_the_programs_output_ends_the_turn_of_a_program_that_failed() {
+    let acts = [Act::Ask(1), Act::Wait, Act::Left];
     refuse_waits(&acts, FrameFault::FailedCut);
 }
 

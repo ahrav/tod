@@ -1,13 +1,14 @@
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, ErrorKind, PipeWriter, Read, Write};
+use std::io::{self, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{self, Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use tod_host_os::nowait;
 
@@ -56,9 +57,9 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
     let output = io::stdout().as_fd().try_clone_to_owned();
     let output = output.map_err(|_| Unstarted::Program)?;
     let (errors, stream) = Errors::piped().map_err(|_| Unstarted::Program)?;
-    let mut program = started(&link, port, stream).map_err(|_| Unstarted::Program)?;
+    let (stdout, lines) = nowait::pipe().map_err(|_| Unstarted::Program)?;
+    let mut program = started(&link, port, lines, stream).map_err(|_| Unstarted::Program)?;
     let mut input = program.stdin.take().expect("a piped input");
-    let stream = program.stdout.take().expect("a piped output");
     let session = Arc::new(Session {
         output: Mutex::new(File::from(output)),
         program: Mutex::new(Some(program)),
@@ -80,7 +81,7 @@ pub fn run(link: Link, test: bool) -> Result<Infallible, Unstarted> {
         let _ = http::serve_within(limit, accept, io::stdin(), &serving.output, outside);
         serving.end_by_turn(TurnEnd::Failed, None);
     });
-    let lines = Lines(stream, Arc::clone(&session));
+    let lines = Lines(stdout, || session.has_failed(), Instant::now(), None);
     let mut lines = BufReader::new(lines);
     let end = follows.and(serves).map_or(TurnEnd::Failed, |_| {
         acp::turn(&mut lines, &mut input, &session.place, &prompt)
@@ -102,7 +103,7 @@ fn admitted(status: &str, output: &mut impl Write, input: &mut impl Read) -> Res
     Err(Unstarted::Unadmitted)
 }
 
-fn started(link: &Link, port: u16, errors: PipeWriter) -> io::Result<Child> {
+fn started(link: &Link, port: u16, lines: PipeWriter, errors: PipeWriter) -> io::Result<Child> {
     let port = port.to_string();
     let ported = |text: &String| text.replace("{port}", &port);
     let pairs = link.pairs.iter();
@@ -114,7 +115,7 @@ fn started(link: &Link, port: u16, errors: PipeWriter) -> io::Result<Child> {
         .envs(pairs.map(|(name, value)| (name, ported(value))))
         .current_dir(&link.place)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(lines)
         .stderr(errors)
         .spawn()
 }
@@ -180,8 +181,12 @@ impl Errors {
 
     /// Takes `held` bytes of the stream, or fewer where it holds fewer.
     fn drain(&self, kept: &mut Vec<u8>, mut held: u64) {
-        while let Ok(read @ 1..) = self.take(kept, held) {
-            held -= read;
+        loop {
+            match self.take(kept, held) {
+                Ok(read @ 1..) => held -= read,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                _ => return,
+            }
         }
     }
 }
@@ -196,26 +201,52 @@ fn ended(status: ExitStatus, before: bool) -> ProgramEnd {
     }
 }
 
-/// The milliseconds of one wait for the program's output.
-const STEP: i32 = 1_000;
+/// The time from one look at the program to the next.
+const STEP: Duration = Duration::from_secs(1);
 
-/// The program's output. It also ends where the program has failed and then wrote no byte for a `STEP`, since a process
-/// that the program left behind can hold the stream open.
-struct Lines(ChildStdout, Arc<Session>);
+/// The program's output: its stream, whose read waits for no byte, the look that says whether the program has failed, the
+/// time of the last look and, behind the look that saw the failure, the bytes still to read of those that the stream then
+/// held. The output also ends a `STEP` behind that look, once those bytes are read, since a process that the program left
+/// behind can hold the stream open and write on.
+struct Lines<L>(PipeReader, L, Instant, Option<u64>);
 
-impl Read for Lines {
+impl<L: FnMut() -> bool> Read for Lines<L> {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        let mut failed = false;
-        // Where the system refuses the wait, the read waits.
-        while !nowait::readable_within(self.0.as_fd(), STEP).unwrap_or(true) {
-            if failed {
+        let Self(stream, look, looked, left) = self;
+        loop {
+            let wait = STEP.saturating_sub(looked.elapsed());
+            if wait.is_zero() && left.is_none() {
+                *left = look().then(|| nowait::held(stream.as_fd()));
+                *looked = Instant::now();
+                continue;
+            }
+            if wait.is_zero() && *left == Some(0) {
                 return Ok(0);
             }
-            // A whole wait stands behind this look, so a byte that the program wrote ahead of its end is read.
-            failed = self.1.has_failed();
+            // A refused wait becomes a sleep, so the looks go on.
+            if nowait::readable_within(stream.as_fd(), wait).is_err() {
+                thread::sleep(wait);
+            }
+            match stream.read(into) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock && !wait.is_zero() => {}
+                read => {
+                    let taken = *read.as_ref().unwrap_or(&0) as u64;
+                    *left = left.map(|left| left.saturating_sub(taken));
+                    return read;
+                }
+            }
         }
-        self.0.read(into)
     }
+}
+
+/// `Child::try_wait` would take a traced program's stop for its end, and `Child::kill` would then send nothing.
+fn has_ended(program: &Child) -> bool {
+    tod_host_os::sigchld::end_of(program.id()).is_some()
+}
+
+/// A refused kill permits a blocking wait only where a look has found the program's end. `before` is the look ahead of it.
+fn reached(held: &mut Option<Child>, before: bool) -> Option<Child> {
+    held.take_if(|program| program.kill().is_ok() || before || has_ended(program))
 }
 
 /// `output` bypasses Rust's stdout buffer.
@@ -239,11 +270,8 @@ impl Session {
         let output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         drop(input);
         let mut held = self.program.lock().unwrap_or_else(PoisonError::into_inner);
-        // `Child::try_wait` would take a traced program's stop for its end, and `kill` would then send nothing.
-        let has_ended = |program: &mut Child| tod_host_os::sigchld::end_of(program.id()).is_some();
-        let before = held.as_mut().is_some_and(has_ended);
-        // A refused kill permits a blocking wait only when the status probe has found the child's end.
-        let reached = held.take_if(|program| program.kill().is_ok() || has_ended(program));
+        let before = held.as_ref().is_some_and(has_ended);
+        let reached = reached(&mut held, before);
         // `end_from_outside` takes this lock while `wait` or `publish` can block.
         drop(held);
         let waited = reached.and_then(|mut program| program.wait().ok());

@@ -1,3 +1,4 @@
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 
 use tod::cli::Inputs;
@@ -97,7 +98,7 @@ fn the_last_2048_bytes_of_the_error_stream_take_the_place_of_the_task_s_older_fi
         let older = std::io::read_to_string(older).expect("the older file reads");
         assert_eq!(older.as_bytes(), OLDER, "the words stand in a new file");
         // `dd` makes the stream one of packets, where a read of fewer bytes than a packet loses the packet's rest.
-        let packets = "dd if=\"$0\" bs=2000 oflag=direct 1>&2 2>/dev/null; exit 3";
+        let packets = "dd if=\"$0\" bs=4096 oflag=direct 1>&2 2>/dev/null; exit 3";
         failing.runs(packets, &spoken, ended);
         assert_eq!(failing.kept().as_deref(), Some(&bytes[cut..]), "packets");
         failing.runs("exit 3", &spoken, ended);
@@ -148,6 +149,10 @@ fn a_full_pipe_stops_no_program_and_a_process_left_behind_holds_no_link() {
         let writes = "timeout 60 sh -c 'while echo y; do echo >spoke; done' </dev/null >&2 & until test -e spoke; do :; done; exit 3";
         failing.runs(writes, &gate, ended);
         assert!(failing.kept().is_some_and(|kept| kept.starts_with(b"y\n")));
+        // The process left behind sends lines that the link takes, with no second between two of them.
+        let sends = "echo last >&2; timeout 60 sh -c 'while echo \"{\\\"method\\\":\\\"m\\\"}\"; do :; done' </dev/null & exit 3";
+        failing.runs(sends, &gate, ended);
+        assert_eq!(failing.kept().as_deref(), Some(&b"last\n"[..]));
         failing.0.finish();
     });
 }
@@ -171,31 +176,40 @@ fn a_link_at_the_file_s_name_is_never_followed() {
 fn a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file() {
     let name = "triage_arm::last_words::a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file";
     if let Some((role, _)) = support::role() {
-        if role == "full" {
-            let (rlim_cur, rlim_max) = (1_000, 1_000);
+        let limit = |resource, most| {
+            let (rlim_cur, rlim_max) = (most, most);
             let most = libc::rlimit { rlim_cur, rlim_max };
             // SAFETY: `setrlimit` reads `most` alone.
-            let set = unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const most) };
-            assert_eq!(set, 0, "a write past 1,000 bytes of a file fails");
+            unsafe { libc::setrlimit(resource, &raw const most) };
+        };
+        if role == "full" {
+            // SAFETY: `signal` takes the system's own default action, which ends the process at a write past the limit.
+            unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_DFL) };
+            limit(libc::RLIMIT_FSIZE, 1_000);
+        } else if role == "slot" {
+            // The lowest free number is the one descriptor that the peer can still open.
+            let free = File::open("/dev/null").expect("a file").as_raw_fd();
+            limit(libc::RLIMIT_NOFILE, free as u64 + 1);
         } else if role == "unwaited" {
             // SAFETY: `signal` takes the system's own ignoring action, under which `wait` finds no child.
             unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
         } else if role == "masked" {
             // SAFETY: `umask` takes a mask and returns the older one.
-            unsafe { libc::umask(0o400) };
+            unsafe { libc::umask(0o600) };
         }
         let root = std::env::current_dir().expect("the case's root");
         let (image, words) = (root.join("link"), Vec::new());
-        let (errors, named) = match role.as_str() {
-            "alias" => ("here/inputs", task()),
-            "moved" => ("dir/errors", task()),
-            "other" => ("errors", crate::launch::other()),
-            _ => ("errors", task()),
+        let (dir, leaf, named) = match role.as_str() {
+            "alias" => ("here", task(), task()),
+            "moved" => ("dir", task(), task()),
+            "other" => ("errors", crate::launch::other(), crate::launch::other()),
+            "leaf" => ("errors", crate::launch::other(), task()),
+            _ => ("errors", task(), task()),
         };
         let inputs = Inputs {
-            file: root.join("inputs"),
+            file: root.join("inputs").join(task().to_string()),
             task: named,
-            errors: Some(root.join(errors)),
+            errors: Some(root.join(dir).join(leaf.to_string())),
         };
         let ended = host::run(LinkProcess { image, words }, None, Some(inputs), true);
         eprintln!("{}", ended.line().expect("an ending with no step"));
@@ -203,10 +217,14 @@ fn a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file
     }
     let case = Case::new("words-frame");
     let at = |name: &str| case.root().join(name);
+    let own = |dir: &str| at(dir).join(task().to_string());
+    let beside = at("errors").join(crate::launch::other().to_string());
+    for dir in ["inputs", "errors", "dir"] {
+        fs::create_dir(at(dir)).expect("a directory");
+    }
     let given = bundled().1.into_bytes();
-    fs::write(at("inputs"), &given).expect("the inputs file");
-    std::os::unix::fs::symlink(".", at("here")).expect("a second name of the directory");
-    fs::create_dir(at("dir")).expect("a directory that moves");
+    fs::write(own("inputs"), &given).expect("the inputs file");
+    std::os::unix::fs::symlink("inputs", at("here")).expect("a second name of the directory");
     let script = "#!/bin/sh\ncat \"$0.frames\"\n. \"$0.end\"\n";
     fs::write(at("link"), script).expect("the link's script");
     fs::set_permissions(at("link"), fs::Permissions::from_mode(0o700)).expect("its mode");
@@ -226,7 +244,7 @@ fn a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file
     );
     let (stays, exited) = (Some(OLDER), "failed program=exit-3");
     let short = frame(0, CANARY)[..12].to_vec();
-    let moved = "mv dir kept; ln -s . dir; exit";
+    let moved = "mv dir kept; ln -s errors dir; exit";
     for (role, frames, end, word, file) in [
         ("peer", frame(0, &[7; KEPT + 1]), "exit", "frame", stays),
         ("peer", frame(3, CANARY), "exit", "frame", stays),
@@ -241,24 +259,33 @@ fn a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file
         ("peer", frame(0, CANARY), "exit", exited, Some(CANARY)),
         ("full", frame(0, &[7; KEPT]), "exit", exited, None),
         ("masked", frame(0, CANARY), "exit", exited, Some(CANARY)),
-        // The file's path names the run's inputs, and the file's name is of another task.
+        // The file's path names the run's inputs, and the task of the inputs is not the one that the line names.
         ("alias", frame(0, CANARY), "exit", exited, stays),
         ("other", frame(0, CANARY), "exit", exited, stays),
+        // The path ends in the name of another task.
+        ("leaf", frame(0, CANARY), "exit", exited, Some(CANARY)),
+        // The inputs are read and the directory is opened with the one free descriptor, so no link starts.
+        ("slot", frame(0, CANARY), "exit", "unit", stays),
         ("moved", frame(0, CANARY), moved, exited, stays),
     ] {
         fs::write(at("link.frames"), frames).expect("the link's frames");
         fs::write(at("link.end"), end).expect("the link's end");
-        fs::write(at("errors"), OLDER).expect("the older file");
+        fs::write(own("errors"), OLDER).expect("the older file");
+        fs::write(&beside, OLDER).expect("the older file of another task");
         let mut peer = support::rerun(name, role, case.root(), &[]);
         peer.stdin(File::open(at("replies")).expect("the peer's input"));
         let ran = guarded("the peer", move || peer.stdout(Stdio::null()).output());
         let errors = String::from_utf8(ran.expect("the peer's exit").stderr);
         assert_eq!(errors.expect("a text"), line(task(), word), "{end}");
-        assert_eq!(fs::read(at("errors")).ok().as_deref(), file, "{word} {end}");
-        assert_eq!(at("errors").exists(), file.is_some(), "{role} {end}");
-        let inputs = fs::read(at("inputs")).expect("the inputs file");
+        let kept = fs::read(own("errors")).ok();
+        assert_eq!(kept.as_deref(), file, "{role} {word} {end}");
+        assert_eq!(own("errors").exists(), file.is_some(), "{role} {end}");
+        let mode = fs::metadata(own("errors")).map(|found| found.permissions().mode() & 0o777);
+        assert!(file != Some(CANARY) || mode.ok() == Some(0o600), "{role}");
+        assert_eq!(fs::read(&beside).ok().as_deref(), Some(OLDER), "{role}");
+        let inputs = fs::read(own("inputs")).expect("the inputs file");
         assert!(inputs == given, "{role}");
     }
-    assert_eq!(fs::read(at("kept/errors")).ok().as_deref(), Some(CANARY));
+    assert_eq!(fs::read(own("kept")).ok().as_deref(), Some(CANARY));
     case.finish();
 }
