@@ -6,7 +6,9 @@ The root `<root>` is served configured (`tod status` prints a line `source=triag
 one more. Or a start of it ended at status 1 with a line on `TOD_PROJECTS`: set the names, and go to "The refusals".
 
 A *project* is one repository, named `<owner>/<name>`. `TOD_PROJECTS` in the unit's environment names each one with its
-share of `<cap>`, the root's `TOD_SPEND_CAP`. A start *gains* each named project that the root lacks (*file 605*,
+share of `<cap>`, the root's `TOD_SPEND_CAP`. `<cap>` is *the whole*: each share comes out of the cap that the root stores for
+its own calls, *the root's part*, and the unit's setting stays the whole and is never the root's part. A start *gains* each
+named project that the root lacks (*file 605*,
 `docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`). `README.md` says how to read
 `<root>`, `<data>`, `<unit>`, *status* and *stop*. *The first procedure* is `a-start-refused-by-the-word-rows.md`, and
 *step N* a step of it. *The copy page* is `a-copy-of-the-data-directory.md`, *the first start's page*
@@ -28,7 +30,7 @@ A project's name stands for the life of the root: no word and no page takes a pr
 name that passes the form is a project for good, and keeps one of the root's 8 places. A project's share moves by the
 word `tod spend <data> cap <share> <owner>/<name>` alone, so a share of 3 where 3,000,000,000 was meant is raised by it:
 `a-scope-at-its-cap.md` says how. A share can be lowered to the project's spend with its reserved sum, and to no less
-than 1: what it gives up of `<cap>` is free for a later entry.
+than 1: what it gives up of `<cap>` goes to the root's part and is free for a later entry.
 The one road from two projects to one is the copy of point 4 laid back. It costs the triage root and every
 other project all work since, and each later gain. The root of two then stands moved beside `data`. An earlier build is
 no way back: one of form level 3 with no projects refuses such a root at its start, `status` and `replace-spool` with
@@ -41,11 +43,12 @@ level 2 refuses all six with the line `the record store's form level 3 is newer 
 `<owner>/<name>:<share>:<word>` (`judged`, `crates/tod/src/serve/projects.rs`):
 
 - `<owner>` and `<name>` are 1 to 100 bytes each of ASCII letters, digits, `-`, `_` and `.`.
-- `<share>` is in billionths of a dollar: a whole number from 1, no sign or leading zero. All shares sum to at most
-  `<cap>` less what the triage root (the scope of the source `triage`) spent and reserved. `tod status` prints the three on
-  its line `spend source=triage`, as `cap_billionths=`, `settled_billionths=` and `reserved_billionths=`. Leave room at the
-  first gain: a root whose shares take all of `<cap>` is closed to a further project, until `tod spend cap` lowers a stored
-  share or raises the root's cap (`a-scope-at-its-cap.md`). A spend that was carried onto the root counts here too.
+- `<share>` is in billionths of a dollar: a whole number from 1, no sign or leading zero. The shares of the projects that the
+  root lacks sum to at most the root's part less what the triage root (the scope of the source `triage`) spent and reserved.
+  `tod status` prints the three on its line `spend source=triage`, as `cap_billionths=`, `settled_billionths=` and
+  `reserved_billionths=`. Leave room at the first gain, also for the tasks under `triage` that are not done: a root whose shares
+  take all of `<cap>` is closed to a further project and to each call of its own, until `tod spend cap` lowers a stored
+  share or raises the whole (`a-scope-at-its-cap.md`). A spend that was carried onto the root counts here too.
 - `<word>` is 1 to 64 bytes of lowercase letters, digits and `-`, and `/v1/intake/<word>` is that project's path. With
   two entries or more at most one has no word, and its path is `/v1/intake`.
 
@@ -71,8 +74,10 @@ whatever it reads. A root with an undone bundle under a spent share never reads 
 price by the unit's `KillMode` ("What a stop without the sign costs" of `a-deploy-of-a-new-build.md`),
 on the share of that call's project, or on the triage root for a bundle under `triage`, and
 the start works the bundle again in a second session: in one outside play 17,551 billionths on that project's share,
-where the other project's bundle cost 82. What is left under `triage` at a first gain spends on under the root's own
-cap, so the root and its projects can together pass `<cap>`, by the sum of the shares at most (SL6 of file 605).
+where the other project's bundle cost 82. What is left under `triage` at a first gain spends on under the root's part, so the
+root and its projects together stay inside `<cap>`
+(`docs/decisions/790-the-shares-of-the-projects-come-out-of-the-cap-of-the-triage.md`).
+Where that part is too small for a call of such a task, the call is denied until `tod spend cap` raises the whole.
 
 ## 4. The unit stopped, and the copy
 
@@ -118,12 +123,13 @@ stored project with the earlier value, since a misspelled one reads as new. Chan
 | `outside its form` | The line names no entry. Compare each one with point 2, with no space at either end of the value. |
 | `more than 8 entries` | Take out entries that the root lacks. |
 | `one name twice` | Take out one of the two. A stored project keeps its stored share. |
-| `the shares sum to more than TOD_SPEND_CAP` | Where a word of `tod spend` moved a cap ahead of this start, lower nothing: `TOD_SPEND_CAP` and each stored project's entry take the stored caps, `cap_billionths=` on the `spend` lines of `tod status`. Else lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain, or lower a stored share or raise the root's cap by `tod spend cap` (point 2). |
+| `the shares sum to more than TOD_SPEND_CAP` | Where a word of `tod spend` moved a cap ahead of this start, lower nothing: `TOD_SPEND_CAP` takes the sum of `cap_billionths=` of all `spend` lines of `tod status`, and each stored project's entry its own. Else lower the share of a project that the root lacks. Where the stored shares leave no room for it, stop this gain, or lower a stored share or raise the whole by `tod spend cap` (point 2). |
 | `two entries with no path word` | Give a word to each project that the root lacks. |
 | `one path word twice` | Give another word to a project that the root lacks. |
 | `the share of <owner>/<name> in TOD_PROJECTS differs from the stored cap, <share>` | Set that entry to the printed `<share>`. |
 | `TOD_PROJECTS lacks <entries>, which the root holds` | For each printed entry: where the value names that project in other letters or another case, set the name there to the printed one. Else add the printed entry, with its word from the record. Where you cannot tell which, stop. |
-| `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <cap>` | Where `<spent>` is `out of range`, or `<spent>` and the stored shares reach `<cap>`, no share fits: stop this gain, or lower a stored share or raise the root's cap by `tod spend cap` (point 2). Else lower the shares of projects that the root lacks, until all sum to at most `<cap>` less `<spent>`. |
+| `the shares of TOD_PROJECTS and the triage root's spend, <spent>, sum to more than its cap, <part>` | `<part>` is the root's part, and the shares are those of the projects that the root lacks. Where `<spent>` is `out of range` or reaches `<part>`, no share fits: stop this gain, or lower a stored share or raise the whole by `tod spend cap` (point 2). Else lower the shares of projects that the root lacks, until they sum to at most `<part>` less `<spent>`. |
+| `TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, ` and more, or `a root with projects serves no scope above its cap: ` and more | The first is about the whole, and the second about a spend that was carried above a cap: step 3 of `a-scope-at-its-cap.md` reads both. |
 | `the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them` | With the unit stopped, run the word of point 6 first, since the root may have gained. One commit gains every entry of the value or none, also where the start is killed inside it (`gain_roster_locked`, `crates/tod/src/serve/projects.rs`; 30 of 30 kills in an outside play). Where the lines of a new project stand, all are held for good: take no copy. Where none stands and this gain has no copy, take point 4 first. Then start with the same value (played behind 48 of 48 kills). |
 
 Behind the act write the corrected value down, and take this point again. Stop at the same line and name again, at

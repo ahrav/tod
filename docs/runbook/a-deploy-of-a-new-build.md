@@ -279,6 +279,8 @@ of the stop the senders hold, and the deployment's owner records what becomes of
 3. Where the earlier build is one ahead of the pages of the reports, stop each reader that names a `limit` or a `cursor`, until
    the front is back too. Then take acts 1 to 3 of point 5 with `<earlier tod>` in the place of `<new tod>`. On a root whose cap
    was raised since that build served it, the unit names the cap that the root holds now, which the refusal's own line prints.
+   On a root with projects that holds where both builds are of issue 790 or later: an earlier one prints the root's part there,
+   so set no unit to it. Where the new build gained a project or moved a cap there, the way back is the copy of point 4 alone.
    Where the line that refused the new build refuses this one too, or one on `TOD_PROJECTS` or `TOD_SPEND_CAP` does, the unit's
    file refuses and no build does: take step 1, set the file to the print of point 2, but for that cap, and take those acts once
    more. **At `TOD_PROJECTS lacks <entries>, which the root holds`** the root gained those projects, no word takes one off it,

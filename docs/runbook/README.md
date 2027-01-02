@@ -49,9 +49,10 @@ sends events to one. One file holds one procedure:
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line
   of a refused start holds `in TOD_PROJECTS differs from the stored cap, <share>`, where that share is to change or a cap
-  word was said on this root. Behind a cap word the lines
-  `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` and
-  `the shares sum to more than TOD_SPEND_CAP` lead there too, and no way back is owed. Each of the three goes ahead of the
+  word was said on this root. Behind a cap word the lines that open with
+  `TOD_SPEND_CAP is unset or differs from the stored triage cap` and
+  `the shares sum to more than TOD_SPEND_CAP` lead there too, and no way back is owed. On a root with projects so do the first
+  of the two with no cap word said, and `a root with projects serves no scope above its cap`. Each of the four goes ahead of the
   entries above. The page reads the stored caps ahead of any setting.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that

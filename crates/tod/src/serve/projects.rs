@@ -337,7 +337,8 @@ pub(super) fn compared<'a>(
 
 #[cfg(feature = "host-os")]
 /// Registers projects in a stopped data directory that holds a triage registration. The list must include every
-/// stored project with its existing share. The directory lease covers comparison and commit.
+/// stored project with its existing share. The directory lease covers comparison and commit. The commit lowers the cap of
+/// the triage root by the shares of the projects that it registers.
 ///
 /// `gain` requires a path to the data directory:
 ///

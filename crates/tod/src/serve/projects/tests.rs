@@ -386,9 +386,8 @@ fn a_gain_counts_every_share_and_what_the_triage_root_settled_and_holds() {
         let (answer, commits) = root.gain(entries);
         assert_eq!(commits.len(), usize::from(answer.is_ok()));
         assert_eq!(root.rows() == before, answer.is_err());
-        assert_eq!(root.whole(), CAP);
-        let list = if answer.is_ok() { entries } else { stored };
-        assert_eq!(root.gain(list), (Ok(()), Vec::new()));
+        let again = root.gain(if answer.is_ok() { entries } else { stored });
+        assert_eq!((again, root.whole()), ((Ok(()), Vec::new()), CAP));
         answer
     };
     let (a, b) = (A.0, B.0);
@@ -1457,6 +1456,7 @@ fn a_share_word_ends_at_each_failed_read_and_at_each_row_that_moves_ahead_of_its
     let said = |method, at, grant| {
         let (root, before) = (made(), made().rows());
         let (answer, calls) = root.said(&share(54), (method, at, grant), None);
+        assert_eq!(root.whole(), CAP, "both rows of the share or none");
         (answer, root.rows() == before, calls)
     };
     for method in [Method::Get, Method::RecordsWith, Method::Now] {

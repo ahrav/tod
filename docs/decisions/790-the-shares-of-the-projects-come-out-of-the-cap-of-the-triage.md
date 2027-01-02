@@ -11,13 +11,13 @@ Ticket 790, an addition to the first deployment's service under issue #209, whic
 4. **`tod spend <root> cap <figure>`** takes the whole. It writes the root's part as the whole less the shares, and refuses a figure below the least whole with `the cap <figure> is below the stored projects' shares with the triage root's spend and its reserved sum, <least whole>`. Its line gains ` whole_billionths=<figure>` ahead of `was_billionths=`, which holds the former whole, as the note does.
 5. **`tod spend <root> cap <figure> <owner>/<name>`** moves the share, and the same commit puts the root's scope row with the difference given or taken. A raise is refused where the root's part less its use is smaller than it: `this raise and the triage root's spend, <spent>, sum to more than its cap, <part>`. A lower share whose difference takes the root's part past the range of a figure, which only a root of an earlier build can meet, is refused with `the triage root's cap with what this share leaves passes the range of a cap`. The note and the line are those of file 706.
 
-`tod status` prints the cap of each scope as before, and their sum is the whole. A root with no project reads, writes and prints each row and line as before, and serves with a spend above its cap, which then denies each call. No record's form, form level, setting, word or kernel line changes.
+`tod status` prints the cap of each scope as before, and their sum is the whole. A root with no project holds, writes and prints each row and line as before, and serves with a spend above its cap, which then denies each call. Its start lists the stored projects once more. No record's form, form level, setting, word or kernel line changes.
 
 ## Limits
 
 - The bound is on calls of a root that serves, and on what Tod booked. A spend that a carry brings onto a stopped root can stand above the whole. It touches no promise: that money was spent ahead of this root.
 - An earlier build refuses a root that this one gained, at the same setting: it compares the whole with the root's part. The way back from a gain is the copy ahead of it, as before. It touches no promise.
-- A task of the triage root that was bound ahead of the gain can find too little left and rest at the cap, and at shares that take the whole it finds nothing. It touches no promise: the refusal is the cap, and the operator raises the whole by point 4.
+- A task of the triage root that was bound ahead of the gain can find too little left and rest at the cap, and nothing at shares that take the whole. It touches no promise: the refusal is the cap, and the operator raises the whole by point 4.
 - A gain and a move of a share give the root's scope row a new version, so a budget alert of the root leaves `tod status` there, and the root's next denied call writes one anew. It touches no promise: by file 665 that alert speaks of one version of the scope row.
 
 ## The sentences that end

@@ -14,6 +14,9 @@ it. Where `unread` stands in the place of the cap, take step 1 on the unit that 
 
     tod serve: stores: <data>/records: TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>
 
+On a root with projects the line goes on behind `triage cap` with
+` with the projects' shares, <sum>; it is <setting>, and the least that fits is <least>`, and `<sum>` is `<cap>` on this page.
+
 `README.md` says how to read `<root>`, `<data>`, `<unit>`, *status* and *stop*. *The first procedure* is
 `a-start-refused-by-the-word-rows.md`, and *step N* a step of it. *The copy page* is `a-copy-of-the-data-directory.md`.
 *The document* is the answer of `GET /v1/health`. Run on each root the `tod` that its own unit starts, since the two can
@@ -46,7 +49,8 @@ no landed line gives a command for any of them.
 - *The names.* The standing unit has none of the nine names set and no `TOD_PROJECTS`, since a start with that name and
   none of the nine is refused (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
   The new unit has its names, with `TOD_SPEND_CAP` as the cap that the root stores: `cap_billionths=` on the line
-  `spend source=triage` of `tod status`.
+  `spend source=triage` of `tod status`. On a root with projects that line holds the root's part alone, and the setting is the
+  whole: the sum of `cap_billionths=` of all `spend` lines.
 - *The pause.* The configured root is not paused. A paused service claims no task, so point 2 would not end. Whoever set
   the pause decides on its end.
 - *What a session can read,* in these lines *the reach read.* Point 2 starts sessions. A session's unit hides
@@ -154,7 +158,9 @@ needs it.
   `reason` `operations_unheld` reads `healthy` over an operation that cannot be sent. A root behind `tod spend` starts on
   such a build of form level 3 too, and counts from the carried figure (played once, on a root with two projects; the other three
   not played). A build ahead of `tod spend` has no word for a cap, and one ahead of issue 665's change prints no `spend` line. So read the
-  stored cap ahead of the way back by the later build's `tod status`, or from the line of a start that the cap refuses.
+  stored cap ahead of the way back by the later build's `tod status`, or from the line of a start that the cap refuses. A build
+  ahead of issue 790 refuses a root with projects where a later build gained one or moved a cap, at the same setting, and its
+  line asks for the root's part. Set no unit to that part: the way back from a gain is the copy ahead of it.
 
       tod status: the stores did not open: stores: <data>/records: the store holds another count of source cursors than one
 

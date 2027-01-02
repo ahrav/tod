@@ -7,7 +7,9 @@
     alert kind=budget subject=<scope id> onset_ms=<n> recorded=yes
     spend source=<source> scope=<scope id> settled_billionths=<n> reserved_billionths=<n> cap_billionths=<n>
 
-A call of that scope was denied. With `source=triage` it is the root, whose cap is `TOD_SPEND_CAP`. A line that ends
+A call of that scope was denied. With `source=triage` it is the root. Its cap is `TOD_SPEND_CAP` where it holds no project.
+On a root with projects `TOD_SPEND_CAP` is *the whole*, the sum of `cap_billionths` of all `spend` lines, and the root's own
+cap is what the shares leave of it: the unit's setting is the whole and never the root's part. A line that ends
 with `project=<owner>/<name>` is a project's, whose cap is the share in its entry `<owner>/<name>:<share>` of
 `TOD_PROJECTS`. Or a start is refused by a line of step 3: set the name, take step 1, and go on at step 3.
 Each figure is in billionths of a dollar. *The owner* is whoever owns the deployment. `README.md` says how to read
@@ -45,9 +47,9 @@ is that pause. Hold each named cap against these figures too:
   reservation, the most that one session can hold, or start from three reservations and say the word again where the
   next session is denied. A play took one reservation for the calls, and it was enough for two calls of 41. A cap of exactly
   the settled and reserved figures denies each call, since a call needs the room of one reservation above them.
-- *The sum,* for a project alone: add `cap_billionths` of each project's line, the new share in the place of its own,
-  and the settled and the reserved figure of the line `source=triage`. Where the sum is above that line's
-  `cap_billionths`, the root needs a new cap too, of the sum or more.
+- *The sum,* on a root with projects: add the new cap of each scope that has one and `cap_billionths` of each other project,
+  and for the root, where it gets none, its settled and its reserved figure. Where the sum is above the whole, the whole
+  rises too, to the sum or more. Where the root is the scope, the cap that you type in step 2 is this sum.
 
 *What a kill left* is a reserved figure with no call in flight. The cut task's next run releases a call whose request was not
 written yet at nothing, and charges one whose end was written at its cost. One with its request written and no end stays or is
@@ -63,21 +65,25 @@ and at its end take this step again and say the word over the figures as they st
 
 Where the root is the scope, or where the sum asks for it, say the first line. For a project then say the second:
 
-    tod spend "$data" cap <the root's new cap>
+    tod spend "$data" cap <the new whole, or the new cap of a root with no project>
     tod spend "$data" cap <the new share> <owner>/<name>
 
 Good end of each: status 0 with the `spend` line of the scope that you meant, the named cap behind `cap_billionths=`,
 the cap read last behind `was_billionths=` and `written=yes`, or `written=no` where that cap stood. Write the line down.
+On a root with projects the first line names the new whole behind `whole_billionths=`, the former whole behind
+`was_billionths=` and the root's part behind `cap_billionths=`. The second moves the root's part by the same sum the other way,
+so the whole stays.
 
 | Status | Text behind `tod spend: ` | Act |
 |---|---|---|
-| 0 | none; the `spend` line has another scope or another cap than the one that was named | That cap stands now. Ahead of step 3 read the figures by the command of step 1, and say the word for that scope with its right cap: the named one or, for a scope that was not meant, the one that you wrote down in step 1. No cap goes below the settled and reserved figures of its scope together, and the root's none below the sum of the shares, so lower a share ahead of the root's cap. A share goes up again by the rule of the sum. Where the right cap is refused, stop. |
+| 0 | none; the `spend` line has another scope or another cap than the one that was named | That cap stands now. Ahead of step 3 read the figures by the command of step 1, and say the word for that scope with its right cap: the named one or, for a scope that was not meant, the one that you wrote down in step 1. No cap goes below the settled and reserved figures of its scope together, and the whole none below the sum of the shares with those of the root, so lower a share ahead of the whole. A share goes up again by the rule of the sum. Where the right cap is refused, stop. |
 | 3 | `the root is not stopped: another process holds its lease` | Read the line by "The line of a refusal" of step 5 of the first procedure, since the holder can be another process than the unit's. Then say the word again. |
 | 2 | none; the line opens with `usage: tod spend ` | Type the figure in digits alone, above 0 and with no leading zero, and the name as `<owner>/<name>`. |
 | 1 | `the root holds no project of that name` | Type the name as the `spend` line has it behind `project=`. |
 | 1 | `the cap <figure> is below the stored spend with its reserved sum, <both> (...)` | Ask the owner for a cap as step 1 has it, above `<both>`. |
-| 1 | `the cap <figure> is below the sum of the stored projects' shares, <sum>` | This is the root's cap. Where you meant a share, the name is missing: say the second line. Otherwise ask the owner for `<sum>` or more. |
-| 1 | `the shares with this raise and the triage root's spend, <spent>, sum to more than its cap, <cap>` | At a spend that a slip carried to the largest figure no cap leaves room: raise none, and take the one road in the last part of this page. Else hold the share that you typed against the named one. Where it is right, have the owner name a root's cap of the sum of step 1 or more, say the first line with it, and say this word again. |
+| 1 | `the cap <figure> is below the stored projects' shares with the triage root's spend and its reserved sum, <sum>` | This is the whole. Where you meant a share, the name is missing: say the second line. Otherwise ask the owner for `<sum>` or more. |
+| 1 | `this raise and the triage root's spend, <spent>, sum to more than its cap, <cap>` | `<cap>` is the root's part. At a spend that a slip carried to the largest figure no cap leaves room: raise none, and take the one road in the last part of this page. Else hold the share that you typed against the named one. Where it is right, have the owner name a whole of the sum of step 1 or more, say the first line with it, and say this word again. |
+| 1 | `the triage root's cap with what this share leaves passes the range of a cap` | An earlier build gained this root at a cap near the largest figure. Have the owner name the whole, say the first line with it, and say this word again. |
 | 1 | `the store refused the commit, and nothing was written` | No cap moved at this word. Say the same word again: two words with the same two figures for two scopes inside one millisecond of the store's clock meet this line. At this line again, stop, and hand over `store_ahead_ms` of the line `status` too: above 0 it is how far the host's clock stands behind the store. |
 | 1 | `the commit's outcome is unknown; tod status shows what stands`, or `standard output failed` | The cap can stand: read it by the command of step 1. Where it does not, say the word again. |
 | any | none: the word was killed inside its run | It has written all of its change or none. Say the same word again: `written=yes` or `written=no`, and the cap stands in both (23 words killed so, outside readings on one host). |
@@ -85,8 +91,9 @@ the cap read last behind `was_billionths=` and `written=yes`, or `written=no` wh
 
 ## 3. The settings and the start
 
-Where a cap that stands is another than the owner named, take step 2 first. Set `TOD_SPEND_CAP` to the root's
-`cap_billionths` and the share in the project's entry of `TOD_PROJECTS` to that of its line, digit for digit and nothing
+Where a cap that stands is another than the owner named, take step 2 first. Set `TOD_SPEND_CAP` to the sum of
+`cap_billionths` of all `spend` lines, which is the root's alone where it holds no project, and the share in the project's
+entry of `TOD_PROJECTS` to that of its line, digit for digit and nothing
 else, by what step 1 read in the record, and write both down there. Then read what the next start receives:
 
     systemctl daemon-reload && systemctl show -p Environment,EnvironmentFiles,NeedDaemonReload <unit>
@@ -95,8 +102,13 @@ Good end: `NeedDaemonReload=no`, and both figures behind `Environment=` or in a 
 any other end correct the values, and run it again. Then start the unit by step 7 of the first procedure. With a former
 value the process ends at status 1 while `systemctl start` can end at status 0, and the unit reads `ActiveState=failed`.
 Then the journal holds, behind `tod serve: stores: `, `in TOD_PROJECTS differs from the stored cap, <share>` or
-`TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`, or, behind `tod serve: agent: `,
-`the shares sum to more than TOD_SPEND_CAP`: take this step again.
+`TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>`, on a root with projects the same words to `triage cap`
+and then ` with the projects' shares, <sum>; it is <setting>, and the least that fits is <least>`, or, behind
+`tod serve: agent: `, `the shares sum to more than TOD_SPEND_CAP`: take this step again. There `<sum>` is the whole that the
+root stores. On a root that a build ahead of issue 790 gained it is more than the whole that the owner named: say the first
+line of step 2 with that whole, of `<least>` or more, and take this step again. At `a root with projects serves no scope above
+its cap: <scope> holds a spend with its reserved sum of <use> over a cap of <part>` a carry stands above that scope's cap. Take
+step 1, and have the owner name a cap of that scope of `<use>` or more.
 
 At a healthy start say `tod resume` where step 1 said the pause, good at `paused=no`: a start does not end a pause.
 Good end: the scope's next report is written, or its `settled_billionths` stands above its settled and reserved figures
@@ -110,10 +122,11 @@ the wait is the pause and not that rest.
 It moves no cap of a running service, lowers no spend and takes no project out. A copy of `<data>` taken ahead of it
 holds the former cap.
 
-Each call is held against the cap of its own scope alone. So a carry onto the root's row up to its cap ends the root's own
-calls and no project's (point 3 of `a-configured-root-gains-projects.md` has the bound of both together). Where a project's carry
+Each call is held against the cap of its own scope alone, and on a root with projects the caps sum to the whole
+(`docs/decisions/790-the-shares-of-the-projects-come-out-of-the-cap-of-the-triage.md`). So a carry onto the root's row up to
+its cap ends the root's own calls and no project's, and one above it keeps the root from a start. Where a project's carry
 was typed too high and nothing ran behind it, take "A figure was typed too high" in step 6 of the first procedure. Else raise
-that share: its alert stands until then. Where the figure stands past several shares, the root's cap goes first, by the sum of
+that share: its alert stands until then. Where the figure stands past several shares, the whole goes first, by the sum of
 step 1. At the largest figure, 18446744073709551615, no cap leaves room: the copy of the paused root is the one road.
 
 Each play was on one host, with sessions in units, a made provider and a made client in the
