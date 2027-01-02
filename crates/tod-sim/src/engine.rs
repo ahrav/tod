@@ -473,6 +473,10 @@ pub(crate) type TestForce = Box<dyn Fn(SlotId, &Call) -> Option<Grant> + Send + 
 #[cfg(test)]
 pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call, Grant) + Send + Sync>;
 
+/// A unit test's view of each page that `records_due` returns to a slot: the slot, its `through` and the page.
+#[cfg(test)]
+pub(crate) type TestDue = Box<dyn Fn(SlotId, Timestamp, &[Versioned]) + Send + Sync>;
+
 /// A unit test's view of the stored instants that a call of the fault phase hands the fault plan.
 #[cfg(test)]
 pub(crate) type TestTimestamps = Box<dyn Fn(&[Timestamp]) + Send + Sync>;
@@ -517,6 +521,8 @@ pub(crate) struct Hooks {
     pub(crate) watch: Option<TestWatch>,
     #[cfg(test)]
     pub(crate) grant: Option<TestGrant>,
+    #[cfg(test)]
+    pub(crate) due: Option<TestDue>,
     #[cfg(test)]
     pub(crate) instants: Option<TestTimestamps>,
     /// The answer of episode 2's claim, in place of the kernel's.
@@ -1844,6 +1850,13 @@ impl Engine for Run {
         let passes = core.passes.entry(slot).or_default();
         passes.scans = Some((source.clone(), page));
         passes.worker = WorkerHistory::default();
+    }
+
+    #[cfg(test)]
+    fn due(&self, slot: SlotId, through: Timestamp, page: &[Versioned]) {
+        if let Some(seen) = &self.hooks.due {
+            seen(slot, through, page);
+        }
     }
 
     fn pass(&self, slot: SlotId, mark: PassMark<'_>) {

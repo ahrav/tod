@@ -1018,7 +1018,8 @@ pub fn lease_floor(before: &Snapshot, after: &Snapshot, opened: Timestamp) -> Ta
 
 /// With `in_pass` set, each wait that is `Open` in `before` and `TimedOut` in `after` counts one `timeouts` premise.
 /// Clause `timeout.unread` fails at such a wait when `answered` returns a time below the wait's `deadline`, `after` holds
-/// no event with the wait's `correlation_id`, and `after.at()` is below `deadline` plus `REST_LEASE_MS`.
+/// no event with the wait's `correlation_id`, and `after.at()` is below `deadline` plus `REST_LEASE_MS`, a sum that
+/// saturates at `u64::MAX`.
 /// With `in_pass` clear, `timeouts` returns an empty `Tally`.
 pub fn timeouts(
     in_pass: bool,
@@ -1039,9 +1040,9 @@ pub fn timeouts(
         }
         tally = tally.join(rule(NAME, true));
         let ahead = answered(id).is_some_and(|at| at < wait.deadline);
-        let stored = after.events().any(|event| event.correlation_id == Some(id));
+        let stored = || after.events().any(|event| event.correlation_id == Some(id));
         let end = wait.deadline.as_millis().saturating_add(REST_LEASE_MS);
-        if ahead && !stored && after.at().as_millis() < end {
+        if ahead && after.at().as_millis() < end && !stored() {
             fail(&mut tally, NAME, "timeout.unread", Key::Wait(id));
         }
     }
@@ -3528,44 +3529,59 @@ mod tests {
             use tod_core::records::Timestamp;
             use tod_core::records::WaitState::{Cancelled, Completed, Open, TimedOut};
             let (own, other) = (correlation(), CorrelationId::mint(START, 2));
-            let mut open = wait(Open);
-            open.correlation_id = other.expect("an id");
-            let at = |ms: i64| START.as_millis().checked_add_signed(ms);
-            let at = |ms| Timestamp::from_millis(at(ms).expect("a time"));
-            let judge = |in_pass, states: [WaitState; 2], pushed: Option<_>, stored, late| {
-                let mut answer = event(4, "a0");
-                answer.correlation_id = stored;
-                let [before, after] = states.map(|state| {
-                    let waits = [Record::Wait(open.clone()), Record::Wait(wait(state))];
-                    waits.to_vec()
-                });
-                let after = [after, vec![Record::Event(answer)]].concat();
-                let (before, after) = (snapshot(before), snapshot(after).stamped(at(late)));
-                let answered = |id| if id == own { pushed } else { Some(-1) }.map(at);
-                let tally = super::super::timeouts(in_pass, &before, &after, answered);
-                (concerns(&tally), tally.premises.get("timeouts").copied())
-            };
+            let judge =
+                |due: Timestamp, in_pass, states: [_; 2], pushed: Option<_>, stored, late| {
+                    let at = |ms: i64| due.as_millis().checked_add_signed(ms);
+                    let at = |ms| Timestamp::from_millis(at(ms).expect("a time"));
+                    let mut answer = event(4, "a0");
+                    answer.correlation_id = stored;
+                    let [before, after] = states.map(|[first, judged]: [_; 2]| {
+                        let waits = [(other.expect("an id"), first), (own, judged)];
+                        let waits = waits.map(|(id, state)| {
+                            let mut wait = wait(state);
+                            (wait.correlation_id, wait.deadline) = (id, due);
+                            Record::Wait(wait)
+                        });
+                        waits.to_vec()
+                    });
+                    let after = [after, vec![Record::Event(answer)]].concat();
+                    let (before, after) = (snapshot(before), snapshot(after).stamped(at(late)));
+                    let answered = |id| if id == own { pushed } else { Some(-1) }.map(at);
+                    let tally = super::super::timeouts(in_pass, &before, &after, answered);
+                    (concerns(&tally), tally.premises.get("timeouts").copied())
+                };
             let red = vec![("timeout.unread", Concern::Key(Key::Wait(own)))];
             let rows = [
                 ("unread", true, Some(-1), None, 29_999, &red[..]),
                 ("another's is", true, Some(-1), other, 29_999, &red),
                 ("at the deadline", true, Some(0), None, 29_999, &[]),
+                ("behind the deadline", true, Some(1), None, 29_999, &[]),
                 ("stored", true, Some(-1), Some(own), 29_999, &[]),
                 ("the term's end", true, Some(-1), None, 30_000, &[]),
+                ("behind the term", true, Some(-1), None, 30_001, &[]),
                 ("no answer", true, None, None, 29_999, &[]),
                 ("a role's own", false, Some(-1), None, 29_999, &[]),
             ];
+            let states = |own| [[Open; 2], [Open, own]];
             for (leg, in_pass, pushed, stored, late, end) in rows {
-                let (found, count) = judge(in_pass, [Open, TimedOut], pushed, stored, late);
+                let (found, count) = judge(START, in_pass, states(TimedOut), pushed, stored, late);
                 assert_eq!(found, end, "{leg}");
                 assert_eq!(count, in_pass.then_some(1), "{leg}");
             }
             for later in [Open, Completed, Cancelled] {
-                let left = judge(true, [Open, later], Some(-1), None, 29_999);
+                let left = judge(START, true, states(later), Some(-1), None, 29_999);
                 assert_eq!(left, (vec![], Some(0)), "a wait that ends {later:?}");
             }
-            let settled = judge(true, [TimedOut; 2], Some(-1), None, 29_999);
+            let settled = judge(START, true, [[Open, TimedOut]; 2], Some(-1), None, 29_999);
             assert_eq!(settled, (vec![], Some(0)), "a wait settled ahead");
+            let both = [[Open; 2], [TimedOut; 2]];
+            let both = judge(START, true, both, Some(-1), other, 29_999);
+            assert_eq!(both, (red.clone(), Some(2)), "the second of two timeouts");
+            let due = Timestamp::from_millis(u64::MAX - 1);
+            for (late, end) in [(0, &red[..]), (1, &[])] {
+                let left = judge(due, true, states(TimedOut), Some(-1), None, late);
+                assert_eq!(left, (end.to_vec(), Some(1)), "{late} ms past {due:?}");
+            }
         }
 
         #[test]

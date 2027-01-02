@@ -114,6 +114,11 @@ impl Engine for Watch {
     fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
         self.engine.reading(slot, read);
     }
+
+    #[cfg(test)]
+    fn due(&self, slot: SlotId, through: Timestamp, page: &[Versioned]) {
+        self.engine.due(slot, through, page);
+    }
 }
 
 const NAMES: &str = "the world's names";

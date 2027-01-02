@@ -1650,34 +1650,38 @@ fn the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_
 /// The search targets the timeout that seed 3043 exercises in `sim/seeds.txt`.
 #[test]
 fn no_pass_times_out_a_due_wait_beside_its_unread_answer_at_a_searched_seed() {
-    use tod_core::records::WaitState;
     const SEARCH_BOUND: u64 = 8_192;
-    let premise = "a pass whose source read failed lists a due wait beside its unread answer";
+    let premise = "a pass whose source read failed gets back a due wait beside its unread answer";
     let played = |seed, oracle| {
         let (mut hooks, handle) = run_handle();
         let (mut case, slot, stepper) = worker_s_case(seed);
         case.slots.push(vec![Box::new(stepper)]);
-        let (unread, met) = (AtomicBool::new(false), Arc::new(AtomicBool::new(false)));
-        let seen = Arc::clone(&met);
+        let [refused, met] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+        let (unread, seen) = (Arc::clone(&refused), Arc::clone(&met));
         hooks.grant = Some(Box::new(move |of, call, grant| {
             if of == slot && call.method == Method::Read {
-                unread.store(grant != Grant::Proceed, Ordering::Relaxed);
+                refused.store(grant != Grant::Proceed, Ordering::Relaxed);
             }
-            let lists = of == slot && call.method == Method::RecordsDue;
-            if !lists || !unread.load(Ordering::Relaxed) {
+        }));
+        hooks.due = Some(Box::new(move |of, through, page| {
+            if of != slot || !unread.load(Ordering::Relaxed) {
                 return;
             }
             let run = hold(&handle, "run").upgrade().expect("a live run");
             let view = run.world.snapshot();
-            let beside = view.waits().any(|wait| {
+            let beside = page.iter().any(|row| {
+                let Record::Wait(wait) = row.record() else {
+                    return false;
+                };
                 let id = wait.correlation_id;
                 let term = wait.deadline..after(wait.deadline, 30_000);
-                wait.state == WaitState::Open
-                    && term.contains(&view.at())
+                term.contains(&view.at())
                     && run.world.answered(id).is_some_and(|at| at < wait.deadline)
                     && view.events().all(|event| event.correlation_id != Some(id))
             });
-            seen.fetch_or(beside, Ordering::Relaxed);
+            let in_this_pass = run.core().passes[&slot].current.read_intake;
+            let met = in_this_pass && through <= view.at() && beside;
+            seen.fetch_or(met, Ordering::Relaxed);
         }));
         let (report, _) = execute(case, I6_WORKER, seed, oracle, hooks);
         (report, met.load(Ordering::Relaxed))
@@ -1697,43 +1701,39 @@ fn no_pass_times_out_a_due_wait_beside_its_unread_answer_at_a_searched_seed() {
 
 #[test]
 fn a_timeout_that_a_pass_stores_beside_an_unread_answer_fails_the_run() {
-    use Road::{LostReply, Pass, Role};
-    #[derive(Debug, Clone, Copy)]
-    enum Road {
-        Pass,
-        LostReply,
-        Role,
-    }
-    const UNREAD: Option<&str> = Some("timeout.unread");
-    let rows = [
-        (Pass, UNREAD, Some(&1)),
-        (LostReply, UNREAD, Some(&1)),
-        (Role, None, None),
-    ];
-    for row @ (road, rule, premises) in rows {
+    for row @ (in_pass, lost) in [(true, false), (true, true), (false, false)] {
+        let returned = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&returned);
         let report = judged(move |stage| {
+            let wait = plan_waits::correlation(0, 0);
             let push = || {
-                let answer = arrival("a0").with_correlation_id(plan_waits::correlation(0, 0));
+                let answer = arrival("a0").with_correlation_id(wait);
                 stage.ctx.world().push(0, answer);
+            };
+            let settle = |kernel: &Kernel| {
+                let settled = kernel.settle_wait(wait, Settlement::Timeout);
+                *hold(&sink, "returned") = Some(settled);
             };
             stage.park(0);
             push();
             stage.tick(1);
             push();
-            match road {
-                Pass => stage.pass(None, &[], |_| stage.wake(0)),
-                LostReply => stage.pass(None, &[], |kernel| {
-                    stage.fault_once(Method::Commit, Grant::ApplyAndFail);
-                    let wait = plan_waits::correlation(0, 0);
-                    let settled = kernel.settle_wait(wait, Settlement::Timeout);
-                    assert_eq!(settled, Err(KernelError::Unavailable));
-                }),
-                Role => stage.wake(0),
+            if lost {
+                stage.fault_once(Method::Commit, Grant::ApplyAndFail);
             }
-            stage.kernel.intake(&source(0), 2).expect("an intake");
+            if in_pass {
+                stage.pass(None, &[], settle);
+            } else {
+                settle(&stage.kernel);
+                stage.kernel.intake(&source(0), 2).expect("an intake");
+            }
         });
-        ends(&report, &row, rule, &[]);
-        assert_eq!(report.premises.get("timeouts"), premises, "{row:?}");
+        ends(&report, &row, in_pass.then_some("timeout.unread"), &[]);
+        let count = report.premises.get("timeouts").copied();
+        assert_eq!(count, in_pass.then_some(1), "{row:?}");
+        let settled = (!lost).then_some(SettleOutcome::Settled);
+        let settled = Some(settled.ok_or(KernelError::Unavailable));
+        assert_eq!(*hold(&returned, "returned"), settled, "{row:?}");
     }
 }
 
