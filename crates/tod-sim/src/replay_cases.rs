@@ -388,8 +388,10 @@ fn judge_edits(
     let Key::Event(start) = &first else {
         panic!("an event")
     };
+    let first_entry = b.claimed.trace_entries().next().expect("a first entry");
     let started = Paths {
         starts: BTreeMap::from([(task, *start)]),
+        firsts: BTreeMap::from([(task, first_entry.id)]),
         ..Paths::default()
     };
     let none = ExpectedWork::new(Vec::new());
