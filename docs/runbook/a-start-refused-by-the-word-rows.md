@@ -40,8 +40,15 @@ had lost its end at a loss of power
 (`docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`, "The limits"). Run no word and no
 start on this root until that index file is taken away with no process on it. The way out, read on files laid by hand and
 not played on a host: take steps 1 and 3, and keep the copy aside. With root's rights `fuser -v "<the path of that index>"`
-names each process that has the index open, the one with the lock among them. End each by "A holder of a compartment's file" of
-step 5. Then say the same read of that index again. Behind its status 1 with no line take that one index file away,
+names each process that has the index open, the one with the lock among them, but for one in the state that *the read of the holders*
+(`README.md`) passes by. End each by "A holder of a compartment's file" of
+step 5. Then say the same read of that index again, and behind it a second read with root's rights, which prints each process of the
+host in that state (played on a made one, with no root's rights):
+
+    ps -eo pid=,nlwp=,stat=,args= | awk '$2 > 1 && $3 ~ /^Z/'
+
+At a line of it leave the index where it is, and stop: it does not say which files that process holds. Behind status 1 of the first with
+no line, and status 0 of the second with none, take that one index file away,
 and no other file, and run check 3 of step 5. At its good end go on to step 7. At any other end, stop.
 
 **Warning:** where no such line stood ahead of the line by `index`, leave the index file where it is. There a removed index

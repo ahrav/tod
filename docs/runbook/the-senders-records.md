@@ -213,12 +213,19 @@ that you wrote down: at another correct the paths, and run all four again:
     jq -c --rawfile held "<held>" '. as $line | ($held / "\n" - [""] + [null])[] | select(. != $line.project) | $line + {project: .}' "<absent>" > "<elsewhere>"; echo "$?"
     wc -l "<absent>" "<held>" "<elsewhere>"
 
+A count does not say which names it counts. So ahead of any word on `<elsewhere>`, any mark and any sending hold the names against those of
+the root too. The first line prints each project that the root holds, and the second each place with the count of its lines in both files:
+
+    env -u TOD_FRONT_FOR tod status "${checked:?}" | sed -n 's/^spool .* project=//p'
+    jq -r '.project // "null"' "<absent>" "<elsewhere>" | sort | uniq -c
+
 **Good end:** both statuses are 0, and the count of `<elsewhere>` is that of `<absent>` times that of `<held>`, or for a
-`<lacking>` times one more. **At a second count of 0, or below that of the projects that the root is known to hold,** print `<status>` by
-the path of the first command. Where it has a name behind ` project=` that `<held>` lacks, or no line that opens with `store `, another
-file was read: correct the paths, and run all four again. Else go to `<stop>` on a root known to hold more projects. On each other root,
-also where the deployment's record does not say, 0 is good with the third count as above. Where `<elsewhere>` then holds no line, run no
-word on it, and go on as where no second look was taken.
+`<lacking>` times one more. The last command prints a row for `null`, one for each name that the line ahead of it prints, for a `<lacking>`
+one for its own project, and no other, each with the count of `<absent>`. A name with no row was not looked at, and one that stands twice
+in `<held>` has a higher count. At any other count or row correct the paths, and run all six again. At such an end again go to `<stop>`, and
+so at once where the root is known to hold a project that the first of the two does not print. On each other root, also where the
+deployment's record does not say, no name at all is good. Where `<elsewhere>` then holds no line, run no word on it, and go on as where no
+second look was taken.
 Where `<elsewhere>` would pass 1,048,576 lines, split `<absent>` at its line ends ahead of the
 look, and take each part by itself, with an `<elsewhere>`, a `<told>` and a `<send>` of its own.
 `<elsewhere>` holds each line once for each other place where the root can hold it. Run the
@@ -357,9 +364,10 @@ outside readers from the page of a copy and the first procedure, as written: on 
 twice without. *Played outside* once each, on made roots: a split record, an older `tod` at the probe, and the entry from the page of a
 first start. Earlier plays stand in "What was measured" of two pages: a comparison by a build that refuses `project` in
 `a-copy-of-the-data-directory.md`, and `cursors=` in `a-start-refused-by-the-word-rows.md`. No record names the build of the two sendings
-under a wrong name. *Played* on 2 January 2027 by a release build of `c204cda0d` on two made roots of one host, over records of one line: the
-four commands of the second look at an `absent` line with `null`, and at a made `other` one, at counts of 1, 0 and 0 on the root of no
-project and of 1, 2 and 2 on that of two; a `<lacking>` on the first root, at 1, 0 and 1; a `tod status` at status 1 and one at 3, each
-with an empty `<status>`; a `jq` at status 2; a `sed` over the other root's `<status>`, told by the print; and copies of the second root
-where a hand had taken out the cursor of one project, at 1, 1 and 1, and of both, at 1, 0 and 0. **Not played** here: any other sending,
+under a wrong name. *Played* on 2 January 2027 by a release build of `683f0152c` on two made roots of one host, once each: the six commands
+of the second look at an `absent` line with `null`, at a made `other` one and at a `<lacking>`, on the root of no project and on that of
+two, and at three lines of three places on the latter; a `sed` over a kept read that holds one project's line twice or three times, or over
+the other root's read, and a `jq` over an earlier list of one name, once or twice, each told by the last two commands alone or by the third
+count too; a `jq` at status 2; a `tod status` at status 1 and one at 3, each with an empty `<status>`; and copies of the second root
+where a hand had taken out the cursor of one project, and of both. **Not played** here: any other sending,
 two posts of one id behind `added=`, and other classes and ends.
