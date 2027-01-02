@@ -120,14 +120,11 @@ pub fn run_paths(after: &Snapshot, paths: &Paths) -> Tally {
 /// `effect_entries` judges each operation whose task `paths.starts` holds, in every state. An operation fails
 /// `I11.W8` at its key unless an entry of its task with the kind label `effect` holds that key in `inputs`.
 pub fn effect_entries(after: &Snapshot, paths: &Paths) -> Tally {
-    let effects = after
-        .trace_entries()
-        .filter(|entry| entry.kind.as_str() == "effect");
-    let named: BTreeSet<(TaskId, &Key)> = effects
-        .flat_map(|entry| entry.inputs.iter().map(|key| (entry.task, key)))
-        .collect();
-    let mut violations = Vec::new();
-    let mut judged = 0;
+    let (mut named, mut violations, mut judged) = (BTreeSet::new(), Vec::new(), 0);
+    let effect = |entry: &&TraceEntry| entry.kind.as_str() == "effect";
+    for entry in after.trace_entries().filter(effect) {
+        named.extend(entry.inputs.iter().map(|key| (entry.task, key)));
+    }
     let begun = |held: &&Operation| paths.starts.contains_key(&held.task);
     for operation in after.operations().filter(begun) {
         judged += 1;
@@ -136,11 +133,8 @@ pub fn effect_entries(after: &Snapshot, paths: &Paths) -> Tally {
             violations.push(Violation::new(EFFECT, "I11.W8", Concern::Key(key)));
         }
     }
-    Tally::new(
-        violations,
-        BTreeMap::from([(EFFECT, judged)]),
-        BTreeMap::new(),
-    )
+    let counted = BTreeMap::from([(EFFECT, judged)]);
+    Tally::new(violations, counted, BTreeMap::new())
 }
 
 #[cfg(test)]
