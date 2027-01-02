@@ -108,7 +108,8 @@ struct Calls {
     entered: Hook,
     scanned: Hook,
     log: Arc<Mutex<Vec<&'static str>>>,
-    listed: Arc<AtomicBool>,
+    /// The count of `records_with` calls up to the one that fails; 0 fails none.
+    listed: Arc<AtomicUsize>,
 }
 
 type Hook = Arc<Mutex<Option<CommitStop>>>;
@@ -246,7 +247,8 @@ impl RecordStore for Counted<dyn RecordStore> {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         self.calls.said("records_with");
-        if self.calls.listed.swap(false, Ordering::SeqCst) {
+        let listed = &self.calls.listed;
+        if listed.load(Ordering::SeqCst) > 0 && listed.fetch_sub(1, Ordering::SeqCst) == 1 {
             return Err(Calls::planted());
         }
         self.inner.records_with(entry, after, limit)

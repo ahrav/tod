@@ -48,8 +48,8 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
         Ok(bytes) => bytes,
         Err(answer) => return answer,
     };
-    if let Some((exit, out, err)) = show::answer(endpoints, &bytes) {
-        return ran(exit, out, err);
+    if let Some(answer) = show::answer(endpoints, &bytes) {
+        return answer;
     }
     let Some(command) = words(&bytes, root).and_then(|words| cli::parse(words).ok()) else {
         return refused();
@@ -78,7 +78,7 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
     ran(exit, lines(&out), lines(&err))
 }
 
-fn ran(exit: operator::Exit, out: Vec<String>, err: Vec<String>) -> Answer {
+pub(super) fn ran(exit: operator::Exit, out: Vec<String>, err: Vec<String>) -> Answer {
     let ran = Ran {
         v: 1,
         exit: exit as u8,

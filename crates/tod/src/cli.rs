@@ -113,7 +113,6 @@ impl Command {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Show {
     Unit,
     Row(Key),
@@ -302,10 +301,8 @@ pub(crate) fn show(words: &[&str]) -> Option<Show> {
 
 fn show_line(args: &[OsString]) -> Option<Line> {
     let (root, words) = args.split_first()?;
-    let words: Vec<&str> = words
-        .iter()
-        .map(|word| word.to_str())
-        .collect::<Option<_>>()?;
+    let words: Option<Vec<&str>> = words.iter().map(|word| word.to_str()).collect();
+    let words = words?;
     show(&words)?;
     let names = ["kind", "source", "id"].into_iter();
     let names = names.filter(|name| *name != "source" || words.len() == 3);

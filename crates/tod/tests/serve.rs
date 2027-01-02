@@ -1992,6 +1992,32 @@ mod sv_16_the_peer_asks_twice {
     }
 
     #[test]
+    fn the_start_hands_its_fourth_value_to_the_host_as_the_invocation_id() {
+        let bare = |text: &str| text.split_whitespace().collect::<String>();
+        let main = bare(include_str!("../src/main.rs"));
+        let serve = bare(include_str!("../src/serve.rs"));
+        let names = [
+            "TOD_TLS_KEY",
+            "TOD_TLS_CERT",
+            "TOD_FRONT_CERT",
+            "INVOCATION_ID",
+        ];
+        let names = names.map(|name| format!("std::env::var_os(\"{name}\"),"));
+        let values = format!("letvalues=[{}];", names.concat());
+        assert_eq!(
+            main.matches(&values).count(),
+            1,
+            "the four values in their order"
+        );
+        let handed = "let[key,chain,anchor,invocation]=values.map(named);letreferences=References{key,chain,anchor};lethost=Host{invocation,..host};";
+        assert_eq!(
+            serve.matches(handed).count(),
+            1,
+            "the fourth value reaches the host"
+        );
+    }
+
+    #[test]
     fn the_entry_takes_no_runner_and_no_peer() {
         type Entry = fn(
             Vec<OsString>,

@@ -1,14 +1,17 @@
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore, Versioned};
 use tod_core::records::{DeliveryId, EventStatus, Key, OperationState, TaskId, WaitState};
+use tod_listener_https::Answer;
 
-use super::{Endpoints, operator::present};
+use super::Endpoints;
+use super::operator::{present, ran};
 use crate::cli::{self, Show};
 use crate::operator::Exit;
 use crate::render::{dash, escape, task};
 
 const EVENTS: usize = 2;
 const IDS: usize = 8;
+const FAILED: &str = "tod show: the read failed";
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,12 +27,10 @@ struct Request {
 }
 
 /// `answer` returns `None` for a body outside the four forms of `tod show`, ahead of any store call.
-pub(super) fn answer(
-    endpoints: &Endpoints,
-    body: &[u8],
-) -> Option<(Exit, Vec<String>, Vec<String>)> {
+pub(super) fn answer(endpoints: &Endpoints, body: &[u8]) -> Option<Answer> {
     let asked: Request = super::object(body)?;
     let [kind, source, id] = [&asked.kind, &asked.source, &asked.id].map(Option::as_deref);
+    // `words` drops the absent members, so `whole` keeps each present one in its own place.
     let whole = id.is_some() == kind.is_some() && source.is_some() == (kind == Some("post"));
     if asked.v != 1 || asked.command != "show" || !whole {
         return None;
@@ -45,16 +46,13 @@ pub(super) fn answer(
     Some(match (at.and_then(|_| rows(store, &show)), kind, id) {
         (Ok(rows), Some(kind), Some(id)) if rows.is_empty() => {
             out.push(format!("absent kind={kind} id={}", escape(id)));
-            (Exit::Failed, out, Vec::new())
+            ran(Exit::Failed, out, Vec::new())
         }
         (Ok(rows), ..) => {
             out.extend(rows);
-            (Exit::Ran, out, Vec::new())
+            ran(Exit::Ran, out, Vec::new())
         }
-        (Err(_), ..) => {
-            let failed = "tod show: the read failed".to_owned();
-            (Exit::Failed, out, vec![failed])
-        }
+        (Err(_), ..) => ran(Exit::Failed, out, vec![FAILED.to_owned()]),
     })
 }
 
@@ -84,7 +82,7 @@ fn chain(store: &dyn RecordStore, post: &DeliveryId) -> Result<Vec<String>, Port
             if rows.len() > IDS {
                 more = "yes";
             }
-            lines.extend(rows.iter().take(IDS).filter_map(line).filter_map(found));
+            lines.extend(rows.iter().take(IDS).filter_map(found));
         }
     }
     if !events.is_empty() {
@@ -93,9 +91,12 @@ fn chain(store: &dyn RecordStore, post: &DeliveryId) -> Result<Vec<String>, Port
     Ok(lines)
 }
 
-fn found(line: String) -> Option<String> {
-    let (kind, rest) = line.split_once(" id=")?;
-    let (id, _) = rest.split_once(' ')?;
+fn found(row: &Versioned) -> Option<String> {
+    let (kind, id) = match row.record() {
+        Record::Operation(held) => ("operation", hex(held.id.as_bytes())),
+        Record::Wait(held) => ("wait", held.correlation_id.to_string()),
+        _ => return None,
+    };
     Some(format!("found kind={kind} id={id}"))
 }
 
@@ -147,4 +148,25 @@ fn line(row: &Versioned) -> Option<String> {
     };
     let (created, version) = (created.as_millis(), row.version());
     Some(format!("{line} created_at_ms={created} version={version}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Request;
+
+    #[test]
+    fn the_request_admits_the_members_of_the_clients_model_but_task() {
+        let refused = serde_json::from_str::<Request>(r#"{"x":1}"#);
+        let error = refused
+            .map(drop)
+            .expect_err("an unknown member")
+            .to_string();
+        let mut admitted: Vec<&str> = error.split('`').skip(3).step_by(2).collect();
+        admitted.push("task");
+        admitted.sort_unstable();
+        let model = serde_json::from_str::<serde_json::Value>(tod_reference_reader::MODEL);
+        let model = &model.expect("JSON")["shapes"]["OperatorRequest"]["members"];
+        let model: Vec<_> = model.as_object().expect("members").keys().collect();
+        assert_eq!(admitted, model, "{error}");
+    }
 }

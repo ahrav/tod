@@ -1,4 +1,5 @@
-//! `forward` sends an operator command on a root that another process holds to the operator endpoint, through
+//! `forward` sends an operator command on a root that another process holds, and each `tod show`, to the operator
+//! endpoint, through
 //! the front that the environment names for that root. The platform's command-line client makes the signed call
 //! as one child of `tod_reference_reader::Reader::operate`, and `held` prints the endpoint's answer.
 
@@ -86,8 +87,8 @@ struct Answer {
     err: Vec<String>,
 }
 
-/// `held` sends `request` to the front that `values` name for `root`. With no front named it prints `unnamed` at
-/// `Exit::Held`. When `named` returns a front, `held` uses a per-call home under `client.scratch` and attempts at
+/// `held` sends `request` to the front that `values` name for `root`. With no front named it prints `UNNAMED`, or the
+/// first line of `SHOW` for the word `show`, at `Exit::Held`. When `named` returns a front, `held` uses a per-call home under `client.scratch` and attempts at
 /// most one client invocation.
 pub fn held(
     (word, root, request): (&str, &Path, &str),
