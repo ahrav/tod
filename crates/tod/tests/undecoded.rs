@@ -527,6 +527,21 @@ fn the_task_at_the_bound_behind_one_that_does_not_decode_is_listed_and_the_sound
     root.finish();
 }
 
+/// The walk at the restart bound reads on behind the last row of a full page, whether that row decodes or not.
+#[test]
+fn the_walk_at_the_restart_bound_reads_on_behind_a_last_row_that_does_not_decode() {
+    let root = Root::new("undecoded-bound-page");
+    for n in 1..=65 {
+        root.put(Record::Task(Root::bound(n, n)));
+    }
+    root.breaks(id(64));
+    let alerts = root.kernel().status().expect("the status").alerts;
+    assert_eq!(alerts.len(), 64, "one for each task that decodes");
+    let last = (at(BEGAN + 65), Key::Task(id(64)));
+    assert_eq!(held(&root.watch).cursors, [None, Some(last)]);
+    root.finish();
+}
+
 #[test]
 fn the_hold_behind_one_whose_task_does_not_decode_is_settled() {
     let root = Root::new("undecoded-holds");
