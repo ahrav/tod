@@ -1,0 +1,668 @@
+#![cfg(feature = "store-sqlite")]
+
+#[path = "../../tod-store-sqlite/tests/scratch/mod.rs"]
+mod scratch;
+#[path = "../../tod-store-sqlite/tests/support/task_cells.rs"]
+mod task_cells;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rusqlite::types::Value;
+use task_cells::{FORMS, engine, lay, row};
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingEvent, PendingSummary, Record,
+    RecordKind, RecordStore, TaskRow, Transaction, Versioned,
+};
+use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
+use tod_core::ports::wiring::{InMemoryPorts, Ports};
+use tod_core::records::{
+    Alert, Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
+    DeliveryId, DeliveryKey, Event, EventId, EventKind, EventStatus, Hold, Key, PayloadRef, RunId,
+    Scope, ScopeId, Serves, SourceCursor, SourceId, Spend, Task, TaskId, TaskState, Timestamp,
+    TraceEntry, Trigger, Wait, WaitState, WorkerId,
+};
+use tod_core::run::{RunReply, RunRequest};
+use tod_core::trace::{TraceLabel, run_entry_id};
+use tod_core::verbs::{RESTART_BOUND, Step, StepEnd, WaitRequest};
+use tod_kernel::{
+    CALL_BOUND_MS, CancelOutcome, EndCause, Kernel, KernelError, PassKind, RunLimits, Worker,
+};
+use tod_store_sqlite::SqliteStore;
+
+const BEGAN: u64 = 1_700_000_000_000;
+const NOW: u64 = BEGAN + 100_000;
+const FULL: PageLimit = PageLimit::MAX;
+const NONE: [TaskId; 0] = [];
+
+fn at(millis: u64) -> Timestamp {
+    Timestamp::from_millis(millis)
+}
+
+fn id(n: u64) -> TaskId {
+    TaskId::mint(at(BEGAN + n), u128::from(n)).expect("a task id")
+}
+
+fn home_scope() -> Scope {
+    let id = ScopeId::mint(at(BEGAN), 1).expect("a scope id");
+    let own = CompartmentId::of(id);
+    let (authority, cap) = (
+        Authority::empty().with_read(own),
+        Cost::from_billionths(1_000),
+    );
+    Scope::new(id, authority, Budget::capped_at(cap), own, at(BEGAN))
+}
+
+fn source() -> SourceId {
+    SourceId::new("intake").expect("a source")
+}
+
+fn held<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A call of the store that a case fails or acts ahead of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Site {
+    Row,
+    Due,
+    Waits,
+    Bound,
+    Commit,
+}
+
+type Cursor = Option<(Timestamp, Key)>;
+type Page = Vec<(Timestamp, TaskRow)>;
+type Hook = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct Watch {
+    cursors: Vec<Cursor>,
+    rows: Vec<TaskId>,
+    failing: Option<(Site, PortErrorKind)>,
+    /// Runs ahead of the call of its site behind as many earlier ones as the count.
+    hook: Option<(Site, usize, Hook)>,
+    /// Answers each `due_tasks` in the store's place.
+    page: Option<Page>,
+}
+
+struct Watched {
+    inner: Arc<SqliteStore>,
+    watch: Arc<Mutex<Watch>>,
+}
+
+impl Watched {
+    fn at(&self, site: Site) -> Result<(), PortError> {
+        let mut watch = held(&self.watch);
+        match watch.hook.take() {
+            Some((of, 0, hook)) if of == site => hook(),
+            Some((of, left, hook)) => {
+                watch.hook = Some((of, left - usize::from(of == site), hook));
+            }
+            None => {}
+        }
+        match watch.failing {
+            Some((of, kind)) if of == site => Err(PortError::new(kind, "the case's fault")),
+            _ => Ok(()),
+        }
+    }
+}
+
+macro_rules! forward {
+    ($(fn $method:ident($($name:ident: $arg:ty),*) -> $out:ty $(, $site:ident)?;)*) => {
+        $(fn $method(&self, $($name: $arg),*) -> $out {
+            $(self.at(Site::$site)?;)?
+            RecordStore::$method(&*self.inner, $($name),*)
+        })*
+    };
+}
+
+impl RecordStore for Watched {
+    forward! {
+        fn max_version() -> u64;
+        fn now() -> Result<Timestamp, PortError>;
+        fn get(key: &Key) -> Result<Option<Versioned>, PortError>;
+        fn scan(kind: RecordKind) -> Result<Vec<Versioned>, PortError>;
+        fn event_by_delivery(delivery: &DeliveryId) -> Result<Option<Versioned>, PortError>;
+        fn pending_event_summary(source: &SourceId) -> Result<PendingSummary, PortError>;
+        fn pending_events_by_correlation(id: CorrelationId, after: Option<EventId>, limit: PageLimit)
+            -> Result<Vec<Versioned>, PortError>;
+        fn open_waits_of_task(task: TaskId, after: Option<CorrelationId>, limit: PageLimit)
+            -> Result<Vec<Versioned>, PortError>, Waits;
+        fn records_with(entry: &IndexEntry, after: Option<&Key>, limit: PageLimit)
+            -> Result<Vec<Versioned>, PortError>, Bound;
+        fn pending_of(source: &SourceId, after: Option<EventId>, limit: PageLimit)
+            -> Result<Vec<PendingEvent>, PortError>;
+        fn records_due(index: DueIndex, through: Timestamp, after: Option<&(Timestamp, Key)>, limit: PageLimit)
+            -> Result<Vec<Versioned>, PortError>;
+    }
+
+    fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {
+        held(&self.watch).rows.push(task);
+        self.at(Site::Row)?;
+        self.inner.task_row(task)
+    }
+
+    fn due_tasks(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Page, PortError> {
+        held(&self.watch).cursors.push(after.cloned());
+        self.at(Site::Due)?;
+        let page = held(&self.watch).page.clone();
+        page.map_or_else(|| self.inner.due_tasks(index, through, after, limit), Ok)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        let ahead = self.at(Site::Commit);
+        ahead.map_err(|_| CommitError::Unavailable)?;
+        self.inner.commit(transaction)
+    }
+}
+
+struct Peer(Option<WaitRequest>);
+
+impl ScriptedPeer for Peer {
+    fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
+        self.0.take().map_or(PeerMove::Exit, |wait| {
+            let step = Step::new(Vec::new(), vec![wait], Vec::new(), StepEnd::Park);
+            PeerMove::Ask(RunRequest::CommitStep(step))
+        })
+    }
+}
+
+struct Root {
+    scratch: scratch::Scratch,
+    dir: PathBuf,
+    store: Arc<SqliteStore>,
+    watch: Arc<Mutex<Watch>>,
+    runner: Arc<InMemoryRunner>,
+    submitted: Arc<Mutex<Vec<TaskId>>>,
+    parks: Arc<Mutex<BTreeMap<TaskId, WaitRequest>>>,
+}
+
+impl Root {
+    fn new(name: &str) -> Self {
+        let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let mut scratch = scratch::Scratch::new(parent, name);
+        let dir = scratch.store("records");
+        let store = SqliteStore::create(&dir, Arc::new(|| at(NOW))).expect("a store");
+        let (runner, submitted) = (InMemoryRunner::default(), Arc::default());
+        let parks: Arc<Mutex<BTreeMap<_, _>>> = Arc::default();
+        let (log, waits) = (Arc::clone(&submitted), Arc::clone(&parks));
+        runner.on_submit(Box::new(move |task| {
+            held::<Vec<TaskId>>(&log).push(task);
+            Box::new(Peer(held(&waits).remove(&task)))
+        }));
+        let root = Self {
+            scratch,
+            dir,
+            store: Arc::new(store),
+            watch: Arc::default(),
+            runner: Arc::new(runner),
+            submitted,
+            parks,
+        };
+        root.put(Record::Scope(home_scope()));
+        root
+    }
+
+    fn put(&self, record: Record) {
+        let put = Transaction::new().put(record, Expect::Absent);
+        self.store.commit(put).expect("a new row");
+    }
+
+    fn made(n: u64, created: u64) -> Task {
+        let (own, home) = (home_scope().id, home_scope().compartment);
+        Task::new(id(n), Serves::Goal, own, home, at(BEGAN + created))
+    }
+
+    fn task(&self, n: u64) -> TaskId {
+        self.put(Record::Task(Self::made(n, n)));
+        id(n)
+    }
+
+    fn bound(n: u64, expires: u64) -> Task {
+        Task {
+            state: TaskState::Running,
+            grants_since_step: RESTART_BOUND,
+            lease_holder: WorkerId::mint(at(BEGAN), 77),
+            lease_expires_at: Some(at(BEGAN + expires)),
+            ..Self::made(n, n)
+        }
+    }
+
+    fn event(&self, n: u64, task: Option<TaskId>, wait: Option<CorrelationId>) -> EventId {
+        let (own, home, made) = (home_scope().id, home_scope().compartment, at(BEGAN + n));
+        let id = EventId::mint(made, u128::from(n)).expect("an event id");
+        let key = DeliveryKey::new(&format!("d-{n}")).expect("a key");
+        let (key, kind) = (DeliveryId::new(source(), key), EventKind::new("feed.mail"));
+        let (kind, payload) = (kind.expect("a kind"), ContentHash::of(b""));
+        let mut event = Event::new(id, key, kind, payload, own, home, made);
+        (event.task, event.correlation_id) = (task, wait);
+        self.put(Record::Event(event));
+        id
+    }
+
+    fn wait(&self, n: u64, task: TaskId) -> CorrelationId {
+        let (own, home, made) = (home_scope().id, home_scope().compartment, at(BEGAN + n));
+        let id = CorrelationId::mint(made, u128::from(n)).expect("a wait's id");
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(id, task, trigger, at(NOW + 900_000), rule, own, home, made);
+        self.put(Record::Wait(wait));
+        id
+    }
+
+    /// The first run of `task` parks it on the wait that this returns.
+    fn parks(&self, task: TaskId) -> CorrelationId {
+        let wait = CorrelationId::mint(at(BEGAN), 5).expect("a wait's id");
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let asked = WaitRequest::new(wait, trigger, at(NOW + 900_000), rule);
+        held(&self.parks).insert(task, asked);
+        wait
+    }
+
+    fn breaks(&self, task: TaskId) {
+        lay(&self.dir, task, FORMS[1]);
+    }
+
+    /// Breaks the body of `task` ahead of the call of `site` behind `earlier` calls of it.
+    fn breaks_at(&self, site: Site, earlier: usize, task: TaskId) {
+        let dir = self.dir.clone();
+        let hook = move || lay(&dir, task, FORMS[1]);
+        held(&self.watch).hook = Some((site, earlier, Box::new(hook)));
+    }
+
+    fn ports(&self) -> Ports {
+        let ports = InMemoryPorts::new(0).ports();
+        let empty = ports.blob_store.put(home_scope().compartment, b"");
+        empty.expect("the payload of each event");
+        let (inner, watch) = (Arc::clone(&self.store), Arc::clone(&self.watch));
+        Ports {
+            record_store: Arc::new(Watched { inner, watch }),
+            ..ports
+        }
+    }
+
+    fn kernel(&self) -> Kernel {
+        Kernel::new(self.ports(), WorkerId::mint(at(BEGAN), 9).expect("an id"))
+    }
+
+    fn worker(&self, page: PageLimit) -> Worker {
+        let limits = RunLimits::new(200, 600_000, page);
+        let worker = Worker::new(self.ports(), self.runner.clone(), vec![source()], limits);
+        worker.expect("a worker")
+    }
+
+    fn served(&self, worker: &mut Worker) -> Vec<TaskId> {
+        for _ in 0..1_000 {
+            if worker.pass().did == PassKind::Idle {
+                return std::mem::take(&mut *held(&self.submitted));
+            }
+        }
+        panic!("the worker reads no idle pass")
+    }
+
+    fn fail(&self, failing: Option<(Site, PortErrorKind)>) {
+        held(&self.watch).failing = failing;
+    }
+
+    fn read(&self, key: Key) -> (Record, u64) {
+        let row = self.store.get(&key).expect("a read").expect("a row");
+        (row.record().clone(), row.version())
+    }
+
+    fn pending(&self, task: TaskId) -> usize {
+        let entry = IndexEntry::PendingEventTask(task);
+        let rows = self.store.records_with(&entry, None, FULL);
+        rows.expect("a read").len()
+    }
+
+    /// Each cell of each row.
+    fn rows(&self) -> Vec<Vec<Value>> {
+        let engine = engine(&self.dir);
+        let sql = "SELECT * FROM record ORDER BY kind, key";
+        let mut read = engine.prepare(sql).expect("a statement");
+        let cells = read.column_count();
+        let row = |row: &rusqlite::Row<'_>| (0..cells).map(|at| row.get(at)).collect();
+        let rows = read.query_map([], row).expect("the rows");
+        rows.collect::<Result<_, _>>().expect("each row")
+    }
+
+    /// The store's handle holds no fault and takes a further commit.
+    fn finish(self) {
+        let fault = self.store.fault();
+        assert!(fault.is_none(), "{fault:?}");
+        self.task(NOW - BEGAN);
+        drop((self.store, self.runner));
+        self.scratch.remove();
+    }
+}
+
+fn named(worker: &Worker) -> Vec<TaskId> {
+    worker.kernel().undecoded().into_iter().collect()
+}
+
+/// Findings 560 and 573.
+#[test]
+fn each_sound_task_is_served_in_its_order_beside_one_that_does_not_decode() {
+    for (form, place) in FORMS.into_iter().zip([1, 21, 51]) {
+        let root = Root::new(&format!("undecoded-sound-{place}"));
+        // The times fall as the ids rise, and two tasks share each time.
+        let mut listed: Vec<_> = (1..=51).map(|n| ((52 - n) / 2, n)).collect();
+        for (created, n) in &listed {
+            root.put(Record::Task(Root::made(*n, *created)));
+        }
+        listed.sort_unstable();
+        let mut sound: Vec<_> = listed.into_iter().map(|(_, n)| id(n)).collect();
+        lay(&root.dir, sound.remove(place - 1), form);
+        let served = root.served(&mut root.worker(FULL));
+        assert_eq!(served, sound, "{form:?} at {place}");
+        root.finish();
+    }
+}
+
+/// Finding 573.
+#[test]
+fn a_full_page_with_a_task_that_does_not_decode_leads_to_the_page_behind_its_last_row() {
+    // The page lists the ids from 64 down to 1.
+    for (row, broken) in [&[64][..], &[32], &[1], &Vec::from_iter(1..=64)]
+        .into_iter()
+        .enumerate()
+    {
+        let root = Root::new(&format!("undecoded-page-{row}"));
+        for n in 1..=64 {
+            root.put(Record::Task(Root::bound(n, 65 - n)));
+        }
+        root.put(Record::Task(Root::made(70, 65)));
+        for n in broken {
+            root.breaks(id(*n));
+        }
+        let mut worker = root.worker(FULL);
+        assert_eq!(root.served(&mut worker), [id(70)], "row {row}");
+        let last = (at(BEGAN + 65), Key::Task(id(1)));
+        let cursors = held(&root.watch).cursors[..2].to_vec();
+        assert_eq!(cursors, [None, Some(last)], "row {row}: at one time");
+        assert_eq!(named(&worker), NONE, "no event and no wait names a task");
+        root.finish();
+    }
+}
+
+#[test]
+fn a_page_with_a_row_outside_its_index_is_refused_ahead_of_the_first_note() {
+    let root = Root::new("undecoded-stray");
+    let broken = root.task(1);
+    root.breaks(broken);
+    let (kernel, mut worker) = (root.kernel(), root.worker(FULL));
+    let done = Task {
+        state: TaskState::Done,
+        ..Root::bound(2, 2)
+    };
+    let undecoded = TaskRow::Undecoded {
+        id: broken,
+        version: 1,
+    };
+    for stray in [Record::Task(done), Record::Scope(home_scope())] {
+        let stray = TaskRow::Sound(Versioned::new(stray, 1));
+        let page = vec![(at(BEGAN), undecoded.clone()), (at(BEGAN + 1), stray)];
+        held(&root.watch).page = Some(page);
+        assert_eq!(kernel.status(), Err(KernelError::Unavailable));
+        assert_eq!(worker.pass().did, PassKind::Idle);
+    }
+    root.event(1, Some(broken), None);
+    assert_eq!(named(&worker), NONE, "no refused page names a task");
+    assert!(kernel.undecoded().is_empty());
+    root.finish();
+}
+
+#[test]
+fn a_kept_task_that_stops_decoding_leaves_the_other_tasks_served() {
+    for behind_its_look in [false, true] {
+        let root = Root::new(&format!("undecoded-kept-{behind_its_look}"));
+        let parked = root.task(1);
+        let wait = root.parks(parked);
+        let mut worker = root.worker(FULL);
+        assert_eq!(root.served(&mut worker), [parked]);
+        if behind_its_look {
+            root.event(1, None, Some(wait));
+            assert_eq!(worker.take_in().settled, 1);
+            root.breaks_at(Site::Row, 1, parked);
+        } else {
+            root.breaks(parked);
+        }
+        let later = root.task(2);
+        assert_eq!(root.served(&mut worker), [later]);
+        held(&root.watch).rows.clear();
+        assert_eq!(worker.pass().did, PassKind::Idle);
+        assert!(!held(&root.watch).rows.contains(&parked), "kept no more");
+        let waits = named(&worker) == [parked];
+        assert_eq!(waits, !behind_its_look, "its open wait names it");
+        root.finish();
+    }
+}
+
+/// Finding 572.
+#[test]
+fn a_cancelled_task_that_does_not_decode_leaves_the_event_behind_its_own_retired() {
+    let root = Root::new("undecoded-cancelled");
+    let [broken, sound] = [1, 2].map(|n| root.task(n));
+    for (n, task) in [(1, broken), (2, sound)] {
+        root.event(n, Some(task), None);
+        assert_eq!(root.kernel().cancel_task(task), Ok(()));
+    }
+    root.breaks(broken);
+    let mut worker = root.worker(PageLimit::new(1).expect("a page of one"));
+    assert_eq!(worker.take_in().retired, 1);
+    assert_eq!([broken, sound].map(|task| root.pending(task)), [1, 0]);
+    assert_eq!(named(&worker), [broken]);
+    root.finish();
+}
+
+/// Finding 580.
+#[test]
+fn the_task_at_the_bound_behind_one_that_does_not_decode_is_listed_and_the_sound_one_served() {
+    let root = Root::new("undecoded-status");
+    let (own, home) = (home_scope().id, home_scope().compartment);
+    let cursor = SourceCursor::new(source(), 60_000, own, home, at(BEGAN));
+    root.put(Record::SourceCursor(cursor));
+    for n in [1, 2] {
+        root.put(Record::Task(Root::bound(n, n)));
+        root.event(n, Some(id(n)), None);
+    }
+    root.breaks(id(1));
+    let kernel = root.kernel();
+    let alerts = kernel.status().expect("the status").alerts;
+    let bound = alerts.iter().filter_map(|standing| match standing.alert {
+        Alert::RestartBound { task, .. } => Some(task),
+        _ => None,
+    });
+    assert_eq!(Vec::from_iter(bound), [id(2)]);
+    assert_eq!(kernel.unheld_alerts(), Ok(Vec::new()));
+    let sound = root.task(3);
+    assert_eq!(root.served(&mut root.worker(FULL)), [sound]);
+    root.finish();
+}
+
+#[test]
+fn the_hold_behind_one_whose_task_does_not_decode_is_settled() {
+    let root = Root::new("undecoded-holds");
+    let (own, home, began) = (home_scope().id, home_scope().compartment, at(BEGAN));
+    let [broken, ended] = [1, 2].map(|n| root.task(n));
+    let (cost, kind) = (Cost::from_billionths, TraceLabel::Checkpoint);
+    let mut spend = Spend::new(own, home, began);
+    for (draw, task) in [(21, broken), (22, ended)] {
+        assert_eq!(root.kernel().cancel_task(task), Ok(()));
+        let hold = CorrelationId::mint(began, draw).expect("a hold's id");
+        let run = RunId::mint(began, draw).expect("a run's id");
+        let mut hold = Hold::new(hold, cost(5), at(NOW - CALL_BOUND_MS));
+        hold.call = Some((run, 0));
+        spend.holds.push(hold);
+        let (id, payload) = (run_entry_id(run, kind, 0), ContentHash::of(b""));
+        let (kind, payload) = (kind.kind(), PayloadRef::Stored(payload));
+        let entry = TraceEntry::new(id, task, run, kind, payload, cost(0), own, home, began);
+        root.put(Record::TraceEntry(entry));
+    }
+    let kept = spend.holds[0].clone();
+    root.put(Record::Spend(spend));
+    root.breaks(broken);
+    let starting = root.task(3);
+    assert_eq!(root.served(&mut root.worker(FULL)), [starting]);
+    let (Record::Spend(row), _) = root.read(Key::Spend(own)) else {
+        panic!("the spend row stands");
+    };
+    assert_eq!(row.holds, [kept]);
+    root.finish();
+}
+
+#[test]
+fn a_body_that_breaks_behind_the_page_or_the_grant_leaves_the_next_task_served() {
+    // The take-in reads the task of the event, then the claim reads it, and then the wake.
+    let granted = PassKind::Ended(EndCause::NotStarted);
+    for (earlier, second) in [(1, PassKind::Started), (2, granted)] {
+        let root = Root::new(&format!("undecoded-behind-{earlier}"));
+        let [broken, next] = [1, 2].map(|n| root.task(n));
+        root.event(1, Some(broken), None);
+        root.breaks_at(Site::Row, earlier, broken);
+        let mut worker = root.worker(FULL);
+        let did = [worker.pass().did, worker.pass().did];
+        assert_eq!(did, [PassKind::Claimed, second]);
+        assert_eq!(root.served(&mut worker), [next]);
+        assert_eq!(named(&worker), [broken]);
+        root.finish();
+    }
+}
+
+/// Finding 560.
+#[test]
+fn a_cancel_sets_the_task_aside_in_groups_and_a_second_one_changes_no_row() {
+    let root = Root::new("undecoded-aside");
+    let (parent, task) = (root.task(1), id(2));
+    root.put(Record::Task(Task {
+        parent_task: Some(parent),
+        ..Root::made(2, 2)
+    }));
+    let waits: Vec<_> = (1..=70).map(|n| root.wait(n, task)).collect();
+    let events = (1..=130).map(|n| root.event(n, Some(task), None));
+    let events: Vec<_> = events.collect();
+    let kept = root.wait(200, parent);
+    root.event(200, Some(parent), None);
+    // The strict read of a parent's children refuses a body of a newer level, and quarantines at a damaged one.
+    lay(&root.dir, task, FORMS[0]);
+    let broken = row(&root.dir, task);
+    let kernel = root.kernel();
+    assert_eq!(kernel.cancel(task), Ok(CancelOutcome::SetAside));
+    let wait = |id: CorrelationId| match root.read(Key::Wait(id)).0 {
+        Record::Wait(wait) => wait.state,
+        other => panic!("{other:?}"),
+    };
+    assert!(waits.iter().all(|id| wait(*id) == WaitState::Cancelled));
+    for event in events {
+        let (Record::Event(event), _) = root.read(Key::Event(event)) else {
+            panic!("an event under its key");
+        };
+        let read = (event.status, event.task);
+        assert_eq!(read, (EventStatus::Handled, Some(task)));
+    }
+    assert_eq!((wait(kept), root.pending(parent)), (WaitState::Open, 1));
+    assert_eq!(row(&root.dir, task), broken, "the row keeps its bytes");
+    let rows = root.rows();
+    assert_eq!(kernel.cancel(task), Ok(CancelOutcome::SetAside));
+    assert_eq!(kernel.cancel_task(task), Ok(()), "one act");
+    assert_eq!(root.rows(), rows);
+
+    let cut = kernel.cancel(parent);
+    assert_eq!(cut, Err(KernelError::Unavailable), "its child is broken");
+    assert_eq!(wait(kept), WaitState::Cancelled);
+    root.finish();
+}
+
+#[test]
+fn a_row_mended_between_the_read_and_the_commit_keeps_its_wait_and_its_event() {
+    for waits in [true, false] {
+        let root = Root::new(&format!("undecoded-mended-{waits}"));
+        let task = root.task(1);
+        let event = root.event(1, Some(task), None);
+        let wait = waits.then(|| root.wait(1, task));
+        root.breaks(task);
+        let store = Arc::clone(&root.store);
+        let mends = move || {
+            let (mut done, read) = (Root::made(1, 1), Expect::Version(1));
+            done.state = TaskState::Done;
+            let put = Transaction::new().put(Record::Task(done), read);
+            store.commit(put).expect("the row is mended");
+        };
+        held(&root.watch).hook = Some((Site::Commit, 0, Box::new(mends)));
+        let outcome = root.kernel().cancel(task);
+        assert_eq!(outcome, Err(KernelError::IllegalTransition), "it is done");
+        for key in wait.map(Key::Wait).into_iter().chain([Key::Event(event)]) {
+            assert_eq!(root.read(key.clone()).1, 1, "{key:?} keeps its version");
+        }
+        root.finish();
+    }
+}
+
+#[test]
+fn a_failed_read_idles_the_pass_and_names_and_lets_go_of_no_task() {
+    use PortErrorKind::{OutcomeUnknown, Refused, Unavailable};
+    let root = Root::new("undecoded-failed");
+    let [broken, sound] = [1, 2].map(|n| root.task(n));
+    for (n, task) in [(1, broken), (2, sound)] {
+        root.event(n, Some(task), None);
+    }
+    root.breaks(broken);
+    let mut worker = root.worker(FULL);
+    for (site, kind) in [(Site::Due, Unavailable), (Site::Row, Refused)] {
+        root.fail(Some((site, kind)));
+        assert_eq!(worker.pass().did, PassKind::Idle, "{site:?}");
+    }
+    assert_eq!(*held(&root.submitted), NONE);
+    // The passes met the broken row, so each look below fails at one read alone.
+    let looks = [Site::Row, Site::Waits, Site::Bound];
+    let kinds = [Unavailable, Refused, OutcomeUnknown];
+    for seen in [&NONE[..], &[broken]] {
+        for (site, kind) in looks.into_iter().zip(kinds) {
+            root.fail(Some((site, kind)));
+            assert_eq!(named(&worker), seen, "a failed {site:?}");
+        }
+        root.fail(None);
+        assert_eq!(named(&worker), [broken]);
+    }
+    let mended = Record::Task(Root::made(1, 1));
+    let mended = Transaction::new().put(mended, Expect::Version(1));
+    root.store.commit(mended).expect("the row is mended");
+    assert_eq!(named(&worker), NONE, "a row that decodes");
+    assert_eq!(root.served(&mut worker), [broken, sound]);
+    root.finish();
+}
+
+#[test]
+fn a_parked_task_that_does_not_decode_is_named_at_its_completion_until_it_is_set_aside() {
+    let root = Root::new("undecoded-parked");
+    let parked = id(1);
+    root.put(Record::Task(Task {
+        state: TaskState::Waiting,
+        ..Root::made(1, 1)
+    }));
+    let wait = root.wait(1, parked);
+    root.event(1, None, Some(wait));
+    root.breaks(parked);
+    let mut worker = root.worker(FULL);
+    assert_eq!(worker.take_in().settled, 0);
+    assert_eq!(named(&worker), [parked]);
+    let aside = root.kernel().cancel(parked);
+    assert_eq!(aside, Ok(CancelOutcome::SetAside));
+    let later = root.event(2, None, Some(wait));
+    worker.take_in();
+    let (Record::Event(later), _) = root.read(Key::Event(later)) else {
+        panic!("an event under its key");
+    };
+    let read = (later.status, later.task);
+    assert_eq!(read, (EventStatus::Handled, Some(parked)));
+    assert_eq!(named(&worker), NONE);
+    root.finish();
+}

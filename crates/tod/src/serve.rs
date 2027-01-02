@@ -173,13 +173,19 @@ fn down(health: &mut HealthFile, refusal: Refusal) -> u8 {
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn said(line: impl Display) -> u8 {
+    said_by(line, std::time::Instant::now() + run::IDLE);
+    1
+}
+
+/// `said_by` returns `true` once the whole line is written. It returns `false` when a write fails or `until` passes first.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn said_by(line: impl Display, until: std::time::Instant) -> bool {
     let line = format!("tod serve: {line}\n");
     let descriptor = std::io::stderr()
         .as_fd()
         .try_clone_to_owned()
         .map(std::fs::File::from)
         .map(Arc::new);
-    let until = std::time::Instant::now() + run::IDLE;
     let retry = || {
         let left = until.saturating_duration_since(std::time::Instant::now());
         if !left.is_zero() {
@@ -236,7 +242,7 @@ fn said(line: impl Display) -> u8 {
                         Err(_) => break,
                     }
                 }
-                return 1;
+                return bytes.is_empty();
             }
         }
     }
@@ -246,31 +252,31 @@ fn said(line: impl Display) -> u8 {
         .is_err()
     {
         if !retry() {
-            return 1;
+            return false;
         }
     }
     let (written, acknowledged) = mpsc::channel();
     let writer = move || {
-        let _ = match descriptor {
+        let put = match descriptor {
             Ok(mut file) => file.write_all(line.as_bytes()),
             Err(_) => std::io::stderr().write_all(line.as_bytes()),
         };
         WRITING.store(false, Ordering::Release);
-        let _ = written.send(());
+        let _ = written.send(put.is_ok());
     };
     if std::thread::Builder::new().spawn(writer).is_ok() {
-        let _ =
-            acknowledged.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        acknowledged.recv_timeout(left) == Ok(true)
     } else {
         WRITING.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         if let Some((mut file, line)) = regular
             && host::file_limit() == Some(host::UNLIMITED)
         {
-            let _ = file.write_all(line.as_bytes());
+            return file.write_all(line.as_bytes()).is_ok();
         }
+        false
     }
-    1
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]

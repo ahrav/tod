@@ -615,7 +615,9 @@ the unit stopped, and record that the mark is not shown to last. The mark bars n
 whatever starts the unit stays held off beside it. This is for a mark that you lay again: act 1 itself stops where a mark
 stands already.
 
-- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. Go on with
+- **Good end:** status 0 with a last line that opens with `check records=whole` and holds `serves=1`. Lines
+  `check task=<id> undecoded pending=no` can stand ahead of it, as the good end of that word in
+  `a-copy-of-the-data-directory.md` has them. Go on with
   the senders' records below, and then with `tod status`.
 - **Status 0 with `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` and nothing behind it** (not played): this
   `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the

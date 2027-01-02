@@ -3,14 +3,15 @@ use std::collections::BTreeSet;
 use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction};
 use tod_core::records::{
     Alert, AlertKind, Key, Note, Operation, OperationState, Scope, ScopeId, SourceCursor, SourceId,
-    Task, TaskId, TaskState, Timestamp,
+    TaskId, TaskState, Timestamp,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
 
 use super::conditions;
 use crate::leases::restart_alert;
 use crate::spend::budget_alert;
-use crate::{Kernel, KernelError, advances, commit_error, unavailable, unpack};
+use crate::undecoded::decoded;
+use crate::{Kernel, KernelError, commit_error, unavailable, unpack};
 
 /// `Stale` and `Unreadable` take precedence over `Paused`, which replaces `Busy` and `Quiet` on a paused chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +139,8 @@ impl Kernel {
     /// # Errors
     ///
     /// The first error of any source or of the walk ends the read. `Unavailable` for a failed port read, a stored
-    /// record that does not decode or is of another kind than its key names, a store scope row out of the shape
+    /// record other than a task that does not decode, a record of another kind than its key names, a store scope
+    /// row out of the shape
     /// that [`Kernel::store_scope_row`] names, a page exceeding its limit or containing a pair of index time and
     /// key less than or equal to the preceding pair, a row of the walk whose `DueIndex::AtRestartBound` time is
     /// missing or later than `at`, or a health state outside the set `SourceState::of` recognizes;
@@ -233,7 +235,7 @@ impl Kernel {
     }
 
     fn unheld_of_task(&self, id: TaskId) -> Result<Vec<StandingAlert>, KernelError> {
-        let task = self.load::<Task>(&Key::Task(id))?;
+        let task = self.load_decoded(id)?;
         if task.is_none_or(|(task, _)| task.state == TaskState::Cancelled) {
             return Ok(Vec::new());
         }
@@ -288,26 +290,18 @@ impl Kernel {
     /// at or above `RESTART_BOUND`, in index order, once per `task.id` at its first qualifying row.
     /// `restart_alerts` returns `KernelError::Unavailable` for a page longer than its limit, a row whose index
     /// time is missing or past `at`, and a row whose pair of time and key is less than or equal to the preceding
-    /// row's pair.
+    /// row's pair. It leaves out a task whose stored body does not decode.
     fn restart_alerts(&self, at: Timestamp) -> Result<Vec<Alert>, KernelError> {
         let index = DueIndex::AtRestartBound;
         let (mut alerts, mut listed, mut after) = (Vec::new(), BTreeSet::new(), None);
         loop {
-            let page = self
-                .ports
-                .record_store
-                .records_due(index, at, after.as_ref(), PageLimit::MAX)
-                .map_err(unavailable)?;
-            if page.len() > PageLimit::MAX.get() {
-                return Err(KernelError::Unavailable);
-            }
+            let page = self.due_tasks(index, at, after.as_ref(), PageLimit::MAX)?;
             let last = page.len() < PageLimit::MAX.get();
-            for row in page {
-                let due = index.time_of(row.record()).filter(|time| *time <= at);
-                let next = (due.ok_or(KernelError::Unavailable)?, row.record().key());
-                advances(after.as_ref(), &next)?;
-                after = Some(next);
-                let (task, _) = unpack::<Task>(row)?;
+            for (time, row) in page {
+                after = Some((time, row.key()));
+                let Some((task, _)) = decoded(row)? else {
+                    continue;
+                };
                 if task.grants_since_step >= RESTART_BOUND && listed.insert(task.id) {
                     alerts.push(restart_alert(&task));
                 }

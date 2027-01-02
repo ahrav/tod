@@ -444,6 +444,21 @@ waits for the recorded word of whoever owns the deployment.
   delivery's key ahead of it from the sender's record, or write down that it is not known: what names the delivery of a
   task: no line. Behind the cancel `tod check` refuses the root for good: point 4 of the copy page, `class=operation` (not
   played).
+- **`undecoded` in the document,** or a line of the service that opens with `tod serve: records: task <id> does not decode and is
+  passed by`, says that the stored body of that task cannot be read by this build. The other tasks are served, and `tod status`
+  ends at status 0. The document names two such tasks at the most; on a stopped root `tod check` prints a line
+  `check task=<id> undecoded pending=<yes|no>` for each, ahead of its own line. While an event waits on one it ends at status 1,
+  with `class=task` or with an earlier class that the root fails as well, and `pending_undecoded=<n>` counts them at each class.
+  Where the deployment's record shows that a later build served this root, cancel nothing and hand over the line: the body can
+  be that build's. Else take a whole copy of the root first (the copy page), since the row is the only evidence of what broke.
+  Then say `tod cancel` of each such id, one call an id, through the front, or with the service stopped. Good end of one call:
+  status 0 with the line `task id=<id> state=undecoded`. A running service takes that id off at its next read of the alerts that
+  meets no failed read, about 35 s on at the most where no call runs, and prints one more line for it; the member stands while
+  another id is held. A stopped service prints no such line. Behind the last id, on a root that fails no other class,
+  `tod check` ends at status 0 with `pending_undecoded=0`, and the lines `check task=<id> undecoded pending=no` still stand ahead
+  of its own. The cancel ends the task's open waits and its events, and the row keeps its bytes. A job that the task had submitted
+  runs on, a hold of its spend stays reserved, and an operation may have been sent: nothing tells these from the row. What names
+  the delivery of a task: no line (read in the code and held by a case; not played).
 - **`alert kind=restarts subject=<task id>`** stands once the lease of a task's eighth grant with no step committed is over, 30 s
   or more behind that grant. Its `onset_ms` is the task's creation and not the time of the alert, and the line names no cause.
   Where `alert kind=unheld` names the same task, its operation lost its payload, and it came here by one grant each 30 s: take

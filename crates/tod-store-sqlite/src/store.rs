@@ -23,7 +23,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, ToSql, named_params, 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, Guard, IndexEntry, PageLimit, PendingEvent, PendingSummary, Put,
-    Record, RecordKind, RecordStore, Transaction, Versioned, index_entries,
+    Record, RecordKind, RecordStore, TaskRow, Transaction, Versioned, index_entries,
 };
 use tod_core::records::{
     CompartmentId, CorrelationId, DeliveryId, EventId, FormError, Key, SourceId, TaskId, Timestamp,
@@ -392,6 +392,53 @@ impl SqliteStore {
     pub fn fault(&self) -> Option<Fault> {
         self.raw().fault
     }
+
+    /// The index's time column answers the read, in the order of that column and the key. A first page has no
+    /// bound on the pair, and a continuation behind a key of the index's kind an exclusive one. A cursor key of an
+    /// earlier kind than the index's stands below every key at its time, so the page starts at the first row of
+    /// that time; one of a later kind stands above every key at its time, so the page starts at the first row of
+    /// the next millisecond, and past the largest time no record remains. Each start compares the time alone, so
+    /// a stored key of any length reaches `checked`.
+    fn due<T>(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        page: PageLimit,
+        each: impl Fn(&Row<'_>) -> Result<T, Bad>,
+    ) -> Result<Vec<T>, PortError> {
+        let kind = index.kind();
+        let name = column_name(due_column(index));
+        let (start, from, key) = match after {
+            None => (String::new(), Vec::new(), Vec::new()),
+            Some((at, key)) if key.kind() == kind => (
+                format!(" AND ({name}, key) > (?3, ?4)"),
+                time(*at),
+                key.to_bytes(),
+            ),
+            Some((at, key)) if key.kind() < kind => {
+                (format!(" AND {name} >= ?3"), time(*at), Vec::new())
+            }
+            Some((at, _)) => match at.as_millis().checked_add(1) {
+                Some(next) => (
+                    format!(" AND {name} >= ?3"),
+                    time(Timestamp::from_millis(next)),
+                    Vec::new(),
+                ),
+                None => {
+                    // The handle's checks run as for every other read before the empty page returns.
+                    self.settled().idle()?;
+                    return Ok(Vec::new());
+                }
+            },
+        };
+        let sql = format!(
+            "SELECT key, version, body, {name} FROM main.record INDEXED BY record_{name} \
+             WHERE kind = ?1 AND {name} <= ?2{start} ORDER BY {name}, key LIMIT ?5"
+        );
+        let bound = params![kind.code(), time(through), from, key, limit(page)];
+        self.settled().read(&sql, bound, each)
+    }
 }
 
 impl Inner {
@@ -661,12 +708,7 @@ enum Wanted<'a> {
 /// body above its kind's level and reports the stored level and the kind's level. A decoded record
 /// must match the key and the selected entry, and its row version must be positive.
 fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versioned, Bad> {
-    let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
-    let (Ok(ValueRef::Blob(key)), Ok(ValueRef::Integer(version)), Ok(ValueRef::Blob(body))) = cells
-    else {
-        return Err(Bad::Damaged);
-    };
-    let key = Key::from_bytes(kind, key).map_err(|_| Bad::Damaged)?;
+    let (key, version, body) = cells(kind, row)?;
     let record = match decode(kind, body) {
         Ok(record) => record,
         Err(FormError::NewerThanReader { stored, reader, .. }) => {
@@ -691,6 +733,34 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versio
     };
     if key == record.key() && held {
         Ok(Versioned::new(record, version))
+    } else {
+        Err(Bad::Damaged)
+    }
+}
+
+fn cells<'a>(kind: RecordKind, row: &'a Row<'_>) -> Result<(Key, i64, &'a [u8]), Bad> {
+    let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
+    let (Ok(ValueRef::Blob(key)), Ok(ValueRef::Integer(version)), Ok(ValueRef::Blob(body))) = cells
+    else {
+        return Err(Bad::Damaged);
+    };
+    let key = Key::from_bytes(kind, key).map_err(|_| Bad::Damaged)?;
+    Ok((key, version, body))
+}
+
+/// `task_of` judges the key and the version ahead of the body, which it decodes once. `due` is the index of a due read
+/// with the time of the row's fourth cell.
+fn task_of(row: &Row<'_>, due: Option<(DueIndex, Timestamp)>) -> Result<TaskRow, Bad> {
+    let (key, version, body) = cells(RecordKind::Task, row)?;
+    let (Key::Task(id), Some(version)) = (key, positive(version)) else {
+        return Err(Bad::Damaged);
+    };
+    let Ok(record) = decode(RecordKind::Task, body) else {
+        return Ok(TaskRow::Undecoded { id, version });
+    };
+    let held = due.is_none_or(|(index, at)| index.time_of(&record) == Some(at));
+    if record.key() == Key::Task(id) && held {
+        Ok(TaskRow::Sound(Versioned::new(record, version)))
     } else {
         Err(Bad::Damaged)
     }
@@ -1064,12 +1134,6 @@ impl RecordStore for SqliteStore {
         self.settled().rows(kind, &sql, bound, Wanted::Entry(entry))
     }
 
-    /// The index's time column answers the read, in the order of that column and the key. A first page has no
-    /// bound on the pair, and a continuation behind a key of the index's kind an exclusive one. A cursor key of an
-    /// earlier kind than the index's stands below every key at its time, so the page starts at the first row of
-    /// that time; one of a later kind stands above every key at its time, so the page starts at the first row of
-    /// the next millisecond, and past the largest time no record remains. Each start compares the time alone, so
-    /// a stored key of any length reaches `checked`.
     fn records_due(
         &self,
         index: DueIndex,
@@ -1077,37 +1141,30 @@ impl RecordStore for SqliteStore {
         after: Option<&(Timestamp, Key)>,
         page: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let kind = index.kind();
-        let name = column_name(due_column(index));
-        let (start, from, key) = match after {
-            None => (String::new(), Vec::new(), Vec::new()),
-            Some((at, key)) if key.kind() == kind => (
-                format!(" AND ({name}, key) > (?3, ?4)"),
-                time(*at),
-                key.to_bytes(),
-            ),
-            Some((at, key)) if key.kind() < kind => {
-                (format!(" AND {name} >= ?3"), time(*at), Vec::new())
-            }
-            Some((at, _)) => match at.as_millis().checked_add(1) {
-                Some(next) => (
-                    format!(" AND {name} >= ?3"),
-                    time(Timestamp::from_millis(next)),
-                    Vec::new(),
-                ),
-                None => {
-                    // The handle's checks run as for every other read before the empty page returns.
-                    self.settled().idle()?;
-                    return Ok(Vec::new());
-                }
-            },
-        };
-        let sql = format!(
-            "SELECT key, version, body, {name} FROM main.record INDEXED BY record_{name} \
-             WHERE kind = ?1 AND {name} <= ?2{start} ORDER BY {name}, key LIMIT ?5"
-        );
-        let bound = params![kind.code(), time(through), from, key, limit(page)];
-        self.settled().rows(kind, &sql, bound, Wanted::Due(index))
+        let wanted = Wanted::Due(index);
+        self.due(index, through, after, page, |row| {
+            checked(index.kind(), row, wanted)
+        })
+    }
+
+    fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {
+        let bound = params![RecordKind::Task.code(), Key::Task(task).to_bytes()];
+        let rows = self.settled().read(ROW, bound, |row| task_of(row, None))?;
+        Ok(rows.into_iter().next())
+    }
+
+    fn due_tasks(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        page: PageLimit,
+    ) -> Result<Vec<(Timestamp, TaskRow)>, PortError> {
+        index.holds_tasks()?;
+        self.due(index, through, after, page, |row| {
+            let at = due_time(row.get_ref(3)).ok_or(Bad::Damaged)?;
+            Ok((at, task_of(row, Some((index, at)))?))
+        })
     }
 
     /// `CommitError::Unavailable` takes precedence over transaction validation when the handle is quarantined.

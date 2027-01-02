@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::machines;
 use tod_core::ports::record_store::{
-    Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
+    Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, TaskRow, Transaction,
 };
 use tod_core::records::{
     ContentHash, CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task,
@@ -22,6 +22,21 @@ pub(crate) enum Reach<'a> {
     OnePage,
     Resume(&'a mut Option<EventId>),
     ToEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    SetAside,
+}
+
+/// `InPart` asks for the next plan of the same node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    Done,
+    Cancelled,
+    SetAside,
+    InPart,
 }
 
 /// One row of a read that asks for the first match alone.
@@ -740,18 +755,33 @@ impl Kernel {
         }
     }
 
+    /// `cancel_task` is `cancel` with its outcome left out.
+    pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
+        self.cancel(task).map(drop)
+    }
+
     /// Cancellation visits `task` and its descendants in parent-first order through `IndexEntry::ChildOf`, and
     /// reads a node's children after processing that node. A task met again is skipped and the walk goes on
     /// with the other tasks it holds, so a parent cycle that stored rows hold cannot keep it running.
-    pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
+    ///
+    /// `cancel` returns `SetAside` when the stored body of `task` does not decode: it cancels the task's open waits and
+    /// then marks each pending event bound to the task `Handled`. The row keeps its bytes and its version.
+    pub fn cancel(&self, task: TaskId) -> Result<CancelOutcome, KernelError> {
         let mut nodes = vec![(task, true)];
         let mut visited = BTreeSet::new();
         while let Some((node, root)) = nodes.pop() {
             if !visited.insert(node) {
                 continue;
             }
-            if self.attempt(|| self.cancel_node(node, root))? {
-                while self.attempt(|| self.cancel_open_waits(node))? {}
+            let mut ended = Ended::InPart;
+            while ended == Ended::InPart {
+                ended = self.attempt(|| self.cancel_node(node, root))?;
+            }
+            if ended == Ended::SetAside {
+                return Ok(CancelOutcome::SetAside);
+            }
+            if ended == Ended::Cancelled {
+                while self.attempt(|| self.cancel_open_waits(Transaction::new(), node))? {}
             }
             let children = self
                 .holding_as(&IndexEntry::ChildOf(node), |(child, _): (Task, u64)| {
@@ -759,16 +789,22 @@ impl Kernel {
                 })?;
             nodes.extend(children.into_iter().map(|child| (child, false)));
         }
-        Ok(())
+        Ok(CancelOutcome::Cancelled)
     }
 
-    /// When a node transitions to `Cancelled`, the same commit advances its `fencing_token`. The plan's value is
-    /// `true` where the node ends `Cancelled` and `false` where it stands `Done` below the root.
-    fn cancel_node(&self, node: TaskId, root: bool) -> Result<Plan<bool>, KernelError> {
-        let (mut held, version) = self.fetch::<Task>(Key::Task(node))?;
+    /// When a node transitions to `Cancelled`, the same commit advances its `fencing_token`. A node below the root whose
+    /// body does not decode ends the walk with `Unavailable`.
+    fn cancel_node(&self, node: TaskId, root: bool) -> Result<Plan<Ended>, KernelError> {
+        let row = self.task_row(node)?;
+        let row = row.ok_or(KernelError::NotFound(Key::Task(node)))?;
+        let (mut held, version) = match row {
+            TaskRow::Sound(row) => unpack::<Task>(row)?,
+            TaskRow::Undecoded { version, .. } if root => return self.plan_aside(node, version),
+            TaskRow::Undecoded { .. } => return Err(KernelError::Unavailable),
+        };
         match held.state {
-            TaskState::Cancelled => return Ok(Plan::Done(true)),
-            TaskState::Done if !root => return Ok(Plan::Done(false)),
+            TaskState::Cancelled => return Ok(Plan::Done(Ended::Cancelled)),
+            TaskState::Done if !root => return Ok(Plan::Done(Ended::Done)),
             _ => {}
         }
         held.state = machines::task(held.state, TaskState::Cancelled, false)?;
@@ -777,23 +813,28 @@ impl Kernel {
             .successor()
             .ok_or(KernelError::OutOfRange)?;
         let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
-        Ok(Plan::Commit(put, true))
+        Ok(Plan::Commit(put, Ended::Cancelled))
     }
 
-    /// Plans the cancel of up to `TRANSACTION_BOUND` open waits of `task`, with `true` while one is planned.
-    fn cancel_open_waits(&self, task: TaskId) -> Result<Plan<bool>, KernelError> {
+    /// Adds to `transaction` the cancel of as many open waits of `task` as fit in `TRANSACTION_BOUND`, with `true`
+    /// while one is planned.
+    pub(crate) fn cancel_open_waits(
+        &self,
+        mut transaction: Transaction,
+        task: TaskId,
+    ) -> Result<Plan<bool>, KernelError> {
+        let room = PageLimit::new(TRANSACTION_BOUND - transaction.len());
         let open = self
             .ports
             .record_store
-            .open_waits_of_task(task, None, PageLimit::MAX)
+            .open_waits_of_task(task, None, room.ok_or(KernelError::TooLarge)?)
             .map_err(unavailable)?;
-        let mut transaction = Transaction::new();
         for row in open {
             let (mut wait, version) = unpack::<Wait>(row)?;
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
             transaction = transaction.put(Record::Wait(wait), Expect::Version(version));
         }
-        if transaction.is_empty() {
+        if transaction.puts().is_empty() {
             return Ok(Plan::Done(false));
         }
         Ok(Plan::Commit(transaction, true))

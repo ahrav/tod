@@ -334,6 +334,52 @@ fn a_task_whose_row_or_scope_is_absent_or_unread_is_not_launched_and_leaves_no_f
 }
 
 #[test]
+fn a_task_whose_body_stopped_decoding_is_not_launched_and_the_store_s_handle_stands() {
+    use tod_store_sqlite::{FILE_NAME, SqliteStore};
+    let service = Service::new("start-launch-undecoded");
+    let layout = service.0.layout();
+    let (made, blobs) = stored(&["private"], STORED);
+    let dir = service.0.root().join("store");
+    let records = SqliteStore::create(&dir, Arc::new(|| AT)).expect("a store");
+    for kind in [RecordKind::Scope, RecordKind::Event, RecordKind::Task] {
+        for row in made.scan(kind).expect("the made rows") {
+            put(&records, row.into_record());
+        }
+    }
+    let (records, blobs) = (Arc::new(records), Arc::new(blobs));
+    let ports: Ports = (records.clone(), blobs.clone());
+    let launcher = launcher_on(configured::names(), &layout, ports).expect("the root resolves");
+    assert!(launcher.launch(task()).is_ok(), "the sound body");
+    let engine = rusqlite::Connection::open(dir.join(FILE_NAME)).expect("a connection");
+    let sql = "UPDATE record SET body = substr(body, 1, length(body) - 1) WHERE kind = ?1";
+    assert_eq!(engine.execute(sql, [RecordKind::Task.code()]), Ok(1));
+    drop(engine);
+    let Err(Unlaunched::Read(granted)) = launcher.launch(task()) else {
+        panic!("the launch is refused at its first read of the task");
+    };
+    assert_eq!(granted.kind(), PortErrorKind::Refused);
+    let settings = session::Settings {
+        sessions: service.agent(),
+        working: service.agent(),
+        pairs: Vec::new(),
+        program: Vec::new(),
+    };
+    let none = |_: &session::Settings, _: TaskId, _: &[u8]| -> session::Launched {
+        panic!("a session is launched")
+    };
+    let stores = (&*records as &dyn RecordStore, &*blobs as &dyn BlobStore);
+    let behind = triage::session::launch_with(none, &settings, stores, task());
+    let refused = triage::session::Unlaunched::Read(granted);
+    assert_eq!(
+        behind.map(|(words, _)| words),
+        Err(refused),
+        "the read behind the grant"
+    );
+    assert!(records.fault().is_none());
+    service.finish();
+}
+
+#[test]
 fn a_launch_leaves_the_files_of_another_task_as_they_stood() {
     let service = Service::new("start-launch-two");
     let stores = stored(&["private"], STORED);

@@ -13958,7 +13958,7 @@ mod the_status_judges_a_root_as_a_start_does {
                 let line = format!(
                     "check records=whole pages={pages} frames={frames} rows={rows} indexes={indexes} events=3 \
                      unheld=0 pending_unheld=0 serves=1 cursors=1 apart=0 lines=0 part=0 receipt=0 lineless=0 shared=0 \
-                     operations_unheld=0 traces_unheld=0\n"
+                     operations_unheld=0 traces_unheld=0 tasks_undecoded=0 pending_undecoded=0\n"
                 );
                 ((Some(0), line, String::new()), frames, rows)
             };
@@ -15068,7 +15068,7 @@ mod the_status_judges_a_root_as_a_start_does {
                     let (pages, frames, rows) = (read.pages, read.frames, read.rows);
                     let line = format!(
                         "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {members} \
-                         operations_unheld=0 traces_unheld=0\n"
+                         operations_unheld=0 traces_unheld=0 tasks_undecoded=0 pending_undecoded=0\n"
                     );
                     let whole = (Some(0), line, String::new());
                     assert_eq!(said(&self.case, &self.data), whole);
@@ -15078,14 +15078,17 @@ mod the_status_judges_a_root_as_a_start_does {
                 fn lacks(&self, members: &str, others: [usize; 2], class: &str) {
                     let [operations, traces] = others;
                     let line = refusal(&format!(
-                        "{members} operations_unheld={operations} traces_unheld={traces} class={class}"
+                        "{members} operations_unheld={operations} traces_unheld={traces} tasks_undecoded=0 pending_undecoded=0 \
+                         class={class}"
                     ));
                     assert_eq!(said(&self.case, &self.data), line);
                     assert_eq!(self.counts(members), others, "{members}");
                 }
 
                 fn refused(&self, members: &str, class: &str) {
-                    let line = refusal(&format!("{members} class={class}"));
+                    let line = refusal(&format!(
+                        "{members} tasks_undecoded=0 pending_undecoded=0 class={class}"
+                    ));
                     assert_eq!(said(&self.case, &self.data), line);
                     self.counts(members);
                 }
@@ -16214,6 +16217,8 @@ mod the_status_judges_a_root_as_a_start_does {
                     for (line, bring) in ends {
                         root.lay("", &sound);
                         bring();
+                        let counts = " tasks_undecoded=0 pending_undecoded=0 class=";
+                        let line = line.replace(" class=", counts);
                         let (landed, brought) = (refusal(&line), bytes_under(&root.data));
                         assert_eq!(said(&root.case, &root.data), landed, "alone");
                         for (what, disturb) in beside {
@@ -16274,6 +16279,72 @@ mod the_status_judges_a_root_as_a_start_does {
             }
 
             #[test]
+            fn each_undecoded_task_has_a_line_and_one_with_a_pending_event_is_the_last_class() {
+                let root = Root::new("across-undecoded");
+                let (at, own, scope) = (Timestamp::from_millis(START), root.own, root.own.scope());
+                let event = |draw: u128, bound: TaskId, status: EventStatus, payload: &[u8]| {
+                    let key = DeliveryKey::new(&format!("bound-{draw}")).expect("a key");
+                    let (id, hash) = (EventId::mint(at, draw), ContentHash::of(payload));
+                    let (key, kind) = (DeliveryId::new(support::source(), key), "feed.mail");
+                    let kind = EventKind::new(kind).expect("a kind");
+                    let mut event = Event::new(id.expect("an id"), key, kind, hash, scope, own, at);
+                    (event.task, event.status) = (Some(bound), status);
+                    root.commit(Record::Event(event));
+                };
+                let states = [(1, "yes"), (2, "no"), (3, "yes"), (4, "yes")];
+                let of = |draw| {
+                    format!(
+                        "kind = {} AND key = X'{}'",
+                        RecordKind::Task.code(),
+                        task(draw)
+                    )
+                };
+                let set = |draw, cell: &str| {
+                    let sql = format!("UPDATE record SET {cell} WHERE {}", of(draw));
+                    change(
+                        &root.main,
+                        &format!("PRAGMA ignore_check_constraints = ON; {sql}"),
+                    );
+                };
+                let mut rows = String::new();
+                for (draw, pending) in states {
+                    let (held, waits) = (task(draw), pending == "yes");
+                    root.commit(Record::Task(Task::new(held, Serves::Goal, scope, own, at)));
+                    let status = [EventStatus::Handled, EventStatus::Pending][usize::from(waits)];
+                    event(draw, held, status, b"report");
+                    rows += &format!("check task={held} undecoded pending={pending}\n");
+                    set(draw, "body = X'00'");
+                }
+                let told = |line: &str| (Some(1), rows.clone(), format!("tod check: {line}\n"));
+                let read = || said(&root.case, &root.data);
+                let counts = "tasks_undecoded=4 pending_undecoded=3";
+                let rest = format!("events=7 {HELD} cursors=1 apart=0 {UNSENT}");
+                let first = format!("class=task task={} task={}", task(1), task(3));
+                let line = format!("{rest} operations_unheld=0 traces_unheld=0 {counts} {first}");
+                assert_eq!(read(), told(&line));
+                let sound = bytes_under(&root.data);
+                for cell in [
+                    "version = 0",
+                    "claimable_from = X'00'",
+                    "at_restart_bound = X'00'",
+                    "key = X'01'",
+                ] {
+                    set(4, cell);
+                    assert_eq!(read(), refusal("not judged: a stored body"), "{cell}");
+                    root.lay("", &sound);
+                }
+                root.commit(Record::Operation(root.naming(5, own, b"absent")));
+                let line =
+                    format!("{rest} operations_unheld=1 traces_unheld=0 {counts} class=operation");
+                assert_eq!(read(), told(&line));
+                event(6, task(6), EventStatus::Handled, b"absent");
+                let rest = "pending_unheld=0 serves=1 cursors=1 apart=0";
+                let line = format!("events=8 unheld=1 {rest} {UNSENT} {counts} class=payload");
+                assert_eq!(read(), told(&line), "ahead of the fourth read");
+                root.case.finish();
+            }
+
+            #[test]
             fn a_refusal_names_no_task_that_another_class_counts() {
                 let root = Root::new("across-other-tasks");
                 root.publish([1, 2, 3]);
@@ -16326,7 +16397,11 @@ mod the_status_judges_a_root_as_a_start_does {
                 for (sql, end, open) in [
                     (layout, "not judged: blobs: layout 2\n", fourth - 1),
                     (layout, "not judged: blobs: layout 2\n", fourth),
-                    (&lacking, "traces_unheld=0 class=operation\n", fourth),
+                    (
+                        &lacking,
+                        "traces_unheld=0 tasks_undecoded=0 pending_undecoded=0 class=operation\n",
+                        fourth,
+                    ),
                 ] {
                     copied(&blobs, &other);
                     change(&other.join(own), sql);
@@ -16999,7 +17074,7 @@ mod the_status_judges_a_root_as_a_start_does {
                         "UPDATE delivery SET key = zeroblob(600), payload = zeroblob(7550)";
                     let page = root_page(&root.spooled(), "delivery");
                     let page = format!("spool: page {page}");
-                    let rows: [(&str, &str, &dyn Fn()); 21] = [
+                    let rows: [(&str, &str, &dyn Fn()); 20] = [
                         ("a stored body", "waits", &|| {
                             laid(RecordKind::Scope, &format!("= {store}"), "key", "X'01'");
                         }),
@@ -17019,9 +17094,6 @@ mod the_status_judges_a_root_as_a_start_does {
                         }),
                         ("a stored body", "named", &|| {
                             laid(RecordKind::Event, &named_event, "kind", "0");
-                        }),
-                        ("a stored body", "named", &|| {
-                            undecoded(RecordKind::Task, &format!("<> X'{done}'"));
                         }),
                         ("a stored body", "named", &|| {
                             undecoded(RecordKind::Scope, &format!("= {store}"));
@@ -17097,6 +17169,23 @@ mod the_status_judges_a_root_as_a_start_does {
                         let line = refusal(&format!("not judged: {reason}"));
                         assert_eq!(root.told(record), line, "{row}");
                     }
+                    root.lay("", &sound);
+                    undecoded(RecordKind::Task, &format!("= X'{pending}'"));
+                    let (status, rows, line) = root.told([id("nothing"), id("named")].join("\n"));
+                    let row = format!("check task={pending} undecoded pending=yes\n");
+                    assert_eq!((status, rows), (Some(1), row), "{line}");
+                    let class = format!(" class=task task={pending}\n");
+                    assert!(
+                        line.ends_with(&class),
+                        "ahead of the account's reason: {line}"
+                    );
+                    root.lay("", &sound);
+                    let alone = root.task(6, TaskState::Done, 0);
+                    undecoded(RecordKind::Task, &format!("= X'{alone}'"));
+                    let record = [id("nothing"), id("named")].join("\n");
+                    assert_eq!(said(&root.case, &root.data).0, Some(0), "no work waits");
+                    let body = refusal("not judged: a stored body");
+                    assert_eq!(root.told(record), body, "an undecoded task alone");
                     root.lay("", &sound);
                     undecoded(RecordKind::Scope, &format!("<> {store}"));
                     root.accounts(&[(id("named"), "done"), (id("unread"), "spooled")]);
@@ -17370,8 +17459,10 @@ mod the_status_judges_a_root_as_a_start_does {
                     }
                     root.lay("", &sound);
                     let kind = RecordKind::Task.code();
-                    let undecoded = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
-                    change(&root.main, &undecoded);
+                    let apart = format!(
+                        "UPDATE record SET claimable_from = zeroblob(8) WHERE kind = {kind}"
+                    );
+                    change(&root.main, &apart);
                     let body = refusal("not judged: a stored body");
                     assert_eq!(root.told(id("a")), body, "the control");
                     assert_eq!(entry(), refused);

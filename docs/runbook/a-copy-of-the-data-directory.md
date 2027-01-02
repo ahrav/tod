@@ -311,7 +311,9 @@ so whatever starts the new unit stays held off beside it. Any other end of eithe
 lost `var/tod` among them: keep both units held off, record the path and the end, and take no further copy until whoever
 owns the deployment has answered, since nothing shows that this root has a mark that lasts.
 
-- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. The word changed no
+- **Good end:** status 0 with a last line that opens with `check records=whole` and holds `serves=1`. Lines
+  `check task=<id> undecoded pending=no` can stand ahead of it, one for each task whose stored body this build cannot read and
+  that no event waits on, such as one set aside by `tod cancel`; they say nothing against the copy. The word changed no
   file. Status 0 says that the record store's trees are whole and that the reads below found no fault across the stores and
   the sink. It does not say that a start admits the root: the word passes a log with whole commits behind a frame that
   fails, which `tod status` and a start refuse. Go on with the senders' records below, and then with `tod status`.
