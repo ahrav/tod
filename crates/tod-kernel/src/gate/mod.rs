@@ -159,7 +159,7 @@ fn compartment(record: &Record) -> CompartmentId {
     }
 }
 
-/// The actor of a read: its task's scope chain, its task's scope and its task's compartment.
+/// The actor of a read: its task, its task's scope chain, its task's scope and its task's compartment.
 struct Reader<'a> {
     task: TaskId,
     chain: &'a [(Scope, u64)],

@@ -7634,15 +7634,17 @@ fn a_private_read_of_one_task_reaches_no_send_through_a_second_task() {
     let both = rig.scope_record(rig.scope, None, &[rig.scope, apart]);
     rig.put(Record::Scope(both));
     let secret = rig.connection_in(apart, CompartmentId::of(apart));
-    let [first, second] = ["first", "second"].map(|key| rig.leased_task(key));
+    let event = rig.take_in(arrival("first"));
+    let first = rig.kernel.bind(event).unwrap().unwrap();
+    let [first, second] = [rig.kernel.claim(first).unwrap(), rig.leased_task("second")];
     assert!(rig.kernel.read(first.task, &secret).is_ok());
     let row = rig.kernel.request_effect(&first, comment(b"x")).unwrap();
+    assert!(rig.kernel.read(second.task, &Key::Event(event)).is_ok());
     assert_eq!(facts_of(&rig, second.task), (true, false), "exposed alone");
     assert!(rig.kernel.read(second.task, &Key::Operation(row)).is_ok());
     let send = rig.kernel.request_effect(&second, comment(b"y")).unwrap();
-    let sent = rig.kernel.dispatch(&second, send);
-    let refused = Err(KernelError::Denied(DenialKind::Publish));
-    assert_eq!((sent, calls_of(&rig.destination)), (refused, vec![]));
+    let got = (rig.kernel.dispatch(&second, send), rig.destination.log());
+    assert_eq!(got, (Err(KernelError::Denied(DenialKind::Publish)), vec![]));
 }
 
 #[test]
@@ -7670,10 +7672,9 @@ fn a_row_of_another_task_gives_its_reader_that_task_s_facts_in_one_commit() {
             let got = (facts_of(&rig, reader.task), made);
             assert_eq!(got, (facts, commits), "{theirs:?} {key:?}");
         };
-        let gets = store.reads(&Key::Task(reader.task));
+        let gets = store.reads(&own[3]);
         own.iter().for_each(|key| reads(key, held, 0));
-        let gets = store.reads(&Key::Task(reader.task)) - gets;
-        assert_eq!(gets, 12, "two a read, and two for the task row it serves");
+        assert_eq!(store.reads(&own[3]) - gets, 12, "two gets for six rows");
         let union = (theirs.0 || held.0, theirs.1 || held.1);
         reads(&foreign[place], union, u64::from(union != held));
         reads(&foreign[place], union, 0);
@@ -7717,7 +7718,7 @@ fn a_row_whose_task_is_absent_or_does_not_load_is_not_served() {
 #[test]
 fn a_run_is_told_of_another_task_s_operation_behind_that_task_s_facts() {
     use OperationState::{Confirmed, Dispatched};
-    let [denied, wrong] = [RunRefusal::Denied, RunRefusal::WrongTask].map(RunReply::Refused);
+    let [deny, wrong] = [RunRefusal::Denied, RunRefusal::WrongTask].map(RunReply::Refused);
     for case in ["settled", "in flight", "absent", "own"] {
         let rig = Rig::new();
         let writer = holding(&rig, (false, true));
@@ -7730,11 +7731,10 @@ fn a_run_is_told_of_another_task_s_operation_behind_that_task_s_facts() {
         }
         let asked = rig.kernel.request_effect(&writer, comment(b"x")).unwrap();
         let confirmed = RunReply::Effect(asked, Confirmed);
-        let absent = TaskId::mint(rig.at(), rig.draw()).unwrap();
         let (task, state, told, held) = match case {
             "settled" => (writer.task, Confirmed, &confirmed, true),
             "in flight" => (writer.task, Dispatched, &wrong, true),
-            "absent" => (absent, Confirmed, &denied, false),
+            "absent" => (TaskId::mint(rig.at(), 1).unwrap(), Confirmed, &deny, false),
             _ => (reader, Confirmed, &confirmed, false),
         };
         let row = rig.operation(asked);
@@ -7752,7 +7752,7 @@ fn a_run_is_told_of_another_task_s_operation_behind_that_task_s_facts() {
         let told = RunEvent::Answered(1, told.clone());
         assert!(log.contains(&told), "{case}: {log:?}");
         assert_eq!(facts_of(&rig, reader), (true, held), "{case}");
-        let stopped = log.contains(&RunEvent::Answered(2, denied.clone()));
+        let stopped = log.contains(&RunEvent::Answered(2, deny.clone()));
         let sends = rig.destination.log().len();
         assert_eq!((stopped, sends), (held, usize::from(!held)), "{case}");
     }

@@ -457,8 +457,9 @@ fn register(
     Ok(RunReply::Wait(state))
 }
 
-/// Where the stored operation names another task, `effect_request` answers its state or `WrongTask` only after
-/// `Kernel::read` served the row to the run's task, so that task holds the facts the read owes.
+/// Where the stored operation of the run's compartment names another task, `effect_request` answers its state or
+/// `WrongTask` only after `Kernel::read` served the row to the run's task, so that task holds the facts the read
+/// owes.
 fn effect_request(
     kernel: &Kernel,
     lease: &Lease,
