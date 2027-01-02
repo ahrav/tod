@@ -85,6 +85,9 @@ mod tests {
             Ok(Act::New(Some(_))) => "new with a cause",
             Ok(Act::Quiet) => "quiet",
             Ok(Act::Replay) => "replay",
+            Ok(Act::Cause(_) | Act::Same(..) | Act::NoneFound) => {
+                panic!("{form}: a form of an investigation")
+            }
             Err(refusal) => panic!("{form}: {refusal:?}"),
         });
         let mut acts: Vec<_> = acts.collect();
