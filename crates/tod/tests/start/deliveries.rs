@@ -53,7 +53,7 @@ fn posted(door: &Door, rows: &[(&str, &str, &str)]) {
 }
 
 fn members(health: &Value, name: &str) -> [Value; 2] {
-    [0, 1].map(|at| health["sources"][at][name].clone())
+    [0, 1].map(|at| health["sources"][at].get(name).expect(name).clone())
 }
 
 fn word(door: &Door, command: &str) -> Vec<String> {
@@ -362,8 +362,11 @@ fn a_failed_append_shows_on_the_row_of_its_own_source() {
                 assert_eq!(post(door, failing), support::UNAVAILABLE);
             }),
             Box::new(move |door| {
-                let kinds = members(&door.health(), "append_failure_kind");
+                let health = door.health();
+                let kinds = members(&health, "append_failure_kind");
                 assert_eq!(kinds, refused(own), "{source}");
+                let word = [&health["status"], &health["reason"]];
+                assert_eq!(word, ["degraded", "source_refuses_posts"], "{source}");
                 posted(door, &[other]);
                 stepped.advance(7);
             }),
@@ -371,6 +374,8 @@ fn a_failed_append_shows_on_the_row_of_its_own_source() {
                 let health = door.health();
                 let kinds = members(&health, "append_failure_kind");
                 assert_eq!(kinds, refused(own), "behind the other's success");
+                let word = [&health["status"], &health["reason"]];
+                assert_eq!(word, ["degraded", "source_refuses_posts"], "{source}");
                 let mut ages = [Value::Null, Value::Null];
                 ages[own] = 7.into();
                 assert_eq!(members(&health, "append_failure_age_ms"), ages);
@@ -424,7 +429,7 @@ fn an_old_event_raises_an_alert_under_triage_alone_from_the_loop_and_from_the_st
     case.finish();
 }
 
-/// Finding 309: the first document behind a post answered 503 reads `degraded` with `source_refuses_posts`.
+/// Finding 309: a source at the end of its range fails the append, and the next pass shows it in `status` and `reason`.
 #[test]
 fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
     let (case, clock) = (Case::new("start-append-held"), StoreClock::at(START));
@@ -454,7 +459,7 @@ fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
             assert_eq!(health["passes"], ahead["passes"].as_u64().unwrap() + 1);
             let word = [&health["status"], &health["reason"]];
             assert_eq!(word, ["degraded", "source_refuses_posts"]);
-            let kinds = [0, 1].map(|at| health["sources"][at]["append_failure_kind"].clone());
+            let kinds = members(&health, "append_failure_kind");
             assert_eq!(kinds, [serde_json::Value::Null, "refused".into()]);
         }),
     ];

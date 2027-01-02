@@ -1137,6 +1137,18 @@ fn a_failed_append_of_a_project_shows_in_its_own_line_of_the_operator_s_status()
             assert_eq!(append_failure(&lines, "intake"), member("-", "-"));
             let refused = lines.iter().filter(|line| line.contains("=refused "));
             assert_eq!(refused.count(), usize::from(kind == "refused"), "{lines:?}");
+            let health = door.health();
+            let rows = [&health["sources"], &health["projects"]].map(Value::as_array);
+            let rows = rows.into_iter().flatten().flatten();
+            let failed = rows.filter(|row| row.get("append_failure_kind") != Some(&Value::Null));
+            let named = "source state append_failure_kind append_failure_age_ms";
+            let of = |row: &Value| Vec::from_iter(named.split(' ').map(|at| row[at].clone()));
+            let failed = Vec::from_iter(failed.map(of));
+            let shown = serde_json::json!([health["status"], health["reason"], failed]);
+            let row = (own(name).0, "unreadable", kind, age.parse::<u64>().ok());
+            let refuses = serde_json::json!(["degraded", "source_refuses_posts", [row]]);
+            let clear = serde_json::json!(["healthy", null, []]);
+            assert_eq!(shown, if kind == "refused" { refuses } else { clear });
         };
         let empty = |id: &str| envelope("dst", id, "null");
         let phases: Vec<Phase<'static>> = vec![

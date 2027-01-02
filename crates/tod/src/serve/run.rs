@@ -328,10 +328,11 @@ impl Board {
         }
     }
 
-    /// `post` samples the figures at publication time, and `listing` takes the document's status from `health`.
+    /// `listing` joins the file's last status with the figures that `post` samples and `stepper.pass_held`.
     /// `post` returns the held compartments that `listing` returns beside the document.
     pub fn post<'a>(&self, stepper: &'a Stepper, health: &HealthFile) -> &'a [CompartmentId] {
         let mut listed = stepper.listed(&self.spool, (self.refused)());
+        self.shown.still();
         for (source, figures) in &mut listed {
             self.failing(&source.id(), figures);
         }

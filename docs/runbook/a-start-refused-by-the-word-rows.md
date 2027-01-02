@@ -1005,7 +1005,9 @@ look for that line a minute on, and stop where it is absent. Read no store's fil
 The document shows `log_pass_held` about 5 s behind the cut with one fed source, and up to 5 s later for each further one: on a
 root with many projects read its `host_ms` against the clock first (`README.md`). From about a minute into the hold `tod status`
 through the front can end with no answer or `an alert's record failed`, while `tod pause`, `tod resume` and `tod cancel` answer within
-3 s (outside runs on one host, on a root of eight). Go by the unit's lines, and by the document, which keeps `log_pass_held`.
+3 s (outside runs on one host, on a root of eight). Go by the unit's lines, and by the document, which keeps `log_pass_held` but where
+the last append of a source failed: it then reads `source_refuses_posts`, no post answered 503 is known to stand in the spool, and the
+unit's lines still tell the hold.
 
 ## Cleanup after recovery
 

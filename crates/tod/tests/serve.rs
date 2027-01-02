@@ -2904,7 +2904,7 @@ mod an_effect_refused_for_a_missing_payload {
     }
 
     fn told(document: &Value) -> [Value; 2] {
-        ["status", "reason"].map(|name| document[name].clone())
+        ["status", "reason"].map(|name| document.get(name).expect(name).clone())
     }
 
     fn healthy() -> [Value; 2] {
@@ -3174,17 +3174,16 @@ mod an_effect_refused_for_a_missing_payload {
         let name = "an_effect_refused_for_a_missing_payload::a_held_pass_hides_an_unheld_operation_until_the_delivery_is_in";
         if support::role().is_none() {
             let case = Case::new("serve-unheld-held-pass-lines");
-            let ran = support::spawn(name, "held pass", case.root(), &LINE);
+            let child = support::rerun(name, "held pass", case.root(), &LINE);
+            let ran = support::ran_with(child, "held pass", "");
             assert_eq!(ran.status.code(), Some(0), "{ran:?}");
             let text = stderr(&ran);
             let lines = text.lines().filter_map(|line| line.rsplit(": ").next());
-            let begun = "no new payload is taken in while that connection stands";
-            let ended = "the service no longer reports a held pass";
-            let [held, refused] = ["log_pass_held", "source_refuses_posts"];
-            let unheld = "operations_unheld";
-            let told = [begun, held, refused, held, ended, unheld, "null"];
-            assert_eq!(Vec::from_iter(lines), told);
-            return case.finish();
+            let told = "no new payload is taken in while that connection stands, log_pass_held, \
+                source_refuses_posts, log_pass_held, the service no longer reports a held pass, \
+                operations_unheld, null";
+            assert_eq!(Vec::from_iter(lines).join(", "), told);
+            return case.finish_vacant();
         }
         let case = Case::new("serve-unheld-held-pass");
         let (clock, layout) = (StoreClock::at(START - 1_000), case.layout());
@@ -3234,8 +3233,7 @@ mod an_effect_refused_for_a_missing_payload {
                 support::exchange(watch.address, &watch.client, &asked)
             };
             let spool = support::spool_file(&layout);
-            let state =
-                |reason: &str, unread| ([json!("degraded"), json!(reason)], Some(unread), true);
+            let state = |reason: &str, n| ([json!("degraded"), json!(reason)], Some(n), true);
             let [first, refused, taken, second, last] = [(); 5].map(|()| Arc::clone(watch));
             vec![
                 Box::new(move || {
@@ -3245,7 +3243,8 @@ mod an_effect_refused_for_a_missing_payload {
                 }),
                 Box::new(move || {
                     assert_eq!(read(&refused), state("source_refuses_posts", 1));
-                    post(&refused);
+                    let retried = post(&refused);
+                    assert_eq!(support::parts(&retried).0, "HTTP/1.1 202 Accepted");
                 }),
                 Box::new(move || {
                     assert_eq!(read(&taken), state("log_pass_held", 2));
