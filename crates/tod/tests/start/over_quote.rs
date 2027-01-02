@@ -108,9 +108,9 @@ fn a_pause_that_does_not_commit_is_made_by_the_next_step_and_stands_over_two_win
     let blobs = world.case.layout().data().join(tod::stores::BLOBS);
     let mode = |bits| std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(bits));
     mode(0o500).expect("no new file");
-    assert_eq!(world.did(), PassKind::Idle);
-    assert_eq!(forwarded(&world.made, 2), Err(ModelFault::Invalid));
+    let tried = (world.did(), forwarded(&world.made, 2));
     mode(0o700).expect("a new file");
+    assert_eq!(tried, (PassKind::Idle, Err(ModelFault::Invalid)));
     assert_eq!(world.did(), PassKind::Idle, "no pause stands yet");
     sent(&world.wired.producer, &[("triage", "a")]);
     for _ in (0..=2 * WINDOW_MS).step_by(5_000) {
