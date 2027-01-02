@@ -2135,6 +2135,23 @@ fn a_carry_above_a_part_is_written_and_no_start_serves_it_ahead_of_a_cap_word_th
     service.finish();
 }
 
+/// A start ends where the settled spend of any one project with its holds stands above its share.
+#[test]
+fn a_hold_above_the_share_of_either_project_ends_the_start_and_one_at_it_serves() {
+    let service = Service::new("paths-held-above");
+    let starts = || service.starts(100, &format!("{ALPHA}:40 {BETA}:30"));
+    assert_eq!(starts(), "");
+    for (name, share) in [(ALPHA, 40), (BETA, 30)] {
+        planted(&service.records(), &label(name), share - 5, &[4, 2]);
+        let sum = format!("reserved sum of {} over a cap of {share}", share + 1);
+        let (found, above) = (starts(), format!("{name} holds a spend with its {sum}"));
+        assert!(found.ends_with(&above), "{above}: {found}");
+        planted(&service.records(), &label(name), share - 5, &[4, 1]);
+        assert_eq!(starts(), "", "{name} at its share");
+    }
+    service.finish();
+}
+
 #[test]
 fn a_spend_word_takes_the_road_of_the_stopped_root_s_words() {
     const USAGE: &str = "usage: tod spend <root> carry <billionths as decimal digits> [<owner>/<name>] | \

@@ -439,6 +439,26 @@ fn a_gain_whose_read_fails_at_any_place_commits_nothing() {
     }
 }
 
+/// A start over a root with projects is refused where any one read of its check fails.
+#[test]
+fn a_start_s_check_whose_read_fails_at_any_place_refuses_the_start() {
+    let root = shared(&[(A.0, 30), B], Some((5, 1)));
+    let checked = |method, at, grant| {
+        let rig = counting(&root, (method, at, grant));
+        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+        let found = super::divided(&*ports.record_store, Some(cost(CAP)));
+        (found, rig.calls.load(Ordering::SeqCst))
+    };
+    for method in [Method::Get, Method::RecordsWith] {
+        let (found, calls) = checked(method, 0, Grant::Proceed);
+        assert!(found == Ok(true) && calls > 0, "{method:?}: {found:?}");
+        for at in 1..=calls {
+            let (found, _) = checked(method, at, Grant::FailBefore);
+            assert_eq!(found, Err(UNREAD.to_owned()), "{method:?} {at}");
+        }
+    }
+}
+
 #[test]
 fn a_triage_scope_that_stops_being_a_root_at_any_read_takes_no_project() {
     let gained = |at: usize, act: Option<Act>, root: &Root| {
