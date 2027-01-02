@@ -736,9 +736,14 @@ impl<M: Mode> Store<M> {
 
 #[cfg(feature = "fixtures")]
 impl Store<Sole> {
-    /// `with_connection` runs `act` on the handle's connection, so a case can interrupt the handle's next read.
+    /// `with_connection` runs `act` on the handle's connection, so a case can interrupt the handle's next read. It panics
+    /// where `act` leaves a connection to another path in its place. A second connection to the same file passes.
     pub fn with_connection<T>(&self, act: impl FnOnce(&mut Connection) -> T) -> T {
-        act(self.raw().connection.as_mut().expect("a live connection"))
+        let mut inner = self.raw();
+        let engine = inner.connection.as_mut().expect("a live connection");
+        let (named, done) = (engine.path().map(str::to_owned), act(engine));
+        assert_eq!(engine.path(), named.as_deref(), "the handle's own path");
+        done
     }
 }
 

@@ -1247,38 +1247,71 @@ mod dr_7_kill_after_accept_one_write {
         case.finish();
     }
 
-    /// A planted holder that reports and is killed, behind which the world finds no store that it can open.
+    /// Plays the kill behind a planted holder that runs `act` with `$store` as the world's record store, reports and waits.
+    /// The path is that of the run's data directory.
+    fn played_behind(case: &Case, act: &str) -> (drill::world::Played, PathBuf) {
+        let data = case.layout().data().to_path_buf();
+        let data = data.strip_prefix(case.root()).expect("the data directory");
+        let (runs, planted) = (dir(case, "runs", 0o700), case.root().join("holder"));
+        let (named, report) = (data.display(), kill::REPORT.trim_end());
+        let act = format!("store=\"$2/{named}/records/store.db\"\n{act}\n");
+        let lines = format!("#!/bin/sh\n{act}echo {report}\nread end\n");
+        fs::write(&planted, lines).expect("a planted holder");
+        fs::set_permissions(&planted, Permissions::from_mode(0o700)).expect("the mode is set");
+        let (drill, recovery) = (Drill::KillAfterAccept, Recovery::Played);
+        let played = drill::world::play(drill, 0, &runs, recovery, &planted);
+        let run = &support::listing(&runs)[0].0;
+        (played.expect("the world builds"), runs.join(run).join(data))
+    }
+
+    /// The holder leaves the log of a later life, of more pages, beside the world's record store.
+    #[test]
+    fn a_log_of_another_life_behind_the_holder_ends_the_drill_with_both_files_as_laid() {
+        let (case, later) = (Case::new("drill-pair"), Case::new("drill-pair-later"));
+        let clock = support::StoreClock::at(drill::world::START.as_millis());
+        drop(support::service_root(&later, &clock));
+        let main = later.layout().data().join("records/store.db");
+        let engine = rusqlite::Connection::open(&main).expect("the later life");
+        let row =
+            "INSERT INTO record (kind, key, version, body) VALUES (200, ?1, 1, zeroblob(4000))";
+        for key in 0..8 {
+            assert_eq!(engine.execute(row, [[key]]), Ok(1));
+        }
+        let last = "PRAGMA wal_checkpoint(TRUNCATE); UPDATE meta SET clock_mark = clock_mark + 1";
+        engine.execute_batch(last).expect("a pass and a commit");
+        let other = case.root().join("other");
+        fs::copy(tod::stores::beside(&main, "-wal"), &other).expect("the later log");
+        let act = "cp \"$store\" \"$0.main\"\ncp \"${0%holder}other\" \"$store-wal\"";
+        let (played, data) = played_behind(&case, act);
+        assert!(played.facts.missed && played.seen.reported);
+        let (left, held) = (
+            data.join("records/store.db"),
+            case.root().join("holder.main"),
+        );
+        let read = |path: &Path| fs::read(path).expect("a file");
+        assert!(read(&left) == read(&held), "the main file");
+        let log = tod::stores::beside(&left, "-wal");
+        assert!(read(&log) == read(&other), "the log");
+        drop((engine, played));
+        later.finish();
+        case.finish();
+    }
+
+    /// Behind such a holder the world finds no store that it can open.
     #[test]
     fn a_killed_holder_is_read_where_the_world_s_store_does_not_open_behind_it() {
-        let case = Case::new("drill-kill-no-store");
-        let (data, planted) = (
-            case.layout().data().to_path_buf(),
-            case.root().join("holder"),
-        );
-        let data = data.strip_prefix(case.root()).expect("the data directory");
-        let store = data.join(tod::stores::RECORDS);
-        let store = store.join(tod_store_sqlite::FILE_NAME);
-        let over = drill::world::START.as_millis();
-        for (n, act) in [": >", "truncate -s 8388609"].into_iter().enumerate() {
-            let runs = dir(&case, &format!("runs-{n}"), 0o700);
-            let (store, report) = (store.display(), kill::REPORT.trim_end());
-            let lines = format!("#!/bin/sh\n{act} \"$2/{store}\"\necho {report}\nread end\n");
-            fs::write(&planted, lines).expect("a planted holder");
-            fs::set_permissions(&planted, Permissions::from_mode(0o700)).expect("the mode is set");
-            let drill = Drill::KillAfterAccept;
-            let played = drill::world::play(drill, over, &runs, Recovery::Played, &planted);
-            let played = played.expect("the world builds");
+        for act in [": > \"$store\"", "truncate -s 8388609 \"$store\""] {
+            let case = Case::new("drill-kill-no-store");
+            let (played, data) = played_behind(&case, act);
             assert!(played.facts.missed && played.facts.unseen, "{act}");
             let seen = (played.seen.reported, played.seen.signal);
             assert_eq!(seen, (true, Some(kill::SIGKILL)), "{act}");
             assert!(played.world.snapshot().is_err(), "{act}: no store");
-            let run = &support::listing(&runs)[0].0;
-            let data = runs.join(run).join(data);
             assert!(tod::stores::lock(&data).is_err(), "{act}: the lease");
             drop(played);
             assert!(tod::stores::lock(&data).is_ok(), "{act}: the world's end");
+            case.finish();
         }
-        case.finish();
     }
 
     /// Closing `writer` lets `rest.read_to_string` reach EOF after draining the remaining bytes.

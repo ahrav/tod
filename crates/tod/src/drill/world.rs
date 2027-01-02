@@ -140,6 +140,9 @@ impl World {
         drop(opened.records);
         let (ran, read) = (run(self.root()), self.clock.clone());
         budgeted(self.layout.data(), false)?;
+        let main = self.layout.data().join(RECORDS);
+        let told = tod_store_sqlite::read_pair(&main.join(tod_store_sqlite::FILE_NAME));
+        told.map_or(Ok(()), |_| Err(Missed))?;
         let stores = stores::open_on(self.layout.data(), Arc::new(move || read.now()))?;
         let records = Arc::new(stores.records);
         let opened = Opened { records, ..opened };

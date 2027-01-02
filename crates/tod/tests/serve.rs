@@ -3542,6 +3542,18 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     #[test]
+    fn another_connection_in_the_place_of_a_handle_s_own_ends_the_case() {
+        let case = Case::new("serve-other-connection");
+        let Wired { opened, .. } = support::wired(&case, &StoreClock::at(START));
+        let other = || Connection::open_in_memory().expect("another connection");
+        let act = || opened.records.with_connection(|engine| *engine = other());
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(act));
+        assert!(ended.is_err(), "the handle keeps its own connection");
+        drop(opened);
+        case.finish();
+    }
+
+    #[test]
     fn a_handle_s_fault_is_named_ahead_of_the_count_of_failed_reads() {
         use super::sv_19_the_step_reads_the_pause_first::misshapen;
         use tod_core::ports::record_store::Expect;
