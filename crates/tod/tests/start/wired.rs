@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Cursor, Sink};
 use std::os::fd::AsFd;
@@ -286,7 +287,7 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_peer_ahead_of_its_step() {
 fn assert_shell_table(working: &Path, held: &[u32]) {
     let table = working.join("table");
     let table = std::fs::read_to_string(table).expect("the shell's descriptor table");
-    let mut streams = Vec::new();
+    let (mut streams, mut pipes) = (Vec::new(), BTreeSet::new());
     for (entry, target) in table.lines().filter_map(|line| line.split_once(" -> ")) {
         let number = entry.rsplit(' ').next().expect("a descriptor's name");
         let number: u32 = number.parse().expect("a descriptor's number");
@@ -297,8 +298,10 @@ fn assert_shell_table(working: &Path, held: &[u32]) {
         };
         assert!(expected, "descriptor {number} of the shell is {target}");
         streams.push(number);
+        pipes.extend((number <= 2).then_some(target));
     }
     streams.sort_unstable();
     streams.truncate(3);
     assert_eq!(streams, [0, 1, 2], "{table}");
+    assert_eq!(pipes.len(), 3, "each stream is a pipe of its own: {table}");
 }

@@ -111,6 +111,8 @@ pub struct Report {
     pub descriptors: BTreeMap<u32, String>,
     pub parent: (u32, u64),
     pub grandparent: (u32, u64),
+    /// What the link's own streams 0, 1 and 2 are.
+    pub link: Vec<String>,
 }
 
 pub fn pairs() -> [String; 2] {
@@ -165,6 +167,7 @@ pub fn play() {
     let (link, _) = process(std::process::id());
     let (peer, link_started) = process(link);
     let (_, peer_started) = process(peer);
+    let streams = [0, 1, 2].map(|number| fs::read_link(format!("/proc/{link}/fd/{number}")));
     let report = Report {
         pid: std::process::id(),
         env: std::env::vars().collect(),
@@ -176,6 +179,7 @@ pub fn play() {
         descriptors,
         parent: (link, link_started),
         grandparent: (peer, peer_started),
+        link: streams.iter().flatten().map(|to| shown(to)).collect(),
     };
     let report = serde_json::to_vec(&report).expect("the report encodes");
     fs::write(REPORT, report).expect("the report");
@@ -413,4 +417,13 @@ pub fn judge_descriptors(report: &Report, held: &[u32], fifo: &Path) {
     }
     let given = [0, 1, 2, 9].map(|number| report.descriptors.contains_key(&number));
     assert_eq!(given, [true; 4], "the program's four streams");
+    // `LINE` gives the program its protocol as 9, and its error stream as 1 too.
+    let [input, output, errors, protocol] = [0, 1, 2, 9].map(|number| &report.descriptors[&number]);
+    assert_eq!(output, errors, "the two streams of `1>&2`");
+    assert_eq!(report.link.len(), 3, "the link's three streams");
+    let mut others = [input, protocol].into_iter().chain(&report.link);
+    assert!(
+        others.all(|other| other != errors),
+        "the error stream is a pipe of its own: {report:?}"
+    );
 }
