@@ -43,10 +43,8 @@ pub fn forbid() -> io::Result<()> {
 ///
 /// `raise_files` returns the OS error if `libc::getrlimit` or `libc::setrlimit` fails.
 pub fn raise_files() -> io::Result<()> {
-    let mut held = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
+    let (rlim_cur, rlim_max) = (0, 0);
+    let mut held = libc::rlimit { rlim_cur, rlim_max };
     // SAFETY: `held` is valid for writing throughout the call, and `libc::getrlimit` keeps no pointer to it.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut held) } != 0 {
         return Err(io::Error::last_os_error());

@@ -49,9 +49,12 @@ the root and makes no entry there; its output goes where its caller sends it.
 ## The limits
 
 - Two listings tell what differs between them. A program can set a directory's time of modification back, and no call sets
-  its time of last change, so a name that came and went moves that one. On a kernel that stamps both times by its tick, a
-  name can come and go inside one tick with both times equal. There the word does not keep the ticket's "a name that came or
-  went meanwhile, reads *cannot tell*". Linux 6.18 is the one measured. So `none` stays a word on a tree that nobody changes.
+  its time of last change. A kernel can stamp both by its tick, so the word lists a directory only where its last change lies
+  below the time of that tick, which the kernel tells by `CLOCK_REALTIME_COARSE`: each later change then gets another time.
+  Where it tells none, the word cannot tell. It looks again up to 100 times, at least 1 ms apart, which is longer than any
+  tick. A directory that still changes then reads *cannot tell*, and so does one whose last change is ahead of the clock, as a
+  clock set back ahead of the word leaves it. A clock that is set back while the word runs can give a later change the same
+  time again, and that one is not told. So `none` stays a word on a tree that nobody changes.
 - A descriptor that another process shares with the word is no other open, so no lease tells of it. The word starts no process.
 - The lines with a process id are candidates: a process can close a descriptor and open another file under its number between
   the two reads of the walk.

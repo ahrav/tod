@@ -10,16 +10,18 @@ use std::path::{Path, PathBuf};
 use super::host::{HostFns, XFS, mount_type};
 use crate::link::names::own_table;
 use crate::stores::{self, Unlocked};
-use tod_host_os::cache;
 
 const KIND: &str = "it is neither a file nor a directory";
 const MOUNT: &str = "a mount stands there";
 const OTHER: &str = "the open met another file than the listing";
+const YOUNG: &str = "it changes all the time, or its time of change is ahead of the clock";
 
 /// `Id` holds the device and the inode number.
 type Id = (u64, u64);
 /// `Wanted` maps each inode to the first of its listed paths in byte order.
 type Wanted = BTreeMap<Id, OsString>;
+type Listed = BTreeMap<OsString, Entry>;
+type Pinned<'a> = &'a dyn Fn(&Path) -> Result<File, Met>;
 
 #[derive(PartialEq, Eq)]
 struct Entry {
@@ -95,13 +97,13 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
     if kinds.iter().any(|kind| kind.as_deref() != Some(XFS)) {
         return Err(unread(root)("it stands on no local XFS filesystem"));
     }
+    let here = &fs::read_link(own.path()).map_err(unread(root))?;
     let unmounted = || {
-        let here = fs::read_link(own.path()).map_err(unread(root))?;
         let table = proc.join("self/mountinfo");
         let table = fs::read(&table).map_err(unread(&table))?;
         let lines = table.trim_ascii_end().split(|byte| *byte == b'\n');
         let mut mounts = lines.map(|line| mount_point(line).unwrap_or(here.clone()));
-        let mount = mounts.find(|mount| mount.starts_with(&here));
+        let mount = mounts.find(|mount| mount.starts_with(here));
         mount.map_or(Ok(()), |at| Err(unread(&at)(MOUNT)))
     };
     unmounted()?;
@@ -116,9 +118,9 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
     let tree = File::open(own.path()).map_err(unread(root))?;
     let pinned = |path: &Path| {
         let below = Path::new(".").join(path.strip_prefix(root).unwrap_or(path));
-        cache::beneath(&tree, &below).map_err(unread(path))
+        tod_host_os::cache::beneath(&tree, &below).map_err(unread(path))
     };
-    let listed = entries(root, &pinned)?;
+    let listed = entries(root, fns, &pinned)?;
     wanted.clear();
     for (path, at) in &listed {
         if at.kind.is_file() {
@@ -128,9 +130,8 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
         }
     }
     let same = |path: &OsString| {
-        let now = pinned(path.as_ref())
-            .ok()
-            .and_then(|now| now.metadata().ok());
+        let now = pinned(path.as_ref()).ok();
+        let now = now.and_then(|now| now.metadata().ok());
         now.is_some_and(|now| id(&now) == listed[path].id)
     };
     let refused = |path: &OsString, error: io::Error| match error.kind() {
@@ -166,16 +167,13 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
     stand()?;
     // A kernel can miss a read-only open that meets the first lease of an inode. The second ask meets that open.
     for (path, lease) in &leases {
-        cache::again(lease).map_err(|error| refused(path, error))?;
+        tod_host_os::cache::again(lease).map_err(|error| refused(path, error))?;
     }
-    let again = entries(root, &pinned)?;
+    let again = entries(root, fns, &pinned)?;
     unmounted()?;
     // The argument still has to lead to the two locked directories.
-    let locked = listed[root.as_os_str()].id;
-    let named = fs::symlink_metadata(dir.join(name)).is_ok_and(|now| id(&now) == locked);
-    let held = fs::read_link(own.path()).map_err(unread(root))?;
-    let leads = fs::canonicalize(&asked).is_ok_and(|now| now == held);
-    if again != listed || !named || !leads || !start.stands(dir) {
+    let leads = fs::canonicalize(&asked).is_ok_and(|now| now == *here) && own.stands(&at);
+    if again != listed || !leads || at.is_symlink() || !start.stands(dir) {
         let changed = listed.iter().zip(&again).find(|(was, now)| was != now);
         let changed = changed.map_or(root.as_ref(), |(_, (path, _))| path.as_os_str());
         return Err(unread(changed)("an entry changed under the word"));
@@ -207,14 +205,21 @@ fn mount_point(line: &[u8]) -> Option<PathBuf> {
     Some(OsString::from_vec(path).into())
 }
 
-fn entries(
-    root: &Path,
-    pinned: &dyn Fn(&Path) -> Result<File, Met>,
-) -> Result<BTreeMap<OsString, Entry>, Met> {
+/// `entries` lists a directory only where its time of change lies below the time of the kernel's tick. A kernel that
+/// stamps by its tick then gives each change behind that look a different time.
+fn entries(root: &Path, fns: &HostFns, pinned: Pinned<'_>) -> Result<Listed, Met> {
     let (mut found, mut left) = (BTreeMap::new(), vec![root.to_owned()]);
     while let Some(path) = left.pop() {
-        let open = pinned(&path)?;
-        let at = open.metadata().map_err(unread(&path))?;
+        let (open, mut looks) = (pinned(&path)?, 0..100);
+        let at = loop {
+            let tick = (fns.tick)().map_err(unread(&path))?;
+            let at = open.metadata().map_err(unread(&path))?;
+            if !at.is_dir() || (at.ctime(), at.ctime_nsec()) < tick {
+                break at;
+            }
+            looks.next().ok_or(YOUNG).map_err(unread(&path))?;
+            (fns.pause)(std::time::Duration::from_millis(1));
+        };
         if at.is_dir() {
             for name in fs::read_dir(stores::path_of(&open)).map_err(unread(&path))? {
                 left.push(path.join(name.map_err(unread(&path))?.file_name()));

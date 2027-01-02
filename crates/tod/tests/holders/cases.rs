@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, parent_id};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ const MOUNT: &str = "a mount stands there";
 const KIND: &str = "it is neither a file nor a directory";
 const OTHER: &str = "the open met another file than the listing";
 const OFF: &str = "it stands on no local XFS filesystem";
+const YOUNG: &str = "it changes all the time, or its time of change is ahead of the clock";
 
 const CASES: [(&str, fn()); 10] = [
     ("a_second_thread_is_named_behind_its_first_ones_end", thread),
@@ -456,7 +457,7 @@ fn unfinished() {
     std::os::unix::net::UnixListener::bind(stores::path_of(&dir).join("odd")).unwrap();
     assert_eq!(word(&data), unread(&odd, KIND));
     fs::remove_file(&odd).unwrap();
-    let dev = std::os::unix::fs::MetadataExt::dev(&dir.metadata().unwrap());
+    let dev = dir.metadata().unwrap().dev();
     let (dev, minor) = (libc::major(dev), libc::minor(dev));
     let own = lay(&data, &format!("{dev}:{minor}"), "/sub");
     assert_eq!(heard(&data, &fns, &own), unread(&sub, MOUNT));
@@ -531,14 +532,16 @@ fn unjudged() {
     let refused = unread(&switch, "the kernel grants no lease");
     assert_eq!(heard(&bare, &system, &own), refused);
 
-    let mut fns = [system; 6];
+    let mut fns = [system; 7];
     fns[0].sole = |_| Ok(None);
     fns[1].leased = |_| Err(ErrorKind::Unsupported.into());
     fns[2].sole = |path| (HostFns::system().sole)(&path.with_file_name("sub/c"));
     fns[3].file_system = |_| Some("tmpfs".to_owned());
     fns[4].sole = |_| Err(ErrorKind::PermissionDenied.into());
-    fns[5].file_system = |_| Some("xfs".to_owned());
-    let odd = heard(&other, &fns[5], Path::new("/proc"));
+    fns[5].tick = || Ok((0, 0));
+    fns[5].pause = |_| ();
+    fns[6].file_system = |_| Some("xfs".to_owned());
+    let odd = heard(&other, &fns[6], Path::new("/proc"));
     assert_eq!(odd, unread(&other, OFF));
     for (fns, (path, why)) in fns.iter().zip([
         (&file, "it took no lease"),
@@ -546,10 +549,22 @@ fn unjudged() {
         (&file, OTHER),
         (&data, OFF),
         (&file, "permission denied"),
+        (&data, YOUNG),
     ]) {
         assert_eq!(heard(&data, fns, Path::new("/proc")), unread(path, why));
     }
     clean(&above);
+}
+
+/// A name comes and goes once beside `path`, and the directory's time of modification is set back.
+fn once(path: &Path) -> std::io::Result<()> {
+    let (dir, came) = (
+        File::open(path.parent().unwrap())?,
+        path.with_file_name("came"),
+    );
+    let was = dir.metadata()?.modified()?;
+    fs::write(&came, "x").and_then(|()| fs::remove_file(&came))?;
+    dir.set_modified(was)
 }
 
 /// Each hook of `fns` changes the tree or a name of it behind the two locks of `run`.
@@ -558,14 +573,16 @@ fn moved() {
     let [file, sub] = ["a", "sub"].map(|name| data.join(name));
     let alias = above.join("alias");
     let mut fns = [HostFns::system(); 8];
-    // A name comes and goes, and the directory's time of modification is set back.
+    // A name comes and goes inside the kernel's tick at the first look, and once more behind the listing.
+    fns[0].file_system = |root| {
+        once(&ours(root).join("a")).ok()?;
+        (HostFns::system().file_system)(root)
+    };
     fns[0].sole = |path| {
-        let path = &ours(path);
-        let dir = File::open(path.parent().unwrap())?;
-        let (came, was) = (path.with_file_name("came"), dir.metadata()?);
-        while stores::stamp(&dir.metadata()?) == stores::stamp(&was) {
-            fs::write(&came, "x").and_then(|()| fs::remove_file(&came))?;
-            dir.set_modified(was.modified()?)?;
+        if path.ends_with("a") {
+            let at = fs::metadata(path.parent().unwrap())?;
+            assert!((at.ctime(), at.ctime_nsec()) < (HostFns::system().tick)()?);
+            once(&ours(path))?;
         }
         (HostFns::system().sole)(path)
     };

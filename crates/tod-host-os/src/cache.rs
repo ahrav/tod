@@ -99,6 +99,28 @@ pub fn beneath(_: &File, _: &Path) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// `tick` reads `CLOCK_REALTIME_COARSE` in seconds and nanoseconds. A kernel that stamps a file by its tick takes the
+/// time that this clock shows.
+///
+/// # Errors
+///
+/// `tick` returns the OS error of a failed `clock_gettime`, and `Unsupported` on every target other than Linux.
+#[cfg(target_os = "linux")]
+pub fn tick() -> io::Result<(i64, i64)> {
+    let (tv_sec, tv_nsec) = (0, 0);
+    let mut at = libc::timespec { tv_sec, tv_nsec };
+    // SAFETY: `at` is valid for writing throughout the call, and `libc::clock_gettime` keeps no pointer to it.
+    match unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &raw mut at) } {
+        0 => Ok((at.tv_sec, at.tv_nsec)),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn tick() -> io::Result<(i64, i64)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(target_os = "linux")]
 pub fn drop_cached(file: &File) -> io::Result<bool> {
     use std::os::fd::AsRawFd;

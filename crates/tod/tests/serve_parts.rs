@@ -163,6 +163,7 @@ fn fns() -> HostFns {
         advise: |_| Ok(false),
         read_range: |_, _, _| Ok(0),
         leased: |_| Ok(false),
+        tick: || Ok((0, 0)),
         read_pair: |_| None,
     }
 }
