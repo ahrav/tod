@@ -57,6 +57,12 @@ sends events to one. One file holds one procedure:
   `no result: failed program=exit-<status>`, `program=signal-<number>` or `program=killed`. The line says how a session's
   program ended, and the point names the file of its task's last words and what a kill at the memory limit of the session's
   unit leaves.
+- No page holds this word: `tod-sim vary <directory> <new root> --axes <names,order,pauses,detail> --seed <n>` gives a
+  labelled set of cases a second form. The keeper of the set alone runs it. It prints nothing: status 0 is its good end, and
+  at status 2 `kept.json` holds the cause under `refused`, where `<new root>` could be made. `kept.json`, `map.json` and
+  `order.json` stand in `<new root>`, beside the directory `cases` with the labels, and its mode shuts other users out.
+  None of these files goes to the service or to a session that builds the triage: whoever posts the events posts the bytes
+  of the first input of each case alone, in the order of `order.json`, and waits each `pause_ms` behind the end before it.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses (`events` in `the-carry-word.md`, which works on no root; for

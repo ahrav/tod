@@ -10,4 +10,5 @@ pub mod recorder;
 pub mod render;
 pub mod replay;
 pub mod report;
+pub mod vary;
 pub mod version;

@@ -58,12 +58,14 @@ macro_rules! words {
                 }
             }
 
-            fn of(word: &str) -> Option<Self> {
+            pub(super) fn of(word: &str) -> Option<Self> {
                 [$(Self::$value),+].into_iter().find(|value| value.word() == word)
             }
         }
     };
 }
+
+pub(super) use words;
 
 words!(Split { Dev => "dev", Holdout => "holdout", Probe => "probe" });
 words!(Label { Distinct => "distinct", Duplicate => "duplicate", Quiet => "quiet" });
