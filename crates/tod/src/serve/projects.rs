@@ -236,6 +236,47 @@ impl Listed {
     }
 }
 
+/// `divided` returns `Ok(false)` for a root with no stored project. For a root with one it returns `Ok(true)` where the
+/// caps of the triage root and of its projects sum to `whole` and the `Spend` of each scope stands inside its cap.
+///
+/// # Errors
+///
+/// The refusal's text, where a row does not read or where either condition fails.
+pub(super) fn divided(records: &dyn RecordStore, whole: Option<Cost>) -> Result<bool, String> {
+    let listed = admitted(records).ok_or(UNREAD)?;
+    let Some(root) = listed.root.filter(|_| !listed.stored.is_empty()) else {
+        return Ok(false);
+    };
+    let wide = |cost: Cost| u128::from(cost.billionths());
+    let projects = listed.stored.iter().map(|(_, own)| own);
+    let mut parts = Vec::new();
+    for scope in std::iter::once(&root).chain(projects) {
+        let row = records.get(&Key::Spend(scope.id)).map_err(|_| UNREAD)?;
+        let used = match row.map(Versioned::into_record) {
+            None => 0,
+            Some(Record::Spend(row)) => row.sum().map_or(1 << 64, wide),
+            Some(_) => return Err(UNREAD.to_owned()),
+        };
+        parts.push((scope, used, wide(scope.budget.cap())));
+    }
+    let sum: u128 = parts.iter().map(|(.., part)| part).sum();
+    let shown = |sum| u64::try_from(sum).map_or("out of range".to_owned(), |sum| sum.to_string());
+    if whole.map(wide) != Some(sum) {
+        let set = whole.map_or("unset".to_owned(), |cap| cap.billionths().to_string());
+        let (sum, least) = (shown(sum), shown(sum - parts[0].2 + parts[0].1));
+        return Err(format!(
+            "TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, {sum}; it is {set}, and the least that fits is {least}"
+        ));
+    }
+    let Some((scope, used, part)) = parts.into_iter().find(|(_, used, part)| used > part) else {
+        return Ok(true);
+    };
+    let (name, used) = (alias(scope).unwrap_or("the triage root"), shown(used));
+    Err(format!(
+        "a root with projects serves no scope above its cap: {name} holds a spend with its reserved sum of {used} over a cap of {part}"
+    ))
+}
+
 pub fn project_sources(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
     admitted(records)?.named()
 }
@@ -348,7 +389,7 @@ pub(super) fn gain_roster_locked(
 ) -> Result<Roster, String> {
     let read = |key: &Key| records.get(key).map_err(|_| UNREAD);
     check_names(projects)?;
-    let (root, lacking, mut roster) = compared(records, projects)?;
+    let (mut root, lacking, mut roster) = compared(records, projects)?;
     let gained = lacking.iter().map(|own| (own.name.clone(), own.source()));
     roster.extend(gained);
     roster.sort_unstable();
@@ -360,16 +401,16 @@ pub(super) fn gain_roster_locked(
     let root_row = read(&root_key)?.filter(judged).ok_or(UNREAD)?;
     let spend_row = read(&spend_key)?;
     let at = |row: &Versioned| Expect::Version(row.version());
-    let mut gained = Transaction::new()
-        .check(root_key, at(&root_row))
-        .check(spend_key, spend_row.as_ref().map_or(Expect::Absent, at));
+    let mut gained =
+        Transaction::new().check(spend_key, spend_row.as_ref().map_or(Expect::Absent, at));
     let spent = match spend_row.map(Versioned::into_record) {
         None => Some(Cost::from_billionths(0)),
         Some(Record::Spend(spend)) => spend.sum(),
         Some(_) => return Err(UNREAD.to_owned()),
     };
+    let add = |sum: Cost, own: &&Project| sum.checked_add(own.share);
     let (sum, cap) = (
-        spent.and_then(|spent| summed(projects, spent)),
+        spent.and_then(|spent| lacking.iter().try_fold(spent, add)),
         root.budget.cap(),
     );
     if sum.is_none_or(|sum| sum > cap) {
@@ -386,10 +427,13 @@ pub(super) fn gain_roster_locked(
             .filter(|id| *id != ScopeId::STORE)
             .ok_or("no scope id was minted for a project of TOD_PROJECTS")?;
         let (cursor, scope) = pair(&root, project, id, now);
+        let part = root.budget.cap().billionths() - project.share.billionths();
+        root.budget = Budget::capped_at(Cost::from_billionths(part));
         gained = gained
             .put(Record::Scope(scope), Expect::Absent)
             .put(Record::SourceCursor(cursor), Expect::Absent);
     }
+    gained = gained.put(Record::Scope(root), at(&root_row));
     let answer = records.commit(gained).map_err(|error| match error {
         CommitError::Conflict(_) | CommitError::Fenced(_) | CommitError::Invalid => {
             "the store refused the commit of the projects of TOD_PROJECTS"

@@ -34,7 +34,7 @@ const UNREAD: &str =
 const CROWDED: &str = "the store holds more than 8 projects, the most that TOD_PROJECTS names";
 const UNKNOWN: &str =
     "the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them";
-const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
+const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, 10000000000; it is 10000000001, and the least that fits is 5000000000";
 
 const ALPHA: &str = "acme/alpha";
 const BETA: &str = "acme/beta";
@@ -157,11 +157,22 @@ fn child() {
             configured::across_exec(std::os::fd::AsRawFd::as_raw_fd(&null), true);
         }
         "cap" => names[4] = Some((CAP + 1).to_string().into()),
+        cap if cap.starts_with("cap ") => names[4] = Some(cap[4..].into()),
+        other if other.starts_with("killed at ") => {}
         other => panic!("an unknown fault {other}"),
     }
     let wait = support::done_at_first_wait();
     let mut host = support::host(&StoreClock::at(START), wait, stops);
     host.on_launch = configured::child("fixed");
+    if let Some(at) = fault.strip_prefix("killed at ") {
+        let (at, calls) = (at.parse::<usize>().expect("a reading"), AtomicUsize::new(1));
+        host.store_clock = Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == at {
+                support::signal(std::process::id(), libc::SIGKILL);
+            }
+            Timestamp::from_millis(START)
+        });
+    }
     if fault == "connection" {
         let layout = layout.clone();
         let held = Mutex::new(None);
@@ -305,7 +316,8 @@ fn gained(before: &Rows, after: &Rows, added: usize) {
         after.iter().flatten().collect(),
     );
     assert_eq!(after.len(), before.len() + added);
-    assert!(before.iter().all(|row| after.contains(row)), "{after:?}");
+    let moved = before.iter().filter(|row| !after.contains(row));
+    assert_eq!(moved.count(), 1, "the scope of the triage root: {after:?}");
 }
 
 #[test]
@@ -324,10 +336,16 @@ fn a_standing_root_gains_the_projects_that_it_lacks_and_the_next_start_writes_no
 }
 
 #[test]
-fn a_kill_behind_the_gain_s_commit_leaves_the_whole_gain_and_the_next_start_writes_no_row() {
+fn a_kill_at_the_gain_s_commit_leaves_none_of_it_or_all_and_the_next_start_writes_no_row() {
     use std::os::unix::process::ExitStatusExt;
+    let twin = standing("projects-killed-twin", A);
+    let (_, last) = clocked(&twin, usize::MAX);
+    twin.finish();
     let case = standing("projects-killed", A);
     let before = stood(&case).rows;
+    let ran = spawned(&case, &format!("killed at {last}|{}", both()), &LINE);
+    assert_eq!(ran.status.signal(), Some(libc::SIGKILL), "{ran:?}");
+    assert_eq!(stood(&case).rows, before, "ahead of the commit");
     let ran = spawned(&case, &format!("killed|{}", both()), &LINE);
     assert_eq!(ran.status.signal(), Some(libc::SIGKILL), "{ran:?}");
     assert_eq!(support::status(&case.layout()).0, "starting");
@@ -429,7 +447,7 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
             "TOD_PROJECTS: one name twice",
         ),
         (
-            bare("acme/alpha:5000000000 acme/beta:4000000001"),
+            bare("acme/alpha:5000000000 acme/beta:5000000001"),
             "TOD_PROJECTS: the shares sum to more than TOD_SPEND_CAP",
         ),
         (
@@ -577,6 +595,9 @@ fn planted(case: &Case, at: u128, label: &str, name: &str) {
     let (mut cursor, mut scope) = configured::registered(&records, "triage");
     let root = scope.id;
     let id = ScopeId::mint(Timestamp::from_millis(START), at).expect("an id");
+    let part = scope.budget.cap().billionths() - 1;
+    scope.budget = Budget::capped_at(Cost::from_billionths(part));
+    put(&records, Record::Scope(scope.clone()));
     (scope.id, scope.scope, scope.parent) = (id, id, Some(root));
     scope.name = ScopeName::new(label).expect("a scope's name");
     scope.aliases = aliases(&[name]);
@@ -963,15 +984,15 @@ fn spent(case: &Case, settled: u64, held: u64) {
 fn a_gain_that_the_triage_root_s_spend_leaves_no_room_for_ends_the_start() {
     let case = standing("projects-spent", A);
     spent(&case, 20, 10);
-    let over = "the shares of TOD_PROJECTS and the triage root's spend, 30, sum to more than its cap, 9000000000";
+    let over = "the shares of TOD_PROJECTS and the triage root's spend, 30, sum to more than its cap, 5000000000";
     refuses(
         &case,
-        "none|acme/alpha:5000000000 acme/beta:3999999971",
+        "none|acme/alpha:5000000000 acme/beta:4999999971",
         over,
     );
-    let room = names("acme/alpha:5000000000 acme/beta:3999999970");
+    let room = names("acme/alpha:5000000000 acme/beta:4999999970");
     assert_eq!(counts(&served(&case, room.clone())), (4, 4));
-    spent(&case, CAP, 0);
+    spent(&case, 30, 0);
     let before = stood(&case).rows;
     assert_eq!(served(&case, room), before, "a start with nothing to gain");
     case.finish();

@@ -365,6 +365,10 @@ fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
     let (data, triage) = (layout.data(), Source::Triage.id());
     let row = records.get(&Key::SourceCursor(triage.clone()));
     let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
+    let divided = || projects::divided(records, layout.triage_cap);
+    if row.is_some() && divided().map_err(|found| at_records(data, found))? {
+        return Ok(());
+    }
     let stored = setup::root_of(records, &triage).map(|(_, scope)| scope.budget.cap());
     if stored == layout.triage_cap && (row.is_none() || stored.is_some()) {
         return Ok(());

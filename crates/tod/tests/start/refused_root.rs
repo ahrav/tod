@@ -428,8 +428,8 @@ fn serves(case: &Case, projects: &str) {
     assert_eq!(connections(case), 2);
 }
 
-fn rescoped(records: &SqliteStore, change: impl FnOnce(&mut Scope)) {
-    let (_, mut scope) = configured::registered(records, &label("acme/beta"));
+fn rescoped(records: &SqliteStore, of: &str, change: impl FnOnce(&mut Scope)) {
+    let (_, mut scope) = configured::registered(records, of);
     change(&mut scope);
     let row = records.get(&Key::Scope(scope.id)).expect("a read");
     let version = row.expect("the scope").version();
@@ -439,7 +439,7 @@ fn rescoped(records: &SqliteStore, change: impl FnOnce(&mut Scope)) {
 
 fn replanted(case: &Case, change: impl FnOnce(&mut Scope)) {
     let records = support::open_records(&case.layout(), &StoreClock::at(START));
-    rescoped(&records, change);
+    rescoped(&records, &label("acme/beta"), change);
     close_keeping(&part(case, RECORDS), records);
 }
 
@@ -626,8 +626,10 @@ fn child_whose_stored_share_moves_at_the_first_read() {
     host.read_wait = Box::new(move |ended, within| {
         once.call_once(|| {
             let records = support::open_records(&layout, &StoreClock::at(START));
-            let share = Budget::capped_at(Cost::from_billionths(3_999_999_999));
-            rescoped(&records, |scope| scope.budget = share);
+            let cap = |cap| Budget::capped_at(Cost::from_billionths(cap));
+            let (share, part) = (cap(3_999_999_999), cap(1_000_000_001));
+            rescoped(&records, &label("acme/beta"), |scope| scope.budget = share);
+            rescoped(&records, "triage", |scope| scope.budget = part);
         });
         read(ended, within)
     });

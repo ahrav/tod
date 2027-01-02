@@ -23,7 +23,7 @@ use crate::peer::{self, GRACE, Part};
 use crate::support::{self, Case, Keys, START, StandIn, StoreClock};
 
 pub const MODEL: &str = "case.model-1";
-pub const CAP: u64 = 9_000_000_000;
+pub const CAP: u64 = 10_000_000_000;
 pub const PRICE_IN: u64 = 3;
 pub const PRICE_OUT: u64 = 7;
 pub const BODY: &str = r#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":2000,"messages":[{"role":"user","content":"hi"}]}"#;
