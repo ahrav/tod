@@ -2,15 +2,15 @@ use std::collections::BTreeSet;
 
 use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, PageLimit, Record, Transaction};
 use tod_core::records::{
-    Alert, AlertKind, Key, Note, Operation, OperationState, Scope, ScopeId, SourceCursor, SourceId,
-    Task, TaskId, TaskState, Timestamp,
+    Alert, AlertKind, CompartmentId, Event, EventId, EventStatus, Key, Note, Operation,
+    OperationState, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp,
 };
-use tod_core::verbs::{HealthState, IntakeHealth, RESTART_BOUND};
+use tod_core::verbs::{HealthState, IntakeHealth, Lease, RESTART_BOUND};
 
 use super::conditions;
 use crate::leases::restart_alert;
 use crate::spend::budget_alert;
-use crate::{Kernel, KernelError, advances, commit_error, unavailable, unpack};
+use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
 /// `Stale` and `Unreadable` take precedence over `Paused`, which replaces `Busy` and `Quiet` on a paused chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +115,13 @@ const fn unheld_alert(operation: &Operation) -> Alert {
     }
 }
 
+fn unheld_event_alert(event: &Event, task: TaskId) -> Option<Alert> {
+    let needed = (event.status, event.task, event.correlation_id)
+        == (EventStatus::Pending, Some(task), None);
+    let (onset, event) = (event.created_at, event.id);
+    needed.then_some(Alert::EventUnheld { task, onset, event })
+}
+
 impl Kernel {
     /// `status` reads the store's clock once, first, as `at`, judges every stale-intake and old-work condition
     /// at `at`, and leaves stored state unchanged. `paused_at` is the store's own scope's pause; a pause on a
@@ -144,6 +151,7 @@ impl Kernel {
     /// missing or later than `at`, or a health state outside the set `SourceState::of` recognizes;
     /// `Contended` where `intake_health` exhausts its retries; `NotFound` where a listed cursor reads absent
     /// at `intake_health`'s read. A stored intake failure is part of `health`, never an error.
+    /// A noted event whose payload fails to read keeps its alert and ends no read.
     pub fn status(&self) -> Result<FleetStatus, KernelError> {
         let at = self.now()?;
         let store = self.load_store_scope()?;
@@ -234,10 +242,11 @@ impl Kernel {
 
     fn unheld_of_task(&self, id: TaskId) -> Result<Vec<StandingAlert>, KernelError> {
         let task = self.load::<Task>(&Key::Task(id))?;
-        if task.is_none_or(|(task, _)| task.state == TaskState::Cancelled) {
+        if task.is_none_or(|(task, _)| task.state == TaskState::Cancelled && task.is_well_formed())
+        {
             return Ok(Vec::new());
         }
-        self.select_indexed(&IndexEntry::OperationTask(id), |row| {
+        let mut standing = self.select_indexed(&IndexEntry::OperationTask(id), |row| {
             let (operation, _) = unpack::<Operation>(row)?;
             if operation.task != id {
                 return Err(KernelError::Unavailable);
@@ -252,24 +261,109 @@ impl Kernel {
             let Some(note) = note else { return Ok(None) };
             let note = self.load::<Note>(&Key::Note(note))?;
             Ok(note.map(|_| StandingAlert::new(alert, true)))
-        })
+        })?;
+        standing.extend(self.unheld_events(id, Some(false))?);
+        Ok(standing)
+    }
+
+    /// The alert of each pending event of `task` whose note stands and whose payload is missing. `unread` says whether
+    /// a payload stands where its read fails, and with `None` that failure ends the call. Where `unread` is `Some` and one
+    /// such alert stands, each event with no note whose payload reads as missing adds its alert, with `recorded` false.
+    pub(crate) fn unheld_events(
+        &self,
+        task: TaskId,
+        unread: Option<bool>,
+    ) -> Result<Vec<StandingAlert>, KernelError> {
+        let mut unnoted = Vec::new();
+        let mut standing = self.select_indexed(&IndexEntry::PendingEventTask(task), |row| {
+            let (event, _) = unpack::<Event>(row)?;
+            let member = (event.status, event.task) == (EventStatus::Pending, Some(task));
+            member.then_some(()).ok_or(KernelError::Unavailable)?;
+            let alert = unheld_event_alert(&event, task);
+            let Some(alert) = alert else { return Ok(None) };
+            let note = alert.id().map(|id| self.load::<Note>(&Key::Note(id)));
+            if note.transpose()?.flatten().is_none() {
+                unnoted.push((alert, event));
+                return Ok(None);
+            }
+            let stands = self.holds_payload(&event).or_else(|e| unread.ok_or(e))?;
+            Ok((!stands).then(|| StandingAlert::new(alert, true)))
+        })?;
+        if unread.is_some() && !standing.is_empty() {
+            unnoted.retain(|(_, event)| self.holds_payload(event) == Ok(false));
+            let lost = unnoted.into_iter();
+            standing.extend(lost.map(|(alert, _)| StandingAlert::new(alert, false)));
+        }
+        Ok(standing)
+    }
+
+    fn holds_payload(&self, event: &Event) -> Result<bool, KernelError> {
+        match self.payload_stands(event) {
+            Err(KernelError::PayloadMissing) => Ok(false),
+            stands => stands.map(|()| true),
+        }
+    }
+
+    /// Whether a noted event of `task` lacks its payload and no operation or call hold of it waits for a start to settle it.
+    pub(crate) fn is_passed_by(&self, task: &Task) -> Result<bool, KernelError> {
+        Ok(!self.unheld_events(task.id, None)?.is_empty()
+            && self.open_operations(task.id)?.is_empty()
+            && !self.has_call_hold(task)?)
+    }
+
+    /// Raises the alert of each missing payload of `events`, and answers the first failed read ahead of a loss.
+    pub(crate) fn payloads_stand(
+        &self,
+        lease: &Lease,
+        events: &[EventId],
+    ) -> Result<(), KernelError> {
+        let mut lost = Vec::new();
+        let look = |id: &EventId| {
+            let row = self.load::<Event>(&Key::Event(*id))?;
+            let (event, _) = row.ok_or(KernelError::Unavailable)?;
+            if let Some(alert) = unheld_event_alert(&event, lease.task)
+                && !self.holds_payload(&event)?
+            {
+                lost.push((alert, event.scope, event.compartment));
+            }
+            Ok(())
+        };
+        let ids = BTreeSet::from_iter(events).into_iter();
+        let read = ids.map(look).reduce(Result::and).unwrap_or(Ok(()));
+        let _ = self.raise(&lost);
+        let stand = lost.is_empty().then_some(());
+        read.and(stand.ok_or(KernelError::PayloadMissing))
     }
 
     pub(crate) fn raise_unheld(&self, operation: &Operation) -> Result<(), KernelError> {
         let alert = unheld_alert(operation);
-        let id = alert.id().ok_or(KernelError::OutOfRange)?;
-        if self.load::<Note>(&Key::Note(id))?.is_some() {
-            return Ok(());
+        alert.id().ok_or(KernelError::OutOfRange)?;
+        self.raise(&[(alert, operation.scope, operation.compartment)])
+    }
+
+    /// Puts each missing note behind its text, `TRANSACTION_BOUND` to a commit. A conflict plans that commit anew.
+    fn raise(&self, alerts: &[(Alert, ScopeId, CompartmentId)]) -> Result<(), KernelError> {
+        let bound = tod_core::ports::record_store::TRANSACTION_BOUND;
+        for _ in alerts.chunks(bound) {
+            self.attempt(|| {
+                let mut put = Transaction::new();
+                for (alert, scope, compartment) in alerts {
+                    if put.len() < bound
+                        && let Some(id) = alert.id()
+                        && self.load::<Note>(&Key::Note(id))?.is_none()
+                        && let Some(note) = alert.note(*scope, *compartment, self.now()?)
+                    {
+                        let text = alert.text().as_bytes();
+                        let text = self.ports.blob_store.put(*compartment, text);
+                        text.map_err(unavailable)?;
+                        put = put.put(Record::Note(note), Expect::Absent);
+                    }
+                }
+                let done = put.is_empty().then_some(Plan::Done(()));
+                Ok(done.unwrap_or(Plan::Commit(put, ())))
+            })?;
         }
-        let note = alert
-            .note(operation.scope, operation.compartment, self.now()?)
-            .ok_or(KernelError::OutOfRange)?;
-        self.ports
-            .blob_store
-            .put(operation.compartment, alert.text().as_bytes())
-            .map_err(unavailable)?;
-        let put = Transaction::new().put(Record::Note(note), Expect::Absent);
-        self.ports.record_store.commit(put).map_err(commit_error)
+        Ok(())
     }
 
     /// The store's own scope with its store version, `None` where no row stands at [`ScopeId::STORE`], read by
