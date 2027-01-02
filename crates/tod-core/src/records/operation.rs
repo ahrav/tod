@@ -24,8 +24,11 @@ impl OperationId {
     /// The id of the action of kind `kind` on `destination`, for the task `task` in `compartment` that serves
     /// `serves`.
     ///
-    /// The digest covers the encoding version, then each input as its length in 8 little-endian bytes and its
-    /// bytes, so no two different inputs share an encoding. The `serves` field is the goal tag byte followed by
+    /// The digest covers the encoding version, then each of four fields as its length in 8 little-endian bytes and
+    /// its bytes, so no two different tuples of the four fields behind the version share an encoding. Where `serves`
+    /// is `Finding(subject)`, a call with another `task` gives the same id.
+    ///
+    /// The `serves` field is the goal tag byte followed by
     /// the task id's 16 bytes where `serves` is `Goal`, and the finding tag byte followed by the subject id's 16
     /// bytes where `serves` is `Finding(subject)`; in the second case the task's id stays out of the digest. The
     /// payload, the worker, the run, the attempt, the time and every random draw stay out.
