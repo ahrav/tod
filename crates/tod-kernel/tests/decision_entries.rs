@@ -21,7 +21,7 @@ use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     Authority, Budget, Cause, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryKey,
-    DestinationId, EffectKind, EventId, EventKind, FaultClass, InstructionVersion, Key,
+    DestinationId, EffectKind, EventId, EventKind, FaultClass, FaultCode, InstructionVersion, Key,
     ModelVersion, Operation, OperationState, Outcome, PayloadRef, Receipt, Scope, ScopeId,
     Statement, SubjectId, TaskId, Timestamp, TraceEntry, WaitState,
 };
@@ -215,19 +215,17 @@ impl World {
     }
 
     fn operation(&self) -> Option<Operation> {
-        let entry = IndexEntry::OperationTask(self.task);
-        let rows = self.rig.observer();
-        let page = rows.records_with(&entry, None, PageLimit::MAX).unwrap();
-        page.into_iter().next().map(|row| match row.into_record() {
+        let rows = self.rig.observer().scan(RecordKind::Operation).unwrap();
+        rows.into_iter().next().map(|row| match row.into_record() {
             Record::Operation(operation) => operation,
-            other => panic!("{other:?} among a task's operations"),
+            other => panic!("{other:?} under an operation's key"),
         })
     }
 
     /// `entry` names the task's first entry as its cause, which names the event that started the task. It has no
-    /// cost and no text, stands where the task stands, and has the outcome that `fault` gives.
+    /// cost and no text, stands where the task stands, and failed with `class` and `code`.
     #[track_caller]
-    fn holds(&self, entry: &TraceEntry, kind: &str, fault: Option<(FaultClass, &str)>) {
+    fn holds(&self, entry: &TraceEntry, kind: &str, (class, code): (FaultClass, &str)) {
         let first = self.rig.entry(self.task, "bind", &[]);
         let Cause::By(Key::Event(event)) = first.cause else {
             panic!("the first entry names no event: {first:?}")
@@ -240,12 +238,8 @@ impl World {
         let row = self.rig.task(self.task).0;
         let placed = (entry.scope, entry.compartment);
         assert_eq!(placed, (row.scope, row.compartment), "{kind}");
-        let found = match &entry.outcome {
-            Some(Outcome::Failed { class, code }) => Some((*class, code.as_str())),
-            Some(Outcome::Completed) => None,
-            None => panic!("{kind} has no outcome"),
-        };
-        assert_eq!(found, fault, "{kind}");
+        let fault = Outcome::failed(class, FaultCode::new(code).unwrap());
+        assert_eq!(entry.outcome, Some(fault), "{kind}");
     }
 
     /// One request is answered with `wire`, and its one entry of `ground` stood at the call. The entry belongs to
@@ -260,7 +254,7 @@ impl World {
         let [entry] = &stood[..] else {
             panic!("{ground}: one entry more: {stood:?}")
         };
-        self.holds(entry, "refused", Some((FaultClass::DeniedByPolicy, ground)));
+        self.holds(entry, "refused", (FaultClass::DeniedByPolicy, ground));
         let begun = self.rig.entry(self.task, "checkpoint", &[]);
         assert_eq!(entry.run, begun.run, "{ground}: the run that asked");
         let sent = self.operation().filter(|_| sends);
@@ -548,8 +542,7 @@ fn a_repeated_offer_and_a_second_cancel_put_no_entry() {
         Settlement::Completion(rig.take_in(arrival))
     };
     let settle = |wait, offer| rig.kernel.settle_wait(wait, offer);
-    let early = settle(timed, Settlement::Timeout);
-    assert_eq!(early, Err(KernelError::NotDue));
+    assert_eq!(settle(timed, Settlement::Timeout), Err(KernelError::NotDue));
     assert_eq!(settle(done, completion(done)), Ok(SettleOutcome::Settled));
     assert_eq!(decisions(clock), [], "an early offer and a completion");
     clock.advance(1_500);
@@ -581,7 +574,7 @@ fn an_unavailable_send_has_its_entry_and_a_later_receipt_its_own() {
     });
     assert_eq!(world.did(), PassKind::Claimed);
     assert_eq!(world.did(), PassKind::Started);
-    let gone = Some((FaultClass::Unavailable, "destination-unavailable"));
+    let gone = (FaultClass::Unavailable, "destination-unavailable");
     for sent in 1..=2 {
         // The first request fails at its `deliver`, and the second at the `lookup` ahead of a send again.
         let (reply, stood) = world.answered();
@@ -666,14 +659,13 @@ fn each_port_whose_failure_ends_a_wake_leaves_one_entry_for_that_wake() {
     for (port, bend) in rows {
         let mut world = World::over(Under::Model, 0, vec![], bend);
         let (task, clock) = (world.task, world.rig.worker_store());
-        let earlier = world.rig.kernel.claim(task).unwrap();
-        let id = world.rig.kernel.request_effect(&earlier, intent(tracker()));
-        let id = id.unwrap();
+        let kernel = &world.rig.kernel;
+        let earlier = kernel.claim(task).unwrap();
+        let id = kernel.request_effect(&earlier, intent(tracker())).unwrap();
         world.rig.destination.fail_next(PortErrorKind::Unavailable);
-        let sent = world.rig.kernel.dispatch(&earlier, id);
-        assert_eq!(sent, Err(KernelError::Unavailable));
+        assert_eq!(kernel.dispatch(&earlier, id), Err(KernelError::Unavailable));
         let input = ToolRequest::new(vec![COMMAND_V1]);
-        let job = world.rig.kernel.run_tool(&earlier, input).unwrap();
+        let job = kernel.run_tool(&earlier, input).unwrap();
         let compute = world.rig.ports.compute();
         compute.release(compute.live()[0].1.instance).unwrap();
         let named = match port {
@@ -686,14 +678,11 @@ fn each_port_whose_failure_ends_a_wake_leaves_one_entry_for_that_wake() {
             clock.advance(2 * LEASE_TERM_MS);
             assert_eq!(world.did(), PassKind::Claimed, "{port}");
             let held = world.rig.task(task).0;
-            let fault = PortErrorKind::Unavailable;
+            let (fault, operations) = (PortErrorKind::Unavailable, IndexEntry::OperationTask(task));
             match port {
                 "runner" => world.runner.fail_next(FailedCall::SubmitDropped, fault),
                 // One read fails, and the store answers every call behind it.
-                "record store" => {
-                    let entry = IndexEntry::OperationTask(task);
-                    world.store.fail_read_of(entry, fault);
-                }
+                "record store" => world.store.fail_read_of(operations, fault),
                 _ => {}
             }
             let did = world.did();
@@ -703,8 +692,7 @@ fn each_port_whose_failure_ends_a_wake_leaves_one_entry_for_that_wake() {
             let stored = if port == "record store" { 0 } else { wake };
             assert_eq!(stood.len(), stored, "{port}: one entry for each wake");
             for entry in &stood {
-                let gone = (FaultClass::Unavailable, "unavailable");
-                world.holds(entry, "wake", Some(gone));
+                world.holds(entry, "wake", (FaultClass::Unavailable, "unavailable"));
                 assert_eq!(entry.inputs, inputs, "{port}");
             }
         }

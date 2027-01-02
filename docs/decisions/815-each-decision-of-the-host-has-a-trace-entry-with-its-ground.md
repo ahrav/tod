@@ -25,15 +25,17 @@ its kind, its task and the value that the table names. `decided` of the kernel's
   record store failed, where the runner knew the id already, and where the host denied the wake its own rows or found one out of
   place. A lookup that fails ahead of a send again counts as an unavailable send.
 - **The rig.** `ended_rows` asks the entry of each `TimedOut` wait and each `Cancelled` task that the engine saw `bind` make, and
-  fails as `I11.W9`. `run_paths` judges the path of every entry of the table. An entry of the first three kinds stands for no error
-  of an operation under `I11.W6`. The edited-value case holds 19 edits, where file 803 says 18.
+  fails as `I11.W9`. `run_paths` judges the path of every entry of the table, one that names an operation among them. An entry of
+  the first three kinds stands for no error of an operation under `I11.W6`. The edited-value case holds 19 edits, where file 803
+  says 18.
 
 These statements end; the rest of each file stands. File 138: "a denied action writes nothing" holds for the verb, and the
 worker stores the denial. File 190 on the fields: its `outcome` now also says why the host refused or ended work. File 205 on the
 verbs: "a settlement and a cancel put none", and that a cancel reads no store clock. File 205 on the errors: a denial and a
 destination that answers "unavailable" have "no row and no entry". File 215 on the bound: the note's commit holds the note
 alone. File 337: a stand keeps one note, and now one entry. File 527: "`cancel` puts `Task` and `Wait`". File 803: that a decision
-of the host writes no entry.
+of the host writes no entry, and that an entry in the form of an error that names an operation stays with `fact_paths`, which now
+holds for an error that the ledger recorded on the operation.
 
 Limits, each with the promise that it touches.
 - A kill, a takeover or a deadline between an entry and its answer leaves a decision that the run never heard. No promise.
