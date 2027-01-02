@@ -27,7 +27,7 @@ impl Hosting for Unwaited {
         Ok((io::sink(), Cursor::new(self.0), ()))
     }
 
-    fn end((): ()) -> io::Result<()> {
+    fn end((): ()) -> io::Result<bool> {
         Err(io::ErrorKind::Other.into())
     }
 }
@@ -50,6 +50,7 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
     let refusal = |refusal| (call(b"body"), vec![refused(refusal)]);
     let behind = [end_with(TurnEnd::EndTurn, QUIET), vec![0]].concat();
     let of_kind_9 = [&[9][..], &call(b"body")[1..]].concat();
+    let short = end_with(TurnEnd::Failed, "{}")[..7].to_vec();
     for ((frames, replies), word) in [
         (turn(TurnEnd::Failed), "failed"),
         (turn(TurnEnd::MaxTokens), "max_tokens"),
@@ -68,9 +69,23 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
         ((call(b"body"), vec![]), "host"),
         ((of_kind_9, vec![]), "frame"),
         ((vec![2, 1, 0, 0, 0, 6], vec![]), "frame"),
+        (
+            (vec![5, 5, 0, 0, 0, 0, 3, 0, 0, 0], vec![]),
+            "failed program=exit-3",
+        ),
+        (
+            (vec![5, 5, 0, 0, 0, 1, 9, 0, 0, 0], vec![]),
+            "failed program=signal-9",
+        ),
+        (
+            (vec![5, 5, 0, 0, 0, 2, 0, 0, 0, 0], vec![]),
+            "failed program=killed",
+        ),
         ((vec![], vec![]), "link"),
         ((call(b"body")[..3].to_vec(), vec![]), "link"),
         ((call(b"body")[..7].to_vec(), vec![]), "link"),
+        ((short, vec![]), "link"),
+        ((vec![9], vec![]), "link"),
     ] {
         let replies = [vec![context()], replies].concat();
         let (ended, _) = played(
@@ -88,6 +103,13 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
     assert_eq!(unstarted.line(), Some(expected("unit")));
     let unwaited = hosted(|_| Unwaited(behind));
     assert_eq!(unwaited.line(), Some(expected("frame")), "both faults");
+}
+
+/// The peer uses nothing of a failed frame whose link the system refuses to wait for.
+#[test]
+fn a_failed_frame_ahead_of_a_refused_wait_reads_frame() {
+    let ended = hosted(|_| Unwaited(vec![5, 5, 0, 0, 0, 0, 3, 0, 0, 0]));
+    assert_eq!(ended.line(), Some(expected("frame")));
 }
 
 struct Unread;
@@ -111,9 +133,9 @@ impl Hosting for UnreadBehindTheEnd {
         Ok((io::sink(), frame.chain(Unread), self.0))
     }
 
-    fn end(log: Log) -> io::Result<()> {
+    fn end(log: Log) -> io::Result<bool> {
         log.push(Entry::Ended);
-        Ok(())
+        Ok(true)
     }
 }
 

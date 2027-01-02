@@ -22,8 +22,8 @@ pub mod shape;
 pub mod stream;
 
 pub use frame::{
-    BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, read_answer, read_link, read_names,
-    write_answer, write_call, write_end, write_names,
+    BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, WORDS_MAX, read_answer, read_link, read_names,
+    write_answer, write_call, write_end, write_failed, write_names,
 };
 
 /// How a turn ended: `Failed`, or one of the Agent Client Protocol's five stop reasons.
@@ -36,4 +36,12 @@ pub enum TurnEnd {
     MaxTurnRequests = 3,
     Refusal = 4,
     Cancelled = 5,
+}
+
+/// How the program of a failed turn ended. `Killed` is signal 9 where the link had seen no end ahead of its own kill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramEnd {
+    Exit(i32),
+    Signal(i32),
+    Killed,
 }
