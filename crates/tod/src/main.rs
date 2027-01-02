@@ -378,7 +378,7 @@ const fn class_name(class: TreeFault) -> &'static str {
 
 enum Checked {
     Whole(String),
-    /// At least one line of the sender's record is outside `done`.
+    /// `rows` goes to standard output and `counts` to standard error.
     Unfinished {
         rows: String,
         counts: String,
@@ -513,11 +513,13 @@ fn check(root: &Path, record: Option<&Path>) -> Result<Checked, (Exit, String)> 
         let (pages, frames, rows) = (trees.pages, trees.frames, trees.rows);
         let across = across.expect("the reads ran behind a whole walk");
         let across = across.map_err(|reason| unjudged(&reason))?;
-        if let Some(refusal) = refusal {
-            return Err(failed(refusal));
+        if let Some(counts) = refusal {
+            let rows = across.rows;
+            return Ok(Checked::Unfinished { rows, counts });
         }
+        let tasks = &across.rows;
         let whole = format!(
-            "check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
+            "{tasks}check records=whole pages={pages} frames={frames} rows={rows} indexes=14 {across}"
         );
         let Some(accounted) = accounted else {
             return Ok(Checked::Whole(whole));

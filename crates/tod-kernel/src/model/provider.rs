@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
+
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, ProviderRequest};
 use tod_core::ports::record_store::Transaction;
 use tod_core::records::{
-    ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, RunId, Task,
+    ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, RunId, Spend, Task,
 };
 use tod_core::trace::{
     MAX_MANIFEST_LEN, Manifest, ManifestError, TraceError, TraceLabel, run_entry_id,
@@ -12,20 +14,26 @@ use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy, ProviderPolicy};
 
 use super::{ENDS, MAX_ANSWER_LEN, NOTHING, Turn, malformed};
 use crate::trace::{check_parts, kind_only};
-use crate::{Kernel, KernelError};
+use crate::{Kernel, KernelError, Look};
 
 const PART_LEN: usize = 8_192;
 
 /// A body's manifest reserves 47 bytes of `MAX_MANIFEST_LEN` for its frame and allows 33 bytes for each blob part.
 const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 
-/// The `ModelFault` is `Some` where the call's `ModelError` became the `ModelOutcome`, and `None` for every other
-/// outcome.
+/// `ModelOutcome::OverLimit` with `Some(ModelFault::Overloaded)` says that no call was made, since the policy's `Look`
+/// has no room for it now. In every other pair the `ModelFault` is `Some` where the call's `ModelError` became the
+/// `ModelOutcome`, and `None` elsewhere.
 type Classed = (ModelOutcome, Option<ModelFault>);
 
-/// `KeptRun` carries state between provider calls for one run in host memory.
+/// A provider call's policy, and the look that the call asks for room.
+type Asked<'a> = (&'a ProviderPolicy, Option<&'a Look>);
+
+/// `KeptRun` carries state between provider calls for one run in host memory. `wait_end` is the end that the `Look`
+/// gave to the call that waits now, and `None` while no call waits.
 pub(crate) struct KeptRun {
     run: RunId,
+    wait_end: Option<u64>,
     retains: bool,
     next_request: u64,
     body: Vec<u8>,
@@ -37,6 +45,7 @@ impl KeptRun {
     pub(crate) const fn of(run: RunId) -> Self {
         Self {
             run,
+            wait_end: None,
             retains: true,
             next_request: 0,
             body: Vec::new(),
@@ -86,6 +95,14 @@ impl Kernel {
     /// `provider_call` commits a `TraceLabel::Request` entry. `model_call` returns `KernelError::Contended` when its
     /// selected position for the same `task` and `run` holds that `TraceLabel::Request` entry.
     ///
+    /// `provider_call` returns `KernelError::Unavailable` ahead of the quote where the scope or the compartment of the
+    /// task differs from that of the run's checkpoint.
+    ///
+    /// The call takes the first position with no `TraceLabel::Request` entry of `run` and no hold whose `call` names
+    /// `run` and that position. Where `reserve_placed` reads such a hold behind that walk, `provider_call` returns
+    /// `KernelError::Contended` ahead of the send. The calls of one `run` are made one behind the other:
+    /// `docs/decisions/764-a-position-that-an-open-hold-of-the-run-names-is-taken.md`.
+    ///
     /// Commit order and refusals:
     /// `docs/decisions/241-provider-call-is-a-second-caller-of-the-model-access-port.md`.
     ///
@@ -104,40 +121,48 @@ impl Kernel {
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let kept = &mut KeptRun::for_one_call(run);
-        let (outcome, _) = self.charged_provider_call(lease, policy, body, Some(limit), kept);
+        let (outcome, _) =
+            self.charged_provider_call(lease, (policy, None), body, Some(limit), kept);
         outcome.map(|(outcome, _)| outcome)
     }
 
     pub(crate) fn charged_provider_call(
         &self,
         lease: &Lease,
-        policy: &ProviderPolicy,
+        asked: Asked<'_>,
         body: &[u8],
         limit: Option<Cost>,
         kept: &mut KeptRun,
     ) -> (Result<Classed, KernelError>, Cost) {
         let mut charged = NOTHING;
-        let outcome = self.provider_turn(lease, policy, body, limit, &mut charged, kept);
+        let outcome = self.provider_turn(lease, asked, body, limit, &mut charged, kept);
         (outcome, charged)
     }
 
     fn provider_turn(
         &self,
         lease: &Lease,
-        policy: &ProviderPolicy,
+        (policy, room): Asked<'_>,
         body: &[u8],
         limit: Option<Cost>,
         charged: &mut Cost,
         kept: &mut KeptRun,
     ) -> Result<Classed, KernelError> {
-        let run = kept.run;
-        let (task, mut admission, store, _) = self.begun(lease, run)?;
+        let (run, mut wait_end) = (kept.run, kept.wait_end.take());
+        let (task, mut admission, store, checkpoint) = self.begun(lease, run)?;
+        if (checkpoint.scope, checkpoint.compartment) != (task.scope, task.compartment) {
+            return Err(KernelError::Unavailable);
+        }
         let position = self.request_position(&task, run, kept.next_request)?;
         kept.next_request = position;
         let model = &self.ports.model_access;
         let hold = model.quote(&policy.model, body.len() as u64, policy.max_output);
         if limit.is_none_or(|limit| hold > limit) {
             return Ok((ModelOutcome::OverLimit, None));
+        }
+        if room.is_some_and(|full| full(body.len() as u64, Some(&mut wait_end))) {
+            kept.wait_end = wait_end;
+            return Ok((ModelOutcome::OverLimit, Some(ModelFault::Overloaded)));
         }
         let correlation = self.mint(CorrelationId::mint)?;
         let placed = Some((task.scope, task.compartment));
@@ -180,17 +205,26 @@ impl Kernel {
         }
     }
 
+    /// `request_position` reads the spend row of `task.scope` once, and passes over each position that a hold's `call`
+    /// names with `run`. The walk takes no lock: two calls of one run at once can find one position, and
+    /// `reserve_placed` then returns `Contended` to the call whose plan reads the other's hold. See
+    /// `docs/decisions/764-a-position-that-an-open-hold-of-the-run-names-is-taken.md`.
     fn request_position(
         &self,
         task: &Task,
         run: RunId,
         mut position: u64,
     ) -> Result<u64, KernelError> {
+        let spend = self.load::<Spend>(&Key::Spend(task.scope))?;
+        let holds = spend.map_or_else(Vec::new, |(row, _)| row.holds);
+        let calls = holds.into_iter().filter_map(|hold| hold.call);
+        let own = calls.filter(|(caller, _)| *caller == run);
+        let held: BTreeSet<u64> = own.map(|(_, position)| position).collect();
         let stands = |label, position| {
             self.run_entry(run_entry_id(run, label, position), task, run, label)
                 .map(|entry| entry.is_some())
         };
-        while stands(TraceLabel::Request, position)? {
+        while held.contains(&position) || stands(TraceLabel::Request, position)? {
             position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
         }
         for label in ENDS {

@@ -55,7 +55,7 @@ fn task() -> TaskId {
     TaskId::mint(AT, 7).expect("a time inside the id range")
 }
 
-fn other() -> TaskId {
+pub fn other() -> TaskId {
     TaskId::mint(AT, 8).expect("a time inside the id range")
 }
 
@@ -333,6 +333,52 @@ fn a_task_whose_row_or_scope_is_absent_or_unread_is_not_launched_and_leaves_no_f
     service.finish();
 }
 
+#[path = "../../../tod-store-sqlite/tests/support/task_cells.rs"]
+mod task_cells;
+
+#[test]
+fn a_task_whose_body_stopped_decoding_is_not_launched_and_the_store_s_handle_stands() {
+    use tod_store_sqlite::SqliteStore;
+    let service = Service::new("start-launch-undecoded");
+    let layout = service.0.layout();
+    let (made, blobs) = stored(&["private"], STORED);
+    let dir = service.0.root().join("store");
+    let records = SqliteStore::create(&dir, Arc::new(|| AT)).expect("a store");
+    for kind in [RecordKind::Scope, RecordKind::Event, RecordKind::Task] {
+        for row in made.scan(kind).expect("the made rows") {
+            put(&records, row.into_record());
+        }
+    }
+    let (records, blobs) = (Arc::new(records), Arc::new(blobs));
+    let ports: Ports = (records.clone(), blobs.clone());
+    let launcher = launcher_on(configured::names(), &layout, ports).expect("the root resolves");
+    assert!(launcher.launch(task()).is_ok(), "the sound body");
+    task_cells::lay(&dir, task(), task_cells::FORMS[1]);
+    let Err(Unlaunched::Read(granted)) = launcher.launch(task()) else {
+        panic!("the launch is refused at its first read of the task");
+    };
+    assert_eq!(granted.kind(), PortErrorKind::Refused);
+    let settings = session::Settings {
+        sessions: service.agent(),
+        working: service.agent(),
+        pairs: Vec::new(),
+        program: Vec::new(),
+    };
+    let none = |_: &session::Settings, _: TaskId, _: &[u8]| -> session::Launched {
+        panic!("a session is launched")
+    };
+    let stores = (&*records as &dyn RecordStore, &*blobs as &dyn BlobStore);
+    let behind = triage::session::launch_with(none, &settings, stores, task());
+    let refused = triage::session::Unlaunched::Read(granted);
+    assert_eq!(
+        behind.map(|(words, _)| words),
+        Err(refused),
+        "the read behind the grant"
+    );
+    assert!(records.fault().is_none());
+    service.finish();
+}
+
 #[test]
 fn a_launch_leaves_the_files_of_another_task_as_they_stood() {
     let service = Service::new("start-launch-two");
@@ -451,6 +497,8 @@ fn words(service: &Service, program: &str, show: &str) -> Vec<OsString> {
     let data = service.0.root().join("var/tod/data");
     let mut words: Vec<OsString> = vec!["peer".into(), session.into(), work.into()];
     words.extend(["--inputs".into(), inputs.into()]);
+    let errors = service.agent().join("errors").join(task().to_string());
+    words.extend(["--errors".into(), errors.into()]);
     words.extend(["--wrap", "/usr/bin/wrap", "--wrap", "--user"].map(OsString::from));
     words.extend(["--hide".into(), data.into()]);
     words.extend(["--cover".into(), service.agent().into()]);
@@ -713,8 +761,8 @@ fn a_configured_start_alone_makes_the_agent_s_directories_and_judges_each_as_its
     let start = |names| configured::wired(&case, names, configured::child("fixed"));
     assert!(start(configured::names()).is_some(), "a first start");
     let agent = case.root().join("var/tod/agent");
-    assert_eq!(names(&agent), ["inputs", "sessions", "work"]);
-    for dir in ["", "inputs", "sessions", "work"].map(|part| agent.join(part)) {
+    assert_eq!(names(&agent), ["errors", "inputs", "sessions", "work"]);
+    for dir in ["", "errors", "inputs", "sessions", "work"].map(|part| agent.join(part)) {
         assert_eq!(mode(&dir), 0o700, "{}", dir.display());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("a wider mode");
         assert!(
@@ -960,7 +1008,7 @@ fn a_configured_start_that_another_cap_ends_makes_no_directory_of_the_agent() {
     let start = |names| configured::wired(&case, names, configured::child("fixed"));
     assert!(start(configured::names()).is_some(), "a first start");
     let agent = case.root().join("var/tod/agent");
-    for part in ["inputs", "sessions", "work", ""] {
+    for part in ["errors", "inputs", "sessions", "work", ""] {
         fs::remove_dir(agent.join(part)).expect("an empty directory of the agent");
     }
     let mut other = configured::names();
@@ -968,7 +1016,7 @@ fn a_configured_start_that_another_cap_ends_makes_no_directory_of_the_agent() {
     assert!(start(other).is_none(), "another cap than the stored one");
     assert!(!agent.exists(), "the start that the cap ends makes nothing");
     assert!(start(configured::names()).is_some(), "the stored cap");
-    assert_eq!(names(&agent), ["inputs", "sessions", "work"]);
+    assert_eq!(names(&agent), ["errors", "inputs", "sessions", "work"]);
     case.finish();
 }
 
@@ -980,7 +1028,7 @@ fn a_link_in_the_place_of_a_directory_of_the_agent_ends_a_configured_start() {
     assert!(start(configured::names()).is_some(), "a first start");
     let agent = case.root().join("var/tod/agent");
     let aside = case.root().join("aside");
-    for dir in ["", "inputs", "sessions", "work"].map(|part| agent.join(part)) {
+    for dir in ["", "errors", "inputs", "sessions", "work"].map(|part| agent.join(part)) {
         let dir: PathBuf = dir.components().collect();
         fs::rename(&dir, &aside).expect("the directory leaves");
         symlink(&aside, &dir).expect("a link in the directory's place");

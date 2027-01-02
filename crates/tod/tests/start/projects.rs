@@ -1102,6 +1102,7 @@ fn each_landed_refusal_behind_the_open_of_the_stores_leaves_no_row_of_a_project(
         (agent.join("sessions"), "stores"),
         (agent.join("work"), "stores"),
         (agent.join("inputs"), "stores"),
+        (agent.join("errors"), "stores"),
     ] {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::Permissions::from_mode;

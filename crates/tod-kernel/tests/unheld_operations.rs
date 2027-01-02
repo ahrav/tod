@@ -43,6 +43,8 @@ impl World {
         let scope = rig.scope_record(rig.scope, None, &[rig.scope, apart]);
         rig.put(Record::Scope(scope));
         let home = CompartmentId::of(apart);
+        let payload = rig.ports.ports().blob_store.put(home, b"an event");
+        payload.expect("the payload of each event");
         Self { rig, store, home }
     }
 
@@ -372,7 +374,11 @@ fn a_step_or_a_wait_refused_for_an_event_s_payload_raises_no_note() {
             rig.put(Record::Event(row));
             RunRequest::RegisterWait(wait_on(job, u64::MAX))
         };
-        let mut worker = started(&world, rig.worker_ports().0, asked);
+        let (mut ports, _) = rig.worker_ports();
+        let blobs = Blobs::over(ports.blob_store.clone());
+        ports.blob_store = blobs.clone();
+        let mut worker = started(&world, ports, asked);
+        blobs.lose_next_get();
         let missing = relayed(request, Some(KernelError::PayloadMissing));
         assert_eq!(worker.pass().did, missing);
         let note = Key::Note(alert.id().unwrap());

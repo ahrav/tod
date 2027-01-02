@@ -99,9 +99,11 @@ impl Scripted {
         };
         guarded("the scripted client", move || {
             let (input, mut output, client) = unit.start()?;
+            let watched = SessionUnit::watched(&output);
+            assert!(watched.is_some(), "the peer sees the client end");
             drop(input);
             output.read_to_end(&mut Vec::new())?;
-            SessionUnit::end(client)
+            SessionUnit::end(client).map(drop)
         })
     }
 
@@ -152,6 +154,8 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         "RuntimeMaxSec=600000ms",
         "KillSignal=SIGKILL",
         "MemoryMax=4294967296",
+        "MemorySwapMax=0",
+        "OOMPolicy=continue",
         "TasksMax=256",
         "LimitCORE=0",
     ]
@@ -198,6 +202,22 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
     let environment = Some("XDG_RUNTIME_DIR=/run/user/4242\0".to_owned());
     assert_eq!(scripted.wrote("environment"), environment);
     assert_eq!(scripted.wrote("errors"), Some("/dev/null\n".to_owned()));
+    // `expected` names the cover and no path below `errors`, so the unit of a launch that passes one shows nothing of it.
+    let (inputs, errors) = (["inputs", "errors"])
+        .map(|part| format!("/srv/tod/agent/{part}/{NAME}"))
+        .into();
+    assert!(Path::new(&errors).starts_with("/srv/tod/agent"));
+    let own = [
+        "peer", &session, place, "--inputs", &inputs, "--errors", &errors,
+    ];
+    let line = cli::line(words(&[&own[..], &SETTINGS, &command[6..]].concat()));
+    let Ok(Line::PeerForTriage(own, Some(unit), _)) = line else {
+        panic!("the words of a launch: {line:?}");
+    };
+    let launched = SessionUnit::new(kill::image(), own, unit);
+    fs::remove_file(scripted.client.with_extension("words")).expect("the first start's words");
+    scripted.start(launched).expect("the client runs");
+    assert_eq!(scripted.wrote("words"), Some(expected));
     scripted.finish();
 }
 
@@ -716,13 +736,13 @@ fn a_sessions_client_words_hold_no_byte_of_a_file_in_the_session_directory() {
 }
 
 #[test]
-fn the_units_wait_collects_its_client_and_its_exit_status_decides_nothing() {
+fn the_units_wait_collects_its_client_and_says_whether_it_ended_with_success() {
     for script in ["exit 0", "exit 1", "kill -9 $$"] {
         let client = Command::new("/bin/sh").args(["-c", script]).spawn();
         let client = client.expect("a shell starts");
         let identity = crate::peer::identity::Identity::of(client.id());
         let waited = guarded("the wait for the client", move || SessionUnit::end(client));
         assert!(identity.gone(), "{script}: the client is collected");
-        assert!(waited.is_ok(), "{script}: {waited:?}");
+        assert_eq!(waited.ok(), Some(script == "exit 0"), "{script}");
     }
 }

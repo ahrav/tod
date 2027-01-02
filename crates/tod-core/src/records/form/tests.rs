@@ -1107,6 +1107,10 @@ fn a_spend_body_tagged_2_is_malformed() {
     for bytes in [&[2][..], &[2, 0xff], &[2, 0, 0]] {
         assert_eq!(decode(kind, bytes), Err(FormError::Malformed));
     }
+    let mut bytes = vec![2; super::MAX_BODY_LEN];
+    assert_eq!(decode(kind, &bytes), Err(FormError::Malformed));
+    bytes.push(2);
+    assert_eq!(decode(kind, &bytes), Err(FormError::TooLarge));
 }
 
 #[test]
@@ -3045,6 +3049,14 @@ fn an_unmatched_body_takes_its_own_bytes_and_no_others() {
             assert_eq!(finalized, expected, "{parts:?} against {body:?}");
         }
     }
+}
+
+#[test]
+fn a_bounded_size_gives_back_the_encoded_length() {
+    use super::BoundedSize;
+
+    let size = postcard::serialize_with_flavor(&(7_u8, "abcd"), BoundedSize::default());
+    assert_eq!(size.map(|size| size.0), Ok(6));
 }
 
 #[test]

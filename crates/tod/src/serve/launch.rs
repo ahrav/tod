@@ -12,7 +12,7 @@ use tod_core::records::TaskId;
 use tod_sandbox_unit::unit::Unit;
 
 use super::agent::{Agent, Launch, MAX_OUTPUT};
-use super::layout::{AGENT, DATA, INPUTS, Layout, SESSIONS, WORK};
+use super::layout::{AGENT, DATA, ERRORS, INPUTS, Layout, SESSIONS, WORK};
 pub use super::peer::Unlaunched;
 use super::peer::granted;
 use crate::session::{PROMPT_MAX, Settings, launch_into_absent};
@@ -38,6 +38,7 @@ pub struct Launcher {
     blobs: Arc<dyn BlobStore>,
     settings: Settings,
     inputs: PathBuf,
+    errors: PathBuf,
     options: Vec<OsString>,
     runtime: String,
 }
@@ -77,6 +78,7 @@ impl Launcher {
                 program: agent.program.clone(),
             },
             inputs: cover.join(INPUTS),
+            errors: cover.join(ERRORS),
             options,
             runtime: format!("/run/user/{}", layout.user()),
         })
@@ -94,8 +96,11 @@ impl Launcher {
         let (mut words, read) = launched.map_err(Unlaunched::Session)?;
         let inputs = self.inputs.join(&name);
         handed_over(&session, &inputs, read).map_err(failed)?;
-        let own = ["--inputs".into(), inputs.into()];
-        words.splice(3..3, own.into_iter().chain(self.options.iter().cloned()));
+        let own = [("--inputs", inputs), ("--errors", self.errors.join(&name))];
+        let own = own
+            .into_iter()
+            .flat_map(|(word, file)| [word.into(), file.into()]);
+        words.splice(3..3, own.chain(self.options.iter().cloned()));
         let launch = Launch::new(IMAGE).env("XDG_RUNTIME_DIR", &self.runtime);
         Ok(words.into_iter().fold(launch.host_errors(), Launch::arg))
     }

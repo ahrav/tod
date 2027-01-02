@@ -48,6 +48,9 @@ impl Kernel {
     /// read, so a lowered cap or a stale lease refuses the commit. The first over-cap denial for a scope
     /// version records the budget alert's note.
     ///
+    /// The caller gives each reservation a `correlation` of its own. Once a hold is settled, `reserve_spend` admits its
+    /// id again, and a later `settle_spend` under that id settles the later hold.
+    ///
     /// # Errors
     ///
     /// `reserve_spend` returns `TaskCancelled` ahead of the lease's errors, and `IllegalTransition` for a task
@@ -71,6 +74,9 @@ impl Kernel {
     /// `reserve_spend`, with each plan's first read of the task also checked against `quoted`, the scope and
     /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. It
     /// returns the scope whose spend row took the hold.
+    ///
+    /// `reserve_placed` returns `Contended` where `call` is `Some` and a hold in the spend row that a plan reads has the
+    /// same `call`, both its run and its position.
     pub(crate) fn reserve_placed(
         &self,
         lease: &Lease,
@@ -113,6 +119,9 @@ impl Kernel {
                 Some((row, version)) => (row, Expect::Version(version)),
                 None => (Spend::new(scope_id, scope.compartment, now), Expect::Absent),
             };
+            if call.is_some() && row.holds.iter().any(|held| held.call == call) {
+                return refuse(KernelError::Contended);
+            }
             let fenced = Transaction::new()
                 .fence(lease.task, lease.token)
                 .check(scope_key.clone(), Expect::Version(vs));
@@ -180,6 +189,7 @@ impl Kernel {
         Ok(task.scope)
     }
 
+    /// `settle_spend` finds the hold by `correlation` alone and compares neither its amount nor its `reserved_at`.
     /// If the spend row is missing, or `Spend::settle` finds no hold under `correlation`, `settle_spend` returns
     /// `Ok(())` and skips the commit.
     ///
@@ -249,18 +259,22 @@ impl Kernel {
         }
     }
 
-    /// `run` is the run that starts under `lease`. A failed read or commit ends the pass, and each hold settled ahead
-    /// of it stays settled. A hold for which `dead_charge` returns `NotFound(Key::Task(_))` or `WrongTask` stays
+    /// `run` is the run that starts under `lease`, if one does. A failed read or commit ends the pass, and each hold settled ahead
+    /// of it stays settled. A hold for which `dead_charge` returns `None` or `WrongTask` stays
     /// reserved, and the pass goes on to the next hold. For the dead-hold settlement rules, see
     /// `docs/decisions/528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`.
-    pub(crate) fn clear_dead_holds(&self, lease: &Lease, run: RunId) -> Result<(), KernelError> {
+    pub(crate) fn clear_dead_holds(
+        &self,
+        lease: &Lease,
+        run: Option<RunId>,
+    ) -> Result<(), KernelError> {
         let (task, _) = self.running(lease)?;
         let Some((row, _)) = self.load::<Spend>(&Key::Spend(task.scope))? else {
             return Ok(());
         };
         for hold in row.holds {
             let judged = match self.dead_charge(task.scope, task.id, run, &hold) {
-                Err(KernelError::NotFound(Key::Task(_)) | KernelError::WrongTask) => None,
+                Err(KernelError::WrongTask) => None,
                 judged => judged?,
             };
             match judged {
@@ -309,15 +323,40 @@ impl Kernel {
         })
     }
 
-    /// `None` leaves the hold reserved. `Judged::Charged` holds the amount to settle.
+    /// Whether `clear_dead_holds` settles the hold of a call of one of the task's runs, now or at `CALL_BOUND_MS`.
+    pub(crate) fn has_call_hold(&self, task: &Task) -> Result<bool, KernelError> {
+        let row = self.load::<Spend>(&Key::Spend(task.scope))?;
+        for hold in row.map_or_else(Vec::new, |(row, _)| row.holds) {
+            let run = hold.call.map(|(run, _)| self.checkpoint(run)).transpose()?;
+            if run.flatten().is_some_and(|entry| entry.task == task.id) {
+                match self.dead_charge(task.scope, task.id, None, &hold) {
+                    Err(KernelError::WrongTask) => {}
+                    judged => return judged.map(|_| true),
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The checkpoint entry of `run`, `None` where the row under its id is absent or of another run or kind.
+    fn checkpoint(&self, run: RunId) -> Result<Option<TraceEntry>, KernelError> {
+        let label = TraceLabel::Checkpoint;
+        let row = self.load::<TraceEntry>(&Key::TraceEntry(run_entry_id(run, label, 0)))?;
+        let entry = row.map(|(entry, _)| entry);
+        Ok(entry.filter(|entry| entry.run == run && entry.kind.as_str() == label.as_str()))
+    }
+
+    /// `None` leaves the hold reserved. `Judged::Charged` holds the amount to settle. `dead_charge` reads a
+    /// `TraceLabel::Request` entry whose `created_at` is earlier than `hold.reserved_at` as another call's entry, and
+    /// returns `Judged::Charged` with a zero `Cost`.
     fn dead_charge(
         &self,
         scope: ScopeId,
         task: TaskId,
-        starting: RunId,
+        starting: Option<RunId>,
         hold: &Hold,
     ) -> Result<Option<Judged>, KernelError> {
-        let Some((run, position)) = hold.call.filter(|(run, _)| *run != starting) else {
+        let Some((run, position)) = hold.call.filter(|(run, _)| Some(*run) != starting) else {
             return Ok(None);
         };
         let age = self
@@ -325,21 +364,19 @@ impl Kernel {
             .as_millis()
             .saturating_sub(hold.reserved_at.as_millis());
         let at_bound = age >= CALL_BOUND_MS;
-        let label = TraceLabel::Checkpoint;
-        let checkpoint = Key::TraceEntry(run_entry_id(run, label, 0));
-        let checkpoint = self.load::<TraceEntry>(&checkpoint)?;
-        let Some((checkpoint, _)) = checkpoint
-            .filter(|(entry, _)| entry.run == run && entry.kind.as_str() == label.as_str())
-        else {
+        let Some(checkpoint) = self.checkpoint(run)? else {
             return Ok(None);
         };
-        let (owner, _) = self.fetch::<Task>(Key::Task(checkpoint.task))?;
+        let Some((owner, _)) = self.load_decoded(checkpoint.task)? else {
+            return Ok(None);
+        };
         let ended = matches!(owner.state, TaskState::Done | TaskState::Cancelled);
         if owner.id != task && !(ended && at_bound) {
             return Ok(None);
         }
         let entry = |label| self.run_entry(run_entry_id(run, label, position), &owner, run, label);
-        let Some(request) = entry(TraceLabel::Request)? else {
+        let request = entry(TraceLabel::Request)?;
+        let Some(request) = request.filter(|request| request.created_at >= hold.reserved_at) else {
             return Ok(Some(Judged::Charged(Cost::from_billionths(0))));
         };
         for label in ENDS {

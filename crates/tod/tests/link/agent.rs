@@ -3,6 +3,8 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -62,6 +64,7 @@ pub enum Act {
     Post { body: String, answer: String },
     PostBytes { body: String, answer: Vec<u8> },
     Ask(usize),
+    Send(String),
     Withhold,
     Cut,
     Result(String),
@@ -71,6 +74,9 @@ pub enum Act {
     Traced,
     End(String),
     Last(String),
+    Stopped(Option<String>),
+    Flood,
+    Left,
 }
 
 struct Fifo(File);
@@ -180,6 +186,7 @@ pub fn play() {
             Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer.as_bytes()),
             Act::PostBytes { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
             Act::Ask(length) => held.push(asked_of(&"b".repeat(length))),
+            Act::Send(body) => held.push(asked_of(&body)),
             Act::Withhold => {
                 let mut stream = connected();
                 let head = "POST /messages HTTP/1.1\r\ncontent-length: 8\r\n\r\n";
@@ -211,6 +218,28 @@ pub fn play() {
             Act::Last(reason) => {
                 let _behind = helper(BEHIND, &response(&asked, json!({"stopReason": reason})));
                 std::process::exit(0);
+            }
+            Act::Flood => io::stderr()
+                .write_all(&[b'e'; 2_000_000])
+                .expect("the error stream takes the words"),
+            Act::Left => {
+                // It holds the protocol's stream and ends with the program's input, which the link holds.
+                let _left = Command::new("/bin/cat").spawn().expect("cat starts");
+                std::process::exit(3);
+            }
+            Act::Stopped(reason) => {
+                let line = reason.map(|reason| response(&asked, json!({"stopReason": reason})));
+                helpers.push(helper(BEHIND, &line.unwrap_or_else(|| "plain".to_owned())));
+                // SAFETY: Linux ignores the three arguments behind `PTRACE_TRACEME`, `dup` takes an open descriptor, and
+                // `signal` takes the system's own ignoring action.
+                let traced = unsafe {
+                    libc::signal(libc::SIGTRAP, libc::SIG_IGN);
+                    libc::dup(fifo.0.as_raw_fd()) > 0 && ptrace(0, 0, 0_usize, 0_usize) == 0
+                };
+                assert!(traced, "{}", io::Error::last_os_error());
+                // A traced program stops at its `exec`, and it runs on once its tracer has left it.
+                let mut stays = Command::new("/bin/sh");
+                panic!("{}", stays.args(["-c", "exec sleep 600"]).exec());
             }
         }
     }
@@ -255,7 +284,8 @@ fn ended(pid: &str) -> Option<&'static str> {
     };
     let zombie = status.lines().any(|line| line.starts_with("State:\tZ"));
     let alone = status.lines().any(|line| line == "Threads:\t1");
-    (zombie && alone).then_some(ZOMBIE)
+    let stopped = status.lines().any(|line| line.starts_with("State:\tt"));
+    (stopped || zombie && alone).then_some(if stopped { "stopped" } else { ZOMBIE })
 }
 
 fn trace(pid: &str, fifo: &str) -> ! {
@@ -376,8 +406,7 @@ pub fn judge_descriptors(report: &Report, held: &[u32], fifo: &Path) {
     let (listing, fifo) = (format!("/proc/{}/fd", report.pid), shown(fifo));
     for (number, target) in &report.descriptors {
         let expected = match number {
-            0 | 9 => target.starts_with("pipe:"),
-            1 | 2 => target == "/dev/null",
+            0 | 1 | 2 | 9 => target.starts_with("pipe:"),
             _ => held.contains(number) || *target == fifo || *target == listing,
         };
         assert!(expected, "descriptor {number} of the program is {target}");

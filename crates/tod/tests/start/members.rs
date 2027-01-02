@@ -146,37 +146,50 @@ fn the_first_document_of_a_start_that_gains_a_project_lists_what_the_root_held()
 
 #[test]
 fn a_failed_append_of_a_project_shows_in_its_own_entry_of_the_document() {
+    static AHEAD: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     let service = Service::new("members-append");
     let (layout, stepped) = (service.case.layout(), service.clock.clone());
+    let (sent, ahead) = std::sync::mpsc::channel();
     let shown = |door: &Door| {
         let health = door.health();
+        let of = |entry: &Value, name: &str| entry.get(name).expect("a member").clone();
         let row = |entry: &Value| {
             let members = ["state", "append_failure_kind", "append_failure_age_ms"];
-            members.map(|name| entry[name].clone())
+            members.map(|name| of(entry, name))
         };
         let sources = health["sources"].as_array().expect("the sources").iter();
-        sources
-            .chain(projects(&health))
-            .map(row)
-            .collect::<Vec<_>>()
+        let rows = Vec::from_iter(sources.chain(projects(&health)).cloned());
+        assert_eq!(rows[..3], AHEAD.get_or_init(|| rows.clone())[..3]);
+        assert_eq!([&rows[3]["name"], &rows[3]["source"]], [BETA, &label(BETA)]);
+        let rows = Vec::from_iter(rows.iter().map(row));
+        (of(&health, "status"), of(&health, "reason"), rows)
     };
     let sound = || [Value::from("quiet"), Value::Null, Value::Null];
+    let healthy = move || ("healthy".into(), Value::Null, vec![sound(); 4]);
+    let refuses = move |age: u64| {
+        let failed = ["unreadable".into(), "unavailable".into(), age.into()];
+        let rows = vec![sound(), sound(), sound(), failed];
+        ("degraded".into(), "source_refuses_posts".into(), rows)
+    };
     let phases: Vec<Phase<'static>> = vec![
         Box::new(move |door| {
-            let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
-            let planted = support::spool_file(&layout).execute(
-                "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
-                rusqlite::params![label(BETA).as_bytes(), ceiling],
-            );
-            planted.expect("a source at its ceiling");
+            assert_eq!(shown(door), healthy());
+            sent.send(door.health()["passes"].as_u64()).unwrap();
+            let lock = support::spool_file(&layout);
+            lock.execute_batch("BEGIN IMMEDIATE").expect("the lock");
             let answer = door.post(SECOND, envelope("dst", "a", "null").as_bytes());
             assert_eq!(answer, support::UNAVAILABLE);
         }),
-        Box::new(move |_| stepped.advance(7)),
         Box::new(move |door| {
-            let failed = ["unreadable".into(), "refused".into(), 7.into()];
-            assert_eq!(shown(door), [sound(), sound(), sound(), failed]);
+            assert_eq!(shown(door), refuses(0));
+            assert_eq!(door.health()["passes"], ahead.recv().unwrap().unwrap() + 1);
+            stepped.advance(7);
         }),
+        Box::new(move |door| {
+            assert_eq!(shown(door), refuses(7));
+            accept(door, SECOND, &envelope("dst", "a", "null"));
+        }),
+        Box::new(move |door| assert_eq!(shown(door), healthy())),
     ];
     service.served("fixed", BOTH, phases);
     service.finish();

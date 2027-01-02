@@ -23,10 +23,10 @@ mod uncalled;
 use support::{Hooked, NoScan, Rig, assert_refused, peer_put, snapshot};
 
 const READ: KernelError = KernelError::Denied(DenialKind::Read);
-const GETS_ALONE: &str = "the identity read calls no port but the record store's get";
+const GETS_ALONE: &str = "the identity read calls no port but the record store's two point reads";
 
-/// The rig's kernel runs the gate's reads over `store`, and `reader` restricts the identity read to record
-/// store `get` calls on `handle`. `table` specifies each task's expected workspace root and principal scope
+/// The rig's kernel runs the gate's reads over `store`, and `reader` restricts the identity read to the record
+/// store calls `get` and `task_row` on `handle`. `table` specifies each task's expected workspace root and principal scope
 /// independently of `Kernel::identity`.
 struct World {
     rig: Rig,

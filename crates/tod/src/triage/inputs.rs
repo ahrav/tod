@@ -8,11 +8,11 @@ use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN, finding};
 use tod_core::ports::record_store::{
-    IndexEntry, PageLimit, Record, RecordKind, RecordStore, Versioned,
+    IndexEntry, PageLimit, Record, RecordKind, RecordStore, TaskRow, Versioned,
 };
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryKey, Event, EventId, EventStatus, Key,
-    Operation, OperationId, OperationState, Serves, SubjectId, Task, TaskId, Wait, WaitState,
+    CompartmentId, ContentHash, CorrelationId, DeliveryKey, Event, EventId, EventStatus, Operation,
+    OperationId, OperationState, Serves, SubjectId, Task, TaskId, Wait, WaitState,
 };
 
 use super::envelope::{Typed, decode};
@@ -161,7 +161,8 @@ pub(crate) fn snapshot(
     blobs: &dyn BlobStore,
     task: TaskId,
 ) -> Result<Snapshot, PortError> {
-    let task = records.get(&Key::Task(task))?.map(Versioned::into_record);
+    let task = records.task_row(task).and_then(TaskRow::sound)?;
+    let task = task.map(Versioned::into_record);
     let Some(Record::Task(task)) = task else {
         return Ok(None.into());
     };

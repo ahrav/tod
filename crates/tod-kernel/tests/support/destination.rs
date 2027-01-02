@@ -1,6 +1,7 @@
 //! The scripted destination: a handle over a shared destination that fails on request, pauses in a hook
 //! inside `deliver`, and logs each call under its label.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -20,7 +21,7 @@ pub struct Call {
 }
 
 /// Each `deliver` logs its call, runs the next queued hook, and fails with the next queued kind, last first,
-/// before it reaches the shared destination. Each `lookup` logs its call and forwards. Handles made by
+/// before it reaches the shared destination. Each `lookup` logs its call and forwards, or fails where `is_deaf` is set. Handles made by
 /// `sharing` write one log.
 pub struct Scripted {
     label: &'static str,
@@ -29,6 +30,7 @@ pub struct Scripted {
     hooks: Mutex<Vec<Hook>>,
     log: Arc<Mutex<Vec<Call>>>,
     ran: Mutex<(usize, usize)>,
+    pub is_deaf: AtomicBool,
 }
 
 impl Scripted {
@@ -50,6 +52,7 @@ impl Scripted {
             hooks: Mutex::new(vec![]),
             log: Arc::new(Mutex::new(vec![])),
             ran: Mutex::new((0, 0)),
+            is_deaf: AtomicBool::new(false),
         })
     }
 
@@ -62,6 +65,7 @@ impl Scripted {
             hooks: Mutex::new(vec![]),
             log: self.log.clone(),
             ran: Mutex::new((0, 0)),
+            is_deaf: AtomicBool::new(false),
         })
     }
 
@@ -130,6 +134,9 @@ impl Destination for Scripted {
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
         self.record("lookup", operation, &[]);
+        if self.is_deaf.load(Ordering::SeqCst) {
+            return Err(PortError::new(PortErrorKind::Unavailable, "no answer"));
+        }
         self.inner.lookup(operation)
     }
 }

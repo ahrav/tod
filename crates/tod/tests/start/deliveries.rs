@@ -53,7 +53,7 @@ fn posted(door: &Door, rows: &[(&str, &str, &str)]) {
 }
 
 fn members(health: &Value, name: &str) -> [Value; 2] {
-    [0, 1].map(|at| health["sources"][at][name].clone())
+    [0, 1].map(|at| health["sources"][at].get(name).expect(name).clone())
 }
 
 fn word(door: &Door, command: &str) -> Vec<String> {
@@ -362,8 +362,11 @@ fn a_failed_append_shows_on_the_row_of_its_own_source() {
                 assert_eq!(post(door, failing), support::UNAVAILABLE);
             }),
             Box::new(move |door| {
-                let kinds = members(&door.health(), "append_failure_kind");
+                let health = door.health();
+                let kinds = members(&health, "append_failure_kind");
                 assert_eq!(kinds, refused(own), "{source}");
+                let word = [&health["status"], &health["reason"]];
+                assert_eq!(word, ["degraded", "source_refuses_posts"], "{source}");
                 posted(door, &[other]);
                 stepped.advance(7);
             }),
@@ -371,6 +374,8 @@ fn a_failed_append_shows_on_the_row_of_its_own_source() {
                 let health = door.health();
                 let kinds = members(&health, "append_failure_kind");
                 assert_eq!(kinds, refused(own), "behind the other's success");
+                let word = [&health["status"], &health["reason"]];
+                assert_eq!(word, ["degraded", "source_refuses_posts"], "{source}");
                 let mut ages = [Value::Null, Value::Null];
                 ages[own] = 7.into();
                 assert_eq!(members(&health, "append_failure_age_ms"), ages);
@@ -424,28 +429,44 @@ fn an_old_event_raises_an_alert_under_triage_alone_from_the_loop_and_from_the_st
     case.finish();
 }
 
+/// Finding 309: a source at the end of its range fails the append, and the next pass shows it in `status` and `reason`.
 #[test]
 fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
     let (case, clock) = (Case::new("start-append-held"), StoreClock::at(START));
-    let layout = case.layout();
+    let (layout, (sent, ahead)) = (case.layout(), std::sync::mpsc::channel());
+    let told = |health: &Value| {
+        assert_eq!(health["sources"].as_array().map(Vec::len), Some(2));
+        let word = ["status", "reason"].map(|name| health.get(name).expect(name).clone());
+        let kinds = members(health, "append_failure_kind");
+        serde_json::json!([word, members(health, "source"), kinds])
+    };
     let phases: Vec<Phase<'static>> = vec![
         Box::new(move |door| {
             let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
             let planted = support::spool_file(&layout).execute(
                 "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
-                rusqlite::params![b"intake", ceiling],
+                rusqlite::params![b"intake", ceiling - 1],
             );
-            planted.expect("a source at its ceiling");
+            planted.expect("a source with one position left");
+            posted(door, &[("mail", "last", "null")]);
+        }),
+        Box::new(move |door| {
+            sent.send(door.health()).expect("the document ahead");
             let answer = door.post(
                 "/v1/intake",
                 br#"{"v":1,"feed":"mail","id":"a","body":null}"#,
             );
             assert_eq!(answer, support::UNAVAILABLE);
         }),
-        Box::new(|door| {
+        Box::new(move |door| {
             let health = door.health();
-            let kinds = [0, 1].map(|at| health["sources"][at]["append_failure_kind"].clone());
-            assert_eq!(kinds, [serde_json::Value::Null, "refused".into()]);
+            let ahead = ahead.recv().expect("a document");
+            let (named, word) = (["triage", "intake"], ["degraded", "source_refuses_posts"]);
+            let healthy = serde_json::json!([["healthy", null], named, [null, null]]);
+            assert_eq!(told(&ahead), healthy);
+            assert_eq!(health["passes"], ahead["passes"].as_u64().unwrap() + 1);
+            let refuses = serde_json::json!([word, named, [null, "refused"]]);
+            assert_eq!(told(&health), refuses);
         }),
     ];
     let names = configured::names();
@@ -453,9 +474,9 @@ fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
     case.finish();
 }
 
-type Sent = (&'static str, &'static str);
+pub type Sent = (&'static str, &'static str);
 
-fn sent(spool: &IntakeSpool, rows: &[Sent]) {
+pub fn sent(spool: &IntakeSpool, rows: &[Sent]) {
     for (source, id) in rows {
         let source = SourceId::new(source).expect("a source");
         let appended = spool.append(&source, &support::arrival(id));
@@ -474,11 +495,14 @@ fn notes_at_waits(
     notes_with(name, &[], ahead, then, late)
 }
 
-fn gained(records: &dyn RecordStore, project: &str) {
+pub fn gained(records: &dyn RecordStore, project: &str, draw: u128) {
     let (mut cursor, mut scope) = configured::registered(records, "triage");
-    let id = ScopeId::mint(Timestamp::from_millis(START), 1).expect("an id");
+    let id = ScopeId::mint(Timestamp::from_millis(START), draw).expect("an id");
     (scope.parent, scope.id, scope.scope) = (Some(scope.id), id, id);
     scope.name = ScopeName::new(project).expect("a scope's name");
+    let alias = tod_core::records::Alias::new(["acme/alpha", "acme/beta"][draw as usize - 1]);
+    let aliases = tod_core::records::AliasSet::new([alias.expect("an alias")]);
+    scope.aliases = aliases.expect("one alias");
     cursor.source = SourceId::new(project).expect("a source");
     (cursor.scope, cursor.position) = (id, Position::START);
     let rows = Transaction::new()
@@ -498,8 +522,8 @@ fn notes_with(
     let case = Case::new(name);
     let wired = configured::wired(&case, configured::names(), configured::child("fixed"));
     let mut wired = wired.expect("the configured root wires");
-    for project in projects {
-        gained(&*wired.opened.records, project);
+    for (draw, project) in (1..).zip(projects) {
+        gained(&*wired.opened.records, project, draw);
     }
     sent(&wired.producer, ahead);
     let settled = wired.health.write(Status::Healthy);
@@ -508,7 +532,7 @@ fn notes_with(
     let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
     let made = wired.agent.as_ref().expect("the site's three values");
     let runner = wired.fixed.runner.clone();
-    let policy = Some(made.policy.clone());
+    let policy = Some((made.policy.clone(), None));
     let listed = projects
         .iter()
         .map(|one| SourceId::new(one).expect("a source"));

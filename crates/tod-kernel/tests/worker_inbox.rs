@@ -1,5 +1,6 @@
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, kernel_of, locked, peer_put, wait_on};
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -11,11 +12,12 @@ use tod_core::ports::record_store::{
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, EventId, EventStatus, Key, Position,
-    Scope, SourceCursor, SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    CompartmentId, CorrelationId, Cost, DeliveryId, DeliveryKey, EventId, EventStatus,
+    FencingToken, InstructionVersion, Key, ModelVersion, Position, Scope, SourceCursor, SourceId,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{Settlement, Step, StepEnd};
-use tod_kernel::{Kernel, KernelError, RunLimits, TakeIn, Worker};
+use tod_core::verbs::{ProviderPolicy, RESTART_BOUND, Settlement, Step, StepEnd, rest_ms};
+use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, TakeIn, Worker};
 
 fn worker(ports: Ports, sources: Vec<SourceId>) -> Worker {
     let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
@@ -75,6 +77,43 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
         [side, rig.source.clone()].map(|source| (IndexEntry::PendingSource(source), 1)),
         "the take-in reads one pending page of each source, at the worker's page of one"
     );
+}
+
+/// The rests of the first four tasks end while the window is full, so a walk from the first page would claim one.
+#[test]
+fn a_claim_walk_goes_on_at_its_key_behind_a_full_window() {
+    let (rig, full) = (Rig::new(), Arc::new(AtomicBool::new(false)));
+    let tasks = [0, 1, 2, 3, 4].map(|n| {
+        let event = rig.take_in(arrival(&format!("goal-{n}")));
+        let (mut task, _) = rig.task(rig.kernel.bind(event).unwrap().unwrap());
+        if n < 4 {
+            task.state = TaskState::Running;
+            task.lease_holder = Some(WorkerId::mint(rig.at(), rig.draw()).unwrap());
+            task.lease_expires_at = Some(Timestamp::from_millis(START - 2));
+            task.fencing_token = FencingToken::new(1).unwrap();
+            task.grants_since_step = RESTART_BOUND;
+            rig.put(Record::Task(task.clone()));
+        }
+        task.id
+    });
+    let (read, ports) = (full.clone(), rig.ports.worker().ports());
+    let look = Arc::new(move |_: u64, _: Option<&mut Option<u64>>| read.load(Ordering::SeqCst));
+    let model = ModelVersion::new("model-1").unwrap();
+    let policy = ProviderPolicy::new(model, InstructionVersion::new("rules-1").unwrap(), 64);
+    let worker = worker(ports, vec![rig.source.clone()]);
+    let mut worker = worker.with_room(policy, Cost::from_billionths(0), Some(look));
+    let rested = START + rest_ms(RESTART_BOUND);
+    for (at, is_full, did, midway) in [
+        (START, false, PassKind::Idle, true),
+        (rested, true, PassKind::Idle, false),
+        (rested, false, PassKind::Claimed, false),
+    ] {
+        rig.observer().set(Timestamp::from_millis(at));
+        full.store(is_full, Ordering::SeqCst);
+        let passed = (worker.pass().did, worker.midway());
+        assert_eq!(passed, (did, midway), "{at} {is_full}");
+    }
+    assert_eq!(rig.task(tasks[4]).0.state, TaskState::Running);
 }
 
 struct FailedAck {

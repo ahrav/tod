@@ -42,8 +42,9 @@ const PRIMARY: usize = 1;
 /// `KIND_COLUMN` and `BODY_COLUMN` index a row's kind code and body in the values that `read_trees` hands to `each_row`.
 pub const KIND_COLUMN: usize = 0;
 pub const BODY_COLUMN: usize = 17;
-/// `read_trees` hands `each_row` the record's key at `KEY_COLUMN`.
+/// `read_trees` hands `each_row` the record's key at `KEY_COLUMN` and its version at `VERSION_COLUMN`.
 pub const KEY_COLUMN: usize = 1;
+pub const VERSION_COLUMN: usize = 2;
 /// `read_trees` hands `each_row` the record's `delivery` at `DELIVERY_COLUMN`, or `Null` if the record has no delivery.
 pub const DELIVERY_COLUMN: usize = 3;
 /// `read_trees` hands `each_row` `operation_task` at `OPERATION_TASK_COLUMN`.
@@ -73,7 +74,7 @@ const TREES: [(&str, &[usize]); 15] = [
 ];
 const _: () = assert!(
     LAYOUT == 4,
-    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `PRIMARY`, `KIND_COLUMN`, `KEY_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN`, `CLAIMABLE_FROM_COLUMN`, `AT_RESTART_BOUND_COLUMN`, `BODY_COLUMN`, `COLUMNS`, the two assertions on lengths below, `Value`, `fields`, `entry_key`, `Reader::row` and the list of indexes of the cases"
+    "`trees` reads the table and the 14 indexes as layout 4 forms them: a new layout step needs a look at `TREES`, `PRIMARY`, `KIND_COLUMN`, `KEY_COLUMN`, `VERSION_COLUMN`, `DELIVERY_COLUMN`, `OPERATION_TASK_COLUMN`, `CLAIMABLE_FROM_COLUMN`, `AT_RESTART_BOUND_COLUMN`, `BODY_COLUMN`, `COLUMNS`, the two assertions on lengths below, `Value`, `fields`, `entry_key`, `Reader::row` and the list of indexes of the cases"
 );
 
 const DELIVERY: usize = SourceId::MAX_LEN + DeliveryKey::MAX_LEN + 4;

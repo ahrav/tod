@@ -5,11 +5,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{DueIndex, PageLimit};
+use tod_core::ports::record_store::{DueIndex, PageLimit, TaskRow};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, Task, TaskId, TaskState,
+    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, TaskId, TaskState,
     Timestamp, Wait, WorkerId,
 };
 use tod_core::run::RunRequest;
@@ -17,7 +17,8 @@ use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy, ProviderPolicy};
 
 use crate::intake::Taking;
 use crate::leases::resting;
-use crate::{Kernel, KernelError, Plan, unpack};
+use crate::undecoded::decoded;
+use crate::{Kernel, KernelError, Plan};
 use inbox::Ahead;
 
 mod inbox;
@@ -89,7 +90,9 @@ pub enum PassKind {
     /// The runner accepted the run.
     Started,
     /// The phase stays as it was. A running pass whose `renewal_due` is still true after its renewal check also
-    /// returns `Quiet` when it leaves a polled `RunRequest::ProviderCall` or `RunRequest::ModelCall` unanswered.
+    /// returns `Quiet` when it leaves a polled `RunRequest::ProviderCall` or `RunRequest::ModelCall` unanswered, and so
+    /// does a running pass that leaves a polled `RunRequest::ProviderCall` unanswered until `Worker::with_room`'s look
+    /// has room.
     Quiet,
     Relayed(Turn),
     /// The run or the wake ended, and the next pass seeks.
@@ -177,6 +180,12 @@ enum Phase {
     },
 }
 
+/// Answers whether a provider call whose body has the given length has no room now. Ahead of a claim the second
+/// argument is `None`, and a length above what an empty window holds counts as that one. At a call the argument holds
+/// the end of the call's wait, which the first answer `true` sets. At that end, and for a call that no window holds, it
+/// reads `false`.
+pub type Look = Arc<dyn Fn(u64, Option<&mut Option<u64>>) -> bool + Send + Sync>;
+
 pub struct Worker {
     kernel: Kernel,
     runner: Arc<dyn Runner>,
@@ -191,6 +200,8 @@ pub struct Worker {
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(Wait, tod_core::records::EventId)>,
     claim_after: Option<(Timestamp, Key)>,
+    /// The walk goes on behind a task whose payload, note or page failed to read, and has yet to come round to it.
+    claim_unread: bool,
     /// Maps each task whose claim returned `RestartBound` in `claim` to the fencing token of its listed row and the
     /// number of the walk that last refused or skipped it.
     resting_set: BTreeMap<TaskId, (FencingToken, u64)>,
@@ -207,6 +218,8 @@ pub struct Worker {
     lost: Vec<Key>,
     limits: RunLimits,
     policy: Option<Arc<relay::Policy>>,
+    /// The greatest length of a run's first provider call that `run` has polled.
+    first_call: u64,
     phase: Phase,
     held: Cell<Option<(CorrelationId, TaskId)>>,
 }
@@ -255,6 +268,7 @@ impl Worker {
             due_after: None,
             completion_after: None,
             claim_after: None,
+            claim_unread: false,
             resting_set: BTreeMap::new(),
             claim_walk: 0,
             midway_passes: 0,
@@ -266,6 +280,7 @@ impl Worker {
             lost: Vec::new(),
             limits,
             policy: None,
+            first_call: 0,
             phase: Phase::Seeking,
             held: Cell::new(None),
         })
@@ -282,12 +297,21 @@ impl Worker {
         self
     }
 
-    /// `with_provider` replaces any policy already set on the worker.
+    /// `with_provider` replaces any policy already set on the worker, and the look that came with it.
     #[must_use]
-    pub fn with_provider(mut self, policy: ProviderPolicy, wait_budget: Cost) -> Self {
+    pub fn with_provider(self, policy: ProviderPolicy, wait_budget: Cost) -> Self {
+        self.with_room(policy, wait_budget, None)
+    }
+
+    /// `with_room` sets the policy as `with_provider` does. While `room` answers true, a pass claims nothing, and a
+    /// provider call of a run that is prepared behind this call stays pending where no check ahead of the call's first
+    /// id refuses it. Ahead of a claim, `seek` asks for the longest first call of a run so far.
+    #[must_use]
+    pub fn with_room(mut self, policy: ProviderPolicy, budget: Cost, room: Option<Look>) -> Self {
         self.policy = Some(Arc::new(relay::Policy::Provider {
             policy,
-            wait_budget,
+            wait_budget: budget,
+            room,
         }));
         self
     }
@@ -391,7 +415,9 @@ impl Worker {
         let mut done = TakeIn::default();
         self.take_chunks(&mut open, &mut done);
         let mut all_read = self.take(Ahead::Chunks, &mut done);
-        if let Some(ended) = self.claim(now) {
+        let room = self.policy.as_deref().and_then(relay::Policy::room);
+        let full = room.is_some_and(|full| full(self.first_call, None));
+        if !full && let Some(ended) = self.claim(now) {
             return ended;
         }
         let acts = |done: &TakeIn| done.bound + done.settled + done.retired;
@@ -406,14 +432,15 @@ impl Worker {
             if done.stored > stored || done.lost.iter().any(|key| matches!(key, Key::Event(_))) {
                 all_read &= self.take(Ahead::LaterChunks, &mut done);
             }
-            if (acts(&done) > acted || self.claim_after.is_some())
+            if !full
+                && (acts(&done) > acted || self.claim_after.is_some())
                 && let Some(ended) = self.claim(at)
             {
                 return ended;
             }
         }
-        let between =
-            self.claim_after.is_some() || self.sources.iter().any(|(_, scan)| scan.is_some());
+        let between = (self.claim_after.is_some() && !full)
+            || self.sources.iter().any(|(_, scan)| scan.is_some());
         if all_read && between && before < MIDWAY_PASSES {
             self.midway_passes = before + 1;
         }
@@ -422,12 +449,14 @@ impl Worker {
 
     fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
         let page = self.limits.page;
-        // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
+        // Where `claim_kept` ends the pass, `self.claim_after` keeps its place only while `self.claim_unread` is set.
         let mut after = self.claim_after.take();
         if let Some(ended) = self.claim_kept(now) {
+            self.claim_after = after.filter(|_| self.claim_unread);
             return Some(ended);
         }
         if after.is_none() {
+            self.claim_unread = false;
             self.claim_walk += 1;
             // An entry stays while either of the two walks before this one refused or skipped its task.
             self.resting_set
@@ -438,21 +467,39 @@ impl Worker {
             let Ok(listed) = self.claimable_page(after.as_ref()) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
+            // The next page begins behind the last row listed, whether that row decodes or not.
+            let last = listed.last().filter(|_| listed.len() == page.get());
+            after = last.map(|(at, row)| (*at, row.key()));
             let (mut all_bound, mut called) = (true, false);
-            for (row, _) in &listed {
+            for (at, row) in listed {
+                let Ok(Some((row, _))) = decoded(row) else {
+                    continue;
+                };
                 let (task, token) = (row.id, row.fencing_token);
                 if let Some((refused, walk)) = self.resting_set.get_mut(&task)
                     && *refused == token
-                    && resting(row, now)
+                    && resting(&row, now)
                 {
                     *walk = self.claim_walk;
                     continue;
+                }
+                if row.grants_since_step > 0 {
+                    match self.kernel.is_passed_by(&row) {
+                        Ok(false) => {}
+                        Ok(true) => continue,
+                        Err(_) => {
+                            self.claim_after = Some((at, Key::Task(task)));
+                            self.claim_unread = true;
+                            return Some((Phase::Seeking, PassKind::Idle));
+                        }
+                    }
                 }
                 called = true;
                 match self.kernel.claim(task) {
                     Ok(lease) => {
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
                     }
+                    Err(KernelError::Unavailable) if self.kernel.broke(task) => {}
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
                     }
@@ -464,8 +511,9 @@ impl Worker {
             }
             called_pages += usize::from(called);
             passed_pages += usize::from(!called);
-            let last = listed.last().filter(|_| listed.len() == page.get());
-            after = last.map(|(row, at)| (*at, Key::Task(row.id)));
+            if after.is_none() && self.claim_unread {
+                return self.claim(now);
+            }
             if after.is_none() || !all_bound {
                 break;
             }
@@ -477,7 +525,7 @@ impl Worker {
     fn claim_kept(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
         let mut at = 0;
         while let Some(&task) = self.kept.get(at) {
-            let Ok(row) = self.kernel.load::<Task>(&Key::Task(task)) else {
+            let Ok(row) = self.kernel.load_decoded(task) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
             let held = row.map(|(row, _)| row).filter(|row| {
@@ -490,6 +538,9 @@ impl Worker {
                     Ok(lease) => {
                         self.kept.remove(at);
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
+                    }
+                    Err(KernelError::Unavailable) if self.kernel.broke(task) => {
+                        self.kept.remove(at);
                     }
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
@@ -508,15 +559,19 @@ impl Worker {
     fn claimable_page(
         &self,
         after: Option<&(Timestamp, Key)>,
-    ) -> Result<Vec<(Task, Timestamp)>, KernelError> {
-        let index = DueIndex::ClaimableFrom;
-        let rows = inbox::due_page(&self.kernel, index, after, self.limits.page)?;
-        let listed = rows.into_iter().map(|row| {
-            let at = index.time_of(row.record());
-            let (task, _) = unpack::<Task>(row)?;
-            Ok((task, at.ok_or(KernelError::Unavailable)?))
-        });
-        listed.collect()
+    ) -> Result<Vec<(Timestamp, TaskRow)>, KernelError> {
+        let (index, page) = (DueIndex::ClaimableFrom, self.limits.page);
+        self.kernel
+            .due_tasks(index, self.kernel.now()?, after, page)
+    }
+
+    /// `reader` makes a kernel over the ports of this worker under the worker id `id`. It shares the set that this worker's
+    /// loads note in.
+    #[must_use]
+    pub fn reader(&self, id: WorkerId) -> Kernel {
+        let mut reader = Kernel::new(self.kernel.ports.clone(), id);
+        reader.undecoded = Arc::clone(&self.kernel.undecoded);
+        reader
     }
 
     fn wake(
@@ -563,8 +618,16 @@ impl Worker {
     /// Submission retries reuse the submit's id and the rule that `prepare` makes with the run's id and the
     /// worker's policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
-        self.kernel.reconcile_task(lease.task)?;
-        let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
+        let sent = self.kernel.reconcile_task(lease.task);
+        let owner = {
+            let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
+            let stand = self.kernel.payloads_stand(lease, &wake.pending_events);
+            if let Err(error) = sent.and(stand) {
+                let _ = self.kernel.clear_dead_holds(lease, None);
+                return Err(error);
+            }
+            wake.task
+        };
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
@@ -574,7 +637,7 @@ impl Worker {
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
-        let _ = self.kernel.clear_dead_holds(lease, run_id);
+        let _ = self.kernel.clear_dead_holds(lease, Some(run_id));
         Ok((run, relay::Rule::new(run_id, self.policy.clone())))
     }
 
@@ -589,9 +652,10 @@ impl Worker {
     }
 
     /// If `renewal_due(now, lease)` is true and `seq` is at most `self.limits.turns`, `run` leaves a
-    /// `RunRequest::ProviderCall` or a `RunRequest::ModelCall` pending and returns `Ok(PassKind::Quiet)`.
+    /// `RunRequest::ProviderCall` or a `RunRequest::ModelCall` pending and returns `Ok(PassKind::Quiet)`. It does the
+    /// same with a request for which `relay` returns `Ok(None)`.
     fn run(
-        &self,
+        &mut self,
         now: Timestamp,
         lease: &Lease,
         run: CorrelationId,
@@ -608,6 +672,11 @@ impl Worker {
             }
             Ok(RunPoll::Idle) | Err(_) => return Ok(PassKind::Quiet),
         };
+        if let RunRequest::ProviderCall(body) = &request
+            && !std::mem::replace(&mut rule.called, true)
+        {
+            self.first_call = self.first_call.max(body.len() as u64);
+        }
         if seq > u64::from(self.limits.turns) {
             return Err(EndCause::TurnCap);
         }
@@ -618,7 +687,10 @@ impl Worker {
         {
             return Ok(PassKind::Quiet);
         }
-        let relay::Answer { reply, turn, then } = relay::relay(&self.kernel, lease, request, rule)?;
+        let Some(answer) = relay::relay(&self.kernel, lease, request, rule)? else {
+            return Ok(PassKind::Quiet);
+        };
+        let relay::Answer { reply, turn, then } = answer;
         let answered = self.runner.answer(run, lease.task, seq, reply);
         if let Some(cause @ (EndCause::Parked | EndCause::Finished)) = then {
             return Err(cause);

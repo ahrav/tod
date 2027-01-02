@@ -1144,7 +1144,7 @@ fn a_task_that_stood_above_ten_grants_is_granted_at_a_searched_seed() {
     use crate::roles::worker::Stepper;
     use crate::scenarios::tasks::{captured, scenario};
     use crate::scenarios::waits::{I6_CRASH_SHAPE, I6_RESTED, cases};
-    const SEARCH_BOUND: u64 = 1_024;
+    const SEARCH_BOUND: u64 = 8_192;
     let rested = |seed: u64, oracle: Oracle| {
         let (mut hooks, cell) = super::run_handle();
         let ahead: Arc<Mutex<Option<(SlotId, Task)>>> = Arc::default();

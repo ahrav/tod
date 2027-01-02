@@ -47,7 +47,7 @@ fn a_store_that_fails_under_the_rule_leaves_the_task_s_line_and_the_next_grant_e
         ports.record_store = Arc::new(Counted { inner, calls });
         let (model, rules) = (ModelVersion::new("m"), InstructionVersion::new("i"));
         let policy = ProviderPolicy::new(model.unwrap(), rules.unwrap(), 1);
-        let policy = policed.then_some(policy);
+        let policy = policed.then_some((policy, None));
         let projects = policy.is_none().then(Vec::new);
         let stepper = Stepper::for_projects(ports, runner, policy, projects);
         let mut stepper = stepper.expect("a worker");

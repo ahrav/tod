@@ -2,13 +2,13 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use tod_core::ports::record_store::{
-    DueIndex, Expect, PageLimit, PendingEvent, Record, Transaction, Versioned,
+    DueIndex, Expect, PageLimit, PendingEvent, Record, TaskRow, Transaction, Versioned,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, Task, TaskId, TaskState,
+    CorrelationId, Event, EventId, EventStatus, Key, Position, SourceId, TaskId, TaskState,
     Timestamp, Wait,
 };
-use tod_core::verbs::{IntakeOutcome, SANDBOX_TERM_MS, SettleOutcome, Settlement};
+use tod_core::verbs::{IntakeOutcome, LEASE_TERM_MS, SANDBOX_TERM_MS, SettleOutcome, Settlement};
 
 use super::{NOTED_WAITS, READ_ON_PAGES, TakeIn, WALK_PERIOD_MS, Worker};
 use crate::intake::Taking;
@@ -253,6 +253,10 @@ impl Worker {
     /// note whose `due` differs from the wait's `deadline`, so `reached_note` notes the wait's sources anew. See
     /// `docs/decisions/480-a-due-wait-is-timed-out-only-behind-every-delivery-that-stoo.md` and
     /// `docs/decisions/492-the-walk-of-open-calls-cancels-a-gone-call-only-behind-every.md`.
+    /// While `every_source_read` returns `false`, `settle_due_page` attempts timeout settlement only when `now` is at or past
+    /// `deadline` plus `LEASE_TERM_MS`, or at the last millisecond of a `Timestamp` where that sum passes it, and hands
+    /// `settle_event` the `deadline` that it listed. See
+    /// `docs/decisions/771-a-due-wait-beside-an-unread-source-stays-open-for-one-lease.md`.
     fn settle_due_page(
         &mut self,
         deferred: &[PendingEvent],
@@ -261,8 +265,10 @@ impl Worker {
     ) -> Result<(), KernelError> {
         let page = self.limits.page;
         let index = DueIndex::OpenWaitDeadline;
-        let rows = due_page(&self.kernel, index, self.due_after.as_ref(), page)?;
+        let now = self.kernel.now()?;
+        let rows = rows_due(&self.kernel, index, now, self.due_after.as_ref(), page)?;
         let last = rows.len() < page.get();
+        let every_read = self.every_source_read();
         let mut asked = None;
         for row in rows {
             let (wait, _) = unpack::<Wait>(row)?;
@@ -285,16 +291,21 @@ impl Worker {
                     Ok(Some((found, _))) if deferred.iter().any(|event| event.id == found.id) => {}
                     Ok(hit) => {
                         let result = hit.map(|(e, _)| {
-                            settle(&self.kernel, id, Settlement::Completion(e.id), done)
+                            settle(&self.kernel, id, Settlement::Completion(e.id), None, done)
                         });
                         let unmatched = matches!(
                             result,
                             None | Some(Err(NotFound(_) | NotCorrelated | WrongTask))
                         );
-                        if unmatched
+                        let end = wait.deadline.as_millis().saturating_add(LEASE_TERM_MS);
+                        let listed = due.filter(|_| !every_read);
+                        // `reached_note` notes the sources in `reached` also for a wait that `end` holds `Open`.
+                        let reached = unmatched
                             && !skip
-                            && self.reached_note(id, &mut asked)
-                            && settle(&self.kernel, id, Settlement::Timeout, done).is_ok()
+                            && (self.reached.is_empty() || self.reached_note(id, &mut asked));
+                        if reached
+                            && (every_read || now.as_millis() >= end)
+                            && settle(&self.kernel, id, Settlement::Timeout, listed, done).is_ok()
                         {
                             self.noted.remove(&id);
                         }
@@ -418,16 +429,6 @@ fn in_contract<R, T: Ord>(
         })
 }
 
-pub(super) fn due_page(
-    kernel: &Kernel,
-    index: DueIndex,
-    after: Option<&(Timestamp, Key)>,
-    page: PageLimit,
-) -> Result<Vec<Versioned>, KernelError> {
-    let through = kernel.now()?;
-    rows_due(kernel, index, through, after, page)
-}
-
 fn rows_due(
     kernel: &Kernel,
     index: DueIndex,
@@ -447,6 +448,32 @@ fn rows_due(
         Ok(rows)
     } else {
         Err(Unavailable)
+    }
+}
+
+impl Kernel {
+    /// `due_tasks` judges the whole page ahead of the first note, by `in_contract` and by the time that `index` gives each
+    /// decoded row. It returns `Unavailable` for a page that fails either.
+    pub(crate) fn due_tasks(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        page: PageLimit,
+    ) -> Result<Vec<(Timestamp, TaskRow)>, KernelError> {
+        let store = &self.ports.record_store;
+        let rows = store.due_tasks(index, through, after, page);
+        let rows = rows.map_err(crate::unavailable)?;
+        let due = |(at, row): &(Timestamp, TaskRow)| {
+            let own = Some(*at).filter(|at| *at <= through);
+            let strays = matches!(row, TaskRow::Sound(row) if index.time_of(row.record()) != own);
+            own.filter(|_| !strays).map(|at| (at, row.key()))
+        };
+        if !in_contract(&rows, after, page, due) {
+            return Err(Unavailable);
+        }
+        self.note_undecoded(rows.iter().map(|(_, row)| row));
+        Ok(rows)
     }
 }
 
@@ -488,7 +515,7 @@ fn take_event(kernel: &Kernel, event: &PendingEvent, done: &mut TakeIn) -> Optio
         Err(_) => return None,
     }
     let id = event.correlation_id?;
-    let answer = settle(kernel, id, Settlement::Completion(event.id), done);
+    let answer = settle(kernel, id, Settlement::Completion(event.id), None, done);
     matches!(answer, Err(Contended | Unavailable | PayloadMissing)).then_some(id)
 }
 
@@ -508,12 +535,13 @@ fn settle(
     kernel: &Kernel,
     id: CorrelationId,
     settlement: Settlement,
+    listed: Option<Timestamp>,
     done: &mut TakeIn,
 ) -> Result<SettleOutcome, KernelError> {
     if matches!(settlement, Settlement::Completion(_)) {
         done.offered += 1;
     }
-    let settled = kernel.settle_event(id, settlement);
+    let settled = kernel.settle_event(id, settlement, listed);
     if let (Err(PayloadMissing), Settlement::Completion(event)) = (&settled, settlement) {
         lose(done, Key::Event(event));
     }
@@ -535,7 +563,7 @@ fn retire(
 ) -> Result<Retire, KernelError> {
     kernel.attempt(|| {
         let key = Key::Task(task);
-        let Some((owner, task_version)) = kernel.load::<Task>(&key)? else {
+        let Some((owner, task_version)) = kernel.load_decoded(task)? else {
             return Ok(Plan::Done(Retire::Left));
         };
         let ran_out = owner.state == TaskState::Running
@@ -688,6 +716,8 @@ mod tests {
         let last = wired
             .intake()
             .push(&source, Arrival::new(key, kind, vec![], vec![]));
+        let walked = worker.settle_due_page(&[], None, &mut TakeIn::default());
+        assert_eq!((walked, worker.noted.len()), (Ok(()), 1), "no source read");
         for (reached, expected) in [
             (Position::START, (WaitState::Open, 2)),
             (last, (WaitState::TimedOut, 1)),

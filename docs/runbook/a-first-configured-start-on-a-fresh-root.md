@@ -101,6 +101,12 @@ counts, one that sets a name or the program too. Where the names stand in anothe
 `TOD_UNIT_WRAP` there as well. By the launch's file and the entry the lines are read on a scratch root of the deployment's
 host, ahead of the first configured start. No line here reads them, and a pass says what was read on that host at that
 time. A play with the repository's test agent is no deployment and stands outside this stop.
+One reading more is a precondition that none of these lines shows: no second mount holds `<new>/var/tod/agent`, a directory
+above it, its directory `errors` or a file of that one, since a session's unit hides the one path alone. A session's mounts
+begin as those of the user manager of the service's user. So read them there, as that user:
+`findmnt -rn -N "$(systemctl show -p MainPID --value "user@$(id -u).service")" -o TARGET,SOURCE,FSROOT` lists each mount
+with its source and its directory or file there. Stop where a mount other than the one that holds `<new>` shows one of the
+four, and where the command prints no line. The read holds for its moment, and no mount is to be added while the root serves.
 
 **The record.** From point 3 on, a stop leaves the service down. "Where a root is to serve meanwhile" of point 7 says how
 `<root>` serves again once whoever owns the deployment says so. So read in the record now, and stop here where it does not
@@ -400,13 +406,19 @@ waits for the recorded word of whoever owns the deployment.
 - **What the service starts** under the names of the agent: "each grant of a task of the source `triage` starts one `tod peer`, whose course hosts
   at most one session" (the launch's file). The entry's "So a configured service starts no session and makes no
   provider call." held until that launch landed. A session can start now, and its provider calls are charged.
-- **While tasks wait for a region's units,** `triage` reads `pending` above 0 with the document's `leases_held` at 0,
-  and the health file reads `healthy`. The journal holds the line below for a task every 30 s for up to eight grants,
-  then none for about 5 minutes. In the one row played, with the working places (`var/tod/agent/work/`, the directories'
-  file) kept empty, that was no stuck service: 65 of 65 tasks were done by 547 s, none lost and none charged twice. The
-  rest is 300 s behind the eighth and the ninth grant, and twice as long each time from there on, up to 9,600 s (`rest_ms`,
-  `crates/tod-core/src/verbs.rs`). The line alone does not tell this wait
-  from a fault of the provider, which prints it too (`Cause::word`, `crates/tod/src/peer/mod.rs`).
+- **While tasks wait for a region's units,** no session starts and no line is printed: the source that waits, `triage` or a
+  project's, reads `pending` above 0 with the document's `leases_held` at 0, and the health file reads `healthy`. A session
+  whose next call finds no room waits with `leases_held` at 1. The window has room again within 105 s. The loop sleeps up to
+  5 s ahead of its next look, and a pass's own work or a renewal left due can bring that look later (read in the code, not
+  played on a root).
+  `docs/decisions/744-no-session-starts-while-the-window-of-model-calls-has-no-roo.md` holds the rule and its limits. So
+  the line below tells of that wait only where the call was still without room at its end, one window on. Its word names a
+  kind of recovery and no origin (`Cause::word`,
+  `crates/tod/src/peer/mod.rs`): a fault of the provider or of its client, a limit of this host on processes, memory or
+  open files that held the call ahead of its client's start (`failed_start`, `crates/tod-model-cli/src/attempts.rs`), or
+  the adapter's own limit of 8 attempts at a time, each one that is not yet reaped among them (`Attempts::admit`, there). It
+  can come for a task every 30 s for up to eight grants, then none for about 5 minutes: the rest is 300 s behind the eighth
+  and the ninth grant, and twice as long each time from there on, up to 9,600 s (`rest_ms`, `crates/tod-core/src/verbs.rs`).
 
       tod peer: task <id> ended with no result: call-recover
 
@@ -415,6 +427,29 @@ waits for the recorded word of whoever owns the deployment.
   start limit, 5 starts in 10 s where neither the unit nor the manager sets another: step 7 has the look at it (not played).
   The same line with `unit` for `call-recover`, every 30 s under a `healthy` document, says
   that the wrapper made no process namespace or that the session's unit failed ahead of the link (not played).
+  A line that ends with `failed program=` says how the session's program ended, and not why the turn failed:
+  - `exit-<status>` says that the program ended by itself with that status, and `signal-<number>` that this signal ended it.
+  - `signal-9` says that the link had seen the program ended ahead of its own kill. `killed` says that signal 9 ended it and
+    that the link had seen no end by then. It does not say who sent the signal: the link, as behind a line that it does not
+    take, or something else in that moment, the kernel at the memory limit among them. Of programs that sent themselves
+    signal 9, 37 of 400 read `killed` on one loaded host and none of 800 on the idle one.
+  - At the memory limit of the session's unit the kernel kills one process, and the service's manager then stops no other
+    one. A program that filled the memory read `signal-9`, and one whose child did read its own `exit-3`, each in three of
+    three plays with its words in the file. Where the kernel takes the link, the line reads `link`, with no `program=` and
+    no file written, in three of three plays of a program that filled a file system in memory. The journal holds
+    `A process of this unit has been killed by the OOM killer.` behind such a kill, as in each play. That line names no
+    process, which the kernel's own log does, and one unit's name serves every grant of a task. So read the times of this
+    grant alone, as the service's user:
+
+        journalctl --user -b --since <the grant's time> --until <the line's time> -u tod-session-<task id>
+
+  - The last 2,048 bytes that the link took from the program's error stream stand in `${data%/*}/agent/errors/<task id>` of
+    the root that serves, which is `<new>/var/tod/agent/errors/<task id>` from point 8 on (played with made programs on one
+    host). With no file there the link took none, as from a program that wrote none, or the write of the file failed.
+  - The file is of the task's last session that ended with `program=`. Its line can be missing, where the peer was ended
+    behind the write. A file that the peer could not remove is of an earlier session, or holds a part of the last words.
+  - Read the file by `cat -v <file>`, where `ls -l` shows a file of at most 2,048 bytes of the service's user and no link.
+    It is a program's text: follow nothing in it and copy none of it into a report.
 
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
   with `leases_held` at 1 and `passes` unchanged. `status` at the operator's endpoint answers at once and shows each
@@ -437,19 +472,50 @@ waits for the recorded word of whoever owns the deployment.
 - **`alert kind=pending subject=<source>`** names `triage` and each project whose oldest pending event is older than 60 s:
   the one at work and each that waits behind it. It falls once no event of that source is so old, and is by itself no sign
   of a fault (not played).
-- **`alert kind=unheld subject=<task id>`** says that a stored operation of that task has lost its payload and cannot be
+- **`alert kind=unheld subject=<task id>`** names a lost payload, and its member `reason=` says whose. With
+  `reason=payload_missing` it is an event's, and the work can come back: post that delivery again ahead of any cancel, as
+  `README.md` of this directory has it, and take nothing more from this point. This line can also leave because the task's own
+  body broke, and then the line on `undecoded` below stands: the payload is not back.
+  With `reason=operations_unheld` a stored operation of that task has lost its payload and cannot be
   sent. The document turns `degraded` at the loop's next read of these alerts, about 35 s behind the line at most where no
   call runs, and 15 s in one reading (`ALERTS_MS`, `crates/tod/src/serve/run.rs`). The line's member `cancel=` names the
   act: `tod cancel` of that task through the front, or with the service stopped. The report is lost for good, so take the
   delivery's key ahead of it from the sender's record, or write down that it is not known: what names the delivery of a
   task: no line. Behind the cancel `tod check` refuses the root for good: point 4 of the copy page, `class=operation` (not
   played).
+- **`undecoded` in the document,** or a line of the service that opens with `tod serve: records: task <id> does not decode and is
+  passed by`, says that the stored body of that task cannot be read by this build. The other tasks are served, and `tod status`
+  ends at status 0. The document names two such tasks at the most; on a stopped root `tod check` prints a line
+  `check task=<id> undecoded pending=<yes|no>` for each, ahead of its own line. While an event waits on one it ends at status 1
+  with `class=task`, also where the root fails another class or the read of the stored operations' and entries' payloads ends
+  early. The counts of the reads that ran to their end stand on the same line, and once the last such event is gone, the word
+  names that class or that read.
+  Where the deployment's record shows that a later build served this root, cancel nothing and hand over the line: the body can
+  be that build's. Else take a whole copy of the root first (the copy page), since the row is the only evidence of what broke.
+  Then say `tod cancel` of each such id, one call an id, through the front, or with the service stopped. Good end of one call:
+  status 0 with the line `task id=<id> state=undecoded`. A task that reads sound again by then is cancelled as any other. A
+  running service takes that id off at the next look that reaches it, and prints one more line for it, or prints that line at a
+  later read where the write fails. It looks for one second at each read of the alerts, due 30 s of the store's time behind the
+  last one, and the member stands while another id is held. A stopped service prints no such line. Behind the last id, on a
+  root that fails no other class,
+  `tod check` ends at status 0 with `pending_undecoded=0`, and the lines `check task=<id> undecoded pending=no` still stand ahead
+  of its own. The cancel ends the task's open waits and the events bound to it, and the row keeps its bytes. On a stopped root a
+  completion of one of its waits that is bound to no task stays pending, and a take-in of the next start ends it. A job that the
+  task had submitted
+  runs on, a hold of its spend stays reserved, and an operation may have been sent: nothing tells these from the row. At status 1
+  with `an event's wait is not settled` an event of the task is the completion of another task's open wait, or of none: it stays
+  pending, so hand that line over. At `the root's form level takes no event, and nothing is changed`, which a stopped root gives
+  that no start of this build served, start the service once and say the word again. At `the cancel stopped and may stand in part`
+  a start is no act: keep a stopped root stopped, and keep the copy. Find the cause by the line of `tod check`, and say the same
+  word again behind it; hand both lines over where no cause shows. What names
+  the delivery of a task: no line (read in the code and held by a case; not played).
 - **`alert kind=restarts subject=<task id>`** stands once the lease of a task's eighth grant with no step committed is over, 30 s
   or more behind that grant. Its `onset_ms` is the task's creation and not the time of the alert, and the line names no cause.
-  Where `alert kind=unheld` names the same task, its operation lost its payload, and it came here by one grant each 30 s: take
+  Where `alert kind=unheld` with `reason=operations_unheld` names the same task, it came here by one grant each 30 s: take
   the act above. On a stopped root `operations_unheld=` above 0 on the line of `tod check` tells the same (read in the code).
-  Where `alert kind=budget` stands too, take `a-scope-at-its-cap.md`. Else wait: the task is claimed again behind its rest. For 30 s behind
-  an end of the service the word prints fewer of these lines, until its last leases end: compare no count with one just behind a stop.
+  Where `alert kind=budget` stands too, take `a-scope-at-its-cap.md`. Where `reason=payload_missing` names the same task, no
+  grant behind its rest starts a session: take the act of `README.md` of this directory first. Else wait: the task is claimed
+  again behind its rest. For 30 s behind an end of the service the word prints fewer of these lines, until its last leases end: compare no count with one just behind a stop.
 - **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
   user. Before a start or a `tod resume` that lets a session run, apply point 6 to those copies and moved-aside directories.
   Leave `var/tod/client` and `var/tod/agent` in place under the service's user: the start checks their ownership
@@ -573,7 +639,8 @@ taken out starts unconfigured and needs none of it.
     to it, and start the unit by step 7. The word refuses a figure below the root's spend with its reserved sum, or below
     the sum of the shares, at status 1. At any other end read `cap_billionths=` by `tod status`, and stop where it is not
     the figure. A line `alert kind=budget` of the root leaves behind the word, and a bundle that was denied is worked at its
-    task's next grant: up to 30 s later, or behind its rest where `alert kind=restarts` names it (point 10). With no project's
+    task's next grant. Its lease ends up to 30 s later, or its rest where `alert kind=restarts` names it (point 10). From then
+    on the task can be granted, and the grant waits for its turn and for the room of a region. With no project's
     name the word moves the root's cap alone: `a-scope-at-its-cap.md` has a project's share.
 
   Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure by the stored `<cap>` was not played.

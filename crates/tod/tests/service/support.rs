@@ -69,14 +69,18 @@ pub const SPIN: usize = 64;
 
 /// A wait and stop points with a guard on spinning: each wait resets a count of steps, and a step past `SPIN`
 /// panics.
-pub fn guarded(mut wait: Wait, stops: Stops) -> (Wait, Stops) {
+pub fn guarded(wait: Wait, stops: Stops) -> (Wait, Stops) {
+    guarded_within(SPIN, wait, stops)
+}
+
+pub fn guarded_within(spin: usize, mut wait: Wait, stops: Stops) -> (Wait, Stops) {
     let steps = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&steps);
     let guarded: Stops = Arc::new(move |stop: Stop<'_>| {
         if let Stop::Stepped(_) = stop {
             let count = counted.fetch_add(1, Ordering::SeqCst) + 1;
             assert!(
-                count <= SPIN as u64,
+                count <= spin as u64,
                 "the loop took {count} steps with no wait"
             );
         }
@@ -1332,7 +1336,11 @@ impl Up {
 }
 
 pub fn spool_file(layout: &Layout) -> rusqlite::Connection {
-    let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
+    standing_db(&layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME))
+}
+
+/// Opens the database that stands at `file`, and refuses an absent one and a link in its path.
+pub fn standing_db(file: &Path) -> rusqlite::Connection {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
     rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case")

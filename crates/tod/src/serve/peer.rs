@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tod_core::message::is_owner_bound;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::record_store::{Record, RecordStore, Versioned};
+use tod_core::ports::record_store::{Record, RecordStore, TaskRow, Versioned};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::records::{Authority, DestinationId, Key, TaskId};
 use tod_core::run::{RunReply, RunRequest};
@@ -122,7 +122,8 @@ pub enum Unlaunched {
 
 pub(super) fn granted(records: &dyn RecordStore, task: TaskId) -> Result<(), Unlaunched> {
     let row = |key| records.get(&key).map_err(Unlaunched::Read);
-    let task = row(Key::Task(task))?.map(Versioned::into_record);
+    let held = records.task_row(task).and_then(TaskRow::sound);
+    let task = held.map_err(Unlaunched::Read)?.map(Versioned::into_record);
     let Some(Record::Task(task)) = task else {
         return Err(Unlaunched::Publish);
     };

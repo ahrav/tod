@@ -16,7 +16,7 @@ use crate::configured::{self, ANSWER, Client, Door, PRICE_IN, PRICE_OUT, Phase};
 use crate::peer_loop::{NO_FIFO, VARIABLE};
 use crate::support::{self, Case, START, StoreClock};
 
-const BUNDLE: &str = r#"{"v":1,"feed":"dst","id":"d-1","body":{"build":"b","seed":7,"invariant":"i","artifacts":[]}}"#;
+pub const BUNDLE: &str = r#"{"v":1,"feed":"dst","id":"d-1","body":{"build":"b","seed":7,"invariant":"i","artifacts":[]}}"#;
 const HELD: &str = r#"{"v":1,"feed":"tracker","id":"t-1","body":{"item":7}}"#;
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
 const CALLS: u64 = 2;

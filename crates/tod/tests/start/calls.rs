@@ -163,7 +163,7 @@ fn made(case: &Case, client: std::path::PathBuf, clock: &Arc<Stepping>) -> agent
     made.expect("the site makes its three values")
 }
 
-fn forwarded(made: &agent::Made, call: u128) -> Result<(), ModelFault> {
+pub fn forwarded(made: &agent::Made, call: u128) -> Result<(), ModelFault> {
     let model = ModelVersion::new(MODEL).expect("a model");
     let id = CorrelationId::mint(Timestamp::from_millis(1), call).expect("an id");
     let request = ProviderRequest {
