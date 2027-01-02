@@ -47,7 +47,8 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, lease_floor, opens, over_bound, pass_fence, registration, rests, watched, woke,
+    found, grounds, lease_floor, link_checks, opens, over_bound, pass_fence, registration, rests,
+    watched, woke,
 };
 use crate::world::World;
 
@@ -331,6 +332,7 @@ struct Core {
     /// step or a `CommitStep` with `destinations.len() + 2 > TRANSACTION_BOUND` then holds its own grounds and
     /// their windows.
     windows: BTreeMap<SlotId, Vec<Held>>,
+    finishes: BTreeMap<SlotId, FinishWindow>,
     sought: BTreeMap<SlotId, Sought>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
@@ -437,7 +439,18 @@ impl Core {
         admitted
     }
 
+    fn observe_finishes(&mut self, records: &BTreeMap<Key, Versioned>) {
+        for (slot, finish) in &mut self.finishes {
+            if self.flights.contains_key(slot) {
+                finish.take(records);
+            }
+        }
+    }
+
     fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
+        if stage == Stage::Unseen {
+            return self.finishes.get(&slot).map(|finish| finish.seen);
+        }
         let cut = stage == Stage::Cut;
         let stage = if cut { Stage::Size } else { stage };
         let held = self.windows.get(&slot)?;
@@ -707,6 +720,7 @@ fn launch(
         paths: Paths::default(),
         lost_send: None,
         windows: BTreeMap::new(),
+        finishes: BTreeMap::new(),
         sought: BTreeMap::new(),
         granted: None,
         lost_answer: None,
@@ -1490,8 +1504,14 @@ impl Run {
             for sought in core.sought.values_mut() {
                 sought.take(&after);
             }
-            let finishing = rules.finished.as_ref();
-            let window = finishing.and_then(|mark| core.window(mark.slot, Stage::Protected));
+            core.observe_finishes(after.records());
+            let window = rules.finished.as_ref().and_then(|mark| {
+                let finish = core.finishes.get(&mark.slot)?;
+                Some(Window {
+                    passed: finish.seen.passed && finish.unseen_now,
+                    ..finish.seen
+                })
+            });
             (before, core.snapshots, core.paths.clone(), window)
         };
         // The registration rule judges the applied commit that creates a wait the mark names.
@@ -1711,6 +1731,30 @@ fn minted(before: &Snapshot, after: &Snapshot) -> Option<Leased> {
         .filter(|task| task.state == TaskState::Running && task.lease_holder.is_some())
         .map(|task| (task.id, task.fencing_token));
     leased.find(|&(id, token)| before.task(id).is_none_or(|row| row.fencing_token != token))
+}
+
+struct FinishWindow {
+    task: TaskId,
+    seen: Window,
+    unseen_now: bool,
+}
+
+impl FinishWindow {
+    fn open(task: TaskId, records: &BTreeMap<Key, Versioned>) -> Self {
+        let mut watch = Self {
+            task,
+            seen: Window::default(),
+            unseen_now: false,
+        };
+        watch.take(records);
+        watch
+    }
+
+    fn take(&mut self, records: &BTreeMap<Key, Versioned>) {
+        let checks = link_checks(records, self.task);
+        checks.observe(&mut self.seen);
+        self.unseen_now = checks.unseen;
+    }
 }
 
 /// `at[0]` holds the latest `ground.holds` result from `take`. `at[1]` captures `at[0]` when `read` first sees a
@@ -2401,15 +2445,36 @@ impl Engine for Run {
         let counted = matches!(verb, Verb::Bind(_) | Verb::Dispatch(_))
             && self.in_liveness()
             && self.stands_moved();
-        let held: Vec<Held> = if opens(verb) && self.oracle == Oracle::On {
+        let judged = self.world.judged().is_some();
+        let finishing = lease.filter(|_| {
+            judged
+                && matches!(
+                    verb,
+                    Verb::CommitStep {
+                        then: StepEnd::Finish,
+                        ..
+                    }
+                )
+        });
+        let (held, finish) = if opens(verb) && self.oracle == Oracle::On {
             let state = self.world.snapshot();
-            let judged = self.world.judged().is_some();
             let grounds = grounds(verb, lease, &state, judged).into_iter();
-            grounds.map(|ground| Held::open(ground, &state)).collect()
+            let held: Vec<_> = grounds.map(|ground| Held::open(ground, &state)).collect();
+            (
+                held,
+                finishing.map(|lease| FinishWindow::open(lease.task, state.records())),
+            )
         } else {
-            Vec::new()
+            (
+                Vec::new(),
+                finishing.map(|lease| FinishWindow::open(lease.task, &self.world.finish_rows())),
+            )
         };
         let mut core = self.core();
+        core.finishes.remove(&slot);
+        if let Some(finish) = finish {
+            core.finishes.insert(slot, finish);
+        }
         core.windows.remove(&slot);
         if !held.is_empty() {
             core.windows.insert(slot, held);
@@ -2679,8 +2744,22 @@ impl Run {
     }
 
     fn judged(&self, changed: bool, fence: Option<(TaskId, FencingToken)>, rules: Rules) {
-        if changed && self.oracle == Oracle::On {
+        if !changed {
+            return;
+        }
+        if self.oracle == Oracle::On {
             self.judge(fence, rules);
+        } else if self.world.judged().is_some() {
+            let watching = {
+                let core = self.core();
+                core.finishes
+                    .keys()
+                    .any(|slot| core.flights.contains_key(slot))
+            };
+            if watching {
+                let rows = self.world.finish_rows();
+                self.core().observe_finishes(&rows);
+            }
         }
     }
 

@@ -502,12 +502,16 @@ pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
 /// `chain` returns the scopes in `snapshot` from `scope` to the root, in that order. It returns `None` for a
 /// chain with an absent or ill-formed row, a repeated scope, or the store's own scope.
 fn chain(snapshot: &Snapshot, scope: ScopeId) -> Option<Vec<&Scope>> {
+    chain_in(snapshot.records(), scope)
+}
+
+fn chain_in(records: &BTreeMap<Key, Versioned>, scope: ScopeId) -> Option<Vec<&Scope>> {
     let (mut chain, mut next) = (Vec::<&Scope>::new(), Some(scope));
     while let Some(id) = next {
         if id == ScopeId::STORE || chain.iter().any(|held| held.id == id) {
             return None;
         }
-        let held = scope_row(snapshot, id).filter(|held| held.is_well_formed())?;
+        let held = scope_in(records, id).filter(|held| held.is_well_formed())?;
         next = held.parent;
         chain.push(held);
     }
@@ -515,7 +519,11 @@ fn chain(snapshot: &Snapshot, scope: ScopeId) -> Option<Vec<&Scope>> {
 }
 
 pub(crate) fn scope_row(snapshot: &Snapshot, id: ScopeId) -> Option<&Scope> {
-    match snapshot.records().get(&Key::Scope(id))?.record() {
+    scope_in(snapshot.records(), id)
+}
+
+fn scope_in(records: &BTreeMap<Key, Versioned>, id: ScopeId) -> Option<&Scope> {
+    match records.get(&Key::Scope(id))?.record() {
         Record::Scope(scope) => Some(scope),
         _ => None,
     }
@@ -528,30 +536,49 @@ fn store_paused(snapshot: &Snapshot) -> bool {
 /// A link counts when it targets the task's finding, its origin is the owner, its kind is `judges` and every
 /// scope in the task's chain has authority to read the link's compartment.
 pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
-    let Some(task) = snapshot.task(task) else {
-        return false;
+    link_checks(snapshot.records(), task).visible
+}
+
+pub(crate) struct LinkChecks {
+    pub visible: bool,
+    pub unseen: bool,
+}
+
+impl LinkChecks {
+    pub fn observe(&self, window: &mut Window) {
+        window.passed |= self.visible && self.unseen;
+        window.refused |= self.visible && !self.unseen;
+    }
+}
+
+pub(crate) fn link_checks(records: &BTreeMap<Key, Versioned>, task: TaskId) -> LinkChecks {
+    let failed = LinkChecks {
+        visible: false,
+        unseen: false,
+    };
+    let mut checks = LinkChecks {
+        visible: true,
+        unseen: true,
+    };
+    let Some(Record::Task(task)) = records.get(&Key::Task(task)).map(Versioned::record) else {
+        return failed;
     };
     let Serves::Finding(finding) = task.serves else {
-        return true;
+        return checks;
     };
-    let Some(chain) = chain(snapshot, task.scope) else {
-        return false;
+    let Some(chain) = chain_in(records, task.scope) else {
+        return failed;
     };
-    let rows = || snapshot.records().values().map(Versioned::record);
+    let rows = || records.values().map(Versioned::record);
     let counts = |link: &Link| {
-        link.to == finding
-            && link.origin == Origin::Owner
-            && link.kind.as_str() == JUDGES
-            && chain
-                .iter()
-                .all(|scope| scope.authority.can_read(link.compartment))
+        link.to == finding && link.origin == Origin::Owner && link.kind.as_str() == JUDGES
     };
-    let mut links = rows().filter_map(|row| match row {
+    let links = rows().filter_map(|row| match row {
         Record::Link(link) if counts(link) => Some(link),
         _ => None,
     });
     let mut claims: Option<Vec<(&EvidenceRef, ClaimState)>> = None;
-    links.all(|link| {
+    let mut passes = |link: &Link| {
         let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
         let mut blobs = link.evidence.iter().filter(blob);
         let (Some(copy), None) = (blobs.next(), blobs.next()) else {
@@ -573,7 +600,19 @@ pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
             disputed |= *state == ClaimState::Disputed;
         }
         verified && !disputed
-    })
+    };
+    for link in links {
+        let stage = if chain
+            .iter()
+            .all(|scope| scope.authority.can_read(link.compartment))
+        {
+            &mut checks.visible
+        } else {
+            &mut checks.unseen
+        };
+        *stage = *stage && passes(link);
+    }
+    checks
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2494,6 +2533,46 @@ mod tests {
             }
             let disputed: Judged = Box::new(|_, claim| claim.state = ClaimState::Disputed);
             assert!(!protected(&judging(disputed), task()));
+        }
+
+        #[test]
+        fn an_unseen_refusal_needs_a_passing_visible_stage_in_the_same_state() {
+            use crate::ports::Window;
+            use crate::slot::link_checks;
+
+            let visible_dispute = judging(Box::new(|_, claim| claim.state = ClaimState::Disputed));
+            let verified = judging(Box::new(|scopes, _| unread(&mut scopes[0])));
+            for state in [ClaimState::Claimed, ClaimState::Disputed] {
+                let mut seen = Window::default();
+                link_checks(visible_dispute.records(), task()).observe(&mut seen);
+                assert_eq!(
+                    seen,
+                    Window {
+                        passed: false,
+                        refused: false
+                    }
+                );
+                let hidden = judging(Box::new(move |scopes, claim| {
+                    unread(&mut scopes[0]);
+                    claim.state = state;
+                }));
+                link_checks(hidden.records(), task()).observe(&mut seen);
+                assert_eq!(
+                    seen,
+                    Window {
+                        passed: false,
+                        refused: true
+                    }
+                );
+                link_checks(verified.records(), task()).observe(&mut seen);
+                assert_eq!(
+                    seen,
+                    Window {
+                        passed: true,
+                        refused: true
+                    }
+                );
+            }
         }
 
         #[test]

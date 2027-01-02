@@ -15,9 +15,20 @@ its copy. It leaves every record and store version unchanged. The caller chooses
 by its first evidence entry. Finish and audit both use that rule: the payload in a later entry cannot
 stand for the checked copy. The result must name the task's finding. `Claimed` accounts do not decide a verdict.
 
-This replaces the deferral of `UnseenRun` in that decision. After `Evidence` and `ProtectedCheck`, finish
-requires a passing result for each unseen owner `judges` link. A missing result or a dispute keeps the
-task running. The guarded finish counts the unseen links and their results as it counts the visible ones.
+This replaces the sentence in that decision's “A staged finish”, `ProtectedCheck` paragraph:
+“An owner link outside the read set does not block; it belongs to the stage `UnseenRun`, which waits.”
+The three stages in `32-propose-change-a-run-s-one-path-to-a-change-of-a-scope-or-a.md` now run.
+After `Evidence` and `ProtectedCheck`, finish requires a passing result for each unseen owner `judges`
+link. A missing result or a dispute keeps the task running. The guarded finish counts the unseen links
+and their results as it counts the visible ones.
+
+The simulation judges the link stages from the task, scope, link and claim rows it observes. In a
+judged finish, `Unproven(UnseenRun)` needs a state inside that call where the visible links passed
+and an unseen link failed. Without that witness the refusal is `unclassified-error`. With the oracle
+off the role still needs that evidence to classify the answer, so the engine reads those four record
+kinds while the call is open. With the oracle on it uses the same rows of the full snapshots. A
+finishing commit needs one state where both stages passed together and passing unseen links at the
+commit. A violation is `admitted.finish` at the task's key.
 
 This extends `32-two-integrity-files-stand-apart-from-the-sealed-one.md` and
 `63-the-integrity-binary-leaves-observe-mode.md`. The ordinary workspace test run includes the three

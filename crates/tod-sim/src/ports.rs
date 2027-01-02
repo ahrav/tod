@@ -411,6 +411,9 @@ impl Slack {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Protected,
+    /// In a judged finish, `passed` records a state where both link stages passed; `refused` records
+    /// a state where the visible links passed and the unseen links failed.
+    Unseen,
     Size,
     Cut,
 }
