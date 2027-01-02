@@ -2328,6 +2328,10 @@ mod dead_holds {
         let mut row = world.spend().expect("a spend row");
         row.holds[0].reserved_at = Timestamp::from_millis(ahead);
         world.rig.put(Record::Spend(row));
+        // The call wrote its `request` entry behind its reservation, on the same clock.
+        let mut request = entries(&world, task, TraceLabel::Request).remove(0);
+        request.created_at = Timestamp::from_millis(ahead);
+        world.rig.put(Record::TraceEntry(request));
         let standing = (0, vec![(hold, ahead, Some((run, 0)))]);
         let _second = started(&world, &policy, &[]);
         assert_eq!(
@@ -2738,6 +2742,38 @@ mod dead_holds {
             past_the_lease(&world, task);
             let _next = started(&world, &policy, &[]);
             assert_eq!(spent(&world), (602_000, beside));
+        }
+    }
+
+    #[test]
+    fn a_late_request_entry_charges_no_hold_that_was_reserved_behind_it() {
+        let name = "a_late_request_entry_charges_no_hold_that_was_reserved_behind_it";
+        let policy = provider_policy(&mut Stream::new(tod_seed(), name));
+        for (later, sum, faults) in [(1, 228_000, 0), (0, 584_000, 1)] {
+            let world = World::new();
+            world.set_cap(ROOMY);
+            let task = world.task("late request");
+            let mut first = started(&world, &policy, &[(); 3].map(|()| vec![b'a'; 100]));
+            let (run, store) = (run_of(&world, task), first.store.clone());
+            let request = store.commit_attempts().len() + 1;
+            store.refuse_attempt_after(request, CommitError::Unavailable);
+            turn(first.did(), RequestKind::ProviderCall);
+            let late = store.take_refused_transaction().unwrap();
+            assert_eq!(spent(&world), (0, vec![]), "the first hold is settled");
+
+            world.at(START + later);
+            store.lose_commit_reply_after(0);
+            turn(first.did(), RequestKind::ProviderCall);
+            answers(&mut first, 3);
+            let hold = (356_000, START + later, Some((run, 0)));
+            assert_eq!(spent(&world), (228_000, vec![hold]));
+            assert_eq!(world.rig.worker_store().commit(late), Ok(()));
+
+            world.at(START + later + 60_000);
+            let _next = started(&world, &policy, &[]);
+            assert_eq!(spent(&world), (sum, vec![]), "{later} ms later");
+            assert_eq!(entries(&world, task, TraceLabel::Fault).len(), faults);
+            assert_eq!(sent(&world).len(), 1, "one call is sent, and paid once");
         }
     }
 

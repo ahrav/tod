@@ -19,13 +19,13 @@ no reader, and the worker goes back to no freed one: each call behind a left hol
 
 **The condition.** The calls of one run are made one behind the other, as the relay makes them. Of two calls at once, one
 can be paid whole between the other's walk and its reservation. The other is refused at its `request` commit, and where its
-settle at nothing fails too, the next start charges its hold by the paid call's end.
+settle at nothing fails too, the next start charges its hold by the paid call's end if both fell in one millisecond.
 
-**A `request` entry that lands late.** The promise is for a `request` that stays absent. A call with a hold of 356,000 has
-its `request` commit answered as unknown and its settle refused, and the next call is paid 228,000. Where the first
-`request` lands behind that, a start at the call bound charges the hold whole by limit 3, and 584,000 is settled. Before
-this change it was 456,000, since the second call's entry stood at that position. The sums are the same where the first
-settle lands, a second call's hold takes the position and its reply is lost, and a third call is paid.
+**A `request` entry that lands late.** A call reads the store's clock for its `request` behind its reservation, on one
+handle whose readings never fall. So `dead_charge` takes an entry older than the hold for another call's: the hold is never
+sent, and is settled at nothing. Two courses stay. Inside one millisecond the hold is charged whole. A hold that stands
+when its own call's `request` lands is charged whole at the call bound, by limit 3: with a hold of 356,000 and a next call
+paid 228,000 the sum is 584,000. It was 456,000 before, since the next call's entry kept the late one out.
 
 **The sentences of the file of 528 that end.** Those of limit 4 stay true of a row that an earlier build left. The case of
 the second path is now `a_lost_reservation_reply_leaves_a_hold_that_the_next_call_passes_over`.

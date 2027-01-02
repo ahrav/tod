@@ -319,7 +319,9 @@ impl Kernel {
         })
     }
 
-    /// `None` leaves the hold reserved. `Judged::Charged` holds the amount to settle.
+    /// `None` leaves the hold reserved. `Judged::Charged` holds the amount to settle. `dead_charge` reads a
+    /// `TraceLabel::Request` entry whose `created_at` is earlier than `hold.reserved_at` as another call's entry, and
+    /// returns `Judged::Charged` with a zero `Cost`.
     fn dead_charge(
         &self,
         scope: ScopeId,
@@ -349,7 +351,8 @@ impl Kernel {
             return Ok(None);
         }
         let entry = |label| self.run_entry(run_entry_id(run, label, position), &owner, run, label);
-        let Some(request) = entry(TraceLabel::Request)? else {
+        let request = entry(TraceLabel::Request)?;
+        let Some(request) = request.filter(|request| request.created_at >= hold.reserved_at) else {
             return Ok(Some(Judged::Charged(Cost::from_billionths(0))));
         };
         for label in ENDS {
