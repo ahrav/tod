@@ -2004,17 +2004,9 @@ mod sv_16_the_peer_asks_twice {
         ];
         let names = names.map(|name| format!("std::env::var_os(\"{name}\"),"));
         let values = format!("letvalues=[{}];", names.concat());
-        assert_eq!(
-            main.matches(&values).count(),
-            1,
-            "the four values in their order"
-        );
+        assert_eq!(main.matches(&values).count(), 1, "in this order");
         let handed = "let[key,chain,anchor,invocation]=values.map(named);letreferences=References{key,chain,anchor};lethost=Host{invocation,..host};";
-        assert_eq!(
-            serve.matches(handed).count(),
-            1,
-            "the fourth value reaches the host"
-        );
+        assert_eq!(serve.matches(handed).count(), 1, "to the host");
     }
 
     #[test]
@@ -10976,7 +10968,7 @@ mod cq_17_a_root_has_one_owning_process {
             "the held arm and held stand as the guard reads them"
         );
         let (first, second) = ("std::env::var_os(\"TOD_FRONT_FOR\"),", "front,");
-        let landed = "held(asked, &mut out, &mut err)";
+        let landed = "held((word, root, &request), &mut out, &mut err)";
         let shown = "=> held((\"show\", &root, &request), &mut out, &mut err),";
         let asks = "=> { let command = Command::Status { root: root.clone() }; let _ = leased(&command, &|_| true); held((\"show\", &root, &request), &mut out, &mut err) }";
         let refused = [
@@ -11001,7 +10993,7 @@ mod cq_17_a_root_has_one_owning_process {
 
     fn guarded(main: &str) -> bool {
         let kept: String = main.split_whitespace().collect();
-        let arm = "Err(Unopened::Held)=>{letrequest=command.request();letasked=(command.word(),command.root(),request.as_str());held(asked,&mutout,&muterr)}Err(Unopened::Refused(refusal))=>{";
+        let arm = "Err(Unopened::Held)=>{let(word,root,request)=(command.word(),command.root(),command.request());held((word,root,&request),&mutout,&muterr)}Err(Unopened::Refused(refusal))=>{";
         let show = "Ok(Line::Show(root,request))=>held((\"show\",&root,&request),&mutout,&muterr),Ok(Line::Operator(command))=>";
         let body = "fnfront()->[Option<OsString>;2]{[std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),]}fnheld(asked:(&str,&Path,&str),out:&mutdynWrite,err:&mutdynWrite)->Exit{let[front,region]=front();letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),front,region];forward::held(asked,values,Client::system(),out,err)}";
         [arm, show, body]

@@ -30,9 +30,8 @@ struct Request {
 pub(super) fn answer(endpoints: &Endpoints, body: &[u8]) -> Option<Answer> {
     let asked: Request = super::object(body)?;
     let [kind, source, id] = [&asked.kind, &asked.source, &asked.id].map(Option::as_deref);
-    // `words` drops the absent members, so `whole` keeps each present one in its own place.
-    let whole = id.is_some() == kind.is_some() && source.is_some() == (kind == Some("post"));
-    if asked.v != 1 || asked.command != "show" || !whole {
+    // `words` drops the absent members. `kind` and `id` stand together, so none takes the place of another.
+    if asked.v != 1 || asked.command != "show" || id.is_some() != kind.is_some() {
         return None;
     }
     let words: Vec<&str> = [kind, source, id].into_iter().flatten().collect();

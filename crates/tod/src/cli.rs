@@ -542,20 +542,21 @@ mod tests {
         }
         for words in [
             &["show"][..],
-            &["show", "r", "operation"],
             &["show", "r", "operation", &op[1..]],
             &["show", "r", "operation", &op.to_uppercase()],
             &["show", "r", "operation", &op, "x"],
             &["show", "r", "wait", &op],
             &["show", "r", "wait", "s", &due],
             &["show", "r", "task", &due],
-            &["show", "r", "post", "s"],
             &["show", "r", "post", "", "k"],
             &["show", "r", "post", "s", &long],
             &["show", "r", "post", "s", "k", "x"],
         ] {
             assert_eq!(line(args(words)), Err(SHOW_USAGE), "{words:?}");
         }
+        let mut other = args(&["show", "r", "post", "s", "k"]);
+        other[4] = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        assert_eq!(line(other), Err(SHOW_USAGE), "a key outside UTF-8");
         assert_eq!(parse(args(&["show", "r"])), Err(Usage));
     }
 

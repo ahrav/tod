@@ -53,14 +53,17 @@ sends events to one. One file holds one procedure:
   - *Is this wait still open?* `tod show "${data:?}" wait <32 hex>` prints `state=open`, or how the wait ended.
   - From a sender's key, `tod show "${data:?}" post <source> <key>` prints the event, its task and a line `found` for each
     operation and wait of that task. `<source>` is the name on the line of `tod status`. At `chain more=yes` the task has
-    more than eight of a kind, and the further ids are not printed.
+    more than eight of a kind, and the further ids are not printed. A body that a project's path took and that is no bundle
+    stands under the source `intake` and the key `<label>/<64 hex>`, where the digits are the BLAKE3 hash of the sender's
+    key and the label is the project's source. For the sender's key itself the word prints `absent` then.
   - Each answer opens with a line `unit`: the invocation id of the service's unit, or `-`, and the store's time. Find a
     member by its key and not by its place, and pass over a line whose first word you do not know.
   - Status 0: the record lines stand.
   - Status 1 with the line `unit`: `absent`, where the store holds no such row, or `tod show: the read failed`, which says
     nothing about the row.
-  - Status 1 with no line `unit`: the front or the service refused, or no answer was read, and the line says which. A
-    service of an earlier build refuses the word too, and so does a start that is not settled. The word changed nothing.
+  - Status 1 with no line `unit`: the front or the service refused, no answer was read, or standard output failed, and the
+    line says which. A service of an earlier build refuses the word too, and so does a start that is not settled. The word
+    changed nothing.
   - Status 2: the usage. An id has another length or form, or a word is missing.
   - Status 3: no front is named for the root, or the client sent nothing. It does not say whether a service holds the root.
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or

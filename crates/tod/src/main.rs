@@ -239,9 +239,8 @@ fn main() -> ExitCode {
         Ok(Line::Show(root, request)) => held(("show", &root, &request), &mut out, &mut err),
         Ok(Line::Operator(command)) => match leased(&command, &|_| true) {
             Err(Unopened::Held) => {
-                let request = command.request();
-                let asked = (command.word(), command.root(), request.as_str());
-                held(asked, &mut out, &mut err)
+                let (word, root, request) = (command.word(), command.root(), command.request());
+                held((word, root, &request), &mut out, &mut err)
             }
             Err(Unopened::Refused(refusal)) => {
                 let word = command.word();

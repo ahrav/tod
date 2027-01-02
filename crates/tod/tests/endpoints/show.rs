@@ -2,7 +2,8 @@ use super::facts::{at, operation, put, scope, task};
 use super::*;
 use tod::cli::{Line, line};
 use tod_core::records::{
-    CancelRule, EffectKind, Event, OperationState, Serves, Task, Trigger, Wait, WaitState,
+    CancelRule, DestinationId, EffectKind, Event, OperationState, Serves, Task, Trigger, Wait,
+    WaitState,
 };
 use tod_core::verbs::EffectRequest;
 
@@ -77,11 +78,13 @@ fn an_operation_and_a_wait_print_each_field_of_their_rows() {
         (OperationState::Unknown, "unknown"),
     ] {
         let mut held = operation(word, owner, 7);
-        held.state = state;
+        (held.state, held.destination) = (state, DestinationId::new("a b").unwrap());
+        held.receipt = (word == "failed").then(|| Receipt::new("c\nd").unwrap());
+        let receipt = if word == "failed" { r"c\x0ad" } else { "-" };
         let (id, hash) = (facts::key(&held), hash(facts::REPORT));
         put(&records, [Record::Operation(held)]);
-        let row = format!("operation id={id} task={owner} state={word} receipt=-");
-        let row = format!("{row} destination=private payload_hash={hash} created_at_ms=7");
+        let row = format!("operation id={id} task={owner} state={word} receipt={receipt}");
+        let row = format!(r"{row} destination=a\x20b payload_hash={hash} created_at_ms=7");
         let row = row + " version=1";
         assert_eq!(shown(&served, &["operation", &id]), due(0, &[row]));
     }

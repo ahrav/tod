@@ -31,7 +31,7 @@ pub struct Endpoints {
     pub shown: Shown,
     pub ports: Ports,
     pub root: PathBuf,
-    /// The unit line of `show` holds `invocation`.
+    /// The unit line of `show` holds `invocation` where it is 32 lower-case hex digits, and `-` otherwise.
     pub invocation: Option<String>,
     pub sink: Sink,
     pub settled: Arc<AtomicBool>,
