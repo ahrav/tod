@@ -43,13 +43,20 @@ Then read the following in the deployment's record, ahead of act 1 of point 2, w
 where one is not so or the record does not say: nothing is changed yet. But for the compare and the send of chosen bodies
 no landed line gives a command for any of them.
 
-- *The names.* The standing unit has none of the nine names set and no `TOD_PROJECTS`, since a start with that name and
-  none of the nine is refused (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
+- *The names.* The standing unit has none of the nine names set and neither `TOD_PROJECTS` nor `TOD_AGENT_SHOW`, since a
+  start with one of the two and none of the nine is refused
+  (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
   The new unit has its names, with `TOD_SPEND_CAP` as the cap that the root stores: `cap_billionths=` on the line
   `spend source=triage` of `tod status`.
 - *The pause.* The configured root is not paused. A paused service claims no task, so point 2 would not end. Whoever set
   the pause decides on its end.
-- *What a session can read,* in these lines *the reach read.* Point 2 starts sessions. A session's unit hides
+- *What a session can read,* in these lines *the reach read.* Point 2 starts sessions. Where
+  `grep -c TOD_AGENT_SHOW "<the new unit's tod>"` prints 1 or more, a session reads the system's programs, its own program
+  and each path of `TOD_AGENT_SHOW`, and of every root the files of its own session alone
+  (`docs/decisions/822-a-session-s-unit-begins-from-an-empty-root-and-shows-a-close.md`). The record then shows that no
+  path of `TOD_AGENT_SHOW` and none below `/usr` holds `<root>` or a copy, and that is the whole read.
+
+  At 0 a session's unit hides
   `<new>/var/tod/data` and no copy beside it (`Launcher::new`, `crates/tod/src/serve/launch.rs`), and a session can read
   "every other file that the service's user can read"
   (`docs/decisions/551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`). The homes that the unit hides

@@ -6,15 +6,26 @@ pub const MEMORY_MAX: u64 = 4 << 30;
 pub const TASKS_MAX: u32 = 256;
 pub const PLACE_MAX: u64 = 1 << 30;
 
+/// The paths of the host's system that each unit shows. The manager passes over an absent path that stands behind `-`.
+const SYSTEM: [&str; 6] = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "-/lib",
+    "-/lib64",
+    "-/etc/ld.so.cache",
+];
 const COVERED: [&str; 5] = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"];
 const HOMES: [&str; 3] = ["/home", "/root", "/run/user"];
+/// A unit binds a shown path below this directory of its cover over the cover.
+const BUILDS: &str = "builds";
 
 /// One transient service of the calling user's service manager.
 #[derive(Debug)]
 pub struct Unit<'a> {
     pub name: &'a str,
     pub run_max_ms: u64,
-    pub hidden: &'a Path,
+    pub root: &'a Path,
     pub cover: &'a Path,
     pub session: &'a Path,
     pub image: &'a Path,
@@ -25,7 +36,7 @@ pub struct Unit<'a> {
 }
 
 impl Unit<'_> {
-    /// `words` compares `hidden`, `cover`, `session`, `image`, `seen` and `place` by text alone. The caller supplies
+    /// `words` compares `root`, `cover`, `session`, `image`, `seen` and `place` by text alone. The caller supplies
     /// host-resolved paths. `words` returns `None` if `wrap` or `command` is empty or a `plain` check fails.
     #[must_use]
     pub fn words(&self) -> Option<Vec<OsString>> {
@@ -33,27 +44,29 @@ impl Unit<'_> {
         // `env -i` reads a leading `NAME=VALUE` as a pair.
         let first = plain(Path::new(self.wrap.first()?))?;
         plain(Path::new(self.command.first()?))?;
-        let (hidden, cover) = (plain(self.hidden)?, plain(self.cover)?);
+        let (root, cover) = (plain(self.root)?, plain(self.cover)?);
         let (place, session) = (plain(self.place)?, plain(self.session)?);
         let image = plain(self.image)?;
         let seen: Option<Vec<&str>> = self.seen.iter().copied().map(plain).collect();
         let seen = seen?;
         let fixed = || COVERED.into_iter().chain(HOMES);
-        if within(cover, hidden) || fixed().chain([cover]).any(|at| within(hidden, at)) {
-            return None;
-        }
         let outside = |path: &str| path == cover || !within(path, cover);
-        if outside(place) || outside(session) {
+        if [root, place, session].into_iter().any(outside) {
             return None;
         }
-        let masks = || COVERED.into_iter().chain([cover, hidden]);
+        let builds = format!("{cover}/{BUILDS}/");
+        let masks = || COVERED.into_iter().chain([cover]);
         let crossed = |path: &&str| masks().any(|at| within(path, at) || within(at, path));
-        if within(image, hidden) || seen.iter().any(crossed) {
+        if seen
+            .iter()
+            .any(|path| !path.starts_with(&builds) && crossed(path))
+        {
             return None;
         }
-        let shown = seen.iter().any(|path| within(first, path));
-        let at_home = HOMES.iter().any(|at| within(first, at));
-        if masks().any(|at| within(first, at)) || (at_home && !shown) {
+        let system = SYSTEM.map(|path| path.trim_start_matches('-'));
+        let held = |at: &&str| *at != first && within(first, at);
+        let shown = system.iter().chain(&seen).any(held);
+        if masks().any(|at| within(first, at)) || !shown {
             return None;
         }
         let binds = [&[session, image], &seen[..]].concat();
@@ -74,16 +87,20 @@ impl Unit<'_> {
         let mut property = |text: &str| words.extend(["--property".into(), text.into()]);
         property("NoNewPrivileges=yes");
         property("ProtectControlGroups=yes");
-        property("ReadOnlyPaths=/sys/fs/cgroup");
+        property("ReadOnlyPaths=+/sys/fs/cgroup");
         property("PrivateUsers=yes");
         property("PrivateNetwork=yes");
         property("PrivateIPC=yes");
         property("KeyringMode=private");
+        property("SystemCallFilter=~@keyring");
+        property("SystemCallErrorNumber=ENOSYS");
+        property("PrivateDevices=yes");
         property("ProtectSystem=strict");
         property("ProtectHome=tmpfs");
-        property(&format!("InaccessiblePaths={hidden}"));
+        property(&format!("RootDirectory={root}"));
+        property("MountAPIVFS=yes");
         property(&format!("TemporaryFileSystem={cover}:ro"));
-        for path in binds {
+        for path in SYSTEM.into_iter().chain(binds) {
             property(&format!("BindReadOnlyPaths={path}"));
         }
         for path in COVERED {

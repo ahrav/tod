@@ -34,8 +34,8 @@ const TRIAGE_REQUESTS: u32 = 36;
 const _: () = assert!(super::run::LIMITS.turns > TRIAGE_REQUESTS);
 
 /// Callers supply `Names` in this order: `agent`, `env`, `wrap`, `model`, `cap`, `regions`, `units`, `input`,
-/// `output`, `projects`.
-pub type Names = [Option<OsString>; 10];
+/// `output`, `projects`, `show`.
+pub type Names = [Option<OsString>; 11];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
 
 #[cfg(not(feature = "agent"))]
@@ -46,6 +46,7 @@ pub struct Agent {
     pub program: Vec<String>,
     pub pairs: Vec<(String, String)>,
     pub wrap: Vec<String>,
+    pub show: Vec<String>,
     pub model: ModelVersion,
     pub cap: Cost,
     pub values: Values,
@@ -91,16 +92,23 @@ mod configured {
     use crate::triage::session::GOAL;
 
     const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";
+    const SHOWN_MAX: usize = 8;
 
     pub fn judged(names: &Names) -> Result<Agent, String> {
-        let [agent, env, wrap, model, cap, regions, units, input, out, _] = names;
+        let [agent, env, wrap, model, cap, regions, units, ..] = names;
+        let [.., input, out, _, show] = names;
         let words = needed("TOD_AGENT", agent, program)?;
         let pairs = match env {
             Some(_) => needed("TOD_AGENT_ENV", env, pairs)?,
             None => Vec::new(),
         };
         let wrap = needed("TOD_UNIT_WRAP", wrap, |text| {
-            program(text).filter(|words| hosted(words, Path::new(&words[0])))
+            // A path that holds the wrapper's program stands for every path that the unit could show.
+            let held = |words: &Vec<String>| {
+                let at = Path::new(&words[0]).parent();
+                at.is_some_and(|at| hosted(words, &[at], Path::new("/dev/null/tod")))
+            };
+            program(text).filter(held)
         })?;
         let model = needed("TOD_MODEL", model, |text| {
             ModelVersion::new(text).ok().filter(|_| fits_model(text))
@@ -121,11 +129,16 @@ mod configured {
             regions,
             window_ms: NonZeroU64::new(WINDOW_MS).expect("the window is above 0"),
         };
+        let show = match show {
+            Some(_) => needed("TOD_AGENT_SHOW", show, paths)?,
+            None => Vec::new(),
+        };
         let cap = Cost::from_billionths(cap.get());
         Ok(Agent {
             program: words,
             pairs,
             wrap,
+            show,
             model,
             cap,
             values,
@@ -145,6 +158,11 @@ mod configured {
     fn program(text: &str) -> Option<Vec<String>> {
         let words: Vec<_> = text.split(' ').map(str::to_owned).collect();
         (text.starts_with('/') && words.iter().all(|word| !word.is_empty())).then_some(words)
+    }
+
+    fn paths(text: &str) -> Option<Vec<String>> {
+        let absolute = |paths: &Vec<String>| paths.iter().all(|path| path.starts_with('/'));
+        program(text).filter(|paths| paths.len() <= SHOWN_MAX && absolute(paths))
     }
 
     fn pairs(text: &str) -> Option<Vec<(String, String)>> {

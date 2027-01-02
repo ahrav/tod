@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::net::TcpListener;
+use std::os::unix::fs::MetadataExt;
 use std::panic::{self, AssertUnwindSafe};
 
 use tod::link::read_names;
@@ -69,7 +70,7 @@ impl Live {
             let name = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");
             format!("{}\n", name.display())
         });
-        assert_eq!(String::from_utf8(names), Ok(own.concat()));
+        assert_eq!(String::from_utf8(names), Ok(own.concat() + &root() + "\n"));
         let program = runs_in(&place(&self.case));
         assert!(!program, "no program runs ahead of the answer");
     }
@@ -78,6 +79,11 @@ impl Live {
         write_answer(&mut self.answers, b"").expect("the peer's answer");
         read_link(&mut self.frames)
     }
+}
+
+fn root() -> String {
+    let made = fs::metadata("/").expect("this process's `/`");
+    format!("root:[{}:{}]", made.dev(), made.ino())
 }
 
 pub fn unadmitted(case: Case, link: Command) {
@@ -354,9 +360,10 @@ fn a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_pr
         rooted.refused("tod link: the link holds a capability");
         let mut live = behind("live-own-procfs", &mounted);
         let names = read_names(&mut live.frames).expect("the link's first frame");
-        let names = String::from_utf8(names).expect("four names");
+        let names = String::from_utf8(names).expect("five lines");
         let lines: Vec<&str> = names.lines().collect();
-        assert_eq!(lines.len(), 4, "{names:?}");
+        assert_eq!(lines.len(), 5, "{names:?}");
+        assert_eq!(lines[4], root(), "the wrapper leaves the root");
         let kinds = [("user", true), ("mnt", true), ("net", false), ("pid", true)];
         for ((kind, made), line) in kinds.into_iter().zip(lines) {
             let own = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");

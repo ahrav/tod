@@ -1221,7 +1221,7 @@ fn a_build_without_the_test_switch_answers_the_variable_at_1_as_it_answers_none(
     }
     let absent = case.root().join(TASK);
     let inputs = [Path::new("--inputs"), &absent];
-    let unit = ["--wrap", "/w", "--hide", "/h", "--cover", "/c"].map(Path::new);
+    let unit = ["--wrap", "/w", "--cover", "/c"].map(Path::new);
     let both = [&inputs[..], &unit].concat();
     let lines: [(&str, &[&Path], &[u8]); 4] = [
         ("link", &[], &[]),
@@ -1259,14 +1259,7 @@ fn a_build_without_the_test_switch_answers_each_value_as_none_beside_unit_settin
     use std::os::unix::ffi::OsStrExt;
 
     let inputs = ["--inputs", "/absent/0123456789abcdef0123456789abcdef"];
-    let unit = [
-        "--wrap",
-        "/absent/w",
-        "--hide",
-        "/absent/h",
-        "--cover",
-        "/absent/c",
-    ];
+    let unit = ["--wrap", "/absent/w", "--cover", "/absent/c"];
     let lines = [("link", &[][..]), ("peer", &inputs), ("peer", &unit)];
     let answered = |value: Option<&[u8]>| {
         lines.map(|(word, options)| {

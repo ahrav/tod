@@ -27,11 +27,12 @@ sends events to one. One file holds one procedure:
   4 of `a-copy-of-the-data-directory.md`, step 6 of `a-start-refused-by-the-word-rows.md`, point 7 of
   `a-first-configured-start-on-a-fresh-root.md` and point 4 of `the-way-back-from-a-configured-root.md`. Begin at yours.
 - `the-carry-word.md`: a directory of event files is to reach a deployment's intake, or `tod carry` ends at status 1.
-- `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names set is to serve in the place of
-  one with none. Or a start ends with a line that holds
+- `a-first-configured-start-on-a-fresh-root.md`: a unit with any of the agent's nine names or `TOD_AGENT_SHOW` set is to
+  serve in the place of one with none. Or a start ends with a line that holds
   `the root holds intake alone, and a configured service needs a fresh root` or
-  `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `: read "The refusal lines"
-  there.
+  `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `, or that names
+  `TOD_AGENT`, `TOD_AGENT_SHOW`, `TOD_UNIT_WRAP` or an entry of `agent/root` behind `tod serve: stores: `: read "The refusal
+  lines" there.
   A line that holds `TOD_PROJECTS` on a root that served configured is read by `a-configured-root-gains-projects.md`.
 - `a-configured-root-gains-projects.md`: a root that serves configured is to hold its first project or one more. Or a
   start of it ends with a line that holds `TOD_PROJECTS`, also behind `tod serve: agent: `: read "The refusals" there.

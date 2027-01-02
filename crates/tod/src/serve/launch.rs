@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use tod_core::records::{Authority, DestinationId, Key, TaskId};
 use tod_sandbox_unit::unit::Unit;
 
 use super::agent::{Agent, Launch, MAX_OUTPUT};
-use super::layout::{AGENT, DATA, ERRORS, INPUTS, Layout, SESSIONS, WORK};
+use super::layout::{AGENT, ERRORS, INPUTS, Layout, ROOT, SESSIONS, WORK};
 use super::setup::sink;
 use crate::session::{PROMPT_MAX, Settings, launch_into_absent};
 use crate::triage::inputs::Snapshot;
@@ -59,35 +59,51 @@ impl Launcher {
         records: Arc<dyn RecordStore>,
         blobs: Arc<dyn BlobStore>,
     ) -> io::Result<Self> {
-        let tod = fs::canonicalize(layout.tod())?;
-        let (cover, hide) = (tod.join(AGENT), tod.join(DATA));
-        let program = agent.program.first().ok_or(ErrorKind::InvalidInput)?;
-        let program = PathBuf::from(program);
-        let show = fs::canonicalize(&program).unwrap_or(program);
-        if !hosted(&agent.wrap, &show) {
-            let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
-            return Err(io::Error::new(ErrorKind::InvalidInput, found));
+        let cover = fs::canonicalize(layout.tod())?;
+        let own = cover.join(AGENT);
+        let (first, rest) = agent.program.split_first().ok_or(ErrorKind::InvalidInput)?;
+        let program = fs::canonicalize(first).unwrap_or_else(|_| first.into());
+        let mut seen = vec![&*program];
+        seen.extend(agent.show.iter().map(Path::new));
+        let refused = |found: String| Err(io::Error::new(ErrorKind::InvalidInput, found));
+        // `Unit::words` binds a path below `builds` of the cover. No path of the configuration gets that exception.
+        let shown = |path: &Path| {
+            !path.starts_with(&cover) && hosted(&["/usr/bin/env".to_owned()], &[path], &cover)
+        };
+        if !shown(&program) {
+            return refused("TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program".to_owned());
+        }
+        let listed = |path: &Path| shown(path) && narrow(path) && unwritten(path, layout.user());
+        if let Some(at) = agent.show.iter().position(|path| !listed(path.as_ref())) {
+            let at = at + 1;
+            return refused(format!(
+                "TOD_AGENT_SHOW: path {at} is none that a session's unit shows"
+            ));
+        }
+        if !hosted(&agent.wrap, &seen, &cover) {
+            return refused("TOD_UNIT_WRAP: no session's unit shows its first word".to_owned());
         }
         let mut options: Vec<OsString> = Vec::new();
         for word in &agent.wrap {
             options.extend(["--wrap".into(), word.into()]);
         }
-        options.extend(["--hide".into(), hide.into()]);
         options.extend(["--cover".into(), cover.clone().into()]);
-        options.extend(["--show".into(), show.into()]);
+        for path in &seen {
+            options.extend(["--show".into(), path.into()]);
+        }
         // `cli::peer` stops at the first word outside its own options, so `--output-limit` stands behind them.
         options.extend(["--output-limit".into(), MAX_OUTPUT.to_string().into()]);
         Ok(Self {
             records,
             blobs,
             settings: Settings {
-                sessions: cover.join(SESSIONS),
-                working: cover.join(WORK),
+                sessions: own.join(SESSIONS),
+                working: own.join(WORK),
                 pairs: agent.pairs.clone(),
-                program: agent.program.clone(),
+                program: [&[program.display().to_string()], rest].concat(),
             },
-            inputs: cover.join(INPUTS),
-            errors: cover.join(ERRORS),
+            inputs: own.join(INPUTS),
+            errors: own.join(ERRORS),
             options,
             runtime: format!("/run/user/{}", layout.user()),
         })
@@ -139,19 +155,32 @@ fn publishes_alone(authority: &Authority, to: &DestinationId) -> bool {
     authority.publish_set().eq([to]) && !is_owner_bound(to)
 }
 
-pub(super) fn hosted(wrap: &[String], program: &Path) -> bool {
-    // `/dev/null` is a character device, so host path resolution fails for its descendants.
-    let [hidden, cover, image] = [DATA, AGENT, "tod"].map(|name| Path::new("/dev/null").join(name));
-    let [session, place] = [SESSIONS, WORK].map(|name| cover.join(name));
+/// An entry directly below `/` or `/home` would show a whole tree of the host or a user's home. `narrow` also refuses a
+/// path that is absent or differs from the path it resolves to.
+fn narrow(path: &Path) -> bool {
+    let broad = ["/", "/home"].map(|at| Some(Path::new(at)));
+    let resolved = fs::canonicalize(path).is_ok_and(|found| found.as_os_str() == path);
+    resolved && !broad.contains(&path.parent())
+}
+
+/// `unwritten` reads the write bits of the group and of others as the service's user's own.
+fn unwritten(path: &Path, user: u32) -> bool {
+    let bits = |found: &fs::Metadata| if found.uid() == user { 0o222 } else { 0o022 };
+    fs::metadata(path).is_ok_and(|found| found.mode() & bits(&found) == 0)
+}
+
+pub(super) fn hosted(wrap: &[String], seen: &[&Path], cover: &Path) -> bool {
+    let own = cover.join(AGENT);
+    let [root, session, place, image] = [ROOT, SESSIONS, WORK, "tod"].map(|name| own.join(name));
     let wrap: Vec<OsString> = wrap.iter().map(OsString::from).collect();
     let unit = Unit {
         name: "",
         run_max_ms: 0,
-        hidden: &hidden,
-        cover: &cover,
+        root: &root,
+        cover,
         session: &session,
         image: &image,
-        seen: &[program],
+        seen,
         place: &place,
         wrap: &wrap,
         command: &[(&image).into()],
