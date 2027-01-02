@@ -625,9 +625,10 @@ fn child_whose_stored_share_moves_at_the_first_read() {
     let (read, once) = (support::guarded_read(), Once::new());
     host.read_wait = Box::new(move |ended, within| {
         once.call_once(|| {
-            let records = support::open_records(&layout, &StoreClock::at(START));
             let share = Budget::capped_at(Cost::from_billionths(3_999_999_999));
-            rescoped(&records, |scope| scope.budget = share);
+            configured::moved(&layout, &label("acme/beta"), |scope, _| {
+                scope.budget = share
+            });
         });
         read(ended, within)
     });

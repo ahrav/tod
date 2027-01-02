@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tod::serve::Host;
 use tod::serve::agent::{self, Names, OnLaunch};
+use tod::serve::layout::Layout;
 use tod::serve::peer::FixedPeer;
 use tod::serve::run::Woke;
 use tod::serve::wire::{self, Wired};
@@ -283,4 +284,18 @@ pub fn registered(records: &dyn RecordStore, source: &str) -> (SourceCursor, Sco
         panic!("a scope");
     };
     (cursor, scope)
+}
+
+/// Changes the stored scope of `source` by the engine. A start that still owes its first-use step takes no other handle.
+pub fn moved(layout: &Layout, source: &str, change: impl FnOnce(&mut Scope, &dyn RecordStore)) {
+    let records = support::image(layout, &StoreClock::at(START));
+    let (_, mut scope) = registered(&*records, source);
+    change(&mut scope, &*records);
+    let (key, scope) = (Key::Scope(scope.id), Record::Scope(scope));
+    let body = tod_core::records::encode(&scope).expect("a body");
+    let store = rusqlite::Connection::open(layout.data().join("records/store.db"));
+    let sql = "UPDATE record SET body = ?1, version = version + 1 WHERE kind = ?2 AND key = ?3";
+    let row = rusqlite::params![body, key.kind().code(), key.to_bytes()];
+    let moved = store.and_then(|store| store.execute(sql, row));
+    assert_eq!(moved, Ok(1), "the scope's row");
 }

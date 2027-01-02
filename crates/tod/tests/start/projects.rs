@@ -200,10 +200,9 @@ fn unsettled(layout: &Layout) -> Stops {
 }
 
 fn orphaned(layout: &Layout) -> Option<rusqlite::Connection> {
-    let records = support::open_records(layout, &StoreClock::at(START));
-    let (_, mut scope) = configured::registered(&records, &label(ALPHA));
-    scope.parent = Some(configured::registered(&records, "intake").1.id);
-    put(&records, Record::Scope(scope));
+    configured::moved(layout, &label(ALPHA), |scope, records| {
+        scope.parent = Some(configured::registered(records, "intake").1.id);
+    });
     None
 }
 

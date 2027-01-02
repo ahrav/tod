@@ -28,15 +28,12 @@ fn change(data: &Path, sql: &str) {
     engine.execute_batch(sql).expect("the case's statements");
 }
 
-fn logged(data: &Path, commit: impl FnOnce()) {
-    let flags = rusqlite::OpenFlags::default();
-    let engine = Connection::open_with_flags_and_vfs(main_file(data), flags, "unix-excl");
-    let engine = engine.expect("a connection that joins the handle's index");
-    let kept = engine.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+fn logged(root: &Root, record: Record) {
+    let records = root.stores().records;
+    let keep = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+    let kept = records.with_connection(|engine| engine.set_db_config(keep, true));
     assert!(kept.expect("the close keeps the log"));
-    let read = engine.query_row("SELECT count(*) FROM record", [], |_| Ok(()));
-    read.expect("a read that attaches the connection");
-    commit();
+    Root::put_in(&records, record);
 }
 
 #[cfg(feature = "listener-https")]
@@ -93,7 +90,7 @@ fn no_case_changes_a_byte_beneath_the_root_it_reads() {
     assert!(!rested.contains_key(&log), "a store at rest has no log");
     let mut moved = root.scope(BETA);
     moved.parent = None;
-    logged(&data, || root.put(Record::Scope(moved)));
+    logged(&root, Record::Scope(moved));
     assert!(!index.exists(), "no index file stands");
     let with_log = unchanged("with a commit in the log");
     let main = main_file(&data);
