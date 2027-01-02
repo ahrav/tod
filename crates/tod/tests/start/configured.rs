@@ -137,6 +137,7 @@ impl Client {
              if [ \"$1\" != bedrock-runtime ]; then exec \"{reads}\" \"$@\"; fi\n\
              printf '%s\\n' \"$HOME $*\" >> \"{dir}/calls\"\n\
              /bin/cat >> \"{dir}/bodies\"\n\
+             if /bin/cat \"{dir}/first\" 2>/dev/null; then exec /bin/rm \"{dir}/first\"; fi\n\
              printf '%s' '{ANSWER}'\n"
         );
         let client = Self { case, stand_in };

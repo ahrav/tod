@@ -10,7 +10,7 @@ use std::thread;
 use tod_listener_https::{framing, read_head};
 
 use super::shape::{Shaped, shaped};
-use super::stream::events;
+use super::stream::{events, withheld};
 use super::{BODY_MAX, read_answer, write_call};
 
 const OK: &str = "200 OK";
@@ -20,6 +20,7 @@ const REFUSED: (&str, &str) = (
     "400 Bad Request",
     r#"{"type":"error","error":{"type":"invalid_request_error","message":"The request is refused."}}"#,
 );
+const WITHHELD: &str = "422 Unprocessable Entity";
 const TOO_LARGE: (&str, &str) = (
     "413 Content Too Large",
     r#"{"type":"error","error":{"type":"request_too_large","message":"The request is too large."}}"#,
@@ -94,8 +95,11 @@ fn exchange(
             let mut body = vec![0; length as usize];
             reader.read_exact(&mut body)?;
             match admitted(body, limit) {
-                Ok(Shaped { body, streamed }) => {
+                Ok(Shaped { body, streamed }) => 'judged: {
                     let whole = call(&body)?;
+                    if let Some(document) = limit.and_then(|_| withheld(&whole)) {
+                        break 'judged ((WITHHELD, document), 0);
+                    }
                     let made = streamed.then(|| events(&whole)).flatten();
                     let _ = match made {
                         Some(made) => answer(stream, OK, EVENTS, made.as_bytes()),

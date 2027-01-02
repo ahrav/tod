@@ -1,15 +1,77 @@
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
-use super::members::{elements, members, object, repeats, value};
+use super::members::{Member, elements, members, object, readable, repeats, value, values};
 
 const REBUILT: [&str; 4] = ["content", "stop_reason", "stop_sequence", "usage"];
 const READ: [&str; 5] = ["type", "text", "input", "thinking", "signature"];
+const CALL: [&str; 4] = ["type", "id", "name", "input"];
+const LIMITS: [&str; 2] = ["max_tokens", "model_context_window_exceeded"];
+const INCOMPLETE: &str = r#"{"type":"error","error":{"type":"api_error","message":"The answer is withheld: a tool call is incomplete."}}"#;
+const REPEATED: &str = r#"{"type":"error","error":{"type":"api_error","message":"The answer is withheld: a tool call is repeated."}}"#;
+const CUT: &str = r#"{"type":"error","error":{"type":"api_error","message":"The answer is withheld: it ended at its output limit, and its last block is a tool call."}}"#;
+
+/// `withheld` returns the error document for an answer that holds an incomplete, a repeated or a cut tool call. It
+/// judges every copy of a repeated member, and each list of `content` for itself, since two readers can take different
+/// copies. `None` hands the answer on and vouches for no call: an answer that is no JSON object in UTF-8 goes on
+/// unjudged, and so does one that holds a `type` and `error` in each `type` it holds. `events` makes no stream of it.
+#[must_use]
+pub fn withheld(answer: &[u8]) -> Option<&'static str> {
+    let message = readable(std::str::from_utf8(answer).ok()?);
+    if fails(&message) {
+        return None;
+    }
+    let limit = |reason| text(reason).is_some_and(|reason| LIMITS.contains(&&*reason));
+    let limited = values(&message, "stop_reason").any(limit);
+    let lists = values(&message, "content").filter_map(elements);
+    let found: Vec<_> = lists.filter_map(|list| fault(&list, limited)).collect();
+    let order = [INCOMPLETE, REPEATED, CUT];
+    order.into_iter().find(|document| found.contains(document))
+}
+
+fn fails(answer: &[Member<'_>]) -> bool {
+    let error = |kind: &str| text(kind).as_deref() == Some("error");
+    each(answer, "type", error)
+}
+
+fn fault(list: &[&str], limited: bool) -> Option<&'static str> {
+    let (mut ids, mut repeated, mut last) = (BTreeSet::new(), false, false);
+    for block in list.iter().map(|element| readable(element)) {
+        last = values(&block, "type").any(|kind| text(kind).as_deref() == Some("tool_use"));
+        if !last {
+            continue;
+        }
+        if !complete(&block) {
+            return Some(INCOMPLETE);
+        }
+        repeated |= repeats(&block, &CALL) || !ids.insert(value(&block, "id").and_then(text));
+    }
+    if repeated {
+        return Some(REPEATED);
+    }
+    (limited && last).then_some(CUT)
+}
+
+fn complete(call: &[Member<'_>]) -> bool {
+    let named = |value: &str| text(value).is_some_and(|text| !text.is_empty());
+    let braced = |value: &str| value.starts_with('{');
+    each(call, "id", named) && each(call, "name", named) && each(call, "input", braced)
+}
+
+fn each(members: &[Member<'_>], name: &str, fits: fn(&str) -> bool) -> bool {
+    values(members, name).map(fits).min() == Some(true)
+}
+
+fn text(value: &str) -> Option<String> {
+    serde_json::from_str(value).ok()
+}
 
 #[must_use]
 pub fn events(answer: &[u8]) -> Option<String> {
     let message = members(std::str::from_utf8(answer).ok()?)?;
     let usage = members(value(&message, "usage")?)?;
-    if repeats(&message, &REBUILT) || repeats(&usage, &["output_tokens"]) {
+    if fails(&message) || repeats(&message, &REBUILT) || repeats(&usage, &["output_tokens"]) {
         return None;
     }
     let tokens = value(&usage, "output_tokens")?;

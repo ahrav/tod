@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tod::link::stream::events;
-use tod_core::records::{EventStatus, TaskState};
+use tod_core::ports::blob_store::BoundedBlob;
+use tod_core::ports::record_store::{Record, RecordKind, Versioned};
+use tod_core::records::{EventStatus, Key, PayloadRef, TaskState};
+use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_sim::bundle::Bundle;
 use tod_sim::report::FailureId;
 
@@ -20,14 +23,27 @@ const BUNDLE: &str = r#"{"v":1,"feed":"dst","id":"d-1","body":{"build":"b","seed
 const HELD: &str = r#"{"v":1,"feed":"tracker","id":"t-1","body":{"item":7}}"#;
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
 const CALLS: u64 = 2;
+const TWO_CALLS: &str = r#"{"content":[{"type":"thinking","thinking":"so","signature":"x+/=="},{"type":"text","text":"both 😀"},{"type":"tool_use","id":"t-1","name":"read","input":{"path":"a \"b\"\\\n"}},{"type":"tool_use","id":"t-2","name":"read","input":{"path":"c"}}],"stop_reason":"tool_use","stop_sequence":"s","usage":{"input_tokens":11,"output_tokens":13}}"#;
+const CUT: &str = r#" {"type":"message","content":[{"type":"tool_use","id":"t-0","name":"list","input":{"path":"a"}},{"type":"tool_use","id":"t-1","name":"read","input":{}}],"stop_reason":"max_tokens","usage":{"input_tokens":11,"output_tokens":13}} "#;
+const WITHHELD: &str = r#"{"type":"error","error":{"type":"api_error","message":"The answer is withheld: it ended at its output limit, and its last block is a tool call."}}"#;
+const STREAM: &str = r#"{"type":"message_start","message":{"content":[],"stop_reason":null,"usage":{"input_tokens":2,"output_tokens":1}}}
+{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+{"type":"content_block_stop","index":0}
+{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}
+{"type":"message_stop"}"#;
 
 fn program(root: &Path) -> String {
     let post = Act::Post {
         body: ASKED.to_owned(),
         answer: events(ANSWER.as_bytes()).expect("the answer's stream"),
     };
+    let acts = vec![post; usize::try_from(CALLS).expect("a count")];
+    scripted(root, acts)
+}
+
+fn scripted(root: &Path, mut acts: Vec<Act>) -> String {
     let report = r#"{"act":"new","cause":"a guess"}"#.to_owned();
-    let mut acts = vec![post; usize::try_from(CALLS).expect("a count")];
     acts.extend([Act::Result(report), Act::End("end_turn".to_owned())]);
     let mut words = agent::words(crate::PART, Path::new(NO_FIFO), &acts);
     let port = words.pop().expect("the port's word");
@@ -207,6 +223,104 @@ fn two_failures_of_two_cases_get_a_report_each_and_a_failure_sent_again_gets_non
     );
     assert_eq!(read["facts"][2]["cost_billionths"], 0);
     drop(records);
+    client.finish();
+    case.finish();
+}
+
+/// One session of one posted bundle whose first call reads `first` and whose later calls read `ANSWER`.
+fn ran(name: &str, first: &str, acts: Vec<Act>) -> (Case, StoreClock, Client) {
+    let (case, clock, keys) = (Case::new(name), StoreClock::at(START), support::keys());
+    let client = Client::new(&keys);
+    fs::write(client.program().with_file_name("first"), first).expect("the first answer");
+    let post: Phase<'static> = Box::new(|door: &Door| door.accept(BUNDLE.as_bytes()));
+    let wait = configured::wait(&keys, vec![post]);
+    let mut host = support::host(&clock, wait, support::no_stops());
+    host.on_launch = Arc::new(|launch| launch.env(VARIABLE, "1"));
+    let mut names = configured::names();
+    names[0] = Some(scripted(case.root(), acts).into());
+    names[1] = Some(agent::pairs().join(" ").into());
+    names[6] = Some("100000".into());
+    let status = configured::entry(case.root(), host, &client.program(), names);
+    assert_eq!(status, 0);
+    (case, clock, client)
+}
+
+fn bodies(client: &Client) -> Vec<Value> {
+    let bodies = client.read("bodies");
+    let bodies = serde_json::Deserializer::from_str(&bodies).into_iter();
+    bodies.map(|body| body.expect("a body")).collect()
+}
+
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn two_calls_of_one_tool_come_back_each_under_its_own_id_in_either_order() {
+    let answer: Value = serde_json::from_str(TWO_CALLS).expect("the answer is JSON");
+    let result = |id, path| json!({"type": "tool_result", "tool_use_id": id, "content": path});
+    let (one, two) = (result("t-1", "a \"b\"\\\n"), result("t-2", "c"));
+    for (reversed, results) in [(false, [&one, &two]), (true, [&two, &one])] {
+        let turn = Act::Turn(ASKED.to_owned(), TWO_CALLS.to_owned(), reversed);
+        let (case, _, client) = ran("start-two-calls", TWO_CALLS, vec![turn]);
+        let bodies = bodies(&client);
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        let asked = json!({"role": "assistant", "content": answer["content"]});
+        let turns = json!([asked, {"role": "user", "content": results}]);
+        assert_eq!(bodies[1]["messages"], turns);
+        client.finish();
+        case.finish();
+    }
+}
+
+#[test]
+#[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
+fn a_withheld_answer_and_a_second_call_are_each_stored_whole_and_charged_once() {
+    let refused = agent::framed("422 Unprocessable Entity", "application/json", WITHHELD);
+    let made = agent::framed("200 OK", "text/event-stream", &agent::pinned(STREAM));
+    let acts = vec![
+        Act::Wire(ASKED.to_owned(), refused),
+        Act::Wire(ASKED.replace("one", "two"), made),
+    ];
+    let (case, clock, client) = ran("start-withheld", CUT, acts);
+    assert_eq!(client.read("calls").lines().count(), 2);
+    let said = |said| json!([{"role": "user", "content": said}]);
+    let bodies = bodies(&client);
+    let asked: Vec<_> = bodies.iter().map(|body| &body["messages"]).collect();
+    assert_eq!(asked, [&said("one"), &said("two")]);
+    let ports = support::operator_ports(&case.layout(), &clock);
+    let (records, blobs) = (&*ports.record_store, &ports.blob_store);
+    let (mut begun, mut outputs) = (Vec::new(), Vec::new());
+    for row in support::rows(records, RecordKind::TraceEntry) {
+        let Record::TraceEntry(entry) = row else {
+            panic!("a trace entry: {row:?}");
+        };
+        if entry.kind == TraceLabel::Checkpoint.kind() {
+            begun.push(entry.run);
+        } else if entry.kind == TraceLabel::Output.kind() {
+            let PayloadRef::Stored(hash) = entry.payload_ref else {
+                panic!("an output that is not stored: {entry:?}");
+            };
+            let output = blobs.get_within(entry.compartment, &hash, CUT.len() as u64);
+            let (place, cost) = ((entry.run, entry.id), entry.cost.billionths());
+            outputs.push((place, cost, output.expect("a read")));
+        }
+    }
+    let [run] = begun[..] else {
+        panic!("one run begins: {begun:?}");
+    };
+    let [first, second] = [0, 1].map(|turn| (run, run_entry_id(run, TraceLabel::Output, turn)));
+    outputs.sort_by_key(|(place, ..)| *place != first);
+    let sound = 2 * PRICE_IN + 5 * PRICE_OUT;
+    let withheld = 11 * PRICE_IN + 13 * PRICE_OUT;
+    let [cut, answer] = [CUT, ANSWER].map(|whole| BoundedBlob::Within(whole.into()));
+    let turns = [(first, withheld, cut), (second, sound, answer)];
+    assert_eq!(outputs, turns);
+    let scope = configured::registered(records, "triage").1.id;
+    let spend = records.get(&Key::Spend(scope)).expect("a read");
+    let Some(Record::Spend(spend)) = spend.map(Versioned::into_record) else {
+        panic!("the triage scope's spend");
+    };
+    assert_eq!(spend.settled.billionths(), sound + withheld);
+    assert_eq!(spend.holds, [], "no hold stands");
+    drop(ports);
     client.finish();
     case.finish();
 }

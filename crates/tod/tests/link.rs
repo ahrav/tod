@@ -10,11 +10,14 @@ mod placed_program;
 mod support;
 #[path = "link/terminal_order.rs"]
 mod terminal_order;
+#[path = "link/withheld.rs"]
+mod withheld;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, PipeReader, PipeWriter, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -81,6 +84,10 @@ struct Listening {
 
 impl Listening {
     fn new() -> Self {
+        Self::limited(None)
+    }
+
+    fn limited(limit: Option<NonZeroU32>) -> Self {
         let (listener, port) = http::link_listener(None).expect("the listener binds");
         let (input, answers) = io::pipe().expect("a pipe");
         let (frames, output) = io::pipe().expect("a pipe");
@@ -88,7 +95,14 @@ impl Listening {
         let outside = move || {
             let _ = sender.send(());
         };
-        thread::spawn(move || http::serve(&listener, input, &Mutex::new(output), outside));
+        thread::spawn(move || {
+            let output = Mutex::new(output);
+            if limit.is_none() {
+                return http::serve(&listener, input, &output, outside);
+            }
+            let accept = || listener.accept().map(|(stream, _)| stream);
+            http::serve_within(limit, accept, input, &output, outside)
+        });
         Self {
             port,
             answers,

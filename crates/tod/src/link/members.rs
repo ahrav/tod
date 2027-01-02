@@ -11,17 +11,32 @@ pub(super) struct Member<'a> {
 }
 
 pub(super) fn members(text: &str) -> Option<Vec<Member<'_>>> {
+    keyed(text, true)?.into_iter().collect()
+}
+
+/// `readable` gives no member for a value that is no object, and it passes over a member whose key holds an unpaired
+/// surrogate, since such a key equals no field's name.
+pub(super) fn readable(text: &str) -> Vec<Member<'_>> {
+    keyed(text, false).into_iter().flatten().flatten().collect()
+}
+
+fn keyed(text: &str, strict: bool) -> Option<Vec<Option<Member<'_>>>> {
     split(text, ['{', '}'], |text| {
-        let (key, rest) = read(text)?;
+        let quoted = text.trim_start_matches(SPACE).starts_with('"');
+        let (key, rest) = match read(text) {
+            Some((key, rest)) => (Some(key), rest),
+            None if strict || !quoted => return None,
+            None => (None, read::<IgnoredAny>(text)?.1),
+        };
         let rest = rest.trim_start_matches(SPACE).strip_prefix(':')?;
         let (value, tail) = element(rest)?;
         let next = tail.trim_start_matches(SPACE);
-        let member = Member {
+        let member = key.map(|key| Member {
             key,
             ahead: &text[..text.len() - tail.len() - value.len()],
             value,
             behind: &tail[..tail.len() - next.len()],
-        };
+        });
         Some((member, next))
     })
 }
@@ -30,9 +45,16 @@ pub(super) fn elements(text: &str) -> Option<Vec<&str>> {
     split(text, ['[', ']'], element)
 }
 
+pub(super) fn values<'a>(
+    members: &[Member<'a>],
+    name: &str,
+) -> impl DoubleEndedIterator<Item = &'a str> {
+    let named = members.iter().filter(move |member| member.key == name);
+    named.map(|member| member.value)
+}
+
 pub(super) fn value<'a>(members: &[Member<'a>], name: &str) -> Option<&'a str> {
-    let found = members.iter().rfind(|member| member.key == name);
-    found.map(|member| member.value)
+    values(members, name).next_back()
 }
 
 pub(super) fn repeats(members: &[Member<'_>], names: &[&str]) -> bool {

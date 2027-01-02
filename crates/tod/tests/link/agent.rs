@@ -63,6 +63,8 @@ unsafe extern "C" {
 pub enum Act {
     Post { body: String, answer: String },
     PostBytes { body: String, answer: Vec<u8> },
+    Wire(String, String),
+    Turn(String, String, bool),
     Ask(usize),
     Withhold,
     Cut,
@@ -184,6 +186,11 @@ pub fn play() {
         match act {
             Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer.as_bytes()),
             Act::PostBytes { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
+            Act::Wire(body, whole) => {
+                let response = io::read_to_string(asked_of(&body)).expect("the answer");
+                assert_eq!(response, whole);
+            }
+            Act::Turn(body, answer, reversed) => turn(&body, &answer, reversed),
             Act::Ask(length) => held.push(asked_of(&"b".repeat(length))),
             Act::Withhold => {
                 let mut stream = connected();
@@ -365,6 +372,159 @@ fn answered(mut stream: TcpStream) -> Vec<u8> {
     let head = std::str::from_utf8(&answer[..end + 2]).expect("HTTP headers");
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
     answer.split_off(end + 4)
+}
+
+/// `framed` writes the link's answer as it stands on the wire.
+pub fn framed(status: &str, kind: &str, body: &str) -> String {
+    let length = body.len();
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nContent-Type: {kind}\r\nConnection: close\r\n\r\n{body}"
+    )
+}
+
+/// `pinned` writes the stream whose events hold these lines of data.
+pub fn pinned(data: &str) -> String {
+    let event = |data: &str| {
+        let name = data.split('"').nth(3).expect("the event's type");
+        format!("event: {name}\ndata: {data}\n\n")
+    };
+    data.lines().map(event).collect()
+}
+
+/// A client of the provider's event stream: `take` folds its bytes as they come, in parts of any length.
+#[derive(Default)]
+struct Fold {
+    rest: Vec<u8>,
+    message: Value,
+    phase: Phase,
+    input: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Phase {
+    #[default]
+    Unstarted,
+    Between,
+    InBlock,
+    Ending,
+    Stopped,
+}
+
+fn merge(held: &mut Value, given: &Value) {
+    let given = given.as_object().expect("an object").clone();
+    held.as_object_mut().expect("an object").extend(given);
+}
+
+impl Fold {
+    fn take(mut self, part: &[u8]) -> Self {
+        self.rest.extend(part);
+        while let Some(end) = self.rest.windows(2).position(|pair| pair == b"\n\n") {
+            let event = String::from_utf8(self.rest.drain(..end + 2).collect()).expect("UTF-8");
+            let event = event.rsplit("\r\n\r\n").next().expect("an event");
+            let (name, data) = event.split_once("\ndata: ").expect("a line of data");
+            let data: Value = serde_json::from_str(data).expect("the data is JSON");
+            assert_eq!(name, format!("event: {}", text(&data["type"])));
+            self.event(&data);
+        }
+        self
+    }
+
+    fn ended(self) -> Value {
+        let whole = self.phase == Phase::Stopped && self.rest.is_empty();
+        assert!(whole, "a stream cut short");
+        self.message
+    }
+
+    fn event(&mut self, event: &Value) {
+        let (kind, delta) = (text(&event["type"]), &event["delta"]);
+        self.phase = match (self.phase, &*kind) {
+            (Phase::Unstarted, "message_start") => Phase::Between,
+            (Phase::Between, "content_block_start") => Phase::InBlock,
+            (Phase::InBlock, "content_block_delta") => Phase::InBlock,
+            (Phase::InBlock, "content_block_stop") => Phase::Between,
+            (Phase::Between, "message_delta") => Phase::Ending,
+            (Phase::Ending, "message_stop") => Phase::Stopped,
+            (phase, _) => panic!("out of order, {phase:?}: {event}"),
+        };
+        match &*kind {
+            "message_start" => return self.message = event["message"].clone(),
+            "message_delta" => {
+                merge(&mut self.message, delta);
+                return merge(&mut self.message["usage"], &event["usage"]);
+            }
+            "message_stop" => return,
+            _ => {}
+        }
+        let content = self.message["content"].as_array_mut().expect("a list");
+        if kind == "content_block_start" {
+            content.push(event["content_block"].clone());
+        }
+        let at = content.len() - 1;
+        assert!(event["index"] == at, "another index: {event}");
+        let block = &mut content[at];
+        match (&*kind, delta["type"].as_str()) {
+            ("content_block_start", None) => {}
+            ("content_block_delta", Some("input_json_delta")) => {
+                *self.input.get_or_insert_default() += &text(&delta["partial_json"]);
+            }
+            (
+                "content_block_delta",
+                Some(said @ ("text_delta" | "thinking_delta" | "signature_delta")),
+            ) => {
+                let name = said.strip_suffix("_delta").expect("a delta");
+                let late = name == "thinking" && block["signature"] != "";
+                assert!(!late, "thinking behind its signature: {event}");
+                block[name] = (text(&block[name]) + &text(&delta[name])).into();
+            }
+            ("content_block_stop", None) => {
+                if let Some(input) = self.input.take() {
+                    block["input"] = serde_json::from_str(&input).expect("the input is JSON");
+                }
+            }
+            _ => panic!("an unknown event: {event}"),
+        }
+    }
+}
+
+/// `folded` gives the message of a whole stream.
+pub fn folded(stream: &str) -> Value {
+    Fold::default().take(stream.as_bytes()).ended()
+}
+
+/// `turn` folds the answer, gives each of its calls the call's own `path` as the result and asks again.
+fn turn(body: &str, answer: &str, reversed: bool) {
+    let (mut stream, mut fold) = (asked_of(body), Fold::default());
+    let (mut received, mut part) = (Vec::new(), [0; 64]);
+    while let count @ 1.. = stream.read(&mut part).expect("a part of the stream") {
+        received.extend(&part[..count]);
+        fold = fold.take(&part[..count]);
+    }
+    let whole = std::str::from_utf8(&received).expect("UTF-8");
+    let (_, sent) = whole.split_once("\r\n\r\n").expect("a head");
+    assert_eq!(whole, framed("200 OK", "text/event-stream", sent));
+    let message: Value = serde_json::from_str(answer).expect("the answer is JSON");
+    let folded = fold.ended();
+    assert_eq!(folded, message);
+    for at in 0..=received.len() {
+        let fold = Fold::default().take(&received[..at]).take(&received[at..]);
+        assert_eq!(fold.ended(), message, "parted at {at}");
+    }
+    let content = &folded["content"];
+    let mut results = Vec::new();
+    for call in content.as_array().expect("a list") {
+        if call["type"] == "tool_use" {
+            let (id, path) = (&call["id"], &call["input"]["path"]);
+            results.push(json!({"type": "tool_result", "tool_use_id": id, "content": path}));
+        }
+    }
+    if reversed {
+        results.reverse();
+    }
+    let asked = json!({"role": "assistant", "content": content});
+    let turns = [asked, json!({"role": "user", "content": results})];
+    answered(asked_of(
+        &json!({"stream": true, "messages": turns}).to_string(),
+    ));
 }
 
 /// `/proc/<pid>/stat` records the parent's id in field 4 and the start time of `pid` in field 22.
