@@ -19,7 +19,7 @@ use tod_core::records::{
 };
 use tod_destination_file::{FileDestination, OpenError};
 use tod_intake_spool::IntakeSpool;
-use tod_store_sqlite::{HostClock, SqliteStore};
+use tod_store_sqlite::{HostClock, Sole, Store};
 
 use super::Stops;
 use super::health::{Reason, Refusal, refused, refused_at};
@@ -121,7 +121,7 @@ pub(super) fn check_cursor(spool: &Path, cursor: Position, last: Position) -> Re
 }
 
 pub struct Opened {
-    pub records: Arc<SqliteStore>,
+    pub records: Arc<Store<Sole>>,
     pub blobs: Arc<FsBlobStore>,
     pub spool: Arc<IntakeSpool>,
     pub sink: Arc<FileDestination>,
@@ -144,7 +144,7 @@ type Repair = fn(&Path) -> Result<(), OpenError>;
 
 #[derive(Clone, Copy)]
 pub struct Handles<'a> {
-    pub records: &'a SqliteStore,
+    pub records: &'a Store<Sole>,
     pub blobs: &'a FsBlobStore,
     pub spool: &'a IntakeSpool,
 }
@@ -724,7 +724,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        use super::{HostFns, RECORDS, SPOOL, SqliteStore, judge_with};
+        use super::{HostFns, RECORDS, SPOOL, judge_with};
         use crate::load;
         use rusqlite::{Connection, config::DbConfig};
 
@@ -754,15 +754,12 @@ mod tests {
             stores::lock(&data).expect("the lease"),
             HostFns::system(),
             |data, clock| {
-                let stores::Stores { records, blobs } = stores::open_on(data, clock.clone())?;
-                drop(records);
-                let mut db =
-                    Connection::open(data.join(RECORDS).join(tod_store_sqlite::FILE_NAME)).unwrap();
+                let stores::Stores { records, blobs } = stores::open_on(data, clock)?;
                 let armed = Arc::new(AtomicBool::new(false));
                 let interrupt = armed.clone();
-                db.progress_handler(1, Some(move || interrupt.swap(false, Ordering::Relaxed)))
-                    .unwrap();
-                let records = SqliteStore::from_connection(db, clock).unwrap();
+                let handler = move || interrupt.swap(false, Ordering::Relaxed);
+                let set = records.with_connection(|db| db.progress_handler(1, Some(handler)));
+                set.unwrap();
                 armed.store(true, Ordering::Relaxed);
                 assert!(load::cursor(&records).is_err());
                 assert!(records.fault().is_none());
@@ -795,7 +792,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicI64, Ordering};
 
-        use super::{HostFns, Key, RECORDS, RecordStore, SPOOL, SqliteStore, judge_with};
+        use super::{HostFns, Key, RECORDS, RecordStore, SPOOL, judge_with};
         use crate::load;
         use rusqlite::{Connection, config::DbConfig};
 
@@ -830,15 +827,12 @@ mod tests {
             stores::lock(&data).expect("the lease"),
             HostFns::system(),
             |data, clock| {
-                let stores::Stores { records, blobs } = stores::open_on(data, clock.clone())?;
-                drop(records);
-                let mut db =
-                    Connection::open(data.join(RECORDS).join(tod_store_sqlite::FILE_NAME)).unwrap();
+                let stores::Stores { records, blobs } = stores::open_on(data, clock)?;
                 let left = Arc::new(AtomicI64::new(OFF));
                 let steps = left.clone();
-                db.progress_handler(1, Some(move || steps.fetch_sub(1, Ordering::Relaxed) == 0))
-                    .unwrap();
-                let records = SqliteStore::from_connection(db, clock).unwrap();
+                let handler = move || steps.fetch_sub(1, Ordering::Relaxed) == 0;
+                let set = records.with_connection(|db| db.progress_handler(1, Some(handler)));
+                set.unwrap();
                 let cursor = load::cursor(&records).expect("the cursor");
                 let scope = Key::Scope(cursor.scope);
                 assert!(matches!(records.get(&scope), Ok(Some(_))), "the scope");
@@ -879,7 +873,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicI64, Ordering};
 
-        use super::{HostFns, Key, RECORDS, RecordStore, SPOOL, Source, SqliteStore, judge_with};
+        use super::{HostFns, Key, RECORDS, RecordStore, SPOOL, Sole, Source, Store, judge_with};
         use crate::load;
         use rusqlite::{Connection, config::DbConfig};
 
@@ -914,19 +908,16 @@ mod tests {
             stores::lock(&data).expect("the lease"),
             HostFns::system(),
             |data, clock| {
-                let stores::Stores { records, blobs } = stores::open_on(data, clock.clone())?;
-                drop(records);
-                let mut db =
-                    Connection::open(data.join(RECORDS).join(tod_store_sqlite::FILE_NAME)).unwrap();
+                let stores::Stores { records, blobs } = stores::open_on(data, clock)?;
                 let left = Arc::new(AtomicI64::new(OFF));
                 let steps = left.clone();
-                db.progress_handler(1, Some(move || steps.fetch_sub(1, Ordering::Relaxed) == 0))
-                    .unwrap();
-                let records = SqliteStore::from_connection(db, clock).unwrap();
+                let handler = move || steps.fetch_sub(1, Ordering::Relaxed) == 0;
+                let set = records.with_connection(|db| db.progress_handler(1, Some(handler)));
+                set.unwrap();
                 let held = load::cursor(&records).expect("the cursor");
                 let scope = Key::Scope(held.scope);
                 let triage = Key::SourceCursor(Source::Triage.id());
-                let intake = |records: &SqliteStore| {
+                let intake = |records: &Store<Sole>| {
                     assert!(load::cursor(records).is_ok(), "the cursor of intake");
                     assert!(matches!(records.get(&scope), Ok(Some(_))), "its scope");
                 };
@@ -972,10 +963,10 @@ mod tests {
         clock: super::HostClock,
         key: fn(&super::SourceCursor) -> super::Key,
     ) -> Result<stores::Stores, stores::Error> {
-        use super::{RECORDS, RecordStore, SqliteStore};
+        use super::{RECORDS, RecordStore};
         use rusqlite::Connection;
 
-        let stores::Stores { records, blobs } = stores::open_on(data, clock.clone())?;
+        let stores::Stores { records, .. } = stores::open_on(data, clock.clone())?;
         let key = key(&crate::load::cursor(&records).expect("the cursor"));
         drop(records);
         let main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
@@ -984,10 +975,9 @@ mod tests {
         let gone = db.execute(sql, rusqlite::params![key.kind().code(), key.to_bytes()]);
         assert_eq!(gone.expect("the delete"), 1, "the row under the key");
         drop(db);
-        let db = Connection::open(&main).unwrap();
-        let records = SqliteStore::from_connection(db, clock).unwrap();
-        assert!(matches!(records.get(&key), Ok(None)), "no record");
-        Ok(stores::Stores { records, blobs })
+        let stores = stores::open_on(data, clock)?;
+        assert!(matches!(stores.records.get(&key), Ok(None)), "no record");
+        Ok(stores)
     }
 
     #[cfg(feature = "host-os")]

@@ -1258,7 +1258,6 @@ mod ld_5_concurrent_ends_300_runs {
     #[test]
     fn the_traced_load_counts_its_source_once() {
         use rusqlite::trace::{TraceEvent, TraceEventCodes};
-        use tod_store_sqlite::{FILE_NAME, SqliteStore};
 
         let case = Fixture::new("load-traced");
         let ticking = store_clock(|reads| START + 1_000 + reads);
@@ -1272,15 +1271,13 @@ mod ld_5_concurrent_ends_300_runs {
                 texts.push(statement.sql().into_owned());
             }
         };
-        let file = case.layout().data().join(RECORDS).join(FILE_NAME);
-        let mut connection = rusqlite::Connection::open(file).expect("open the store file");
-        connection
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record))
-            .expect("install the trace");
-        let traced = SqliteStore::from_connection(connection, ticking.clone());
+        let traced = TraceEventCodes::SQLITE_TRACE_STMT;
+        let set = opened
+            .records
+            .with_connection(|engine| engine.trace_v2(traced, Some(record)));
+        set.expect("install the trace");
         let fixed = Fixed::default();
-        let mut ports = host_ports(&opened, &fixed);
-        ports.record_store = Arc::new(traced.expect("adopt the connection"));
+        let ports = host_ports(&opened, &fixed);
         let figures = load::drive(&opened, ports, fixed.runner.clone());
         drop(opened);
         assert!(

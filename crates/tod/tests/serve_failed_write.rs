@@ -24,7 +24,7 @@ use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::records::{DeliveryKey, EventKind, Key, MAX_BODY_LEN, Position, TaskState};
 use tod_intake_spool::IntakeSpool;
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{Sole, Store};
 
 use support::{Case, LINE, Ran, START, StoreClock};
 
@@ -39,7 +39,7 @@ const DISK_KIB: u64 = 4096;
 
 #[derive(Clone)]
 struct Reads {
-    records: Arc<SqliteStore>,
+    records: Arc<Store<Sole>>,
     blobs: Arc<FsBlobStore>,
     spool: Arc<IntakeSpool>,
 }

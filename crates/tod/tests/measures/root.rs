@@ -190,7 +190,10 @@ impl Root {
     }
 
     pub fn put(&self, record: Record) {
-        let records = self.stores().records;
+        Self::put_in(&self.stores().records, record);
+    }
+
+    pub fn put_in(records: &dyn RecordStore, record: Record) {
         let row = records.get(&record.key()).expect("a read");
         let expect = row.map_or(Expect::Absent, |row| Expect::Version(row.version()));
         let planted = Transaction::new().put(record, expect);

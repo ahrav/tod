@@ -857,6 +857,29 @@ mod dr_4_one_line_and_status {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_run_whose_last_state_is_unread_behind_a_seen_kill_names_it_on_the_error_writer() {
+        const FILL: &str = "TOD_DRILL_FILL";
+        const BUDGET: i64 = 8 << 20;
+        if let Ok(named) = std::env::var(FILL) {
+            let (_, store) = named.split_once(' ').expect("a parent and a store");
+            let parent = std::os::unix::process::parent_id();
+            assert_eq!(named, format!("{parent} {store}"), "this child's parent");
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+            let store = rusqlite::Connection::open_with_flags(store, flags);
+            let store = store.expect("the killed holder's store");
+            let size = "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()";
+            let size = || store.query_row(size, [], |row| row.get::<_, i64>(0));
+            let row = "INSERT INTO record (kind, key, version, body) SELECT 200, \
+                       CAST(printf('%016d', max(rowid)) AS BLOB), 1, zeroblob(4000) FROM record";
+            while size().expect("the file's size") < BUDGET {
+                assert_eq!(store.execute(row, []), Ok(1));
+            }
+            assert_eq!(
+                size(),
+                Ok(BUDGET),
+                "the first read passes and a commit more does not"
+            );
+            return;
+        }
         let case = Case::new("drill-unread-run");
         let parent = dir(&case, "runs", 0o700);
         let data = case.layout().data().to_path_buf();
@@ -870,13 +893,15 @@ mod dr_4_one_line_and_status {
                 "'{holder}' \"$@\" < /dev/null > \"$0.report\"\n",
                 "[ $? -eq 3 ] || exit 1\n",
                 "store=\"$2/{store}\"\n",
-                "truncate -s $(({budget} - $(stat -c %s \"$store-wal\"))) \"$store\" || exit 1\n",
+                "{fill}=\"$$ $store\" '{image}' --exact '{test}' > \"$0.filled\" || exit 1\n",
                 "cat \"$0.report\"\n",
                 "read end\n",
             ),
             holder = holder().display(),
             store = store.display(),
-            budget = 8 << 20,
+            fill = FILL,
+            image = std::env::current_exe().expect("the test binary").display(),
+            test = std::thread::current().name().expect("the case's name"),
         );
         fs::write(&planted, lines).expect("a planted holder");
         fs::set_permissions(&planted, Permissions::from_mode(0o700)).expect("the mode is set");
@@ -1222,6 +1247,73 @@ mod dr_7_kill_after_accept_one_write {
         case.finish();
     }
 
+    /// Plays the kill behind a planted holder that runs `act` with `$store` as the world's record store, reports and waits.
+    /// The path is that of the run's data directory.
+    fn played_behind(case: &Case, act: &str) -> (drill::world::Played, PathBuf) {
+        let data = case.layout().data().to_path_buf();
+        let data = data.strip_prefix(case.root()).expect("the data directory");
+        let (runs, planted) = (dir(case, "runs", 0o700), case.root().join("holder"));
+        let (named, report) = (data.display(), kill::REPORT.trim_end());
+        let act = format!("store=\"$2/{named}/records/store.db\"\n{act}\n");
+        let lines = format!("#!/bin/sh\n{act}echo {report}\nread end\n");
+        fs::write(&planted, lines).expect("a planted holder");
+        fs::set_permissions(&planted, Permissions::from_mode(0o700)).expect("the mode is set");
+        let (drill, recovery) = (Drill::KillAfterAccept, Recovery::Played);
+        let played = drill::world::play(drill, 0, &runs, recovery, &planted);
+        let run = &support::listing(&runs)[0].0;
+        (played.expect("the world builds"), runs.join(run).join(data))
+    }
+
+    /// The holder leaves the log of a later life, of more pages, beside the world's record store.
+    #[test]
+    fn a_log_of_another_life_behind_the_holder_ends_the_drill_with_both_files_as_laid() {
+        let (case, later) = (Case::new("drill-pair"), Case::new("drill-pair-later"));
+        let clock = support::StoreClock::at(drill::world::START.as_millis());
+        drop(support::service_root(&later, &clock));
+        let main = later.layout().data().join("records/store.db");
+        let engine = rusqlite::Connection::open(&main).expect("the later life");
+        let row =
+            "INSERT INTO record (kind, key, version, body) VALUES (200, ?1, 1, zeroblob(4000))";
+        for key in 0..8 {
+            assert_eq!(engine.execute(row, [[key]]), Ok(1));
+        }
+        let last = "PRAGMA wal_checkpoint(TRUNCATE); UPDATE meta SET clock_mark = clock_mark + 1";
+        engine.execute_batch(last).expect("a pass and a commit");
+        let other = case.root().join("other");
+        fs::copy(tod::stores::beside(&main, "-wal"), &other).expect("the later log");
+        let act = "cp \"$store\" \"$0.main\"\ncp \"${0%holder}other\" \"$store-wal\"";
+        let (played, data) = played_behind(&case, act);
+        assert!(played.facts.missed && played.seen.reported);
+        let (left, held) = (
+            data.join("records/store.db"),
+            case.root().join("holder.main"),
+        );
+        let read = |path: &Path| fs::read(path).expect("a file");
+        assert!(read(&left) == read(&held), "the main file");
+        let log = tod::stores::beside(&left, "-wal");
+        assert!(read(&log) == read(&other), "the log");
+        drop((engine, played));
+        later.finish();
+        case.finish();
+    }
+
+    /// Behind such a holder the world finds no store that it can open.
+    #[test]
+    fn a_killed_holder_is_read_where_the_world_s_store_does_not_open_behind_it() {
+        for act in [": > \"$store\"", "truncate -s 8388609 \"$store\""] {
+            let case = Case::new("drill-kill-no-store");
+            let (played, data) = played_behind(&case, act);
+            assert!(played.facts.missed && played.facts.unseen, "{act}");
+            let seen = (played.seen.reported, played.seen.signal);
+            assert_eq!(seen, (true, Some(kill::SIGKILL)), "{act}");
+            assert!(played.world.snapshot().is_err(), "{act}: no store");
+            assert!(tod::stores::lock(&data).is_err(), "{act}: the lease");
+            drop(played);
+            assert!(tod::stores::lock(&data).is_ok(), "{act}: the world's end");
+            case.finish();
+        }
+    }
+
     /// Closing `writer` lets `rest.read_to_string` reach EOF after draining the remaining bytes.
     #[test]
     fn a_byte_on_the_holders_pipe_ends_its_wait_as_the_end_of_the_stream_does() {
@@ -1233,7 +1325,7 @@ mod dr_7_kill_after_accept_one_write {
         for (sent, left) in [("", ""), ("xy", "y")] {
             let left_alone = Recovery::Left;
             let played = drill::world::play(Drill::KillAfterAccept, 0, &runs, left_alone, &absent);
-            let played = played.expect("the world builds");
+            let mut played = played.expect("the world builds");
             let made = support::listing(&runs);
             let [(run, _)] = &made[..] else {
                 panic!("{sent:?}: one run directory: {made:?}");
@@ -1249,7 +1341,10 @@ mod dr_7_kill_after_accept_one_write {
                 .args([at.as_str(), "0"])
                 .env("TMPDIR", &tmp)
                 .stdin(reader);
-            let output = command.output().expect("the binary runs");
+            let output = played.world.apart(|_| command.output());
+            let output = output
+                .expect("the world opens again")
+                .expect("the binary runs");
             drop(command);
             assert_eq!(output.status.code(), Some(3), "{sent:?}: {output:?}");
             assert_eq!(output.stdout, kill::REPORT.as_bytes(), "{sent:?}");
@@ -1693,6 +1788,17 @@ mod dr_1_the_hidden_word {
         let log = records.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
         let aside = elsewhere.root().join("log-aside");
         fs::rename(&log, &aside).expect("the log is moved aside");
+        let main = fs::metadata(records.join(tod_store_sqlite::FILE_NAME)).expect("the store");
+        let (own, other) = (format!("{} {}", main.dev(), main.ino()), "1 1".to_owned());
+        for name in [String::new(), other, format!("{own}0"), own.repeat(1_000)] {
+            fs::write(&marker, name).expect("a marker");
+            refused(live.root(), &tmp, &cwd);
+        }
+        fs::write(&marker, own).expect("the store's own marker");
+        let passed = passing.output().expect("the binary runs");
+        let read = (passed.status.code(), passed.stdout, passed.stderr);
+        let silent = (Some(1), Vec::new(), Vec::new());
+        assert_eq!(read, silent, "the layout passes with no log");
         std::os::unix::fs::symlink(&aside, &log).expect("a link named as the log");
         let before = tree(live.root());
         unopened(live.root(), &end, || refused(live.root(), &tmp, &cwd));

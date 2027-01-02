@@ -21,7 +21,7 @@ use tod_core::records::{
     Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{Sole, Store};
 
 use crate::configured::{self, CAP};
 use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
@@ -61,7 +61,7 @@ fn both() -> String {
     format!("{A} {B}")
 }
 
-fn opened(case: &Case) -> SqliteStore {
+fn opened(case: &Case) -> Store<Sole> {
     support::open_records(&case.layout(), &StoreClock::at(START))
 }
 
@@ -200,10 +200,9 @@ fn unsettled(layout: &Layout) -> Stops {
 }
 
 fn orphaned(layout: &Layout) -> Option<rusqlite::Connection> {
-    let records = support::open_records(layout, &StoreClock::at(START));
-    let (_, mut scope) = configured::registered(&records, &label(ALPHA));
-    scope.parent = Some(configured::registered(&records, "intake").1.id);
-    put(&records, Record::Scope(scope));
+    configured::moved(layout, &label(ALPHA), |scope, records| {
+        scope.parent = Some(configured::registered(records, "intake").1.id);
+    });
     None
 }
 
@@ -468,7 +467,7 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
     standing.finish();
 }
 
-fn put(records: &SqliteStore, record: Record) {
+fn put(records: &Store<Sole>, record: Record) {
     let row = records.get(&record.key()).expect("a read");
     let expect = row.map_or(Expect::Absent, |row| Expect::Version(row.version()));
     let planted = Transaction::new().put(record, expect);

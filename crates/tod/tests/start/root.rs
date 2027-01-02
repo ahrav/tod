@@ -17,7 +17,7 @@ use tod_core::records::{
 };
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::PassKind;
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{Sole, Store};
 
 use crate::configured::{self, CAP, Door, Phase};
 use crate::support::{self, Case, LINE, Log, START, Seen, StandIn, StoreClock};
@@ -51,7 +51,7 @@ fn unconfigured(case: &Case) {
     assert_eq!(status, 0, "an unconfigured start serves");
 }
 
-fn opened(case: &Case) -> SqliteStore {
+fn opened(case: &Case) -> Store<Sole> {
     support::open_records(&case.layout(), &StoreClock::at(START))
 }
 
@@ -84,7 +84,7 @@ fn a_first_configured_start_registers_both_pairs_in_the_staged_store() {
         Stop::Registered => {
             let records = staging.lock().expect("the path").join("records");
             let clock = StoreClock::at(START).host();
-            both(&SqliteStore::open(&records, clock).expect("a second handle"));
+            both(&Store::<Sole>::open_held(&records, clock).expect("a second handle"));
             *reads.lock().expect("the count") += 1;
         }
         _ => {}
@@ -354,7 +354,7 @@ fn replanted(case: &Case, source: &str, change: impl FnOnce(&mut Scope)) {
     replanted_in(&opened(case), source, change);
 }
 
-fn replanted_in(records: &SqliteStore, source: &str, change: impl FnOnce(&mut Scope)) {
+fn replanted_in(records: &Store<Sole>, source: &str, change: impl FnOnce(&mut Scope)) {
     let (_, scope) = configured::registered(records, source);
     let row = records.get(&Key::Scope(scope.id)).expect("a read");
     let version = Expect::Version(row.expect("the scope").version());

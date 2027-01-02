@@ -1257,9 +1257,9 @@ mod acceptance {
 
                 use tod::stores;
                 use tod_blob_fs::{Durability, FsBlobStore};
-                use tod_store_sqlite::SqliteStore;
+                use tod_store_sqlite::{Sole, Store};
 
-                type Pair = (Arc<SqliteStore>, Arc<FsBlobStore>);
+                type Pair = (Arc<Store<Sole>>, Arc<FsBlobStore>);
 
                 fn last_references((records, blobs): Pair) -> Pair {
                     assert_eq!(
@@ -1379,11 +1379,11 @@ mod acceptance {
             use tod_core::ports::record_store::{Record, RecordKind};
             use tod_core::ports::wiring::{InMemoryPorts, Ports};
             use tod_core::records::{Cause, TraceEntry, decode};
-            use tod_store_sqlite::{FILE_NAME, SqliteStore};
+            use tod_store_sqlite::{FILE_NAME, Sole, Store};
 
             use super::prompt_rebuilt_exactly::{context, scenario, seed};
 
-            type Pair = (Arc<SqliteStore>, Arc<FsBlobStore>);
+            type Pair = (Arc<Store<Sole>>, Arc<FsBlobStore>);
             type Row = (u8, Vec<u8>, Vec<u8>);
             /// `Made` stores `(device, inode)` pairs for the record store file first and its directory second.
             type Made = [(u64, u64); 2];

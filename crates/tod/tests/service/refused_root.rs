@@ -15,7 +15,7 @@ use tod_core::records::{
     CompartmentId, ContentHash, Key, Position, ScopeId, SourceCursor, SourceId, Timestamp,
 };
 use tod_intake_spool::{IntakeSpool, LOCK_FILE};
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{Sole, Store};
 
 use super::kept_files::{
     Laid, age, close_keeping, files, is_aged, killed_at_its_first_wait, lay, run_keeping, word,
@@ -103,7 +103,7 @@ fn k2_a_changed_header_of_the_spool_s_log_is_refused_and_keeps_the_record_store_
     }
 }
 
-fn records(case: &Case) -> SqliteStore {
+fn records(case: &Case) -> Store<Sole> {
     support::open_records(&case.layout(), &StoreClock::at(START))
 }
 

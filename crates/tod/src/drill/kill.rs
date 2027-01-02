@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -151,7 +152,7 @@ pub(super) fn script(
     let task = bound?.ok_or(Missed)?;
     world.mark()?;
     let at = Clock::now(&*world.clock);
-    (seen.reported, seen.signal) = killed(run.holder, world.root(), at, run.seed);
+    world.apart(|root| (seen.reported, seen.signal) = killed(run.holder, root, at, run.seed))?;
     recover(world, judge, schedule, run, &Cut { task, at }, facts, seen)
 }
 
@@ -345,7 +346,7 @@ fn opened(
     let uid = stores::run_user().map_err(failed)?;
     let root = stores::resolve(dir).map_err(failed)?;
     let layout = Layout::new(&root).map_err(failed)?;
-    if !confined(&root, &layout, uid) || budgeted(layout.data()).is_err() {
+    if !confined(&root, &layout, uid) || budgeted(layout.data(), false).is_err() {
         return Err(Held::Usage);
     }
     let entropy = Arc::new(InMemoryEntropy::new(seed));
@@ -374,6 +375,12 @@ fn opened(
     Ok((Kernel::new(ports, worker), task))
 }
 
+/// `World::mark` writes this name of the record store's file into the marker.
+pub(super) fn identity(data: &Path) -> io::Result<String> {
+    let main = fs::symlink_metadata(data.join(RECORDS).join(tod_store_sqlite::FILE_NAME))?;
+    Ok(format!("{} {}", main.dev(), main.ino()))
+}
+
 fn confined(dir: &Path, layout: &Layout, uid: u32) -> bool {
     let data = layout.data();
     let (records, sink) = (data.join(RECORDS), data.join(SINK));
@@ -382,13 +389,21 @@ fn confined(dir: &Path, layout: &Layout, uid: u32) -> bool {
         (dir.join(MARKER), false),
         (data.to_path_buf(), true),
         (records.join(tod_store_sqlite::FILE_NAME), false),
-        (log, false),
         (records, true),
         (data.join(BLOBS), true),
         (sink.clone(), false),
     ];
     let private = |(path, dir): &(PathBuf, bool)| setup::private(path, *dir, uid);
-    parts.iter().all(private) && stores::refused(&sink, dir, uid).is_none()
+    let named = |main: String| {
+        let (marker, mut held) = (fs::File::open(dir.join(MARKER))?, Vec::new());
+        let read = marker.take(64).read_to_end(&mut held);
+        read.map(|_| held == main.as_bytes())
+    };
+    let logged = || match stores::stands(&log) {
+        Ok(false) => identity(data).and_then(named).unwrap_or(false),
+        stands => stands.is_ok() && private(&(log, false)),
+    };
+    parts.iter().all(private) && stores::refused(&sink, dir, uid).is_none() && logged()
 }
 
 fn one_task(records: &dyn RecordStore) -> Result<TaskId, Held> {
@@ -577,6 +592,22 @@ mod tests {
             "the same world with silent reads"
         );
         removed(case, world);
+    }
+
+    /// The name that the marker holds is another for another main file.
+    #[test]
+    fn each_main_file_has_a_name_of_its_own_for_the_marker() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let case = Scratch::fresh(binary.parent().unwrap(), "drill-names").expect("a case");
+        let (dir, aside) = (case.path().join("records"), case.path().join("aside"));
+        let main = dir.join("store.db");
+        std::fs::create_dir(&dir).expect("the store's directory");
+        let named = || std::fs::write(&main, []).and_then(|()| super::identity(case.path()));
+        let first = named().expect("a name");
+        std::fs::rename(&main, &aside).expect("the first file goes");
+        assert_ne!(named().expect("a name"), first);
+        let dirs = [dir, case.path().to_path_buf()];
+        case.remove(&[main, aside], &dirs).expect("the case ends");
     }
 
     #[test]

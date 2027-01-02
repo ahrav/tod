@@ -430,7 +430,7 @@ pub fn bundle(draws: &mut Draws, key: &str) -> Arrival {
     bundle.arrival().expect("a bundle's arrival")
 }
 
-pub fn register(records: &SqliteStore, source: &SourceId, draw: u128) -> CompartmentId {
+pub fn register(records: &dyn RecordStore, source: &SourceId, draw: u128) -> CompartmentId {
     let now = records.now().expect("the store's time");
     let scope = ScopeId::mint(now, draw).expect("a scope id");
     let compartment = CompartmentId::of(scope);

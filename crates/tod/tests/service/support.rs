@@ -20,6 +20,7 @@ use tod::serve::run::{Board, Faults, Stepped, Stepper, StopAsked, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::{Host, References, Stops};
 use tod::stores;
+use tod_blob_fs::FsBlobStore;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
@@ -28,7 +29,7 @@ use tod_core::records::{
     ContentHash, DeliveryId, DeliveryKey, Event, EventKind, EventStatus, SourceId, Task, TaskState,
 };
 use tod_intake_spool::IntakeSpool;
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{Sole, Store};
 
 #[path = "case.rs"]
 mod case;
@@ -195,10 +196,59 @@ pub fn append(layout: &Layout, ids: &[&str]) {
     }
 }
 
-pub fn open_records(layout: &Layout, clock: &StoreClock) -> SqliteStore {
+pub fn open_records(layout: &Layout, clock: &StoreClock) -> Store<Sole> {
     stores::open_on(layout.data(), clock.host())
         .expect("the stores open")
         .records
+}
+
+/// A handle on a copy of the record store's file and log, which a process beside the live owner can read.
+pub struct Image(Option<Store<Sole>>, Option<case::Case>);
+
+impl std::ops::Deref for Image {
+    type Target = Store<Sole>;
+
+    fn deref(&self) -> &Store<Sole> {
+        self.0.as_ref().expect("the copy opened")
+    }
+}
+
+impl Image {
+    /// The frames that the engine admits of the copied log.
+    pub fn admitted(&self) -> i64 {
+        let case = self.1.as_ref().expect("the copy's directory");
+        let main = case.root().join(tod_store_sqlite::FILE_NAME);
+        let engine = rusqlite::Connection::open(main).expect("a connection to the copy");
+        let count = "PRAGMA wal_checkpoint(NOOP)";
+        let count = engine.query_row(count, [], |row| row.get(1));
+        count.expect("the engine's count")
+    }
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        self.0 = None;
+        self.1.take().expect("the copy's directory").finish();
+    }
+}
+
+pub fn image(layout: &Layout, clock: &StoreClock) -> Image {
+    let case = case::Case::new("image");
+    let main = layout
+        .data()
+        .join(stores::RECORDS)
+        .join(tod_store_sqlite::FILE_NAME);
+    for file in [stores::beside(&main, ""), stores::beside(&main, "-wal")] {
+        if file.exists() {
+            let ran = Command::new("/bin/cp")
+                .arg("-p")
+                .arg(&file)
+                .arg(case.root())
+                .status();
+            assert!(ran.expect("cp starts").success(), "{}", file.display());
+        }
+    }
+    Image(Store::open_held(case.root(), clock.host()).ok(), Some(case))
 }
 
 pub fn rows(records: &dyn RecordStore, kind: RecordKind) -> Vec<Record> {
@@ -262,9 +312,10 @@ pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
 }
 
 pub fn delivered_arrivals(layout: &Layout, clock: &StoreClock, arrivals: &[Arrival]) -> Vec<Event> {
-    let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
-    ended(&opened.records, arrivals.len());
-    let (events, tasks) = (events(&opened.records), tasks(&opened.records));
+    let records = image(layout, clock);
+    let blobs = FsBlobStore::open(&layout.data().join(stores::BLOBS)).expect("the blobs open");
+    ended(&*records, arrivals.len());
+    let (events, tasks) = (events(&*records), tasks(&*records));
     for expected in arrivals {
         let id = expected.key().as_str();
         let key = expected.key().clone();
@@ -284,7 +335,7 @@ pub fn delivered_arrivals(layout: &Layout, clock: &StoreClock, arrivals: &[Arriv
         let task = event.task.expect("a bound event");
         let bound: Vec<&Task> = tasks.iter().filter(|done| done.id == task).collect();
         assert_eq!(bound.len(), 1, "{id}: the event's own task: {tasks:?}");
-        let stored = opened.blobs.get(event.compartment, &event.payload_hash);
+        let stored = blobs.get(event.compartment, &event.payload_hash);
         assert_eq!(
             stored.expect("a read").as_deref(),
             Some(expected.payload()),

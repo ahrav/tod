@@ -137,13 +137,14 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
     assert_eq!(bytes(), torn, "the status word cuts nothing");
 
     let keys = support::keys();
-    let stand_in = support::StandIn::serving(&keys);
+    let mut stand_in = support::StandIn::serving(&keys);
     let client = support::client(&keys, true);
     let up = Up::start(case.root(), "up", &stand_in);
-    let reports = || support::document(&up.exchange(&client, &get("/v1/reports")));
+    let reports = |up: &Up| support::document(&up.exchange(&client, &get("/v1/reports")));
     let line = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).expect("a line");
     assert_eq!(bytes(), first, "the start cuts the torn line alone");
-    assert_eq!(reports()["reports"], serde_json::json!([line(first)]));
+    assert_eq!(reports(&up)["reports"], serde_json::json!([line(first)]));
+    assert_eq!(up.finish().status.code(), Some(0));
 
     let clock = StoreClock::at(START + LEASE_TERM_MS + 1);
     let ports = support::operator_ports(&layout, &clock);
@@ -163,8 +164,10 @@ fn a_start_behind_a_kill_inside_the_append_serves_the_sink_and_the_operation_is_
     let second = whole.strip_prefix(first).expect("the first line stays");
     assert!(second.starts_with(tail), "the torn line, whole");
     let listed = serde_json::json!([line(first), line(second)]);
-    assert_eq!(reports()["reports"], listed, "one line under the key");
     drop((successor, records));
+    stand_in.serve(&keys);
+    let up = Up::start(case.root(), "up", &stand_in);
+    assert_eq!(reports(&up)["reports"], listed, "one line under the key");
     assert_eq!(up.finish().status.code(), Some(0));
     case.finish();
 }

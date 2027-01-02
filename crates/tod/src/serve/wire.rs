@@ -34,7 +34,7 @@ use tod_listener_https::{Bound, Gate, Listener, ListenerError};
 #[cfg(feature = "listener-https")]
 use tod_reference_reader::{Fault, Kind, Reader};
 #[cfg(feature = "listener-https")]
-use tod_store_sqlite::{HostClock, SqliteStore};
+use tod_store_sqlite::{HostClock, Sole, Store};
 
 use super::peer;
 use super::projects;
@@ -361,7 +361,7 @@ fn open(
 }
 
 #[cfg(feature = "listener-https")]
-fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
+fn capped(layout: &Layout, records: &Store<Sole>) -> Result<(), Refusal> {
     let (data, triage) = (layout.data(), Source::Triage.id());
     let row = records.get(&Key::SourceCursor(triage.clone()));
     let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
