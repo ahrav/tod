@@ -345,8 +345,14 @@ fn open(
     if records.layout_pending() {
         steps.fold(data)?;
     }
-    let scope = registered_in(data, steps.handles(), &BTreeSet::new(), Some(health))?.scope();
-    capped(layout, records)?;
+    let (own, parted) = registered_in(data, steps.handles(), &BTreeSet::new(), Some(health))?;
+    let scope = own.scope();
+    if parted {
+        let whole = projects::divided(records, layout.triage_cap);
+        whole.map_err(|found| at_records(data, found))?;
+    } else {
+        capped(layout, records)?;
+    }
     let compared = |_| projects::compared(records, &args.projects).err();
     let differs = args.agent.as_ref().and_then(compared);
     if differs.is_some() {
@@ -365,10 +371,6 @@ fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
     let (data, triage) = (layout.data(), Source::Triage.id());
     let row = records.get(&Key::SourceCursor(triage.clone()));
     let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
-    let divided = || projects::divided(records, layout.triage_cap);
-    if row.is_some() && divided().map_err(|found| at_records(data, found))? {
-        return Ok(());
-    }
     let stored = setup::root_of(records, &triage).map(|(_, scope)| scope.budget.cap());
     if stored == layout.triage_cap && (row.is_none() || stored.is_some()) {
         return Ok(());
@@ -421,15 +423,17 @@ pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
         blobs: &opened.blobs,
         spool: &opened.spool,
     };
-    registered_in(data, handles, publish, None).map_err(|refusal| refusal.reason())
+    let own = registered_in(data, handles, publish, None).map(|(own, _)| own);
+    own.map_err(|refusal| refusal.reason())
 }
 
+/// `registered_in` returns the compartment of the scope of `intake`, and `true` beside it where the store holds a project.
 fn registered_in(
     data: &Path,
     opened: Handles<'_>,
     publish: &Publish,
     mut health: Option<&mut super::health::HealthFile>,
-) -> Result<CompartmentId, super::health::Refusal> {
+) -> Result<(CompartmentId, bool), super::health::Refusal> {
     let refused = |found| Err(at_records(data, found));
     let listed = projects::listed(opened.records).unwrap_or_default();
     let paired = listed.others == projects::landed();
@@ -448,7 +452,8 @@ fn registered_in(
     } else if listed.others.len() != 1 || !listed.stored.is_empty() {
         return refused("the store holds another count of source cursors than one");
     }
-    placed(data, opened, &Source::Held.id(), publish, paired, health)
+    let own = placed(data, opened, &Source::Held.id(), publish, paired, health)?;
+    Ok((own, !listed.stored.is_empty()))
 }
 
 fn placed(

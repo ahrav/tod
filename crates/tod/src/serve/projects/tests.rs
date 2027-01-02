@@ -21,7 +21,7 @@ use tod_core::records::{
     Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
-use tod_kernel::Kernel;
+use tod_kernel::{DenialKind, Kernel, KernelError};
 use tod_sim::ports::{
     Call, Engine, Grant, Keys, Method, Outcome, Probe, Reading, SlotId, Verb, slot_ports,
 };
@@ -402,6 +402,8 @@ fn a_gain_counts_every_share_and_what_the_triage_root_settled_and_holds() {
     let spent = Some((10, 5));
     assert_eq!(gained(spent, &[A], &[A, (b, 25)]), Ok(()));
     assert_eq!(gained(spent, &[A], &[A, (b, 26)]), over("15", 40));
+    let two = [A, (b, 10), ("acme/gamma", 15)];
+    assert_eq!(gained(spent, &[A], &two), Ok(()), "two at a later gain");
     assert_eq!(gained(spent, &[], &[(a, 45), (b, 40)]), Ok(()));
     assert_eq!(gained(spent, &[], &[(a, 46), (b, 40)]), over("15", 100));
     assert_eq!(gained(Some((1, 0)), &[], &[(a, u64::MAX)]), over("1", 100));
@@ -443,20 +445,46 @@ fn a_gain_whose_read_fails_at_any_place_commits_nothing() {
 #[test]
 fn a_start_s_check_whose_read_fails_at_any_place_refuses_the_start() {
     let root = shared(&[(A.0, 30), B], Some((5, 1)));
-    let checked = |method, at, grant| {
-        let rig = counting(&root, (method, at, grant));
-        let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
-        let found = super::divided(&*ports.record_store, Some(cost(CAP)));
-        (found, rig.calls.load(Ordering::SeqCst))
-    };
+    let check = |records: &dyn RecordStore| super::divided(records, Some(cost(CAP)));
     for method in [Method::Get, Method::RecordsWith] {
-        let (found, calls) = checked(method, 0, Grant::Proceed);
-        assert!(found == Ok(true) && calls > 0, "{method:?}: {found:?}");
+        let (found, calls) = under(&root, (method, 0, Grant::Proceed), check);
+        assert!(found == Ok(()) && calls > 0, "{method:?}: {found:?}");
         for at in 1..=calls {
-            let (found, _) = checked(method, at, Grant::FailBefore);
+            let (found, _) = under(&root, (method, at, Grant::FailBefore), check);
             assert_eq!(found, Err(UNREAD.to_owned()), "{method:?} {at}");
         }
     }
+}
+
+fn under<T>(root: &Root, fault: Fault, read: impl Fn(&dyn RecordStore) -> T) -> (T, usize) {
+    let rig = counting(root, fault);
+    let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
+    let found = read(&*ports.record_store);
+    (found, rig.calls.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_start_s_check_ends_at_its_first_fault_and_names_the_triage_root_by_its_id() {
+    let made = |spent| shared(&[(A.0, 30), B], Some(spent));
+    let (sound, above) = (made((5, 1)), made((31, 0)));
+    let mut own = above.root();
+    own.aliases = AliasSet::new([Alias::new("acme/root").expect("an alias")]).expect("one");
+    replace_scope(&above, own);
+    let over = "a root with projects serves no scope above its cap: the triage root holds a spend with its reserved sum of 31 over a cap of 30";
+    let other = "TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, 100; it is 99, and the least that fits is 76";
+    let fault = |at| (Method::Get, at, Grant::FailBefore);
+    let (_, listing) = under(&sound, fault(0), |records| super::listed(records).is_some());
+    for at in [0, listing + 2, listing + 3] {
+        for (root, whole, found) in [(&above, CAP, over), (&sound, CAP - 1, other)] {
+            let check = |records: &dyn RecordStore| super::divided(records, Some(cost(whole)));
+            let (answer, _) = under(root, fault(at), check);
+            assert_eq!(answer, no(found), "read {at} behind a listing of {listing}");
+        }
+    }
+    let bare = Root::new();
+    bare.spend(CAP, 1);
+    let found = super::divided(bare.family.record_store(), Some(cost(CAP)));
+    assert_eq!(found, Ok(()), "a root with no project above its cap");
 }
 
 #[test]
@@ -1550,13 +1578,23 @@ fn a_task_bound_ahead_of_the_gain_and_the_projects_spend_the_whole_together_and_
     let mut ids = (1..).map(|draw| CorrelationId::mint(at, draw).expect("an id"));
     let (own, across) = (bound(root.id, 1), ids.next().expect("an id"));
     assert_eq!(kernel.reserve_spend(&own.1, across, cost(1)), Ok(()));
+    let held = root.row(&Key::Spend(root.id));
     assert_eq!(root.gain(&[(A.0, 3), (B.0, 2)]).0, Ok(()));
+    assert_eq!(root.row(&Key::Spend(root.id)), held, "the hold across");
     let [a, b] = [(A.0, 2), (B.0, 3)].map(|(name, draw)| bound(root.project(name).0.id, draw));
-    for ((scope, lease), id) in [own, a, b].iter().flat_map(|own| vec![own; 10]).zip(ids) {
+    let (scopes, mut through) = ([own, a, b], Vec::new());
+    for ((scope, lease), id) in scopes.iter().flat_map(|own| vec![own; 10]).zip(ids) {
         let held = kernel.reserve_spend(lease, id, cost(1));
         assert!(used() <= 10, "{} of a whole of 10 behind {held:?}", used());
         assert_eq!(kernel.settle_spend(*scope, id, cost(1)), Ok(()));
+        assert!(used() <= 10, "{} of a whole of 10, settled", used());
+        match held {
+            Ok(()) => through.push(*scope),
+            Err(found) => assert_eq!(found, KernelError::Denied(DenialKind::Budget)),
+        }
     }
+    let count = |of: ScopeId| through.iter().filter(|own| **own == of).count();
+    assert_eq!(scopes.map(|own| count(own.0)), [4, 3, 2], "got through");
     assert_eq!(kernel.settle_spend(root.id, across, cost(1)), Ok(()));
     assert_eq!(used(), 10, "each scope at its refusal");
 }

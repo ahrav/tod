@@ -318,6 +318,8 @@ fn gained(before: &Rows, after: &Rows, added: usize) {
     assert_eq!(after.len(), before.len() + added);
     let moved = before.iter().filter(|row| !after.contains(row));
     assert_eq!(moved.count(), 1, "the scope of the triage root: {after:?}");
+    let whole = |rows: Vec<&Versioned>| rows.into_iter().cloned().collect::<Vec<_>>();
+    configured::caps_alone(&whole(before), &whole(after));
 }
 
 #[test]
@@ -1304,7 +1306,8 @@ fn a_gain_on_a_stopped_root_refuses_a_link_a_mark_and_a_cursor_past_the_spool() 
     let ports = InMemoryPorts::new(605).worker().ports();
     let list =
         judged(Some(worded(&both()).as_ref()), Cost::from_billionths(CAP)).expect("both projects");
-    let gain = |data: &Path| gain(data, (&*ports.clock, &*ports.entropy), &list);
+    let whole = Cost::from_billionths(CAP);
+    let gain = |data: &Path| gain(data, whole, (&*ports.clock, &*ports.entropy), &list);
     let refuses = |data: &Path, found: String| {
         let before = stood(&case);
         assert_eq!(gain(data), Err(found), "{}", data.display());
@@ -1350,6 +1353,31 @@ fn a_gain_on_a_stopped_root_refuses_a_link_a_mark_and_a_cursor_past_the_spool() 
 }
 
 #[test]
+fn a_gain_on_a_stopped_root_writes_nothing_where_its_whole_is_not_the_sum_of_the_stored_caps() {
+    let case = standing("projects-gain-whole", A);
+    let ports = InMemoryPorts::new(790).worker().ports();
+    let ids = (&*ports.clock, &*ports.entropy);
+    let cost = Cost::from_billionths;
+    let list = judged(Some(worded(&both()).as_ref()), cost(CAP)).expect("both projects");
+    let refuses = |whole: u64, found: &str| {
+        let before = stood(&case);
+        let answer = gain(case.layout().data(), cost(whole), ids, &list);
+        assert_eq!(answer, Err(found.to_owned()));
+        assert_eq!(stood(&case), before, "{found}");
+    };
+    refuses(CAP + 1, OTHER_CAP);
+    let (_, root) = configured::registered(&opened(&case), "triage");
+    let mut earlier = root.clone();
+    earlier.budget = Budget::capped_at(cost(CAP));
+    put(&opened(&case), Record::Scope(earlier));
+    let sum = OTHER_CAP.replace("shares, 10000000000;", "shares, 15000000000;");
+    refuses(CAP, &sum.replace("10000000001", "10000000000"));
+    put(&opened(&case), Record::Scope(root));
+    assert_eq!(gain(case.layout().data(), cost(CAP), ids, &list), Ok(()));
+    case.finish();
+}
+
+#[test]
 fn disjoint_public_gains_share_the_data_directory_lease() {
     configured::close_inherited();
     let case = Case::new("disjoint-gains");
@@ -1363,7 +1391,8 @@ fn disjoint_public_gains_share_the_data_directory_lease() {
     let list = |text: &str| {
         judged(Some(text.as_ref()), Cost::from_billionths(100)).expect("a list in its form")
     };
-    let run = |text: &str| gain(layout.data(), ids, &list(text));
+    let whole = Cost::from_billionths(100);
+    let run = |text: &str| gain(layout.data(), whole, ids, &list(text));
     let alpha = "acme/alpha:60";
     let beta = "acme/beta:60";
     assert_eq!(
@@ -1376,7 +1405,7 @@ fn disjoint_public_gains_share_the_data_directory_lease() {
     duplicate.extend(list("acme/beta:1"));
     for _ in 0..2 {
         assert_eq!(
-            gain(layout.data(), ids, &duplicate),
+            gain(layout.data(), whole, ids, &duplicate),
             Err("TOD_PROJECTS: one name twice".into())
         );
         duplicate.reverse();

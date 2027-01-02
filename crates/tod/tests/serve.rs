@@ -17407,7 +17407,7 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.accounts(&[(id("a"), "done"), (id("nothing"), "absent")]);
                     let project = judged(Some("acme/alpha:1".as_ref()), cap).expect("a project");
                     let ids = (InMemoryClock::new(at), InMemoryEntropy::new(653));
-                    gain(&root.data, (&ids.0, &ids.1), &project).expect("the gain");
+                    gain(&root.data, cap, (&ids.0, &ids.1), &project).expect("the gain");
                     SourceId::new(&label("acme/alpha")).expect("a source")
                 }
 

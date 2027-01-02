@@ -236,45 +236,51 @@ impl Listed {
     }
 }
 
-/// `divided` returns `Ok(false)` for a root with no stored project. For a root with one it returns `Ok(true)` where the
-/// caps of the triage root and of its projects sum to `whole` and the `Spend` of each scope stands inside its cap.
+/// `divided` returns `Ok(())` where the caps of the triage root and of its stored projects sum to `whole` and, on a root
+/// with a stored project, the `Spend` of each scope stands inside its cap.
 ///
 /// # Errors
 ///
-/// The refusal's text, where a row does not read or where either condition fails.
-pub(super) fn divided(records: &dyn RecordStore, whole: Option<Cost>) -> Result<bool, String> {
+/// The refusal's text. The sum of the caps is compared ahead of each `Spend`, and the first failure is returned.
+pub(super) fn divided(records: &dyn RecordStore, whole: Option<Cost>) -> Result<(), String> {
     let listed = admitted(records).ok_or(UNREAD)?;
-    let Some(root) = listed.root.filter(|_| !listed.stored.is_empty()) else {
-        return Ok(false);
-    };
+    let root = listed.root.ok_or(UNREAD)?;
     let wide = |cost: Cost| u128::from(cost.billionths());
-    let projects = listed.stored.iter().map(|(_, own)| own);
-    let mut parts = Vec::new();
-    for scope in std::iter::once(&root).chain(projects) {
+    let part = |scope: &Scope| wide(scope.budget.cap());
+    let used = |scope: &Scope| {
         let row = records.get(&Key::Spend(scope.id)).map_err(|_| UNREAD)?;
-        let used = match row.map(Versioned::into_record) {
-            None => 0,
-            Some(Record::Spend(row)) => row.sum().map_or(1 << 64, wide),
-            Some(_) => return Err(UNREAD.to_owned()),
-        };
-        parts.push((scope, used, wide(scope.budget.cap())));
-    }
-    let sum: u128 = parts.iter().map(|(.., part)| part).sum();
-    let shown = |sum| u64::try_from(sum).map_or("out of range".to_owned(), |sum| sum.to_string());
-    if whole.map(wide) != Some(sum) {
+        match row.map(Versioned::into_record) {
+            None => Ok(0),
+            Some(Record::Spend(row)) => Ok(row.sum().map_or(1 << 64, wide)),
+            Some(_) => Err(UNREAD),
+        }
+    };
+    let projects = listed.stored.iter().map(|(_, own)| own);
+    let shares: u128 = projects.clone().map(part).sum();
+    if whole.map(wide) != Some(part(&root) + shares) {
         let set = whole.map_or("unset".to_owned(), |cap| cap.billionths().to_string());
-        let (sum, least) = (shown(sum), shown(sum - parts[0].2 + parts[0].1));
+        let (sum, least) = (shown(part(&root) + shares), shown(used(&root)? + shares));
         return Err(format!(
             "TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, {sum}; it is {set}, and the least that fits is {least}"
         ));
     }
-    let Some((scope, used, part)) = parts.into_iter().find(|(_, used, part)| used > part) else {
-        return Ok(true);
-    };
-    let (name, used) = (alias(scope).unwrap_or("the triage root"), shown(used));
-    Err(format!(
-        "a root with projects serves no scope above its cap: {name} holds a spend with its reserved sum of {used} over a cap of {part}"
-    ))
+    let own = (!listed.stored.is_empty()).then_some(&root);
+    for scope in own.into_iter().chain(projects) {
+        let (used, part) = (used(scope)?, part(scope));
+        if used > part {
+            let own = (scope.id == root.id).then_some("the triage root");
+            let name = own.or_else(|| alias(scope)).ok_or(UNSOUND)?;
+            let used = shown(used);
+            return Err(format!(
+                "a root with projects serves no scope above its cap: {name} holds a spend with its reserved sum of {used} over a cap of {part}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn shown(figure: u128) -> String {
+    u64::try_from(figure).map_or("out of range".to_owned(), |figure| figure.to_string())
 }
 
 pub fn project_sources(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
@@ -338,25 +344,29 @@ pub(super) fn compared<'a>(
 #[cfg(feature = "host-os")]
 /// Registers projects in a stopped data directory that holds a triage registration. The list must include every
 /// stored project with its existing share. The directory lease covers comparison and commit. The commit lowers the cap of
-/// the triage root by the shares of the projects that it registers.
+/// the triage root by the shares of the projects that it registers. Ahead of the commit `divided` compares the stored caps
+/// with `whole`, the figure of `TOD_SPEND_CAP`, and a root that it refuses is left as it stood.
 ///
 /// `gain` requires a path to the data directory:
 ///
 /// ```
 /// # use tod_core::ports::{clock::Clock, entropy::Entropy, record_store::RecordStore};
-/// # fn attempt(data: &std::path::Path, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
-/// let _ = tod::serve::projects::gain(data, ids, &[]);
+/// # use tod_core::records::Cost;
+/// # fn attempt(data: &std::path::Path, whole: Cost, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
+/// let _ = tod::serve::projects::gain(data, whole, ids, &[]);
 /// # }
 /// ```
 ///
 /// ```compile_fail,E0308
 /// # use tod_core::ports::{clock::Clock, entropy::Entropy, record_store::RecordStore};
-/// # fn attempt(data: &std::path::Path, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
-/// let _ = tod::serve::projects::gain(store, ids, &[]);
+/// # use tod_core::records::Cost;
+/// # fn attempt(data: &std::path::Path, whole: Cost, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
+/// let _ = tod::serve::projects::gain(store, whole, ids, &[]);
 /// # }
 /// ```
 pub fn gain(
     data: &std::path::Path,
+    whole: Cost,
     ids: (&dyn Clock, &dyn Entropy),
     projects: &[Project],
 ) -> Result<(), String> {
@@ -372,6 +382,7 @@ pub fn gain(
         return Err(UNLOCKED.to_owned());
     }
     let opened = super::wire::judged(data, lease).map_err(|refusal| refusal.to_string())?;
+    divided(&*opened.records, Some(whole))?;
     gain_locked(&*opened.records, ids, projects)
 }
 

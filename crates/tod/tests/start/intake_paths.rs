@@ -1877,6 +1877,7 @@ impl Service {
         let said = format!("{line}{} was_billionths={was} written=yes\n", whole(act));
         assert_eq!(answer, (Some(0), said, String::new()), "{act}");
         let after = rows();
+        configured::caps_alone(&before, &after);
         let root = Key::Scope(self.scope("triage").id);
         let parted = act.starts_with("cap") && act.contains('/');
         let own = |own: &Key| own == key || parted && *own == root;
@@ -2108,7 +2109,9 @@ fn a_whole_stands_at_or_above_the_shares_with_what_the_root_spent_and_holds() {
             let text = format!("the cap {cap} is below {below} reserved sum, {least}");
             service.refuses(&format!("cap {cap}"), &text);
         }
-        assert_eq!(service.says(&format!("cap {least}")).0, Some(0));
+        let (code, line, _) = service.says(&format!("cap {least}"));
+        let was = format!(" was_billionths={sum} written=yes\n");
+        assert!(code == Some(0) && line.ends_with(&was), "{line}");
         assert_eq!(service.starts(least, PLAIN), "");
     }
     service.finish();

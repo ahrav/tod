@@ -2,7 +2,7 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
 use tod_core::records::{Budget, Cost, Key, Note, NoteId, Scope, Spend};
 
-use super::projects::{Listed, MOST, admitted};
+use super::projects::{Listed, MOST, admitted, shown};
 use super::setup::Opened;
 use super::status;
 use crate::cli::SpendAct;
@@ -25,8 +25,10 @@ const REFUSED: &str = "the store refused the commit, and nothing was written";
 /// For a `SpendAct::Share` whose figure differs, the `Transaction` puts the `Scope` of the triage root beside the
 /// `Scope` of the project, and the sum of the two caps stays.
 ///
-/// `write` returns the scope's `spend` line followed by `was_billionths` and `written`. An accepted act whose figure
-/// equals the stored one commits nothing and returns `written=no`.
+/// `write` returns the scope's `spend` line followed by `project=` for an act with a name, or by `whole_billionths=` for
+/// `SpendAct::Cap` on a root with a stored project, then by `was_billionths` and `written`. For that `SpendAct::Cap`
+/// `was_billionths` is the former sum of the caps. An accepted act whose figure equals the stored one commits nothing and
+/// returns `written=no`.
 ///
 /// `write` holds `opened.lease` until `write_locked` returns. The lease keeps `projects::gain` out between the listing
 /// of the stored projects and the commit, which checks the two rows of the act's scope.
@@ -91,7 +93,8 @@ pub(super) fn write_locked(
         SpendAct::Share(figure, _) => ("cap", part, figure.get()),
     };
     refused(act, figure, [wide(spend.settled), held, shares])?;
-    let (wanted, mut put) = (u128::from(figure), Transaction::new());
+    let (wanted, former) = (u128::from(figure), shown(was));
+    let mut put = Transaction::new();
     if matches!(act, SpendAct::Share(..)) && wanted != was {
         let Some((root_at, Record::Scope(mut root))) = read(&Key::Scope(root.id))? else {
             return Err(UNREAD.to_owned());
@@ -112,7 +115,7 @@ pub(super) fn write_locked(
     let (unread, written) = if wanted == was {
         (UNREAD, "no")
     } else {
-        let text = format!("tod spend v1: {word} from {was} to {figure}");
+        let text = format!("tod spend v1: {word} from {former} to {figure}");
         let body = blobs.put(scope.compartment, text.as_bytes());
         let body = body.map_err(|_| UNSTORED)?;
         let (head, _) = body.as_bytes().split_first_chunk().expect("32 bytes");
@@ -140,7 +143,7 @@ pub(super) fn write_locked(
     };
     let line = status::spend(records, &source, &scope).ok_or(unread)?;
     Ok(format!(
-        "{line}{project} was_billionths={was} written={written}"
+        "{line}{project} was_billionths={former} written={written}"
     ))
 }
 

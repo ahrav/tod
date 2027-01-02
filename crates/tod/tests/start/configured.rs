@@ -10,7 +10,7 @@ use tod::serve::agent::{self, Names, OnLaunch};
 use tod::serve::peer::FixedPeer;
 use tod::serve::run::Woke;
 use tod::serve::wire::{self, Wired};
-use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::ports::runner::{PeerMove, ScriptedPeer};
 use tod_core::records::{
     CancelRule, CorrelationId, EventId, Key, Scope, SourceCursor, SourceId, Timestamp, Trigger,
@@ -283,4 +283,19 @@ pub fn registered(records: &dyn RecordStore, source: &str) -> (SourceCursor, Sco
         panic!("a scope");
     };
     (cursor, scope)
+}
+
+pub fn caps_alone(before: &[Versioned], after: &[Versioned]) {
+    for row in before.iter().filter(|row| !after.contains(row)) {
+        let Record::Scope(was) = row.record() else {
+            continue;
+        };
+        let mut moved = after.iter().map(|row| row.record().clone());
+        let moved = moved.find(|own| own.key() == row.record().key());
+        let Some(Record::Scope(mut own)) = moved else {
+            panic!("no scope behind {was:?}");
+        };
+        own.budget = was.budget;
+        assert_eq!(own, *was, "the scope with its cap alone changed");
+    }
 }

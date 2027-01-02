@@ -584,9 +584,10 @@ fn k11_a_start_whose_stored_cap_stops_reading_behind_the_registration_keeps_each
     walked(&case, "refused_root::child", &support::source());
     let stood = Laid::of(&case);
     let child = "refused_root::child_with_no_configuration_whose_row_is_damaged_in_the_walk";
-    let unread = format!("{OTHER_CAP}unread");
+    let [unread, stored] = ["unread", &CAP.to_string()].map(|cap| format!("{OTHER_CAP}{cap}"));
     for (key, found) in [
         (Key::Scope(scope.id), unread.as_str()),
+        (Key::SourceCursor(support::source()), stored.as_str()),
         (
             Key::SourceCursor(cursor.source),
             "unavailable: a stored record is damaged",

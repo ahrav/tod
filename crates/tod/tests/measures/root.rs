@@ -118,7 +118,7 @@ impl Root {
         let text = entries.collect::<Vec<_>>().join(" ");
         let projects = judged(Some(text.as_ref()), CAP).expect("the projects' form");
         let ids = (&*self.ids.0 as _, &*self.ids.1 as _);
-        gain(self.case.layout().data(), ids, &projects).expect("the gain");
+        gain(self.case.layout().data(), CAP, ids, &projects).expect("the gain");
     }
 
     fn opened(&self) -> Opened {
