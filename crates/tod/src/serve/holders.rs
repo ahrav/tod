@@ -1,20 +1,29 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
-use std::fs::{self, File, FileType, Metadata};
+use std::fs::{self, File, FileType, Metadata, TryLockError};
 use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use tod_host_os::cache::{again, pinned};
+
 use super::host::{HostFns, XFS, mount_type};
 use crate::link::names::own_table;
-use crate::stores::{self, Unlocked};
+use crate::stores::path_of;
 
 const KIND: &str = "it is neither a file nor a directory";
 const MOUNT: &str = "a mount stands there";
 const OTHER: &str = "the open met another file than the listing";
+const CHANGED: &str = "an entry changed under the word";
 const YOUNG: &str = "it changes all the time, or its time of change is ahead of the clock";
+const LATE: &str = "the clock stands where the times of a filesystem can end";
+
+/// `LAST` is the last second of January 2038 that an XFS filesystem without `bigtime` can store. It gives each later
+/// change that same time.
+const LAST: i64 = 0x7fff_ffff;
 
 /// `Id` holds the device and the inode number.
 type Id = (u64, u64);
@@ -62,65 +71,64 @@ pub fn run(root: &Path, fns: &HostFns, proc: &Path, out: &mut dyn Write) -> io::
 fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result<(), Met> {
     // The locks and the mount table take descriptors too, so the limit rises ahead of them.
     tod_host_os::dumps::raise_files().map_err(unread(root))?;
-    let asked = stores::resolve(root).map_err(unread(root))?;
-    let at = match asked.file_name() {
-        Some(_) => asked.clone(),
-        None => fs::canonicalize(root).map_err(unread(root))?,
-    };
-    let parts = at.parent().zip(at.file_name());
-    let (dir, name) = parts.ok_or("no parent").map_err(unread(root))?;
-    let above = &fs::canonicalize(dir).map_err(unread(root))?;
-    let root = &above.join(name);
-    let mut lock = |at: &Path, dir: &Path| {
-        let found = fs::metadata(at).map_err(unread(dir))?;
-        if wanted.contains_key(&id(&found)) {
-            return Err(unread(dir)(MOUNT));
-        }
-        *wanted = Wanted::from([(id(&found), dir.into())]);
-        stores::lock(at).map_err(|unlocked| match unlocked {
-            Unlocked::Held => Met::Held(shown(dir)),
-            Unlocked::Failed(kind) => unread(dir)(kind),
-        })
-    };
+    let (start, last) = above(root).map_err(unread(root))?;
+    let (asked, dir) = (root, fs::read_link(path_of(&start)).map_err(unread(root))?);
+    let root = &dir.join(&last);
     // Rust drops `leases`, `own` and `start` in this order, so both locks stand until the last lease is closed.
-    let start = lock(above, above)?;
-    let beneath = start.path().join(name);
-    let found = fs::symlink_metadata(&beneath).map_err(unread(root))?;
-    if found.is_symlink() {
+    let start = lock(start, &dir, wanted)?;
+    let found = pinned(Some(&start), last.as_ref()).map_err(|error| match error.kind() {
+        ErrorKind::CrossesDevices => unread(root)(MOUNT),
+        _ => unread(root)(error),
+    })?;
+    if found.metadata().map_err(unread(root))?.is_symlink() {
         return Err(unread(root)(KIND));
     }
-    let own = lock(&beneath, root)?;
+    let own = lock(found, root, wanted)?;
 
     let table = fs::read("/proc/self/mountinfo").map_err(unread(root))?;
-    let device = fs::metadata(own.path()).map_err(unread(root))?.dev();
-    let kinds = [mount_type(&table, device), (fns.file_system)(&beneath)];
-    if kinds.iter().any(|kind| kind.as_deref() != Some(XFS)) {
+    let device = own.metadata().map_err(unread(root))?.dev();
+    let kind = (fns.file_system)(&path_of(&start).join(&last));
+    if [mount_type(&table, device), kind] != [XFS, XFS].map(|kind| Some(kind.to_owned())) {
         return Err(unread(root)("it stands on no local XFS filesystem"));
     }
-    let here = &fs::read_link(own.path()).map_err(unread(root))?;
-    let unmounted = || {
+    let here = &fs::read_link(path_of(&own)).map_err(unread(root))?;
+    let both = |dir: &File, own: &File| io::Result::Ok([place(dir)?, place(own)?]);
+    let places = both(&start, &own).map_err(unread(root))?;
+    // The argument still has to lead to the two locked directories by the mount that they were opened through.
+    let leads = || {
         let table = proc.join("self/mountinfo");
-        let table = fs::read(&table).map_err(unread(&table))?;
-        let lines = table.trim_ascii_end().split(|byte| *byte == b'\n');
+        let text = fs::read(&table).map_err(unread(&table))?;
+        // The kernel ends each line, so a table with no end at its last byte was cut.
+        let lines = text.strip_suffix(b"\n").unwrap_or_default();
+        let lines = lines.split(|byte| *byte == b'\n');
         let mut mounts = lines.map(|line| mount_point(line).unwrap_or(here.clone()));
-        let mount = mounts.find(|mount| mount.starts_with(here));
-        mount.map_or(Ok(()), |at| Err(unread(&at)(MOUNT)))
+        if let Some(mount) = mounts.find(|mount| mount.starts_with(here)) {
+            return Err(unread(&mount)(MOUNT));
+        }
+        let now = above(asked).and_then(|(dir, name)| {
+            let own = pinned(Some(&dir), name.as_ref())?;
+            Ok(name == last && both(&dir, &own)? == places)
+        });
+        match now {
+            Ok(true) => Ok(()),
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(unread(root)(error)),
+            _ => Err(unread(root)(CHANGED)),
+        }
     };
-    unmounted()?;
+    leads()?;
     let switch = proc.join("sys/fs/leases-enable");
     let set = fs::read(&switch).map_err(unread(&switch))?;
     if set.trim_ascii() != b"1" {
         return Err(unread(&switch)("the kernel grants no lease"));
     }
 
-    // `pinned` holds an entry by a descriptor that no lease counts. No link leads it out of the locked directory and it
+    // `listing` holds an entry by a descriptor that no lease counts. No link leads it out of the locked directory and it
     // crosses no mount.
-    let tree = File::open(own.path()).map_err(unread(root))?;
-    let pinned = |path: &Path| {
-        let below = Path::new(".").join(path.strip_prefix(root).unwrap_or(path));
-        tod_host_os::cache::beneath(&tree, &below).map_err(unread(path))
+    let listing = |path: &Path| {
+        let below = Path::new(".").join(path.strip_prefix(root).map_err(unread(path))?);
+        pinned(Some(&own), &below).map_err(unread(path))
     };
-    let listed = entries(root, fns, &pinned)?;
+    let listed = entries(root, fns, &listing)?;
     wanted.clear();
     for (path, at) in &listed {
         if at.kind.is_file() {
@@ -129,56 +137,84 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
             return Err(unread(path)(KIND));
         }
     }
-    let same = |path: &OsString| {
-        let now = pinned(path.as_ref()).ok();
-        let now = now.and_then(|now| now.metadata().ok());
-        now.is_some_and(|now| id(&now) == listed[path].id)
+    let same = |path: &OsString, file: File| match id(&file.metadata().map_err(unread(path))?) {
+        now if now == listed[path].id => Ok(file),
+        _ => Err(unread(path)(OTHER)),
     };
     let refused = |path: &OsString, error: io::Error| match error.kind() {
-        ErrorKind::WouldBlock if same(path) => Met::Held(shown(path)),
-        ErrorKind::WouldBlock => unread(path)(OTHER),
+        ErrorKind::WouldBlock => {
+            let now = listing(path.as_ref()).and_then(|now| same(path, now));
+            let wrong = now.and_then(|_| leads()).err();
+            wrong.unwrap_or_else(|| Met::Held(shown(path)))
+        }
         _ => unread(path)(error),
     };
     let mut leases: Vec<(&OsString, File)> = Vec::new();
     let first = |(path, at): &(&OsString, &Entry)| wanted.get(&at.id) == Some(*path);
-    for (path, at) in listed.iter().filter(first) {
-        let file: &Path = path.as_ref();
-        let now = pinned(file)?.metadata().map_err(unread(path))?;
-        if id(&now) != at.id {
-            return Err(unread(path)(OTHER));
-        }
-        let dir = pinned(file.parent().unwrap_or(root))?;
-        let open = stores::path_of(&dir).join(file.file_name().unwrap_or_default());
-        let lease = (fns.sole)(&open).map_err(|error| refused(path, error))?;
-        let lease = lease.ok_or("it took no lease").map_err(unread(path))?;
-        if id(&lease.metadata().map_err(unread(path))?) != at.id {
-            return Err(unread(path)(OTHER));
-        }
-        leases.push((path, lease));
+    for (path, _) in listed.iter().filter(first) {
+        let file = same(path, listing(path.as_ref())?)?;
+        let lease = (fns.lease)(&file).map_err(|error| refused(path, error))?;
+        leases.push((path, same(path, lease)?));
     }
-    let stand = || {
-        for (path, lease) in &leases {
-            if !(fns.leased)(lease).map_err(unread(path))? {
-                return Err(refused(path, ErrorKind::WouldBlock.into()));
-            }
-        }
-        Ok(())
+    let stands = |(path, lease): &(&OsString, File)| match (fns.leased)(lease) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(refused(path, ErrorKind::WouldBlock.into())),
+        Err(error) => Err(unread(path)(error)),
     };
-    stand()?;
-    // A kernel can miss a read-only open that meets the first lease of an inode. The second ask meets that open.
-    for (path, lease) in &leases {
-        tod_host_os::cache::again(lease).map_err(|error| refused(path, error))?;
+    // A kernel can miss a read-only open that meets the first lease of an inode. The second ask meets that open. It also
+    // gives a new lease where the first one ended, so the first is read ahead of it, and `again` tells one that ended
+    // between the two.
+    for each in &leases {
+        stands(each)?;
+        again(&each.1).map_err(|error| refused(each.0, error))?;
     }
-    let again = entries(root, fns, &pinned)?;
-    unmounted()?;
-    // The argument still has to lead to the two locked directories.
-    let leads = fs::canonicalize(&asked).is_ok_and(|now| now == *here) && own.stands(&at);
-    if again != listed || !leads || at.is_symlink() || !start.stands(dir) {
-        let changed = listed.iter().zip(&again).find(|(was, now)| was != now);
+    let now = entries(root, fns, &listing)?;
+    if now != listed {
+        let changed = listed.iter().zip(&now).find(|(was, now)| was != now);
         let changed = changed.map_or(root.as_ref(), |(_, (path, _))| path.as_os_str());
-        return Err(unread(changed)("an entry changed under the word"));
+        return Err(unread(changed)(CHANGED));
     }
-    stand()
+    leads()?;
+    leases.iter().try_for_each(stands)
+}
+
+/// `above` opens the directory above `root` by the text of `root` itself and returns the name of `root` in it. A text that
+/// ends in no name, as `..` does, takes the name that the kernel gives the open directory.
+fn above(root: &Path) -> io::Result<(File, OsString)> {
+    let (dir, name) = match root.parent().zip(root.file_name()) {
+        Some((dir, name)) => (Path::new(".").join(dir), name.to_owned()),
+        None => {
+            let own = fs::read_link(path_of(&pinned(None, root)?))?;
+            let name = own.file_name().ok_or(io::Error::other("no parent"))?;
+            (root.join(".."), name.to_owned())
+        }
+    };
+    Ok((pinned(None, &dir)?, name))
+}
+
+/// `lock` opens the directory of `pinned` once. That open gives the identity for the search and asks for the lock.
+fn lock(pinned: File, dir: &Path, wanted: &mut Wanted) -> Result<File, Met> {
+    let open = File::open(path_of(&pinned).join(".")).map_err(unread(dir))?;
+    let found = open.metadata().map_err(unread(dir))?;
+    *wanted = Wanted::from([(id(&found), dir.into())]);
+    match open.try_lock() {
+        Ok(()) => Ok(open),
+        Err(TryLockError::WouldBlock) => Err(Met::Held(shown(dir))),
+        Err(TryLockError::Error(error)) => Err(unread(dir)(error)),
+    }
+}
+
+/// `place` returns the identity of `file` and the id of the mount that it was opened through. An open file keeps its mount,
+/// so no other mount gets that id meanwhile.
+fn place(file: &File) -> io::Result<(Id, String)> {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    let mount = field(&info, "mnt_id:").ok_or(ErrorKind::Unsupported)?;
+    Ok((id(&file.metadata()?), mount.to_owned()))
+}
+
+fn field<'a>(info: &'a str, name: &str) -> Option<&'a str> {
+    let mut lines = info.lines().filter_map(|line| line.strip_prefix(name));
+    lines.next().map(str::trim)
 }
 
 fn unread<E: Display>(path: &(impl AsRef<OsStr> + ?Sized)) -> impl FnOnce(E) -> Met {
@@ -190,11 +226,12 @@ fn id(at: &Metadata) -> Id {
 }
 
 /// `mount_point` reads field 5 of a line of `mountinfo`. The kernel writes some bytes there as `\` and three octal
-/// digits. A line that ends ahead of the three fields behind its `-` yields `None`.
+/// digits. A line yields `None` where one of the three fields behind its `-` is missing or the last of them is empty.
 fn mount_point(line: &[u8]) -> Option<PathBuf> {
     let mut fields = line.split(|byte| *byte == b' ');
     let field = fields.nth(4)?;
-    fields.skip_while(|field| *field != b"-").nth(3)?;
+    let last = fields.skip_while(|field| *field != b"-").nth(3);
+    last.filter(|last| !last.is_empty())?;
     let mut parts = field.split(|byte| *byte == b'\\');
     let mut path = parts.next()?.to_vec();
     for part in parts {
@@ -213,6 +250,9 @@ fn entries(root: &Path, fns: &HostFns, pinned: Pinned<'_>) -> Result<Listed, Met
         let (open, mut looks) = (pinned(&path)?, 0..100);
         let at = loop {
             let tick = (fns.tick)().map_err(unread(&path))?;
+            if tick.0 >= LAST {
+                return Err(unread(&path)(LATE));
+            }
             let at = open.metadata().map_err(unread(&path))?;
             if !at.is_dir() || (at.ctime(), at.ctime_nsec()) < tick {
                 break at;
@@ -221,7 +261,7 @@ fn entries(root: &Path, fns: &HostFns, pinned: Pinned<'_>) -> Result<Listed, Met
             (fns.pause)(std::time::Duration::from_millis(1));
         };
         if at.is_dir() {
-            for name in fs::read_dir(stores::path_of(&open)).map_err(unread(&path))? {
+            for name in fs::read_dir(path_of(&open)).map_err(unread(&path))? {
                 left.push(path.join(name.map_err(unread(&path))?.file_name()));
             }
         }
@@ -236,32 +276,21 @@ fn entries(root: &Path, fns: &HostFns, pinned: Pinned<'_>) -> Result<Listed, Met
 /// `named` reads the list of each thread. The list of a process reads empty behind the end of its first thread. The ids
 /// of a procfs of another process namespace name other processes here, so that table counts as one list not read.
 fn named(proc: &Path, wanted: &Wanted) -> String {
-    let status = fs::read_to_string(proc.join("self/status"));
-    if !status.is_ok_and(|status| own_table(&status)) {
+    let status = fs::read(proc.join("self/status"));
+    // The name of a program can hold any byte, and the line that `own_table` reads is ASCII.
+    if !status.is_ok_and(|status| own_table(&String::from_utf8_lossy(&status))) {
         return "unseen: 1 lists did not read\n".to_owned();
     }
-    let numbers: BTreeSet<u64> = wanted.keys().map(|(_, number)| *number).collect();
     let (mut found, mut unread) = (BTreeMap::new(), 0);
     for (pid, process) in numbered(proc, &mut unread) {
         for (_, thread) in numbered(&process.join("task"), &mut unread) {
             let opens = numbered(&thread.join("fd"), &mut unread);
+            let mounts = fs::read(thread.join("mountinfo")).unwrap_or_default();
             let whole = unread + 1;
             for (number, open) in opens {
-                // `fdinfo` gives the inode number, so the filesystem of a file with another number is not asked.
                 let info = fs::read_to_string(thread.join(format!("fdinfo/{number}")));
-                let info = info.unwrap_or_default();
-                let mut lines = info.lines().filter_map(|line| line.strip_prefix("ino:"));
-                let number = lines.find_map(|number| number.trim().parse().ok());
-                // The link of a descriptor from `O_PATH` holds neither its read bit nor its write bit.
-                let link = fs::symlink_metadata(&open).map(|link| link.mode() & 0o600);
-                if matches!(link, Ok(0)) || number.is_some_and(|number| !numbers.contains(&number))
-                {
-                    continue;
-                }
-                match link.and_then(|_| Ok(id(&fs::metadata(&open)?))) {
-                    Ok(id) if wanted.contains_key(&id) => {
-                        found.entry(pid).or_insert_with(|| shown(&wanted[&id]));
-                    }
+                match info.and_then(|info| sought(&open, &info, &mounts, wanted)) {
+                    Ok(Some(path)) => drop(found.entry(pid).or_insert(path)),
                     Err(error) if !gone(&error) => unread = whole,
                     _ => {}
                 }
@@ -275,11 +304,33 @@ fn named(proc: &Path, wanted: &Wanted) -> String {
     found.iter().map(line).collect()
 }
 
+/// `sought` returns the path of `wanted` that the descriptor at `open` leads to. Any filesystem but that of `wanted` can
+/// leave a read of its metadata without an answer. So `sought` asks a file alone whose mount stands on the device of
+/// `wanted` in `mounts`, the mount table of the same thread. A mount that is not in that table is an error.
+fn sought(open: &Path, info: &str, mounts: &[u8], wanted: &Wanted) -> io::Result<Option<String>> {
+    let dev = wanted.keys().next().map_or(0, |(dev, _)| *dev);
+    let number = field(info, "ino:").and_then(|number| number.parse().ok());
+    let other = number.is_some_and(|number| !wanted.contains_key(&(dev, number)));
+    // The link of a descriptor from `O_PATH` holds neither its read bit nor its write bit.
+    if other || fs::symlink_metadata(open)?.mode() & 0o600 == 0 {
+        return Ok(None);
+    }
+    let mount = format!("{} ", field(info, "mnt_id:").unwrap_or_default());
+    let mut lines = mounts.split(|byte| *byte == b'\n');
+    let line = lines.find(|line| line.starts_with(mount.as_bytes()));
+    match mount_type(line.ok_or(ErrorKind::Unsupported)?, dev) {
+        Some(_) => Ok(wanted.get(&id(&fs::metadata(open)?)).map(shown)),
+        None => Ok(None),
+    }
+}
+
+/// `numbered` returns the entries that it read ahead of a failed read too, and counts the list once.
 fn numbered(dir: &Path, unread: &mut usize) -> Vec<(u32, PathBuf)> {
-    let names = fs::read_dir(dir).and_then(Iterator::collect::<io::Result<Vec<_>>>);
-    *unread += usize::from(names.as_ref().is_err_and(|error| !gone(error)));
+    let names = fs::read_dir(dir).map_or_else(|error| vec![Err(error)], Iterator::collect);
+    let failed = |name: &io::Result<_>| name.as_ref().is_err_and(|error| !gone(error));
+    *unread += usize::from(names.iter().any(failed));
     let number = |path: PathBuf| Some((path.file_name()?.to_str()?.parse().ok()?, path));
-    let names = names.unwrap_or_default().into_iter();
+    let names = names.into_iter().flatten();
     names.filter_map(|name| number(name.path())).collect()
 }
 

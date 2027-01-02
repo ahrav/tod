@@ -24,6 +24,8 @@ pub struct HostFns {
     /// `read_range` takes an offset and a length and returns the number of bytes it read.
     pub read_range: fn(&File, u64, u64) -> io::Result<u64>,
     pub leased: fn(&File) -> io::Result<bool>,
+    /// `lease` opens the file of an `O_PATH` descriptor again and takes a write lease through that open.
+    pub lease: fn(&File) -> io::Result<File>,
     pub tick: fn() -> io::Result<(i64, i64)>,
     pub read_pair: fn(&Path) -> Option<&'static str>,
 }
@@ -47,6 +49,8 @@ impl HostFns {
             leased: tod_host_os::cache::leased,
             #[cfg(feature = "host-os")]
             tick: tod_host_os::cache::tick,
+            #[cfg(feature = "host-os")]
+            lease: tod_host_os::cache::lease,
             #[cfg(not(feature = "host-os"))]
             sole: |_| Ok(None),
             #[cfg(not(feature = "host-os"))]
@@ -55,6 +59,8 @@ impl HostFns {
             leased: |_| Ok(false),
             #[cfg(not(feature = "host-os"))]
             tick: || Err(io::ErrorKind::Unsupported.into()),
+            #[cfg(not(feature = "host-os"))]
+            lease: |_| Err(io::ErrorKind::Unsupported.into()),
             read_range,
             read_pair: tod_store_sqlite::read_pair,
         }

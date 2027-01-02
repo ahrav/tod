@@ -56,3 +56,15 @@ pub fn raise_files() -> io::Result<()> {
         _ => Err(io::Error::last_os_error()),
     }
 }
+
+/// `put` writes `bytes` through `out` itself, so it works where the process can open no further descriptor.
+///
+/// # Errors
+///
+/// `put` returns the OS error of a failed write, which is `EBADF` where `out` takes no write.
+pub fn put(out: std::os::fd::BorrowedFd<'_>, bytes: &[u8]) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: The borrow keeps `out` open throughout the call, and `ManuallyDrop` leaves it open behind the call.
+    let file = unsafe { std::fs::File::from_raw_fd(out.as_raw_fd()) };
+    io::Write::write_all(&mut *std::mem::ManuallyDrop::new(file), bytes)
+}

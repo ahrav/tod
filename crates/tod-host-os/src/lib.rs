@@ -1,7 +1,7 @@
 //! [`OsClock`] returns the greatest source reading seen so far. [`OsEntropy`] reads each draw as 16 bytes of a
 //! device and panics with [`SHORT_READ`] where the device cannot fill a draw. On Linux, [`exchange::names`]
-//! exchanges two directory entries, [`cache`] leases files, opens entries below a directory and drops cached pages, and
-//! [`nowait`] sends without waiting. On Unix, [`sigchld`] restores the default action of `SIGCHLD`.
+//! exchanges two directory entries, [`cache`] leases files and drops their cached pages, and [`nowait`] sends
+//! without waiting. On Unix, [`sigchld`] restores the default action of `SIGCHLD`.
 //! On Unix, [`nowait::wait_writable`] waits indefinitely for write readiness or a terminal event.
 //!
 //! [`cache::lock_index`] requests a nonblocking exclusive record lock on byte 128 of the index file.

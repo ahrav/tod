@@ -235,9 +235,8 @@ fn main() -> ExitCode {
         Ok(Line::Holders(root)) => {
             let (fns, proc, mut said) = (HostFns::system(), Path::new("/proc"), Vec::new());
             let status = tod::serve::holders::run(&root, &fns, proc, &mut said);
-            // `File` returns the `EBADF` of a descriptor that takes no write, which `io::Stdout` counts as written.
-            let put = out.as_fd().try_clone_to_owned().map(File::from);
-            let put = put.and_then(|mut put| put.write_all(&said));
+            // `put` returns the `EBADF` of a descriptor that takes no write, which `io::Stdout` counts as written.
+            let put = tod_host_os::dumps::put(out.as_fd(), &said);
             return ExitCode::from(put.and(status).unwrap_or_else(|_| {
                 let _ = writeln!(err, "tod holders: standard output failed");
                 3
