@@ -358,31 +358,40 @@ fn a_cancelled_task_is_off_both_reads_while_its_event_pends() {
 }
 
 #[test]
-fn a_step_or_a_wait_refused_for_an_event_s_payload_raises_no_note() {
+fn a_step_refused_for_an_event_s_payload_notes_the_event_and_a_refused_wait_notes_none() {
     use tod_core::verbs::{Step, StepEnd};
     for request in [RequestKind::CommitStep, RequestKind::RegisterWait] {
         let world = World::new();
         let (rig, task) = (&world.rig, world.task(|_| {}));
         let alert = world.operation(task, "comment", OperationState::Dispatched);
         let event = world.event(&rig.source, Some(task));
+        let mut row = rig.event(event);
         let asked = if request == RequestKind::CommitStep {
             let step = Step::new(vec![event], vec![], vec![], StepEnd::Continue);
             RunRequest::CommitStep(step)
         } else {
-            let (mut row, job) = (rig.event(event), rig.correlation());
+            let job = rig.correlation();
             row.correlation_id = Some(job);
-            rig.put(Record::Event(row));
+            rig.put(Record::Event(row.clone()));
             RunRequest::RegisterWait(wait_on(job, u64::MAX))
         };
-        let (mut ports, _) = rig.worker_ports();
-        let blobs = Blobs::over(ports.blob_store.clone());
-        ports.blob_store = blobs.clone();
-        let mut worker = started(&world, ports, asked);
-        blobs.lose_next_get();
+        let mut worker = started(&world, rig.worker_ports().0, asked);
+        let lost = Alert::EventUnheld {
+            task,
+            onset: row.created_at,
+            event,
+        };
+        // The blob store has no bytes of this hash, so each later read finds the payload gone.
+        row.payload_hash = ContentHash::of(b"gone");
+        rig.put(Record::Event(row));
         let missing = relayed(request, Some(KernelError::PayloadMissing));
         assert_eq!(worker.pass().did, missing);
-        let note = Key::Note(alert.id().unwrap());
-        assert_eq!(rig.observer().get(&note), Ok(None), "{missing:?}");
+        let noted = [alert, lost].map(|alert| {
+            let note = Key::Note(alert.id().unwrap());
+            rig.observer().get(&note).unwrap().is_some()
+        });
+        let of_step = request == RequestKind::CommitStep;
+        assert_eq!(noted, [false, of_step], "{missing:?}");
     }
 }
 

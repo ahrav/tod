@@ -33,3 +33,6 @@ onset read `-` and `cancel` is left out.
 
 **The sentences this ends.** 384 leaves "the service's line for `lost`" for later tickets, and 660 "A line for `lost`" beside that of
 a registration. Both end for `lost`. A standing key gives the document its word beside "the list holds an alert" of 660.
+660 also says "`a_step_or_a_wait_refused_for_an_event_s_payload_raises_no_note` that a step or a registration refused for an
+event's payload puts none". Since 743 a refused step puts the event's note and not the operation's, and a refused registration
+puts neither. `a_step_refused_for_an_event_s_payload_notes_the_event_and_a_refused_wait_notes_none` holds both.
