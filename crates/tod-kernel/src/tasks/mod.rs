@@ -6,7 +6,7 @@ use tod_core::ports::record_store::{
 };
 use tod_core::records::{
     ContentHash, CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task,
-    TaskId, TaskState, Wait, WaitState,
+    TaskId, TaskState, Timestamp, Wait, WaitState,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
@@ -534,7 +534,7 @@ impl Kernel {
             return WaitState::Open;
         };
         let completion = Settlement::Completion(event.id);
-        match self.settle_under(Some(lease), wait.correlation_id, completion) {
+        match self.settle_under(Some(lease), wait.correlation_id, completion, None) {
             Ok((SettleOutcome::Settled, _)) => WaitState::Completed,
             Ok((SettleOutcome::AlreadySettled(state), _)) => state,
             _ => WaitState::Open,
@@ -633,17 +633,19 @@ impl Kernel {
         correlation_id: CorrelationId,
         settlement: Settlement,
     ) -> Result<SettleOutcome, KernelError> {
-        self.settle_under(None, correlation_id, settlement)
+        self.settle_under(None, correlation_id, settlement, None)
             .map(|(outcome, _)| outcome)
     }
 
-    /// Returns `(outcome, true)` when this settlement committed a new event binding.
+    /// Returns `(outcome, true)` when this settlement committed a new event binding. With `Some(deadline)` in `listed`,
+    /// each attempt of a `Settlement::Timeout` returns `NotDue` where the `Open` wait it loads holds another deadline.
     pub(crate) fn settle_event(
         &self,
         correlation_id: CorrelationId,
         settlement: Settlement,
+        listed: Option<Timestamp>,
     ) -> Result<(SettleOutcome, bool), KernelError> {
-        self.settle_under(None, correlation_id, settlement)
+        self.settle_under(None, correlation_id, settlement, listed)
     }
 
     /// With `Some(lease)`, `settle_under` adds the lease fence as the first guard of each transaction.
@@ -654,6 +656,7 @@ impl Kernel {
         lease: Option<&Lease>,
         correlation_id: CorrelationId,
         settlement: Settlement,
+        listed: Option<Timestamp>,
     ) -> Result<(SettleOutcome, bool), KernelError> {
         self.attempt(|| {
             let Some((mut wait, version)) = self.load::<Wait>(&Key::Wait(correlation_id))? else {
@@ -701,7 +704,7 @@ impl Kernel {
                     if wait.state != WaitState::Open {
                         return Ok(Plan::Done((settled, false)));
                     }
-                    if self.now()? < wait.deadline {
+                    if listed.is_some_and(|at| at != wait.deadline) || self.now()? < wait.deadline {
                         return Err(KernelError::NotDue);
                     }
                     WaitState::TimedOut
