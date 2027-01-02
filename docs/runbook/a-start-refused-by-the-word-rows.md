@@ -406,9 +406,10 @@ Take them in this order. Three good ends lead to step 7, and a failed check lead
   line with no row there, stop (played once at each of the two lines, on a half-made copy laid by hand).
 
   **A holder of a compartment's file,** `<data>/blobs/<id>.db` with its `-wal` and `-shm`, on a stopped root, ends by *End* of
-  `README.md`. Good end: the read that named the process, said again, names
-  none. Where it still names that id, or a new one, as where a launcher starts it again, hold the launcher off and end it once more. At
-  a third row stop (these three ends not played). Nothing here moves `<data>`, so a mount point is no stop. Go back to the step that sent you.
+  `README.md`. Good end: first that of *End* for each process that the read named, and then that read, said again, has no fault and
+  names none. Where it names one, as where a launcher starts it again, hold the launcher off, end that one too, and read once more. At a
+  process in this third read stop (these three ends played on files laid by hand). Nothing here moves `<data>`, so a mount point is no
+  stop. Go back to the step that sent you.
 - It ends with `spool: <data>/spool: the stored cursor <n> stands past the last position <m>` (`first_steps`,
   `crates/tod/src/serve/setup.rs`, and `registered_in`, `crates/tod/src/serve/wire.rs`), or it holds
   `whole commits stand in this compartment's log behind a frame that fails` (`LATER_COMMIT`,
@@ -991,7 +992,9 @@ health file can keep `healthy` with the pid of a stopped process while the unit 
 `tod serve: blobs: compartment <id>: `, or the health document, the answer of `GET /v1/health` and not `health.json`, reads `degraded`
 with the reason `log_pass_held`. A connection of the engine outside the service, such as `sqlite3` inside a read transaction, holds a
 read or a lock on that compartment, and its log stands at its cut, the length at which the service empties it: 256 MiB, or 448 MiB
-behind a first use that left a long log. Each post is answered 202 and waits in the spool. Leave the service as it runs, and with root's rights run:
+behind a first use that left a long log. The hold refuses no post by itself: a post answered 202 is kept in the spool, and no other answer says
+so. A refused post can put `source_refuses_posts` in the place of `log_pass_held` in the document and hides none of the unit's lines.
+Leave the service as it runs, and with root's rights run:
 
     fuser -v "${data:?}"/blobs/*.db*
 
@@ -1005,7 +1008,9 @@ look for that line a minute on, and stop where it is absent. Read no store's fil
 The document shows `log_pass_held` about 5 s behind the cut with one fed source, and up to 5 s later for each further one: on a
 root with many projects read its `host_ms` against the clock first (`README.md`). From about a minute into the hold `tod status`
 through the front can end with no answer or `an alert's record failed`, while `tod pause`, `tod resume` and `tod cancel` answer within
-3 s (outside runs on one host, on a root of eight). Go by the unit's lines, and by the document, which keeps `log_pass_held`.
+3 s (outside runs on one host, on a root of eight). Go by the unit's lines, and by the document, which keeps `log_pass_held` but where
+the last append of a source failed: it then reads `source_refuses_posts`, no post answered 503 is known to stand in the spool, and the
+unit's lines still tell the hold.
 
 ## Cleanup after recovery
 
