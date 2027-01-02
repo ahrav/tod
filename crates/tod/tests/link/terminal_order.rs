@@ -246,6 +246,14 @@ fn refuse_waits(acts: &[Act], cut: FrameFault) {
     let fifo = guarded("the program's start", &linked.fifo);
     assert_eq!(linked.frame(), LinkFrame::Call(b"b".to_vec()));
     let link = i32::try_from(linked.child.id()).expect("a process id");
+    // A wait that stands is not refused. `poll` and `ppoll` have the count of descriptors as their second argument.
+    let polls = started(move || {
+        let call = |task: &Path| fs::read_to_string(task.join("syscall")).unwrap_or_default();
+        let polls = |task: PathBuf| call(&task).split(' ').nth(2) == Some("0x1");
+        let tasks = || fs::read_dir(format!("/proc/{link}/task")).expect("the link's threads");
+        while tasks().flatten().filter(|task| polls(task.path())).count() < 2 {}
+    });
+    guarded("the link's waits for its program's two streams", &polls);
     // SAFETY: `prlimit` reads the two zeros behind `new` and takes a null `old`.
     let set = unsafe { prlimit(link, OPEN_FILES, &[0, 0], std::ptr::null_mut()) };
     assert_eq!(set, 0, "{}", io::Error::last_os_error());
