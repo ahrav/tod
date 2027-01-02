@@ -44,8 +44,9 @@ sends events to one. One file holds one procedure:
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or
   the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
   Where the line reads `reason=payload_missing`, the payload of the event behind `event=` is gone, no session of that task
-  starts, and point 10 does not hold the state. It has two ways out: the sender posts that delivery again with the same
-  bytes, or `tod cancel` ends the task.
+  starts, and point 10 does not hold the state. First let the sender post that delivery again with the same bytes: the line
+  leaves at the take-in, and the task goes on. Where the sender cannot, `tod cancel` ends the task and the line. Where that
+  word answers `the task is done`, the line stays until the payload is back, and nothing waits for it.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line
