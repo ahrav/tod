@@ -250,6 +250,8 @@ fn spawned(case: &Case, role: &str, words: &[&str]) -> support::Ran {
 fn refused(case: &Case, role: &str, words: &[&str]) -> String {
     let ran = spawned(case, role, words);
     assert_eq!(ran.status.code(), Some(1), "{role}: {ran:?}");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
     let line = String::from_utf8(ran.stderr).expect("UTF-8");
     let one = line.strip_suffix('\n').filter(|line| !line.contains('\n'));
     one.unwrap_or_else(|| panic!("one line: {line}")).to_owned()
@@ -528,23 +530,34 @@ fn refused_everywhere(case: &Case, projects: &str, found: &str) {
 
 #[test]
 fn a_project_s_scope_that_no_cursor_names_ends_a_start_a_word_and_a_gain_and_writes_nothing() {
-    for list in [A, ""] {
-        let case = Case::new("projects-stray");
-        let ran = spawned(&case, &format!("none|{list}"), &LINE);
-        assert_eq!(ran.status.code(), Some(0), "{list}: {ran:?}");
-        let (_, mut stray) = configured::registered(&opened(&case), "triage");
-        (stray.parent, stray.id, stray.scope) = (Some(stray.id), other(), other());
-        put(&opened(&case), Record::Scope(stray));
+    for (list, gained, last) in [(A, both(), BETA), ("", A.to_owned(), ALPHA)] {
+        let case = standing("projects-stray", &gained);
+        let (_, mut root) = configured::registered(&opened(&case), "triage");
+        root.budget = Budget::capped_at(Cost::from_billionths(CAP));
+        put(&opened(&case), Record::Scope(root));
+        let (cursor, scope) = pair(&case, last);
+        let (cursor, scope) = (Key::SourceCursor(cursor.source), Key::Scope(scope.id));
+        let ran = |sql: &str, key: &Key| {
+            let sql = format!("{sql} WHERE kind = {} AND key = ?1", key.kind().code());
+            let changed = store(&case.layout()).execute(&sql, [key.to_bytes()]);
+            assert_eq!(changed, Ok(1), "{key:?} of {last}");
+        };
+        ran("DELETE FROM record", &cursor);
         refused_everywhere(&case, list, UNSOUND);
         let ports = InMemoryPorts::new(38).worker().ports();
         let (ids, before) = ((&*ports.clock, &*ports.entropy), stood(&case));
         let answer = gain(case.layout().data(), Cost::from_billionths(CAP), ids, &[]);
         assert_eq!(answer, Err(at_records(&case, UNSOUND)), "{list}");
         assert_eq!(stood(&case), before, "{list}");
-        let sql = "UPDATE record SET body = x'00' WHERE key = (SELECT min(key) FROM record WHERE kind = 1)";
-        assert_eq!(store(&case.layout()).execute(sql, []), Ok(1));
+        ran("UPDATE record SET body = x'00'", &scope);
+        let found = at_records(&case, UNREAD);
+        let unopened = |(_, line): (_, String)| line.ends_with(&format!("open: {found}\n"));
+        assert_eq!(words(&case).map(unopened), [true; 2], "{last}");
         let line = refused(&case, &format!("none|{list}"), &LINE);
-        assert!(line.ends_with(UNREAD), "{line}");
+        assert_eq!(line, format!("tod serve: {found}"));
+        let line = refused(&case, &format!("key|{list}"), &LINE);
+        let landed = line == "tod serve: listener: the key reference: absent";
+        assert_eq!(landed, list.is_empty(), "{line}");
         case.finish();
     }
 }
@@ -1384,15 +1397,24 @@ fn a_gain_on_a_stopped_root_writes_nothing_where_its_whole_is_not_the_sum_of_the
     let ids = (&*ports.clock, &*ports.entropy);
     let cost = Cost::from_billionths;
     let list = judged(Some(worded(&both()).as_ref()), cost(CAP)).expect("both projects");
-    let refuses = |whole: u64, found: &str| {
+    let refused = |case: &Case, whole: u64, found: &str| {
         let main = case.layout().data().join("records/store.db");
         run_keeping(&main, "UPDATE record SET kind = kind");
-        let laid = Laid::of(&case);
+        let laid = Laid::of(case);
         assert!(laid.logs().iter().any(|(_, length)| *length > 32));
         let answer = gain(case.layout().data(), cost(whole), ids, &list);
         assert_eq!(answer, Err(found.to_owned()));
         laid.stands(found);
     };
+    let bare = Case::new("projects-gain-bare");
+    assert!(spawned(&bare, "none|", &LINE).status.success());
+    let (_, root) = configured::registered(&opened(&bare), "triage");
+    let (elsewhere, at) = (CompartmentId::of(other()), Timestamp::from_millis(START));
+    let row = Spend::new(root.id, elsewhere, at);
+    put(&opened(&bare), Record::Spend(row));
+    refused(&bare, CAP, UNREAD);
+    bare.finish();
+    let refuses = |whole, found: &str| refused(&case, whole, found);
     refuses(CAP + 1, OTHER_CAP);
     let (_, root) = configured::registered(&opened(&case), "triage");
     let mut earlier = root.clone();

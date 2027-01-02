@@ -625,17 +625,20 @@ fn child_whose_stored_share_moves_at_the_first_read() {
     let wait = support::done_at_first_wait();
     let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
     let (read, once) = (support::guarded_read(), Once::new());
+    let (mut names, bare) = (with_projects(&role), role == "none");
+    names[9] = names[9].take().filter(|_| !bare);
     host.read_wait = Box::new(move |ended, within| {
         once.call_once(|| {
             let records = support::open_records(&layout, &StoreClock::at(START));
             let cap = |cap| Budget::capped_at(Cost::from_billionths(cap));
-            let (share, part) = (cap(share), cap(1_000_000_001));
-            rescoped(&records, &label("acme/beta"), |scope| scope.budget = share);
+            let (share, part) = (cap(share), cap(if bare { CAP + 1 } else { 1_000_000_001 }));
+            if !bare {
+                rescoped(&records, &label("acme/beta"), |scope| scope.budget = share);
+            }
             rescoped(&records, "triage", |scope| scope.budget = part);
         });
         read(ended, within)
     });
-    let names = with_projects(&role);
     std::process::exit(i32::from(ended(words, host, names)));
 }
 
@@ -651,6 +654,9 @@ fn a_root_s_part_that_moves_behind_the_first_check_ends_a_start_that_gains_and_o
         assert_eq!(scopes, 4, "{list}");
         case.finish();
     }
+    let bare = killed("refused-cap-moved");
+    ends_with(&bare, (child, "none"), &format!("{OTHER_CAP}{}", CAP + 1));
+    bare.finish();
 }
 
 #[test]

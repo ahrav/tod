@@ -1,8 +1,8 @@
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
-use tod_core::records::{Budget, Cost, Key, Note, NoteId, Scope, Spend};
+use tod_core::ports::record_store::{CommitError, Record, RecordStore};
+use tod_core::records::{Budget, Cost, Note, NoteId, Spend};
 
-use super::projects::{Listed, MOST, admitted};
+use super::projects::{Listed, MOST, admitted, spend_of};
 use super::setup::Opened;
 use super::status;
 use crate::cli::SpendAct;
@@ -23,15 +23,15 @@ const REFUSED: &str = "the store refused the commit, and nothing was written";
 /// `docs/decisions/666-tod-spend-carries-a-spend-onto-a-stopped-root-and-moves-its.md`.
 ///
 /// For a `SpendAct::Share` whose figure differs, the `Transaction` puts the `Scope` of the triage root beside the
-/// `Scope` of the project, and the sum of the two caps stays. A raise also checks the `Spend` row of the triage root.
+/// `Scope` of the project, and the sum of the two caps stays. A raise also reads the `Spend` row of the triage root.
 ///
 /// `write` returns the scope's `spend` line followed by `project=` for an act with a name, or by `whole_billionths=` for
 /// `SpendAct::Cap` on a root with a stored project, then by `was_billionths` and `written`. For that `SpendAct::Cap`
 /// `was_billionths` is the former sum of the caps. An accepted act whose figure equals the stored one commits nothing and
 /// returns `written=no`.
 ///
-/// `write` holds `opened.lease` until `write_locked` returns. The lease keeps `projects::gain` out between the listing
-/// of the stored projects and the commit, which checks the two rows of the act's scope.
+/// `write` holds `opened.lease` until `write_locked` returns. `write_locked` reads each row of `Listed::read` once, and its
+/// `Transaction` puts or checks each of them at the version read or as absent. The `spend` line is read behind the commit.
 ///
 /// # Errors
 ///
@@ -46,43 +46,30 @@ pub(super) fn write_locked(
     blobs: &dyn BlobStore,
     act: &SpendAct,
 ) -> Result<String, String> {
-    let whole = |listed: &Listed| {
-        let sound = listed.sound && listed.stored.len() <= MOST;
-        !listed.root_unread && sound && listed.named().is_some()
-    };
-    let listed = admitted(records).filter(whole).ok_or(UNREAD)?;
-    let root = listed.root.ok_or(ROOTLESS)?;
-    let (source, id, project) = match act {
+    let whole =
+        |listed: &Listed| listed.sound && listed.stored.len() <= MOST && listed.named().is_some();
+    let mut listed = admitted(records).filter(whole).ok_or(UNREAD)?;
+    let mut root = listed.root.clone().ok_or(ROOTLESS)?;
+    let (source, mut scope, project) = match act {
         SpendAct::Carry(_, Some(name)) | SpendAct::Share(_, name) => {
             let mut stored = listed.stored.iter();
             let own = stored.find(|(_, scope)| alias(scope) == Some(name));
             let own = own.filter(|(_, scope)| label(name) == scope.name.as_str());
             let (cursor, scope) = own.ok_or(UNNAMED)?;
-            (cursor.source.clone(), scope.id, format!(" project={name}"))
+            let project = format!(" project={name}");
+            (cursor.source.clone(), scope.clone(), project)
         }
         SpendAct::Cap(whole) if !listed.stored.is_empty() => {
             let whole = format!(" whole_billionths={whole}");
-            (Source::Triage.id(), root.id, whole)
+            (Source::Triage.id(), root.clone(), whole)
         }
         SpendAct::Carry(_, None) | SpendAct::Cap(_) => {
-            (Source::Triage.id(), root.id, String::new())
+            (Source::Triage.id(), root.clone(), String::new())
         }
     };
-    let (scope_key, spend_key) = (Key::Scope(id), Key::Spend(id));
-    let read = |key: &Key| {
-        let row = records.get(key).map_err(|_| UNREAD)?;
-        Ok::<_, &str>(row.map(|row| (Expect::Version(row.version()), row.into_record())))
-    };
-    let Some((scope_at, Record::Scope(mut scope))) = read(&scope_key)? else {
-        return Err(UNREAD.to_owned());
-    };
     let now = records.now().map_err(|_| UNREAD)?;
-    let spend_of = |scope: &Scope| match read(&Key::Spend(scope.id))? {
-        None => Ok((Expect::Absent, Spend::new(scope.id, scope.compartment, now))),
-        Some((at, Record::Spend(row))) if row.compartment == scope.compartment => Ok((at, row)),
-        Some(_) => Err(UNREAD),
-    };
-    let (spend_at, mut spend) = spend_of(&scope)?;
+    let row = spend_of(records, &scope, &mut listed.read).map_err(|_| UNREAD)?;
+    let mut spend = row.unwrap_or_else(|| Spend::new(scope.scope, scope.compartment, now));
     let wide = |cost: Cost| u128::from(cost.billionths());
     let held = spend.holds.iter().map(|hold| wide(hold.amount)).sum();
     let shares = listed.stored.iter();
@@ -95,26 +82,22 @@ pub(super) fn write_locked(
     };
     refused(act, figure, [wide(spend.settled), held, shares])?;
     let wanted = u128::from(figure);
-    let mut put = Transaction::new();
+    let mut puts = Vec::new();
     if matches!(act, SpendAct::Share(..)) && wanted != was {
-        let Some((root_at, Record::Scope(mut root))) = read(&Key::Scope(root.id))? else {
-            return Err(UNREAD.to_owned());
-        };
         let cap = root.budget.cap().billionths();
         let both = u128::from(cap) + was;
         if wanted > was {
-            let (spent_at, row) = spend_of(&root)?;
-            let spent = row.sum().map(wide);
+            let row = spend_of(records, &root, &mut listed.read).map_err(|_| UNREAD)?;
+            let spent = row.map_or(Some(0), |row| row.sum().map(wide));
             if spent.is_none_or(|spent| wanted + spent > both) {
                 let spent = spent.map_or("out of range".to_owned(), |spent| spent.to_string());
                 return Err(format!(
                     "this raise and the triage root's spend, {spent}, sum to more than its cap, {cap}"
                 ));
             }
-            put = put.check(Key::Spend(root.id), spent_at);
         }
         root.budget = budget(both - wanted)?;
-        put = put.put(Record::Scope(root), root_at);
+        puts.push(Record::Scope(root));
     }
     let (unread, written) = if wanted == was {
         (UNREAD, "no")
@@ -126,19 +109,19 @@ pub(super) fn write_locked(
         let note = NoteId::mint(now, u128::from_be_bytes(*head)).ok_or(UNTIMED)?;
         let mut note = Note::new(note, body, scope.scope, scope.compartment, now);
         let figure = Cost::from_billionths(figure);
-        let (other, other_at, row, row_at) = match act {
+        let row = match act {
             SpendAct::Carry(..) => {
                 spend.settled = figure;
-                (scope_key, scope_at, Record::Spend(spend), spend_at)
+                Record::Spend(spend)
             }
             SpendAct::Cap(_) | SpendAct::Share(..) => {
                 scope.budget = budget(part + wanted - was)?;
-                (spend_key, spend_at, Record::Scope(scope.clone()), scope_at)
+                Record::Scope(scope.clone())
             }
         };
         note.sources = vec![row.key()];
-        let put = put.check(other, other_at).put(row, row_at);
-        let put = put.put(Record::Note(note), Expect::Absent);
+        puts.extend([row, Record::Note(note)]);
+        let put = listed.guarded(puts);
         records.commit(put).map_err(|error| match error {
             CommitError::Conflict(_) | CommitError::Fenced(_) | CommitError::Invalid => REFUSED,
             _ => UNKNOWN,

@@ -91,11 +91,12 @@ pub(super) fn read_root_of(
     else {
         return Ok(None);
     };
-    let root = scope.id == cursor.scope
-        && scope.id != ScopeId::STORE
-        && scope.is_well_formed()
-        && scope.parent.is_none();
+    let root = scope.id == cursor.scope && is_root(&scope);
     Ok(root.then_some((cursor, scope)))
+}
+
+pub(super) fn is_root(scope: &Scope) -> bool {
+    scope.id != ScopeId::STORE && scope.is_well_formed() && scope.parent.is_none()
 }
 
 pub(super) fn scope_of(store: &dyn RecordStore, of: &SourceId) -> Option<(SourceCursor, Scope)> {

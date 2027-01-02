@@ -292,7 +292,7 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup or the
 /// spawn of the writer thread fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
 /// listener's workers, and returns 1. If `projects::gain_locked` fails for a nonempty list, `entry` passes `down` a `Refusal` of
-/// `Reason::Stores` and returns the status of `down`.
+/// `Reason::Stores` and returns the status of `down`. For an empty list it does the same with the `Refusal` of `wire::capped`.
 /// When `args.projects` is nonempty and `Stepper::list_projects` fails, `entry` passes the error to `down` via
 /// `wire::at_records` and returns the status from `down`.
 /// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
@@ -429,6 +429,8 @@ fn served(
             }
             Err(found) => return down(&mut health, wire::at_records(wired.layout.data(), found)),
         }
+    } else if let Err(refusal) = wire::capped(&wired.layout, records) {
+        return down(&mut health, refusal);
     }
     if let Err(error) = health.write(settled) {
         return said(rooted(wired.layout.health().display(), error));
