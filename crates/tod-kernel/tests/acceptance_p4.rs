@@ -20,7 +20,7 @@ use tod_core::records::{
     Cause, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
     EffectKind, Event, EventId, EventKind, Key, Operation, OperationId, OperationState, Receipt,
     Scope, ScopeId, ScopeName, Serves, SourceId, SubjectId, Task, TaskId, TaskState, Timestamp,
-    TraceEntry, TraceId, WaitState, WorkerId,
+    TraceEntry, TraceId, TraceKind, WaitState, WorkerId,
 };
 use tod_core::verbs::{EffectRequest, Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, Kernel, KernelError};
@@ -2518,8 +2518,11 @@ mod oracle_controls {
     fn entries_refuses_a_stored_entry_out_of_form() {
         let form = "each entry beside the bind entry holds one input, an operation of its task";
         let unbound = "each stored entry belongs to a task the fixture bound";
+        let intent = "an effect entry names operations in order";
+        let commit = "each commit's effect entry names the intents it put, and no other entry does";
+        let puts = "assertion `left == right` failed\n  left: [[Operation(";
         type Plant = fn(&World, &mut TraceEntry, TaskId);
-        let plants: [(&str, &str, Plant); 6] = [
+        let plants: [(&str, &str, Plant); 10] = [
             ("no input", form, |_, entry, _| entry.inputs.clear()),
             ("two inputs", form, |_, entry, _| {
                 entry.inputs.push(Key::Task(entry.task));
@@ -2538,6 +2541,33 @@ mod oracle_controls {
             }),
             ("an unbound task", unbound, |world, entry, _| {
                 entry.task = TaskId::mint(world.rig.at(), u128::from(world.draw())).unwrap();
+            }),
+            ("an intent with an outcome", intent, |_, entry, _| {
+                entry.kind = TraceKind::new("effect").unwrap();
+            }),
+            ("a second entry of one intent", commit, |_, entry, _| {
+                entry.kind = TraceKind::new("effect").unwrap();
+                entry.outcome = None;
+            }),
+            ("an operation not put", commit, |world, entry, _| {
+                *entry = world.rig.entry(entry.task, "effect", &entry.inputs);
+                let [Key::Operation(put)] = entry.inputs[..] else {
+                    panic!("one operation: {entry:?}")
+                };
+                let (kind, to) = (world.kind("beside"), tracker());
+                let mut beside = world.rig.operation(put);
+                let (home, task) = (entry.compartment, entry.task);
+                beside.id = OperationId::derive(home, task, Serves::Goal, &kind, &to);
+                entry.inputs.push(Key::Operation(beside.id));
+                entry.inputs.sort();
+                world.rig.put(Record::Operation(beside));
+            }),
+            ("an entry put again", puts, |world, entry, _| {
+                *entry = world.rig.entry(entry.task, "effect", &entry.inputs);
+                let again = Record::TraceEntry(entry.clone());
+                let again = Transaction::new().put(again, Expect::Version(1));
+                let store = NoScan::over(world.rig.worker_store());
+                assert_eq!(store.commit(again), Ok(()));
             }),
         ];
         for (shape, rule, plant) in plants {

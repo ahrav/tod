@@ -7,7 +7,7 @@
 //! state, recorded at the verb's start mark and cleared at its end mark.
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fmt::Write as _;
 use std::mem::ManuallyDrop;
 use std::panic::AssertUnwindSafe;
@@ -24,20 +24,20 @@ use tod_core::predicates::{
 };
 use tod_core::records::{
     CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId,
-    SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    SourceId, TaskId, TaskState, Timestamp, TraceId, WaitState, WorkerId,
 };
 use tod_core::verbs::{
     IntakeHealth, LEASE_TERM_MS, Lease, REST_CEILING_TERMS, RESTART_BOUND, StepEnd, rest_ms,
 };
 
-use crate::facts::{Paths, fact_paths};
+use crate::facts::{Paths, effect_entries, fact_paths, run_paths};
 use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
 use crate::liveness::{PASS_CREDIT, PER_END, PER_GRANT, PER_SEEK, PER_UNKNOWN, PER_WAKE};
 use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Found, Grant, Keys, Leased, Method, OperationPut, Outcome,
-    PassMark, Port, Probe, Reading, Slack, SlotId, Stage, Verb, Window, hold,
+    PassMark, Port, Probe, Reading, Slack, SlotId, Stage, Uncaused, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::operator::moved;
@@ -181,6 +181,8 @@ struct StaleWatch {
 }
 
 type Roles = Vec<ManuallyDrop<Box<dyn Role>>>;
+
+type Made = BTreeMap<TaskId, Option<TraceId>>;
 
 /// The count of changes outside the slot, `Core.changes` less `Passes.own`, and the phase at a pass mark.
 type Pair = (u64, Phase);
@@ -327,9 +329,8 @@ struct Core {
     parked: BTreeMap<TaskId, WorkerId>,
     paths: Paths,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
-    /// Each start mark of a slot drops the slot's held grounds; with the oracle on, a bind, a dispatch, a finishing
-    /// step or a `CommitStep` with `destinations.len() + 2 > TRANSACTION_BOUND` then holds its own grounds and
-    /// their windows.
+    /// Each start mark of a slot drops the slot's held grounds; with the oracle on, a verb for which `opens` is `true`
+    /// then holds its own grounds and their windows.
     windows: BTreeMap<SlotId, Vec<Held>>,
     sought: BTreeMap<SlotId, Sought>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
@@ -630,8 +631,13 @@ pub fn run(scenario: Scenario, case: &'static str, seed: u64, oracle: Oracle) ->
 }
 
 /// `planted` runs `scenario` with the oracle enabled and `no_cause` set on every slot's gate.
-pub(crate) fn planted(scenario: Scenario, case: &'static str, seed: u64) -> Report {
-    launch(scenario, case, seed, Oracle::On, Hooks::default(), true).0
+pub(crate) fn planted(
+    scenario: Scenario,
+    case: &'static str,
+    seed: u64,
+    no_cause: Uncaused,
+) -> Report {
+    launch(scenario, case, seed, Oracle::On, Hooks::default(), no_cause).0
 }
 
 pub(crate) fn execute(
@@ -641,7 +647,7 @@ pub(crate) fn execute(
     oracle: Oracle,
     hooks: Hooks,
 ) -> (Report, Weak<Run>) {
-    launch(scenario, case, seed, oracle, hooks, false)
+    launch(scenario, case, seed, oracle, hooks, Uncaused::None)
 }
 
 fn launch(
@@ -650,7 +656,7 @@ fn launch(
     seed: u64,
     oracle: Oracle,
     hooks: Hooks,
-    no_cause: bool,
+    no_cause: Uncaused,
 ) -> (Report, Weak<Run>) {
     let Scenario {
         slots,
@@ -1473,7 +1479,7 @@ impl Run {
         }
     }
 
-    /// Builds the snapshot of a change, takes it as the run's last, and judges it through `evaluate`.
+    /// Builds the snapshot of a change, takes it as the run's last, and judges it by `point_tally` and its own rules.
     fn judge(&self, fence: Option<(TaskId, FencingToken)>, rules: Rules) {
         #[cfg(test)]
         if let Some(judged) = &self.hooks.judged {
@@ -2107,6 +2113,7 @@ impl Engine for Run {
         } else {
             Vec::new()
         };
+        let made = self.made(if applied { puts } else { &[] });
         let verb = mark.as_ref().map(|mark| &mark.verb);
         let intake = matches!(verb, Some(Verb::Intake(_))) && applied;
         let (early, late) = if intake {
@@ -2252,7 +2259,7 @@ impl Engine for Run {
             Self::watch_stale(&mut core, slot, call, outcome);
             let Some(flight) = core.flights.get_mut(&slot) else {
                 for (task, event) in starts {
-                    core.paths.starts.entry(task).or_insert(event);
+                    Self::began(&mut core, &made, task, event);
                 }
                 let opened = core.passes.get(&slot).and_then(|passes| passes.current.at);
                 drop(core);
@@ -2291,7 +2298,7 @@ impl Engine for Run {
                 Verb::Bind(event) if applied => {
                     for key in puts {
                         if let Key::Task(task) = key {
-                            core.paths.starts.entry(*task).or_insert(*event);
+                            Self::began(&mut core, &made, *task, *event);
                         }
                     }
                 }
@@ -2705,6 +2712,35 @@ impl Run {
         puts.iter().filter_map(start).collect()
     }
 
+    /// Each task that the applied commit of `puts` created, with its trace entry where the commit stored one alone.
+    fn made(&self, puts: &[Key]) -> Made {
+        let task = |key: &Key| match key {
+            Key::Task(task) => self.created(key).map(|_| (*task, None)),
+            _ => None,
+        };
+        let mut made: Made = puts.iter().filter_map(task).collect();
+        let (any, mut seen) = (!made.is_empty(), BTreeSet::new());
+        for key in puts.iter().filter(|_| any) {
+            if let Key::TraceEntry(id) = key
+                && let Some(Record::TraceEntry(entry)) = self.world.read(key)
+                && let Some(first) = made.get_mut(&entry.task)
+            {
+                *first = seen.insert(entry.task).then_some(*id);
+            }
+        }
+        made
+    }
+
+    /// `began` maps a `task` of `made` to `event` and to its entry. A `task` already in `starts` keeps both values.
+    fn began(core: &mut Core, made: &Made, task: TaskId, event: EventId) {
+        if let Some(first) = made.get(&task)
+            && let btree_map::Entry::Vacant(start) = core.paths.starts.entry(task)
+        {
+            start.insert(event);
+            core.paths.firsts.extend(first.map(|first| (task, first)));
+        }
+    }
+
     /// Episode 2's witness of row 13: after the other slot's grant, the holder's verb meets a commit that
     /// `witness::refusal` reads as `Fenced` under the watched lease, with only commits it reads as `Conflict`
     /// ahead of it. Any other commit outcome of the holder ends the watch.
@@ -2741,7 +2777,8 @@ pub enum Point<'a> {
         /// The `register_wait` or `commit_step` mark whose applied commit created a wait the mark names in this
         /// change, with the run's last snapshot at the mark.
         registration: Option<(&'a Mark, &'a Snapshot)>,
-        /// When `paths` is `Some(paths)`, the oracle evaluates `fact_paths(after, paths)`, even if `paths` is empty.
+        /// When `paths` is `Some(paths)`, the oracle evaluates `fact_paths(after, paths)`, `run_paths(after, paths)`
+        /// and `effect_entries(after, paths)`, even if `paths` is empty.
         paths: Option<&'a Paths>,
     },
     Probe {
@@ -2755,10 +2792,11 @@ pub enum Point<'a> {
     },
 }
 
-/// The oracle's one evaluation entry. A change runs the four state functions on `after`; where a stored record
+/// `evaluate` judges `point` by `point_tally`. `Run::judge` calls `point_tally` too, and joins rules of its own.
+/// A change runs the four state functions on `after`; where a stored record
 /// or its version differs from `before`, the four step functions and, where `fence` is `Some`, `i6_c`; then the
-/// call rules it carries and, with its `paths`, `fact_paths`. A probe runs `i5_e`, and the end the four end
-/// conditions. `evaluate` adds the counts to `report` and keeps the first violation across evaluations as the
+/// call rules it carries and, with its `paths`, `fact_paths`, `run_paths` and `effect_entries`. A probe runs `i5_e`,
+/// and the end the four end conditions. `evaluate` adds the counts to `report` and keeps the first violation across evaluations as the
 /// report's failure. The failure detail lists each violation at that point alongside the corresponding snapshot
 /// state. Returns whether the point held a violation.
 pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
@@ -2793,6 +2831,8 @@ fn point_tally<'a>(point: &Point<'a>) -> (&'a Snapshot, Tally) {
             }
             if let Some(paths) = paths {
                 tally = tally.join(fact_paths(after, paths));
+                tally = tally.join(run_paths(after, paths));
+                tally = tally.join(effect_entries(after, paths));
             }
             (*after, tally)
         }

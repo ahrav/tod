@@ -90,6 +90,7 @@ fn settle(
 
 impl Kernel {
     /// Creates the operation `Intended` in a fenced commit, or returns the id the same action already has.
+    /// The commit that puts the operation also puts an `effect` trace entry that names it.
     /// A new
     /// or replaced intent needs a `Running` task. The commit puts the task unchanged under its version, so a
     /// finish that read the task before this intent conflicts and reads the task's operations again. A request
@@ -143,10 +144,12 @@ impl Kernel {
             let Some((operation, expect)) = planned? else {
                 return self.answer_under(task.id, version, Ok(id));
             };
+            let place = Place::of(&task);
             let transaction = Transaction::new()
                 .put(Record::Task(task), Expect::Version(version))
                 .fence(lease.task, lease.token)
                 .put(Record::Operation(operation), expect);
+            let transaction = entries::put_effect(transaction, place, version);
             Ok(Plan::Commit(transaction, id))
         })
     }

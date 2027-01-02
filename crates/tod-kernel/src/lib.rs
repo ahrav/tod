@@ -16,6 +16,7 @@
 //! entries of the causal path. `bind` writes the task's first trace entry in the commit that creates the task.
 //! The commit that stores an operation's outcome writes the receipt or error trace entry. If the outcome commit
 //! settles an open attempt, the same commit also writes the attempt's trace entry.
+//! The commit that puts operations as `Intended` writes the one `effect` trace entry that names them.
 //! `intake` returns every chunk it knows was committed.
 //!
 //! `commit_step` and `register_wait` use the verb's lease to fence each recheck's settlement commit.

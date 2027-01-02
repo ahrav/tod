@@ -2940,14 +2940,17 @@ mod acceptance {
                     Holds::StoredWait => (None, vec![task]),
                     Holds::Intent => {
                         let intended = (parker.id, OperationState::Intended, tracker());
-                        (Some(intended), vec![operation, task])
+                        let named =
+                            rig.entry(parker.id, "effect", std::slice::from_ref(&operation));
+                        let entry = Key::TraceEntry(named.id);
+                        (Some(intended), vec![operation, entry, task])
                     }
                 };
                 assert_eq!(stored, intent, "{run}: the woken park stores its intent");
                 assert_eq!(
                     put_keys(&committed),
                     vec![puts],
-                    "{run}: the woken park's one commit puts each effect it holds, then the task"
+                    "{run}: the woken park's one commit puts each effect it holds and their entry, then the task"
                 );
             }
         }

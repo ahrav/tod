@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use tod_core::ports::record_store::Record;
 use tod_core::ports::retrieval::{Fault, Hit, Logged, MemoryKey, Refusal, Retrieval, Revision};
-use tod_core::records::{Cause, Key};
+use tod_core::records::Key;
 use tod_kernel::{Gap, GapKind, GatherQuery, Gathered, Item, KernelError, Reason, Retention};
 
 #[path = "support/retrieval.rs"]
@@ -842,16 +842,10 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
         panic!()
     };
     let task = world.rig.task(world.lease.task).0;
-    let context = (
-        entry.scope,
-        entry.compartment,
-        entry.cost.billionths(),
-        &entry.cause,
-    );
-    assert_eq!(
-        context,
-        (task.scope, task.compartment, 0, &Cause::Unrecorded)
-    );
+    let context = (entry.scope, entry.compartment, entry.cost.billionths());
+    assert_eq!(context, (task.scope, task.compartment, 0));
+    let traced = world.rig.runs_traced(task.id, &[]);
+    assert_eq!(traced, ["checkpoint", "retrieval-gap"]);
 }
 
 #[test]
@@ -920,6 +914,8 @@ fn a_caller_requires_a_whole_result_before_calling_the_model_and_sending() {
         } else {
             assert_eq!(step, Ok(OperationState::Confirmed));
             assert_eq!((models, spend.len(), operations.len(), sends), (1, 1, 1, 1));
+            let traced = rig.runs_traced(world.lease.task, &[]);
+            assert_eq!(traced.join(" "), "checkpoint effect input output request");
             assert!(
                 matches!(spend[0].record(), Record::Spend(row) if row.settled.billionths() > 0)
             );

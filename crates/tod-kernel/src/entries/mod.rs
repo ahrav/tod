@@ -2,15 +2,18 @@
 //! includes the receipt or error entry. If the commit settles an attempt left open, it also includes that
 //! attempt's entry. An entry's id derives from its role, its task's id and its operation's id. A verb computes
 //! the key of the task's first entry from the operation's `task` field, and the outcome's entries cite that key.
+//! A commit that puts operations as `Intended` includes one `effect` entry, which names them and cites the same key.
+//! Its id takes the version of the task's row that the commit replaces in the place of an operation's id. These six
+//! roles are the verbs' own: `TraceLabel` gives a run's entries their ids, and `record_trace` stores any kind label.
 //!
 //! `docs/decisions/205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md` specifies the id framing
 //! and its known answers. `docs/decisions/205-each-error-a-verb-records-on-an-operation-has-a-class-and-a.md`
 //! specifies the table of recorded errors.
 
-use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::ports::record_store::{Expect, Put, Record, Transaction};
 use tod_core::records::{
     Cause, CompartmentId, ContentHash, ContentHasher, Cost, EventId, FaultClass, FaultCode, Key,
-    OperationId, Outcome, PayloadRef, RunId, ScopeId, TaskId, Timestamp, TraceEntry, TraceId,
+    OperationId, Outcome, PayloadRef, RunId, ScopeId, Task, TaskId, Timestamp, TraceEntry, TraceId,
     TraceKind,
 };
 
@@ -20,6 +23,9 @@ use tod_core::records::{
 const ENCODING: u8 = 1;
 
 const HOST_RUN: &str = "host-run";
+
+/// The role text and the kind label of the entry that names the operations one commit puts as `Intended`.
+const EFFECT: &str = "effect";
 
 /// Verbs store at most one entry per role for each pair of a task and an operation. A role's text is an input
 /// of the entry's id.
@@ -165,6 +171,17 @@ fn entry_id(role: Role, task: TaskId, operation: Option<OperationId>) -> TraceId
     derive(TraceId::mint, role.text(), task, operation)
 }
 
+/// `first_key` derives the key of the first entry of `task` from `task` alone.
+pub(crate) fn first_key(task: TaskId) -> Key {
+    Key::TraceEntry(entry_id(Role::First, task, None))
+}
+
+/// The id of the `effect` entry of the commit that replaces `task`'s row at `version`. The third hash field holds
+/// `version` in 8 little-endian bytes.
+pub(crate) fn effect_id(task: TaskId, version: u64) -> TraceId {
+    derive(TraceId::mint, EFFECT, task, &version.to_le_bytes())
+}
+
 fn host_run(task: TaskId) -> RunId {
     derive(RunId::mint, HOST_RUN, task, &[])
 }
@@ -174,6 +191,16 @@ pub(crate) struct Place {
     pub(crate) task: TaskId,
     pub(crate) scope: ScopeId,
     pub(crate) compartment: CompartmentId,
+}
+
+impl Place {
+    pub(crate) const fn of(task: &Task) -> Self {
+        Self {
+            task: task.id,
+            scope: task.scope,
+            compartment: task.compartment,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,27 +215,58 @@ enum Fact {
     clippy::match_wildcard_for_single_variants
 )]
 fn put(transaction: Transaction, place: Place, fact: Fact, at: Timestamp) -> Transaction {
-    let Place {
-        task,
-        scope,
-        compartment,
-    } = place;
-    let first = || Key::TraceEntry(entry_id(Role::First, task, None));
+    let task = place.task;
+    let first = || first_key(task);
     let (role, operation, cause, outcome) = match fact {
         Fact::First(event) => (Role::First, None, Key::Event(event), Outcome::Completed),
         Fact::Receipt(operation) => (Role::Receipt, Some(operation), first(), Outcome::Completed),
         Fact::Error(operation, error) => (row(error).2, Some(operation), first(), failed(error)),
     };
     let id = entry_id(role, task, operation);
+    let named = operation.map(Key::Operation).into_iter().collect();
+    let of = (id, role.label(), cause);
+    put_entry(transaction, place, of, (named, Some(outcome)), at)
+}
+
+fn put_entry(
+    transaction: Transaction,
+    place: Place,
+    (id, label, cause): (TraceId, &'static str, Key),
+    (inputs, outcome): (Vec<Key>, Option<Outcome>),
+    at: Timestamp,
+) -> Transaction {
+    let Place {
+        task,
+        scope,
+        compartment,
+    } = place;
     let payload = PayloadRef::Stored(ContentHash::of(&[]));
     let cost = Cost::from_billionths(0);
     let run = host_run(task);
-    let label = kind(role.label());
+    let label = kind(label);
     let mut entry = TraceEntry::new(id, task, run, label, payload, cost, scope, compartment, at);
     entry.cause = Cause::By(cause);
-    entry.inputs = operation.map(Key::Operation).into_iter().collect();
-    entry.outcome = Some(outcome);
+    entry.inputs = inputs;
+    entry.outcome = outcome;
     transaction.put(Record::TraceEntry(entry), Expect::Absent)
+}
+
+/// Adds the entry that names the operations `transaction` puts, in put order, where it puts one. The commit replaces
+/// the task's row at `version`. `created_at` is the latest `created_at` of these operations: a clock reading of the
+/// same plan where one is new, and else the time, ahead of this commit, at which the youngest was first stored.
+pub(crate) fn put_effect(transaction: Transaction, place: Place, version: u64) -> Transaction {
+    let operation = |put: &Put| match put.record() {
+        Record::Operation(held) => Some((Key::Operation(held.id), held.created_at)),
+        _ => None,
+    };
+    let puts = transaction.puts().iter().filter_map(operation);
+    let (named, times): (Vec<Key>, Vec<Timestamp>) = puts.unzip();
+    let Some(at) = times.into_iter().max() else {
+        return transaction;
+    };
+    let task = place.task;
+    let of = (effect_id(task, version), EFFECT, first_key(task));
+    put_entry(transaction, place, of, (named, None), at)
 }
 
 pub(crate) fn put_first(
@@ -255,7 +313,8 @@ mod tests {
     };
 
     use super::{
-        Place, Recorded, Reply, Role, entry_id, failed, host_run, kind, put_first, put_outcome, row,
+        Place, Recorded, Reply, Role, effect_id, entry_id, failed, host_run, kind, put_first,
+        put_outcome, row,
     };
 
     const TABLE: [(Recorded, FaultClass, &str, Role); 4] = [
@@ -381,6 +440,7 @@ mod tests {
         const UNKNOWN: &str = "01a3185c50005ecdcc38cafd5450e997";
         const FAILED: &str = "01a3185c5000851cc8f19fa0f07c06d4";
         const LEFT_OPEN: &str = "01a3185c50009a516a56db7a2232ae86";
+        const EFFECT: &str = "01a3185c5000e8be8c4afed24ac50e31";
         const RUN: &str = "01a3185c50000bfcf2aae1b8b866141e";
         let at = Timestamp::from_millis(1_800_000_000_000);
         let task = TaskId::mint(at, 0x7a5c).expect("a task id inside the range");
@@ -401,6 +461,8 @@ mod tests {
             let id = entry_id(role, task, of).to_string();
             assert_eq!(id, want, "the {role:?} id of {task} and {operation:?}");
         }
+        let effect = effect_id(task, 0x0102).to_string();
+        assert_eq!(effect, EFFECT, "the effect id of {task} at version 258");
         assert_eq!(host_run(task).to_string(), RUN, "the host run of {task}");
 
         let frame: [u8; 46] = [

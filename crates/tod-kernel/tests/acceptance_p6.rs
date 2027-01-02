@@ -890,10 +890,12 @@ const PUT_KINDS: [RecordKind; 5] = [
     RecordKind::SourceCursor,
 ];
 
-/// The kind a verb may put beside `PUT_KINDS`, one row of it in a commit, except the `TraceEntry` rows of `bind`
-/// and of `OUTCOME_VERBS`: a commit of `bind` holds exactly one `TraceEntry` where it puts a `Task` and none where
-/// it puts none, and a commit of an outcome verb holds at most two, and an `Operation` where it holds any.
-const VERB_PUTS: [(&str, RecordKind); 16] = [
+/// The kind a verb may put beside `PUT_KINDS`, one row of it in a commit, except the `TraceEntry` rows of `bind`,
+/// of `INTENT_VERBS` and of `OUTCOME_VERBS`: a commit of `bind` holds exactly one `TraceEntry` where it puts a
+/// `Task` and none where it puts none, a commit of an intent verb holds exactly one where it puts an `Operation`
+/// and none where it puts none, and a commit of an outcome verb holds at most two, and an `Operation` where it
+/// holds any.
+const VERB_PUTS: [(&str, RecordKind); 18] = [
     ("reserve_spend", RecordKind::Spend),
     ("settle_spend", RecordKind::Spend),
     ("begin_run", RecordKind::TraceEntry),
@@ -906,11 +908,16 @@ const VERB_PUTS: [(&str, RecordKind); 16] = [
     ("run_tool", RecordKind::Note),
     ("ask_person", RecordKind::Note),
     ("bind", RecordKind::TraceEntry),
+    ("commit_step", RecordKind::TraceEntry),
+    ("request_effect", RecordKind::TraceEntry),
     ("dispatch", RecordKind::TraceEntry),
     ("reconcile", RecordKind::TraceEntry),
     ("reconcile_task", RecordKind::TraceEntry),
     ("record_receipt", RecordKind::TraceEntry),
 ];
+
+/// The verbs whose commit puts operations as `Intended`.
+const INTENT_VERBS: [&str; 2] = ["commit_step", "request_effect"];
 
 /// The verbs that store an operation's outcome through the ledger's one outcome commit.
 const OUTCOME_VERBS: [&str; 4] = ["dispatch", "reconcile", "reconcile_task", "record_receipt"];
@@ -929,7 +936,8 @@ fn puts_of(commits: &[Commit], verb: &str) -> Vec<Vec<RecordKind>> {
 }
 
 /// Each commit puts kinds of `PUT_KINDS`, and the commit of a verb that `VERB_PUTS` names may also put rows of
-/// that verb's kind: one row, or for `TraceEntry` under `bind` and `OUTCOME_VERBS` the bounds `VERB_PUTS` states.
+/// that verb's kind: one row, or for `TraceEntry` under `bind`, `INTENT_VERBS` and `OUTCOME_VERBS` the bounds
+/// `VERB_PUTS` states.
 fn assert_put_kinds(commits: &[Commit], what: &str) {
     for (verb, kinds) in commits {
         let named = |(name, _): &&(&str, RecordKind)| Some(*name) == *verb;
@@ -952,6 +960,14 @@ fn assert_put_kinds(commits: &[Commit], what: &str) {
                         rows,
                         usize::from(task),
                         "{what}: bind puts {rows} TraceEntry rows beside {kinds:?}"
+                    );
+                }
+                RecordKind::TraceEntry if INTENT_VERBS.contains(&verb) => {
+                    let operation = kinds.contains(&RecordKind::Operation);
+                    assert_eq!(
+                        rows,
+                        usize::from(operation),
+                        "{what}: {verb} puts {rows} TraceEntry rows beside {kinds:?}"
                     );
                 }
                 RecordKind::TraceEntry if OUTCOME_VERBS.contains(&verb) => {
@@ -977,6 +993,7 @@ fn run_puts(verb: &str, kind: RecordKind) -> usize {
         ("reserve_spend" | "settle_spend", RecordKind::Spend) => 1,
         ("model_call", RecordKind::Spend) => 2,
         ("begin_run" | "bind", RecordKind::TraceEntry) => 1,
+        ("commit_step" | "request_effect", RecordKind::TraceEntry) => 1,
         ("model_call", RecordKind::TraceEntry) => 3,
         ("provider_call", RecordKind::Spend | RecordKind::TraceEntry) => 2,
         _ => 0,

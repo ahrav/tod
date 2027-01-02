@@ -1,28 +1,29 @@
 //! The base fixture: one scope that reads its own compartment and publishes to `tracker`, one registered
 //! source, a kernel over the store a case passes in, and an observer handle that no case kills.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    Expect, InMemoryRecordStore, Record, RecordKind, RecordStore, Transaction, Versioned,
+    Expect, InMemoryRecordStore, Put, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CancelRule, Cause, CompartmentId, Connection, ConnectionId, ConnectionState,
     ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryKey, DestinationId,
-    Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId, Outcome,
-    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, Trigger,
-    Wait, WorkerId,
+    Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId,
+    OperationState, Outcome, Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId,
+    Timestamp, TraceEntry, Trigger, Wait, WorkerId,
 };
 use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
 
 use super::blobs::BlobLog;
 use super::destination::Scripted;
-use super::store::{Hooked, NoScan};
+use super::store::{APPLIED, Applied, Hooked, NoScan};
 
 pub const START: u64 = 1_000_000;
 pub const STALE_AFTER_MS: u64 = 10_000;
@@ -46,6 +47,9 @@ pub struct Rig {
     pub scope: ScopeId,
     pub source: SourceId,
     draws: Cell<u128>,
+    opened: RefCell<BTreeMap<TaskId, EventId>>,
+    /// What the `Hooked` and `NoScan` stores over this rig's handles applied, in order.
+    pub applied: Applied,
 }
 
 pub fn arrival(key: &str) -> Arrival {
@@ -83,6 +87,8 @@ impl Rig {
         ports.record_store().set(at);
         ports.clock().set(at);
         let scope = ScopeId::mint(at, 1).unwrap();
+        let applied = Applied::default();
+        APPLIED.set(applied.clone());
         let store = store(ports.record_store().worker());
         let mut wired: Ports = ports.ports();
         let destination = Scripted::named("rig", wired.destination.clone(), vec![]);
@@ -100,6 +106,8 @@ impl Rig {
             scope,
             source,
             draws: Cell::new(3),
+            opened: RefCell::default(),
+            applied,
         };
         rig.put(Record::Scope(rig.scope_record(scope, None, &[scope])));
         let compartment = CompartmentId::of(scope);
@@ -115,6 +123,7 @@ impl Rig {
 
     /// A further handle over the rig's records, with its own commit count and kill.
     pub fn worker_store(&self) -> InMemoryRecordStore {
+        APPLIED.set(self.applied.clone());
         self.ports.record_store().worker()
     }
 
@@ -189,9 +198,14 @@ impl Rig {
 
     /// A task that `bind` makes for a new goal event, leased by the rig's kernel.
     pub fn leased_task(&self, key: &str) -> Lease {
+        self.kernel.claim(self.new_task(key)).unwrap()
+    }
+
+    pub fn new_task(&self, key: &str) -> TaskId {
         let event = self.take_in(arrival(key));
         let task = self.kernel.bind(event).unwrap().expect("a new task");
-        self.kernel.claim(task).unwrap()
+        self.opened.borrow_mut().insert(task, event);
+        task
     }
 
     /// `leased_apart` stores a task in the rig's home compartment under a new child scope, so the task's
@@ -316,17 +330,106 @@ impl Rig {
         found.remove(0)
     }
 
-    /// Each trace entry with `operation`'s key among its inputs must belong to the operation's task, hold that
-    /// key as its sole input and cite the task's `bind` entry. `outcome_entries` returns sorted
-    /// `"<kind> <outcome>"` strings.
+    /// Each trace entry of a run of `task` whose key is outside `old` cites the task's first entry and has stored
+    /// inputs. The first entry is a `bind` entry with an `outcome`; it cites the event that `new_task` bound.
+    /// `runs_traced` returns the run entries' labels, sorted.
+    #[track_caller]
+    pub fn runs_traced(&self, task: TaskId, old: &[Key]) -> Vec<String> {
+        let event = self.opened.borrow()[&task];
+        assert_eq!(self.event(event).task, Some(task), "the event's task");
+        let mut entries = self.trace_entries();
+        entries.retain(|e| e.task == task && !old.contains(&Key::TraceEntry(e.id)));
+        let is_first = |e: &TraceEntry| e.kind.as_str() == "bind" && e.outcome.is_some();
+        let bind = entries.iter().position(is_first).expect("a first entry");
+        let bind = entries.remove(bind);
+        assert_eq!(bind.cause, Cause::By(Key::Event(event)), "the bound event");
+        let first = Cause::By(Key::TraceEntry(bind.id));
+        let own = |key: &Key| matches!(key, Key::Operation(id) if self.operation(*id).task == task);
+        let failed = |e: &TraceEntry| matches!(e.outcome, Some(Outcome::Failed { .. }));
+        let fact = |e: &TraceEntry| failed(e) || e.kind.as_str() == "receipt";
+        entries.retain(|e| !(fact(e) && e.inputs.iter().any(own)));
+        let labels = entries.iter().map(|entry| {
+            assert_eq!(entry.cause, first, "the cause of {entry:?}");
+            let stored = |key| self.observer().get(key).unwrap().is_some();
+            assert!(entry.inputs.iter().all(stored), "the inputs of {entry:?}");
+            String::from(entry.kind.as_str())
+        });
+        let mut labels: Vec<String> = labels.collect();
+        labels.sort();
+        labels
+    }
+
+    /// An `effect` entry holds no outcome, names stored operations of its compartment, each once and in ascending
+    /// order, and cites the `bind` entry of its own task, which can be a task that asked for the operation earlier.
+    #[track_caller]
+    fn intent_in_form(&self, entry: &TraceEntry) {
+        let rule =
+            "an effect entry names operations in order, cites its bind entry and holds no outcome";
+        let first = Cause::By(Key::TraceEntry(self.entry(entry.task, "bind", &[]).id));
+        let home = |key: &Key| match self.observer().get(key).unwrap()?.into_record() {
+            Record::Operation(operation) => Some(operation.compartment),
+            _ => None,
+        };
+        let mut homes = entry.inputs.iter().map(home);
+        let ordered = !entry.inputs.is_empty() && entry.inputs.is_sorted_by(|one, next| one < next);
+        let named = ordered && homes.all(|home| home == Some(entry.compartment));
+        let whole = named && entry.cause == first && entry.outcome.is_none();
+        assert!(whole, "{rule}: {entry:?}");
+    }
+
+    /// Each commit in `applied` that puts operations as `Intended` puts one `effect` entry, whose inputs, as put and as
+    /// stored, are the keys of exactly those in ascending order. No other commit puts one, and the store holds none beside
+    /// these.
+    #[track_caller]
+    fn intents_by_commit(&self) {
+        let rule = "each commit's effect entry names the intents it put, and no other entry does";
+        let mut stored = self.trace_entries();
+        stored.retain(|entry| entry.kind.as_str() == "effect");
+        for commit in locked(&self.applied).iter() {
+            let intended = |put: &Put| match put.record() {
+                Record::Operation(row) => row.state == OperationState::Intended,
+                _ => false,
+            };
+            let puts = commit.puts().iter().filter(|put| intended(put));
+            let mut puts: Vec<Key> = puts.map(Put::key).collect();
+            puts.sort();
+            let keys: Vec<Key> = commit.puts().iter().map(Put::key).collect();
+            let own = stored.extract_if(.., |entry| keys.contains(&Key::TraceEntry(entry.id)));
+            let named: Vec<Vec<Key>> = own.map(|entry| entry.inputs).collect();
+            let want = Vec::from_iter((!puts.is_empty()).then_some(puts));
+            assert!(named == want, "{rule}: {named:?} for {want:?}");
+            assert_eq!(
+                commit
+                    .puts()
+                    .iter()
+                    .filter_map(|p| match p.record() {
+                        Record::TraceEntry(e) if e.kind.as_str() == "effect" =>
+                            Some(e.inputs.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                want
+            );
+        }
+        assert!(stored.is_empty(), "{rule}: {stored:?}");
+    }
+
+    /// Each trace entry with `operation`'s key among its inputs must be an `effect` entry in form, or belong to the
+    /// operation's task, hold that key as its sole input and cite the task's `bind` entry. `outcome_entries`
+    /// returns sorted `"<kind> <outcome>"` strings of the entries beside the `effect` entries, and holds every `effect`
+    /// entry of the store to the commit that put it.
     #[track_caller]
     pub fn outcome_entries(&self, operation: OperationId) -> Vec<String> {
+        self.intents_by_commit();
         let key = Key::Operation(operation);
         let task = self.operation(operation).task;
         let first = Cause::By(Key::TraceEntry(self.entry(task, "bind", &[]).id));
         let mut entries = self.trace_entries();
         entries.retain(|entry| entry.inputs.contains(&key));
-        let mut found: Vec<String> = entries
+        let intent = |entry: &TraceEntry| entry.kind.as_str() == "effect";
+        let (intents, outcomes): (Vec<_>, Vec<_>) = entries.into_iter().partition(intent);
+        intents.iter().for_each(|entry| self.intent_in_form(entry));
+        let mut found: Vec<String> = outcomes
             .into_iter()
             .map(|entry| {
                 let held = (entry.task, &entry.inputs[..], &entry.cause);
@@ -344,8 +447,8 @@ impl Rig {
         found
     }
 
-    /// Each stored trace entry of `task` must be the task's one `bind` entry or hold exactly one input, the key
-    /// of a stored operation of `task`.
+    /// Each stored trace entry of `task` must be the task's one `bind` entry, an `effect` entry in form, or hold
+    /// exactly one input, the key of a stored operation of `task`.
     #[track_caller]
     pub fn entries_in_form(&self, task: TaskId) {
         let rule = "each entry beside the bind entry holds one input, an operation of its task";
@@ -353,6 +456,10 @@ impl Rig {
         let mut entries = self.trace_entries();
         entries.retain(|entry| entry.task == task && entry.id != first);
         for entry in entries {
+            if entry.kind.as_str() == "effect" {
+                self.intent_in_form(&entry);
+                continue;
+            }
             let named = match &entry.inputs[..] {
                 [key @ Key::Operation(_)] => self.observer().get(key).unwrap(),
                 _ => None,

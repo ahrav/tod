@@ -3,6 +3,7 @@
 //! largest version, the handle's or a lower one. `scan` panics on both, so a kernel verb that scans fails its
 //! case; a returned error would read as `Unavailable`.
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -35,6 +36,15 @@ pub struct Ran {
 /// The function a hooked store calls with each transaction after that commit applied.
 type CommitRecord = Box<dyn FnMut(&Transaction) + Send>;
 
+/// The transactions that the `Hooked` and `NoScan` stores of one rig applied, in order.
+pub type Applied = Arc<Mutex<Vec<Transaction>>>;
+
+thread_local! {
+    /// The log that the next `Hooked` or `NoScan` store of this thread takes. A rig sets its own ahead of each handle
+    /// that it gives out.
+    pub static APPLIED: RefCell<Applied> = RefCell::default();
+}
+
 /// A store over a worker's handle that runs a queued hook before each commit and each indexed read, last
 /// first, and before or after the first `get` of a named key, so a peer's write lands between a verb's reads
 /// and its commit. It logs the key of each `get` and the result of each commit attempt. The case keeps the
@@ -66,6 +76,7 @@ pub struct Hooked {
     misorder: Mutex<Option<Misorder>>,
     wait_limits: Mutex<Vec<usize>>,
     record: Mutex<Option<CommitRecord>>,
+    applied: Applied,
     ran: Mutex<Ran>,
 }
 
@@ -109,6 +120,7 @@ impl Hooked {
             misorder: Mutex::new(None),
             wait_limits: Mutex::new(vec![]),
             record: Mutex::new(None),
+            applied: APPLIED.with_borrow(Applied::clone),
             ran: Mutex::new(Ran::default()),
         })
     }
@@ -447,7 +459,7 @@ impl RecordStore for Hooked {
             hook();
             locked(&self.ran).before_commit += 1;
         }
-        let kept = locked(&self.record).is_some().then(|| transaction.clone());
+        let kept = transaction.clone();
         let made = locked(&self.commits).len();
         let refusal = locked(&self.refusal).take_if(|(count, _)| *count == made);
         let reply = if let Some((_, error)) = refusal {
@@ -457,7 +469,8 @@ impl RecordStore for Hooked {
             self.inner.commit(transaction)
         };
         let reply = reply.and_then(|()| {
-            if let (Some(kept), Some(record)) = (kept, locked(&self.record).as_mut()) {
+            locked(&self.applied).push(kept.clone());
+            if let Some(record) = locked(&self.record).as_mut() {
                 record(&kept);
                 locked(&self.ran).recorded += 1;
             }
@@ -487,6 +500,7 @@ pub struct NoScan {
     inner: InMemoryRecordStore,
     bound: u64,
     commits: Mutex<Vec<Result<(), CommitError>>>,
+    applied: Applied,
 }
 
 impl NoScan {
@@ -501,6 +515,7 @@ impl NoScan {
             inner: records,
             bound,
             commits: Mutex::new(vec![]),
+            applied: APPLIED.with_borrow(Applied::clone),
         })
     }
 
@@ -584,7 +599,11 @@ impl RecordStore for NoScan {
             Some(put) if self.bound < self.inner.max_version() => {
                 Err(CommitError::Conflict(put.key()))
             }
-            _ => self.inner.commit(transaction),
+            _ => {
+                let kept = transaction.clone();
+                let reply = self.inner.commit(transaction);
+                reply.map(|()| locked(&self.applied).push(kept))
+            }
         };
         locked(&self.commits).push(reply.clone());
         reply
