@@ -52,13 +52,7 @@ impl Launcher {
     ) -> io::Result<Self> {
         let tod = fs::canonicalize(layout.tod())?;
         let (cover, hide) = (tod.join(AGENT), tod.join(DATA));
-        let program = agent.program.first().ok_or(ErrorKind::InvalidInput)?;
-        let program = PathBuf::from(program);
-        let show = fs::canonicalize(&program).unwrap_or(program);
-        if !hosted(&agent.wrap, &show) {
-            let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
-            return Err(io::Error::new(ErrorKind::InvalidInput, found));
-        }
+        let show = shown(agent)?;
         let mut options: Vec<OsString> = Vec::new();
         for word in &agent.wrap {
             options.extend(["--wrap".into(), word.into()]);
@@ -104,6 +98,17 @@ impl Launcher {
         let launch = Launch::new(IMAGE).env("XDG_RUNTIME_DIR", &self.runtime);
         Ok(words.into_iter().fold(launch.host_errors(), Launch::arg))
     }
+}
+
+pub(super) fn shown(agent: &Agent) -> io::Result<PathBuf> {
+    let program = agent.program.first().ok_or(ErrorKind::InvalidInput)?;
+    let program = PathBuf::from(program);
+    let show = fs::canonicalize(&program).unwrap_or(program);
+    if !hosted(&agent.wrap, &show) {
+        let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
+        return Err(io::Error::new(ErrorKind::InvalidInput, found));
+    }
+    Ok(show)
 }
 
 pub(super) fn hosted(wrap: &[String], program: &Path) -> bool {

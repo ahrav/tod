@@ -2,11 +2,11 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 
 use tod_core::message::is_owner_bound;
-use tod_core::port_error::PortError;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{Record, RecordStore, TaskRow, Versioned};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
-use tod_core::records::{Authority, DestinationId, Key, TaskId};
+use tod_core::records::{Authority, DestinationId, Key, TaskId, WaitState};
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd};
 
@@ -15,7 +15,7 @@ use crate::link::TurnEnd;
 use crate::peer::{Course, Event, Move};
 use crate::triage::course::Triage;
 use crate::triage::inputs::{Snapshot, snapshot};
-use crate::triage::judgment::Rule;
+use crate::triage::judgment::{Rule, investigation_wait};
 use crate::triage::session;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -109,6 +109,30 @@ pub fn by_rule(
         Box::new(RulePeer { course, line, tell })
     }));
     runner
+}
+
+/// The claim stores `grants_since_step` ahead of the submit, so 2 is the second grant since the task's last step.
+const GRANTS_MOST: u32 = 2;
+
+/// `investigates` returns `Ok(true)` where the agent's child runs `task`: the wait under `investigation_wait` is stored for
+/// `task` and reads `Completed`, and `grants_since_step` is at most `GRANTS_MOST`. It returns `Ok(false)` for each other state,
+/// which is the rule's. Each call reads both rows anew. A failed read is an error, and so is an absent row of `task`.
+///
+/// It takes as given that a wait is stored under that id only for a task whose report reads `Confirmed` and that has no other
+/// open wait. The code that stores the wait keeps both conditions.
+pub fn investigates(records: &dyn RecordStore, task: TaskId) -> Result<bool, PortError> {
+    let held = records.task_row(task).and_then(TaskRow::sound)?;
+    let Some(Record::Task(row)) = held.map(Versioned::into_record) else {
+        let absent = "no row of the task stands";
+        return Err(PortError::new(PortErrorKind::Unavailable, absent));
+    };
+    let Some(id) = investigation_wait(&row) else {
+        return Ok(false);
+    };
+    let wait = records.get(&Key::Wait(id))?.map(Versioned::into_record);
+    let completed = matches!(wait, Some(Record::Wait(wait))
+        if wait.task == task && wait.state == WaitState::Completed);
+    Ok(completed && row.grants_since_step <= GRANTS_MOST)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

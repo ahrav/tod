@@ -337,10 +337,7 @@ fn configured(names: Names) -> Result<Configured, String> {
     let [_, _, _, _, _, _, _, _, _, named, _, _] = &names;
     let named = named.clone();
     let rule = agent::ruled(&names)?;
-    let agent = match rule {
-        Some(_) => None,
-        None => agent::judged(names)?,
-    };
+    let agent = agent::judged(names)?;
     let ruled = rule.as_ref().map(|(cap, _)| *cap);
     let Some(cap) = agent.as_ref().map(|agent| agent.cap).or(ruled) else {
         return Ok((None, None, Vec::new()));

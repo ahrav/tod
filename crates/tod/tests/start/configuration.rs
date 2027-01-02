@@ -203,8 +203,7 @@ fn listening(case: &Case, names: Names, port: u16, key: bool) -> Option<Wired> {
     let stand_in = StandIn::serving(&support::keys());
     let (clock, stops) = (StoreClock::at(START), support::no_stops());
     args.rule = agent::ruled(&names).expect("each name stands in its form");
-    let agent = args.rule.is_none().then(|| judged(names)).flatten();
-    args.agent = agent.map(|agent| (agent, configured::child("fixed")));
+    args.agent = judged(names).map(|agent| (agent, configured::child("fixed")));
     let mut reads = support::reads(&stand_in);
     if !key {
         reads.references.key = None;
@@ -215,13 +214,12 @@ fn listening(case: &Case, names: Names, port: u16, key: bool) -> Option<Wired> {
 
 #[test]
 fn a_library_caller_meets_the_refusals_of_the_entry_ahead_of_any_path() {
-    let said = |at: usize, text: &str| {
-        let mut names = configured::names();
-        names[at] = Some(text.into());
-        agent::judged(names).expect_err("a refusal")
-    };
-    assert_eq!(said(10, "rule"), "agent: TOD_TRIAGE: beside TOD_AGENT");
-    assert_eq!(said(11, "{seed}"), "agent: TOD_REPLAY: without TOD_TRIAGE");
+    assert_eq!(judged(configured::both()), judged(configured::names()));
+    assert_eq!(judged(support::by_rule(None, None)), None);
+    let mut alone = configured::both();
+    alone[10] = None;
+    let found = "agent: TOD_REPLAY: without TOD_TRIAGE".to_owned();
+    assert_eq!(agent::judged(alone), Err(found));
     let (case, clock) = (Case::new("start-library"), StoreClock::at(START));
     let of = Cost::from_billionths;
     let rule = |cap| Some((of(cap), Rule::default()));
@@ -230,9 +228,15 @@ fn a_library_caller_meets_the_refusals_of_the_entry_ahead_of_any_path() {
         Some((Agent { cap, ..own }, configured::child("fixed")))
     };
     let log = case.root().join("said");
-    let both = (own(of(9)), rule(9), "TOD_TRIAGE: beside TOD_AGENT");
+    let apart = "TOD_SPEND_CAP: differs between agent and rule";
+    let apart = (own(of(9)), rule(8), apart);
     let zero = |agent, rule| (agent, rule, "TOD_SPEND_CAP: outside its form");
-    for (agent, rule, found) in [both, zero(None, rule(0)), zero(own(of(0)), None)] {
+    let zeros = [
+        zero(None, rule(0)),
+        zero(own(of(0)), None),
+        zero(own(of(0)), rule(0)),
+    ];
+    for (agent, rule, found) in [apart].into_iter().chain(zeros) {
         let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
         (args.agent, args.rule) = (agent, rule);
         let stand_in = StandIn::serving(&support::keys());
@@ -249,13 +253,22 @@ fn a_library_caller_meets_the_refusals_of_the_entry_ahead_of_any_path() {
 
 #[test]
 fn a_listener_refused_under_the_rule_leaves_a_fresh_root_with_no_data() {
-    let (case, names) = (Case::new("start-rule-fresh"), support::by_rule(None, None));
+    configured::close_inherited();
+    let case = Case::new("start-rule-fresh");
     let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     let port = held.local_addr().expect("its address").port();
-    for (port, key) in [(0, false), (port, true)] {
-        assert!(listening(&case, names.clone(), port, key).is_none());
+    let mut unseen = configured::both();
+    unseen[0] = Some("/run/none/agent".into());
+    for (names, port, key, reason) in [
+        (support::by_rule(None, None), 0, false, "listener"),
+        (support::by_rule(None, None), port, true, "listener"),
+        (configured::both(), 0, false, "listener"),
+        (configured::both(), port, true, "listener"),
+        (unseen, 0, true, "stores"),
+    ] {
+        assert!(listening(&case, names, port, key).is_none());
         let status = support::status(&case.layout());
-        assert_eq!(status, support::unhealthy("listener"), "port {port}");
+        assert_eq!(status, support::unhealthy(reason), "port {port}");
         assert!(!case.layout().data().exists(), "port {port}");
     }
     case.finish();

@@ -1,15 +1,17 @@
 use std::collections::BTreeMap;
 
-use tod::serve::layout::{AGENT, SANDBOX, SINK};
+use tod::serve::layout::{AGENT, INPUTS, SANDBOX, SINK};
 use tod::serve::run::{Stepped, Woke};
+use tod::stores::RECORDS;
+use tod::triage::judgment::investigation_wait;
 use tod_core::ports::destination::Destination;
-use tod_core::records::{Operation, OperationState};
+use tod_core::records::{CancelRule, Operation, OperationState, Trigger, Wait};
 use tod_core::verbs::LEASE_TERM_MS;
 use tod_destination_file::FileDestination;
 use tod_kernel::{PassKind, RequestKind};
 
 use super::*;
-use crate::refused_root::kept_files::files;
+use crate::refused_root::kept_files::{Laid, files};
 use crate::support::twelve::{HELD, KEYS, held, judgments, stands, twelve, unstarted};
 
 const TORN: &[u8] = br#"{"key":"#;
@@ -65,7 +67,7 @@ impl Service {
             };
             (Box::new(wait) as _, stops)
         };
-        self.road(rule, None, |_, own| own, host);
+        self.road([!rule, rule], None, |_, own| own, host);
     }
 }
 
@@ -112,7 +114,7 @@ fn a_root_changes_hands_with_a_finished_an_intended_and_two_dispatched_reports()
         let later = [("again", 2), ("fresh", 5)].map(|(id, seed)| (LANDED, bundle(id, seed)));
         let later = vec![posts(&later)];
         let host = |keys: &Keys| (configured::wait(keys, later), support::no_stops());
-        service.road(!rule, None, |_, own| own, host);
+        service.road([rule, !rule], None, |_, own| own, host);
         assert_eq!((!rule).then(kept), agents);
         let by_key = |(id, text): (String, String)| (keyed(text.clone()).0, (id, text));
         let lines = support::lines(&layout).into_iter().map(by_key);
@@ -140,15 +142,20 @@ fn a_root_changes_hands_with_a_finished_an_intended_and_two_dispatched_reports()
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn the_rule_judges_as_the_course_does_with_an_agent_that_answers_new() {
     let sent = twelve([FIRST, SECOND]);
-    let [landed, ruled] = [false, true].map(|rule| {
+    let [landed, ruled, both] = [[true, false], [false, true], [true, true]].map(|by| {
+        let [agent, rule] = by;
         let service = Service::new("rule-twelve");
         let ahead = posts(&[(FIRST, HELD.to_owned())]);
         let phases = vec![ahead, posts(&sent[..5]), posts(&sent[5..])];
         let host = |keys: &Keys| (configured::wait(keys, phases), support::no_stops());
-        let counts = service.road(rule, Some(BOTH), |_, own| own, host);
+        let counts = service.road(by, Some(BOTH), |_, own| own, host);
         assert_eq!(counts, if rule { [0; 3] } else { [12, 5, 5] });
         let (records, layout) = (service.records(), service.case.layout());
-        if rule {
+        if rule && agent {
+            assert_eq!(support::rows(&records, RecordKind::Spend), []);
+            let own = [layout.tod().join(AGENT), layout.data().join(SANDBOX)];
+            assert!(own.iter().all(|dir| dir.is_dir()), "{own:?}");
+        } else if rule {
             unstarted(&records, &layout);
         }
         held(&records, &held_key(ALPHA, "item"));
@@ -158,6 +165,7 @@ fn the_rule_judges_as_the_course_does_with_an_agent_that_answers_new() {
         judged
     });
     stands(&ruled);
+    assert_eq!(both, ruled);
     let cited = r#""home":"acme/beta","cited":["acme/alpha","acme/beta"]}"#;
     assert!(ruled["10"].ends_with(cited), "{}", ruled["10"]);
     assert_eq!(landed.len(), 12);
@@ -170,4 +178,75 @@ fn the_rule_judges_as_the_course_does_with_an_agent_that_answers_new() {
         });
         assert_eq!(ruled[&key], expected);
     }
+}
+
+#[test]
+fn a_task_whose_investigation_s_wait_completed_alone_reaches_the_launch() {
+    let service = Service::new("rule-picks");
+    let (layout, clock) = (service.case.layout(), service.clock.clone());
+    let laid = Arc::new(Mutex::new(None));
+    let lay = Arc::clone(&laid);
+    let stops = support::stops(move |stop| {
+        let Stop::Stepped(Stepped::Passed(pass)) = stop else {
+            return;
+        };
+        let mut laid = lay.lock().expect("the laid wait's task");
+        if pass.did != PassKind::Claimed || laid.is_some() {
+            return;
+        }
+        let records = support::open_records(&layout, &clock);
+        let task = support::tasks(&records).remove(0);
+        let id = investigation_wait(&task).expect("an id");
+        let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let (at, home) = (task.created_at, task.compartment);
+        let mut wait = Wait::new(id, task.id, on, at, rule, task.scope, home, at);
+        wait.state = WaitState::Completed;
+        put(&records, Record::Wait(wait));
+        *laid = Some(task.id);
+    });
+    let launch = |_, own| configured::child("fixed")(own);
+    let phases = [("picked", 1), ("ruled", 2)];
+    let phases = phases.map(|(id, seed)| posts(&[(LANDED, bundle(id, seed))]));
+    let host = |keys: &Keys| (configured::wait(keys, phases.into()), stops);
+    assert_eq!(service.road([true, true], None, launch, host), [1, 0, 0]);
+    let picked = laid.lock().expect("the laid wait's task").expect("a task");
+    let inputs = service.case.layout().tod().join(AGENT).join(INPUTS);
+    let handed = support::listing(&inputs).into_iter().map(|(name, _)| name);
+    assert_eq!(handed.collect::<Vec<_>>(), [picked.to_string()]);
+    assert_eq!(verdicts(&service.lines()), pairs(&[("new", "ruled")]));
+    support::ended(&service.records(), 2);
+    service.finish();
+}
+
+#[test]
+fn an_open_wait_ends_a_start_by_the_rule_alone_and_is_carried_by_both() {
+    let service = Service::new("rule-open-wait");
+    let posted = vec![posts(&[(LANDED, bundle("parked", 1))])];
+    let (case, clock, names) = (&service.case, &service.clock, configured::names());
+    configured::served(case, clock, "quiet", names, posted).finish();
+    let wait = || {
+        let rows = support::rows(&service.records(), RecordKind::Wait);
+        let [Record::Wait(wait)] = &rows[..] else {
+            panic!("one wait: {rows:?}");
+        };
+        (wait.task, wait.state)
+    };
+    let task = wait().0;
+    assert_eq!(wait(), (task, WaitState::Open));
+    let layout = case.layout();
+    tear(&layout.data().join(SINK));
+    let line = format!(
+        "stores: {}: task {task} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended",
+        layout.data().join(RECORDS).display()
+    );
+    let alone = || {
+        let names = support::by_rule(None, None);
+        crate::root::started(case, names, support::no_stops(), vec![])
+    };
+    Laid::of(case).refuses_in_process(case, &line, alone);
+    let later = clock.clone();
+    let past: Phase<'static> = Box::new(move |_| later.advance(600_001));
+    configured::served(case, clock, "fixed", configured::both(), vec![past]).finish();
+    assert_eq!(wait(), (task, WaitState::TimedOut));
+    service.finish();
 }

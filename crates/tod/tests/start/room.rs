@@ -119,7 +119,7 @@ impl World {
             let stores = (&*stores.0 as _, &*stores.1 as _);
             Ok(ended_session::launch(settings, stores, id))
         };
-        let made = agent.made(launch, program, case.root(), own);
+        let made = agent.made(launch, None, program, case.root(), own);
         let made = made.expect("the site makes its values");
         gained(&*wired.opened.records, ALPHA, 1);
         gained(&*wired.opened.records, BETA, 2);

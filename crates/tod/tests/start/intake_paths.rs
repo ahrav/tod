@@ -234,15 +234,18 @@ impl Service {
         phases: Vec<Phase<'static>>,
     ) -> [usize; 3] {
         let host = |keys: &Keys| (configured::wait(keys, phases), support::no_stops());
-        self.road(false, projects, launch, host)
+        self.road([true, false], projects, launch, host)
     }
 
-    /// `road` is `sessions` with the host's wait and stop points, by the rule where `rule` is set.
+    /// `road` is `sessions` with the host's wait and stop points, by the agent, by the rule or by both.
     fn road(
         &self,
-        rule: bool,
+        [agent, rule]: [bool; 2],
         projects: Option<&str>,
-        launch: fn(usize, tod::serve::agent::Launch) -> tod::serve::agent::Launch,
+        launch: impl Fn(usize, tod::serve::agent::Launch) -> tod::serve::agent::Launch
+        + Send
+        + Sync
+        + 'static,
         host: impl FnOnce(&Keys) -> (tod::serve::run::Wait, Stops),
     ) -> [usize; 3] {
         let (keys, count) = (support::keys(), Arc::new(AtomicUsize::new(0)));
@@ -258,10 +261,13 @@ impl Service {
         host.on_launch = on_launch;
         let root = self.case.root();
         let _ = std::fs::remove_file(root.join("ran"));
-        let agent = || projects.map_or_else(configured::names, names);
-        let ruled = rule.then(|| support::by_rule(projects, Some("run {seed}")));
-        let mut names = ruled.unwrap_or_else(agent);
-        if !rule {
+        let mut names = match [agent, rule] {
+            [true, true] => configured::both(),
+            [true, false] => configured::names(),
+            [false, _] => support::by_rule(None, Some("run {seed}")),
+        };
+        names[9] = projects.map(Into::into);
+        if agent {
             names[0] = Some(program(root).into());
             names[1] = Some(agent::pairs().join(" ").into());
             names[6] = Some("1000000".into());

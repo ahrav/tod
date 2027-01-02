@@ -2,9 +2,10 @@ use std::ffi::OsString;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use tod_core::port_error::PortError;
 use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::runner::Runner;
-use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion};
+use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion, TaskId};
 use tod_core::verbs::{LEASE_TERM_MS, ProviderPolicy};
 use tod_kernel::Look;
 
@@ -65,21 +66,26 @@ pub struct Made {
     pub jobs: Option<Arc<UnitDirectory>>,
 }
 
+/// `Ok(true)` gives the grant of a task to the agent's child, and `Ok(false)` to the rule's peer.
+pub type Pick = Box<dyn Fn(TaskId) -> Result<bool, PortError> + Send + Sync>;
+
 pub fn version(goal: &[u8], max_output: u32) -> InstructionVersion {
     let hash = ContentHash::of(goal).as_bytes().map(|b| format!("{b:02x}"));
     InstructionVersion::new(&format!("{}.{max_output}", hash.concat()))
         .expect("a hash and a limit stand inside the bound")
 }
 
-/// `judged` answers for an agent alone. A caller that takes a rule asks `ruled` first: names that `ruled` takes as a rule
-/// hold no agent, and `judged` refuses them by the line on the absent `agent` or on the absent feature.
+/// `judged` returns the agent of `names`, or `Ok(None)` where they ask for none. With no rule each set name asks for an agent.
+/// Beside a rule each name of `NINE` but `cap` does, set to an empty value too. A caller that takes a rule reads it by `ruled`.
 ///
 /// # Errors
 ///
-/// The refusals of `ruled` come first, so a name of `NINE` beside `triage` and a `replay` alone are refused here too.
+/// The refusals of `ruled` come first, so a `replay` alone is refused here too.
 pub fn judged(names: Names) -> Result<Option<Agent>, String> {
-    ruled(&names)?;
-    if names.iter().all(Option::is_none) {
+    let rule = ruled(&names)?;
+    let own = |(name, value): (&&str, &Option<OsString>)| *name != CAP && value.is_some();
+    let asked = NINE.iter().zip(&names).any(own);
+    if !asked && (rule.is_some() || names.iter().all(Option::is_none)) {
         return Ok(None);
     }
     #[cfg(feature = "agent")]
@@ -101,8 +107,7 @@ const NINE: [&str; 9] = [
     "TOD_PRICE_OUT",
 ];
 
-/// `ruled` returns `Ok(None)` where `triage` and `replay` are both `None`. With `triage` set it takes `cap` and `replay`,
-/// and refuses each other name of `NINE`.
+/// `ruled` returns `Ok(None)` where `triage` and `replay` are both `None`. With `triage` set it takes `cap` and `replay`.
 pub fn ruled(names: &Names) -> Result<Option<Ruled>, String> {
     let [_, _, _, _, cap, _, _, _, _, _, triage, replay] = names;
     if triage.is_none() {
@@ -110,10 +115,6 @@ pub fn ruled(names: &Names) -> Result<Option<Ruled>, String> {
         return replay.as_ref().map_or(Ok(None), |_| Err(alone()));
     }
     needed("TOD_TRIAGE", triage, |text| (text == "rule").then_some(()))?;
-    let mut set = NINE.iter().zip(names).filter(|(_, value)| value.is_some());
-    if let Some((name, _)) = set.find(|(name, _)| **name != CAP) {
-        return Err(format!("agent: TOD_TRIAGE: beside {name}"));
-    }
     let cap = needed(CAP, cap, count)?;
     let rule = |own: &OsString| own.to_str().and_then(Rule::with_replay);
     let rule = |own| rule(own).ok_or_else(|| unformed("TOD_REPLAY"));
@@ -146,15 +147,15 @@ fn count(text: &str) -> Option<NonZeroU64> {
 mod configured {
     use std::path::{Path, PathBuf};
 
-    use tod_core::port_error::PortError;
     use tod_core::ports::clock::Clock;
     use tod_core::ports::model_access::ModelFault;
-    use tod_core::records::TaskId;
+    use tod_core::ports::runner::InMemoryRunner;
     use tod_model_cli::{Attempts, ChildClient, ModelCli, fits_model, fits_region};
 
-    use super::super::launch::hosted;
+    use super::super::launch::{hosted, shown};
+    use super::super::{health, layout::Layout};
     use super::*;
-    use crate::descriptors::{Refusal, child_runner};
+    use crate::descriptors::{Refusal, check, child_runner};
     use crate::triage::session::GOAL;
 
     pub fn judged(names: &Names) -> Result<Agent, String> {
@@ -211,15 +212,27 @@ mod configured {
     }
 
     impl Agent {
+        /// `preflight` makes the checks of `shown` and `check`, which write nothing. `Launcher::new` and `made` make them again.
+        pub fn preflight(&self, layout: &Layout) -> Result<(), health::Refusal> {
+            let (stores, tod) = (health::Reason::Stores, layout.tod().display());
+            shown(self).map_err(health::refused(stores, tod))?;
+            check().map_err(health::refused(stores, "the process's descriptors"))
+        }
+
         pub fn made(
             &self,
             launch: impl Fn(TaskId) -> Result<Launch, PortError> + Send + 'static,
+            rule: Option<(InMemoryRunner, Pick)>,
             client: PathBuf,
             home: &Path,
             clock: Arc<dyn Clock>,
         ) -> Result<Made, Refusal> {
             let starts_no_program = Launch::new("");
-            let runner = Arc::new(child_runner(starts_no_program)?);
+            let mut runner = child_runner(starts_no_program)?;
+            if let Some((rule, pick)) = rule {
+                runner = runner.with_second(rule, pick);
+            }
+            let runner = Arc::new(runner);
             runner.on_submit(launch);
             let hooked = Arc::clone(&runner);
             let client = Box::new(ChildClient {

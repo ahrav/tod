@@ -49,6 +49,12 @@ pub fn names() -> Names {
     ]
 }
 
+pub fn both() -> Names {
+    let mut names = names();
+    (names[10], names[11]) = (Some("rule".into()), Some("run {seed}".into()));
+    names
+}
+
 const PART: &str = "configured::part";
 
 #[test]
@@ -245,6 +251,7 @@ pub fn wired(case: &Case, names: Names, launch: OnLaunch) -> Option<Wired> {
 pub fn wired_at(case: &Case, clock: &StoreClock, names: Names, launch: OnLaunch) -> Option<Wired> {
     let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
     let (stand_in, stops) = (StandIn::serving(&support::keys()), support::no_stops());
+    args.rule = agent::ruled(&names).expect("each name stands in its form");
     let agent = agent::judged(names).expect("each name stands in its form");
     args.agent = agent.map(|agent| (agent, launch));
     let (reads, fns) = (support::reads(&stand_in), support::fns());

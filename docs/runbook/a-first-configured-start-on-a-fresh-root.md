@@ -532,11 +532,17 @@ with no session and no provider call: one report for each build, seed and invari
 What the other points say of sessions, of `tod peer`, of `var/tod/agent` and of the nine names together is of the agent.
 
 - `TOD_TRIAGE`: `rule`. Beside it stand `TOD_SPEND_CAP`, with the root's stored cap, and `TOD_PROJECTS` as the root holds
-  it. Each of the other eight names of the agent has to be out of the unit's lines, an empty value too.
+  it. With none of the other eight names of the agent in its lines the unit judges by the rule alone. One of them, set to an
+  empty value too, asks for the agent beside the rule: then point 1 has the form of each, and the build needs the feature `agent`.
 - `TOD_REPLAY`, optional: the line that a report shows, at most 512 bytes of printable ASCII with `{seed}` in it, such as
   `cargo run --release --locked --bin tod-sim -- --seed {seed}`. A sender wrote the name in `observed.build`: take it for no
   path, address or revision, and run the line at the build of the deployment's own record that it matches. With no match run
   nothing. A build that the record does not approve runs apart from each credential, the service's data and the network.
+
+**A unit with both,** the rule and the agent, reports as one by the rule alone does today: no session starts on it, so no finding is
+investigated (`docs/decisions/832-a-root-may-hold-the-rule-of-the-first-report-and-the-agent-t.md`). It makes the directories of the
+agent, and it carries an open wait to its end. A unit with the agent's names and no `TOD_TRIAGE` writes its first report by a
+session, which can state a cause that no evidence bears.
 
 **From the agent to the rule,** on a root that serves configured. What changes the unit's lines: no line. Read it in the
 deployment's record, and write down there, ahead of the change, each of the eight names: its value as it stands, or that it
@@ -548,6 +554,7 @@ is not set (`TOD_AGENT_ENV` can be one). Stop where the record does not say.
 3. Change the unit's lines: the eight names out, `TOD_TRIAGE=rule` and, where wanted, `TOD_REPLAY` in, `TOD_SPEND_CAP` at
    that cap and `TOD_PROJECTS` untouched. Take the read of "What a start will receive" of point 1 on all twelve names:
    `TOD_REPLAY` is the line that you mean, letter for letter, or absent. No other line tells a wrong one.
+   For a unit with both the eight names stay in as they stand.
 4. Start the unit by step 7. Good end: healthy, and the document lists `triage` and `intake`. Lift the pause of act 1, and
    nobody else's. A judgment that the agent left at work is sent as it was composed.
 
@@ -563,9 +570,11 @@ rows and the sink stand as they were. Behind another they can have changed. An a
 
 | The line holds | Act |
 |---|---|
-| `holds an open wait, which TOD_TRIAGE=rule does not carry` | a task waits for a replay job. Take the way back and let the agent end it: the wait's deadline alone does not. Where `tod check` prints `check task=<id> undecoded` for that task, no agent ends it: take the act of `undecoded` in point 10, whose cancel ends its open waits. Begin again at act 1 once `triage` and each project read `pending=0`, by the front or at act 2. That is a sign alone: the next start by the rule tells whether a wait stands |
+| `holds an open wait, which TOD_TRIAGE=rule does not carry` | a task waits for a replay job. Start with both, or take the way back, and let that unit end it: the wait's deadline alone does not. Where `tod check` prints `check task=<id> undecoded` for that task, no agent ends it: take the act of `undecoded` in point 10, whose cancel ends its open waits. Begin again at act 1 once `triage` and each project read `pending=0`, by the front or at act 2. That is a sign alone: the next start by the rule tells whether a wait stands |
 | `the open waits did not read` | a stored wait is damaged, or the read failed in passing. Start once more. At the same line stop, and hand it over with what `tod check "$data"` prints (point 4 of `a-copy-of-the-data-directory.md`): that word passes over a wait that does not decode, so `whole` does not clear the line |
-| `TOD_TRIAGE: beside <NAME>`, or `TOD_REPLAY: without TOD_TRIAGE` | take `<NAME>` out; set both or neither |
+| `TOD_REPLAY: without TOD_TRIAGE` | set both or neither |
+| `absent` or `outside its form` behind one of the other eight names, or `the feature agent: absent from this build` | one of the eight is in the unit's lines. For the rule alone take out each that is. For both set each by point 1, under a build with the feature |
+| `TOD_TRIAGE: beside <NAME>` | the line of an earlier build, which takes no unit with both: take the eight names out |
 | `outside its form` or `absent` behind `TOD_TRIAGE`, `TOD_REPLAY` or `TOD_SPEND_CAP` | set it by the forms above, the cap at the stored one |
 
 `tod serve: task <id> ended with no result: host` names a run whose end the service did not read, at a stop or as it serves. Its
@@ -621,7 +630,7 @@ taken out starts unconfigured and needs none of it.
   served, stop. A `<new>` that never served is not fresh: go to "A later try" of point 8. Played, two plays: five starts
   at status 1 with the line, and the unit `failed`.
 - **Under `TOD_TRIAGE=rule`** rows 3 and 4 tell what the line means, and point 11 holds the cure: put back none of the other
-  eight names there.
+  eight names there, but on a unit that the record names as one with both.
 - **Row 3** (`capped`). The line tells what the root asks for, and gives no leave to spend. Where a cap word of `tod spend` was
   said on this root, take `a-scope-at-its-cap.md`, as `README.md` has it for this line, and none of the acts below.
   - At the first configured start on `<new>`, that root is not fresh: go to "A later try" of point 8.

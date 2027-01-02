@@ -188,9 +188,13 @@ fn a_setting_that_the_rule_does_not_take_ends_the_start_with_one_line_ahead_of_a
         refused_start(&with(at, Some(text)), &found);
     }
     for at in (0..9).filter(|at| *at != 4) {
-        let found = format!("TOD_TRIAGE: beside {}", NAMES[at]);
-        refused_start(&with(at, Some("")), &found);
-        refused_start(&with(at, Some("set")), &found);
+        let found = match at {
+            _ if !cfg!(feature = "agent") => "the feature agent: absent from this build",
+            0 => "TOD_AGENT: outside its form",
+            _ => "TOD_AGENT: absent",
+        };
+        refused_start(&with(at, Some("")), found);
+        refused_start(&with(at, Some("set")), found);
     }
     let mut alone = Names::default();
     alone[11] = Some(SHOWN.into());

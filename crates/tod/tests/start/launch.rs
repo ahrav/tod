@@ -11,12 +11,13 @@ use tod::link::shape::shaped;
 use tod::serve::agent;
 use tod::serve::launch::{Launcher, Unlaunched};
 use tod::serve::layout::Layout;
+use tod::serve::peer::investigates;
 use tod::serve::run::Woke;
 use tod::session;
 use tod::stores::{self, Unlocked};
 use tod::triage;
 use tod::triage::inputs::{Bundle, Delivered, Outcome, Snapshot};
-use tod::triage::judgment::{Delivery, Observed, Replay};
+use tod::triage::judgment::{Delivery, Observed, Replay, investigation_wait};
 use tod_core::message::OWNER;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
@@ -29,8 +30,8 @@ use tod_core::ports::record_store::{
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
     DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, Key,
-    ModelVersion, Operation, OperationId, Scope, ScopeId, Serves, SourceId, Task, TaskId,
-    Timestamp, Trigger, Wait, WaitState,
+    ModelVersion, Operation, OperationId, OperationState, Scope, ScopeId, Serves, SourceId, Task,
+    TaskId, Timestamp, Trigger, Wait, WaitState,
 };
 use tod_runner_child::Launch;
 
@@ -331,6 +332,57 @@ fn a_task_whose_row_or_scope_is_absent_or_unread_is_not_launched_and_leaves_no_f
         refused(ports, Unlaunched::Read(away()));
     }
     service.finish();
+}
+
+#[test]
+fn a_grant_is_the_agent_s_behind_its_task_s_completed_investigation_and_at_most_twice() {
+    use WaitState::{Cancelled, Completed, Open, TimedOut};
+    let (scope, home) = (scope(), CompartmentId::of(scope()));
+    let row = Task::new(task(), serves(STORED), scope, home, AT);
+    let own = investigation_wait(&row).expect("an id");
+    let replay = CorrelationId::mint(AT, 1).expect("an id");
+    let wait = |id, of, state| {
+        let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(id, of, on, AT, rule, scope, home, AT);
+        Some(Record::Wait(Wait { state, ..wait }))
+    };
+    let report = |state| {
+        let (kind, to) = (EffectKind::new("report").expect("a kind"), id("private"));
+        let own = OperationId::derive(home, task(), row.serves, &kind, &to);
+        let report = Operation::new(own, task(), ContentHash::of(b""), to, scope, home, AT);
+        Some(Record::Operation(Operation { state, ..report }))
+    };
+    let picks = |grants, beside: Option<Record>, away| {
+        let (records, mut row) = (InMemoryRecordStore::new(), row.clone());
+        row.grants_since_step = grants;
+        let rows = [Some(Record::Task(row)), beside].into_iter().flatten();
+        rows.for_each(|row| put(&records, row));
+        investigates(&Unread(records, away), task()).map_err(|error| error.kind())
+    };
+    for (grants, beside, agent) in [
+        (1, wait(own, task(), Completed), true),
+        (2, wait(own, task(), Completed), true),
+        (3, wait(own, task(), Completed), false),
+        (1, None, false),
+        (1, wait(own, other(), Completed), false),
+        (1, wait(own, task(), Open), false),
+        (1, wait(own, task(), TimedOut), false),
+        (1, wait(own, task(), Cancelled), false),
+        (1, wait(replay, task(), Completed), false),
+        (1, report(OperationState::Intended), false),
+        (1, report(OperationState::Dispatched), false),
+        (1, report(OperationState::Confirmed), false),
+    ] {
+        let found = format!("{grants} {beside:?}");
+        let picked = picks(grants, beside, Key::Scope(scope));
+        assert_eq!(picked, Ok(agent), "{found}");
+    }
+    let unavailable = Err(PortErrorKind::Unavailable);
+    for away in [Key::Task(task()), Key::Wait(own)] {
+        assert_eq!(picks(1, wait(own, task(), Completed), away), unavailable);
+    }
+    let absent = investigates(&InMemoryRecordStore::new(), task());
+    assert_eq!(absent.map_err(|error| error.kind()), unavailable);
 }
 
 #[path = "../../../tod-store-sqlite/tests/support/task_cells.rs"]
@@ -834,7 +886,8 @@ fn a_body_that_the_link_shapes_passes_the_adapter_s_check_and_is_refused_unshape
     let agent = agent.expect("a configured service");
     let clock = Arc::new(tod_host_os::OsClock::system());
     configured::close_inherited();
-    let made = agent.made(|_| unreachable!(), client.program(), case.root(), clock);
+    let (program, home) = (client.program(), case.root());
+    let made = agent.made(|_| unreachable!(), None, program, home, clock);
     let model_access = made.expect("the site makes its values").model_access;
     let model = ModelVersion::new(MODEL).expect("a model");
     let forward = |draw, body: &[u8]| {

@@ -53,7 +53,7 @@ use super::{
     setup,
 };
 #[cfg(all(feature = "listener-https", feature = "agent"))]
-use super::{agent::UnitDirectory, launch::Launcher, layout::SANDBOX};
+use super::{agent::Pick, agent::UnitDirectory, launch::Launcher, layout::SANDBOX};
 #[cfg(feature = "listener-https")]
 use crate::connections::{INTAKE, TRACKER, store_admitted};
 #[cfg(feature = "listener-https")]
@@ -122,8 +122,8 @@ pub fn service_ports(
     }
 }
 
-/// `wire` attempts to write `tod serve: <refusal>` to stderr. It refuses an `args.agent` beside an `args.rule`, and a cap
-/// of 0, ahead of any path.
+/// `wire` attempts to write `tod serve: <refusal>` to stderr. It refuses an `args.agent` beside an `args.rule` of another cap,
+/// and a cap of 0, ahead of any path.
 #[cfg(feature = "listener-https")]
 pub fn wire(
     args: &Args,
@@ -137,8 +137,9 @@ pub fn wire(
     let rule = args.rule.as_ref().map(|(cap, _)| *cap);
     let cap = agent.or(rule);
     let zero = cap == Some(Cost::from_billionths(0));
-    let both = agent.and(rule).map(|_| "TOD_TRIAGE: beside TOD_AGENT");
-    if let Some(found) = both.or(zero.then_some("TOD_SPEND_CAP: outside its form")) {
+    let apart = agent.zip(rule).filter(|(agent, rule)| agent != rule);
+    let apart = apart.map(|_| "TOD_SPEND_CAP: differs between agent and rule");
+    if let Some(found) = apart.or(zero.then_some("TOD_SPEND_CAP: outside its form")) {
         super::said(format!("agent: {found}"));
         return None;
     }
@@ -187,6 +188,10 @@ pub fn wire(
     let ahead = || {
         if args.rule.is_some() && listener.is_none() {
             listener = Some(door()?);
+            #[cfg(feature = "agent")]
+            if let Some((agent, _)) = &args.agent {
+                agent.preflight(&layout)?;
+            }
         }
         Ok(())
     };
@@ -204,14 +209,22 @@ pub fn wire(
                 let launcher = Launcher::new(agent, &layout, records, blobs);
                 let launcher = launcher.map_err(refused(Reason::Stores, tod))?;
                 let on_launch = on_launch.clone();
+                let told = |task: tod_core::records::TaskId, found: &dyn std::fmt::Debug| {
+                    super::said(format!("task {task}: no session is launched: {found:?}"));
+                };
                 let launch = move |task| {
-                    let launched = launcher.launch(task).inspect_err(|found| {
-                        super::said(format!("task {task}: no session is launched: {found:?}"));
-                    });
+                    let launched = launcher.launch(task).inspect_err(|found| told(task, found));
                     Ok(on_launch(launched?))
                 };
+                let rule = rule_runner(args, &opened).map(|rule| {
+                    let records = opened.records.clone();
+                    let pick = move |task| {
+                        peer::investigates(&*records, task).inspect_err(|found| told(task, found))
+                    };
+                    (rule, Box::new(pick) as Pick)
+                });
                 agent
-                    .made(launch, program, layout.client(), Arc::new(steady()))
+                    .made(launch, rule, program, layout.client(), Arc::new(steady()))
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
@@ -257,12 +270,19 @@ pub fn wire(
 }
 
 #[cfg(feature = "listener-https")]
+fn rule_runner(args: &Args, opened: &Opened) -> Option<InMemoryRunner> {
+    let (_, rule) = args.rule.as_ref()?;
+    let stores = (opened.records.clone() as _, opened.blobs.clone() as _);
+    let tell = Arc::new(|line| _ = super::said(line));
+    Some(peer::by_rule(stores, rule.clone(), tell))
+}
+
+#[cfg(feature = "listener-https")]
 fn fixed(args: &Args, opened: &Opened) -> Fixed {
     let mut fixed = Fixed::default();
-    if let Some((_, rule)) = &args.rule {
-        let stores = (opened.records.clone() as _, opened.blobs.clone() as _);
-        let tell = Arc::new(|line| _ = super::said(line));
-        fixed.runner = Arc::new(peer::by_rule(stores, rule.clone(), tell));
+    let alone = args.agent.is_none().then(|| rule_runner(args, opened));
+    if let Some(rule) = alone.flatten() {
+        fixed.runner = Arc::new(rule);
     }
     fixed
 }
@@ -380,7 +400,9 @@ fn open(
     let (data, records) = (layout.data(), &steps.stores.records);
     if args.rule.is_some() {
         capped(layout, records)?;
-        waited(records).map_err(|found| at_records(data, found))?;
+        if args.agent.is_none() {
+            waited(records).map_err(|found| at_records(data, found))?;
+        }
     }
     let spool = data.join(SPOOL);
     let producer =
