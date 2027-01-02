@@ -380,9 +380,38 @@ fn hooked(
     retriever: &Retriever,
     query: &GatherQuery,
 ) -> (Result<Gathered, KernelError>, usize) {
-    let before = world.rig.trace_entries().len();
+    let from = world.logged().len();
+    let before = support::snapshot(world.rig.observer());
     let result = retriever.gather(&world.kernel, &world.lease, world.run, query);
-    (result, world.rig.trace_entries().len() - before)
+    let (gaps, asked) = gained(world, &before, from);
+    let left = world.logged().len() - from;
+    assert_eq!(asked, left, "one entry for each request that left");
+    (result, gaps)
+}
+
+/// The count of the gap entries that `world` gained behind `before`, and the count of the other entries it gained.
+/// Each trace row of `before` stands at its version, and the other entries match the requests behind the first
+/// `from` one for one, by id and kind.
+#[track_caller]
+fn gained(
+    world: &World,
+    before: &[tod_core::ports::record_store::Versioned],
+    from: usize,
+) -> (usize, usize) {
+    let added = retrieval::added_traces(before, &support::snapshot(world.rig.observer()));
+    let own = added.iter().map(|entry| (entry.kind.as_str(), entry.id));
+    let (gaps, mut others): (Vec<_>, Vec<_>) = own.partition(|(kind, _)| *kind == "retrieval-gap");
+    let requests = world.provider.requests();
+    let left = requests[from..].iter().map(|request| {
+        let (kind, call) = retrieval::asked(request);
+        (kind, support::asked_id(kind, world.lease.task, call))
+    });
+    let mut left: Vec<_> = left.collect();
+    others.sort();
+    left.sort();
+    let rule = "each request that left has one entry of its kind and id";
+    assert_eq!(others, left, "{rule}");
+    (gaps.len(), others.len())
 }
 
 #[test]
@@ -1612,6 +1641,13 @@ fn the_consumer_commits_exposed_alone_before_content_leaves() {
     );
 }
 
+/// The last hook queued runs first: the commits of the entries of a Bind, a Find and a Read take these three.
+fn ahead_of_the_fact(world: &World) {
+    for _ in 0..3 {
+        world.store.before_commit(|| ());
+    }
+}
+
 fn neither(world: &World) -> (Child, (MemoryKey, Revision)) {
     let task = child(world, &[world.rig.scope]);
     let content = world.record_as(task.identity, "memo", "key-1", TOKEN);
@@ -1634,28 +1670,34 @@ fn a_fact_commit_that_fails_returns_the_kernel_s_error_and_no_content() {
         world.other.clone(),
         task.lease.task,
     );
-    world.store.before_commit(move || {
+    let store = world.store.clone();
+    let take = move || {
         clock.advance(tod_core::verbs::LEASE_TERM_MS + 1);
         other.claim(id).unwrap();
-    });
+    };
+    on_read(&world, 1, move || store.before_commit(take));
     let from = world.store.commit_attempts().len();
     let result = gather_as(&world, &world.on(), &task, &world.query(&["memo"]));
     assert_eq!(result, Err(KernelError::LeaseLost));
     let attempts = world.store.commit_attempts()[from..].to_vec();
     let fenced = matches!(
         attempts[..],
-        [Err(tod_core::ports::record_store::CommitError::Fenced(_))]
+        [
+            Ok(()),
+            Ok(()),
+            Ok(()),
+            Err(tod_core::ports::record_store::CommitError::Fenced(_))
+        ]
     );
     assert!(
         fenced && !world.rig.task(id).0.exposed,
-        "one put, refused by the fence, and no new fact: {attempts:?}"
+        "one put behind the entries of three requests, refused by the fence, and no new fact: {attempts:?}"
     );
     let world = World::new();
     let (task, _) = neither(&world);
-    let (other, id) = (world.other.clone(), task.lease.task);
-    world
-        .store
-        .before_commit(move || other.cancel_task(id).unwrap());
+    let (other, id, store) = (world.other.clone(), task.lease.task, world.store.clone());
+    let cancel = move || other.cancel_task(id).unwrap();
+    on_read(&world, 1, move || store.before_commit(cancel));
     let result = gather_as(&world, &world.on(), &task, &world.query(&["memo"]));
     assert_eq!(
         result,
@@ -1676,6 +1718,7 @@ fn a_conflict_of_the_fact_commit_takes_the_put_again_up_to_the_attempt_bound() {
                 .store
                 .before_commit(move || assert!(other.renew(&lease).is_ok()));
         }
+        ahead_of_the_fact(&world);
         let result = gather_as(&world, &world.on(), &task, &world.query(&["memo"]));
         let (row, moved) = world.rig.task(task.lease.task);
         match renews {
@@ -1705,6 +1748,7 @@ fn a_conflict_of_the_fact_commit_takes_the_put_again_up_to_the_attempt_bound() {
             }
         });
     }
+    ahead_of_the_fact(&world);
     let result = gather_as(&world, &world.on(), &task, &world.query(&["memo"]));
     assert_eq!(
         result,
@@ -1712,7 +1756,7 @@ fn a_conflict_of_the_fact_commit_takes_the_put_again_up_to_the_attempt_bound() {
         "a cancel behind the eighth conflict"
     );
     let ran = world.store.ran();
-    assert_eq!((ran.before_commit, ran.before_get), (8, 1));
+    assert_eq!((ran.before_commit, ran.before_get), (3 + 8, 1));
 }
 
 #[test]
@@ -2307,12 +2351,14 @@ fn cross_harness_correction_body(defect: bool, path: bool) {
         held.exposed && !held.read_private,
         "{CORRECTION}: exposed stands ahead of the gather"
     );
-    let unmoved = support::snapshot(world.rig.observer());
+    let (unmoved, rows) = (world.untraced(), support::snapshot(world.rig.observer()));
+    let from = world.logged().len();
     let result = retriever.gather(&kernel, &world.lease, world.run, &query);
+    let left = world.logged().len() - from;
     assert_eq!(
-        support::snapshot(world.rig.observer()),
-        unmoved,
-        "{CORRECTION}: a Whole writes nothing"
+        (world.untraced(), gained(&world, &rows, from)),
+        (unmoved, (0, left)),
+        "{CORRECTION}: a Whole writes the entry of each request that left and nothing else"
     );
     let [
         Logged::Bind(_),
@@ -3740,12 +3786,20 @@ fn a_mint_that_gives_no_id_sends_no_request_and_leaves_rejected_on_each_source_i
         };
         let retriever = tod(&world);
         let query = world.about(subject, &["memo"], 8);
-        support::assert_refused(
-            world.rig.observer(),
-            world.store.records(),
-            &world.rig.destination,
-            KernelError::Trace(TraceError::IdUnavailable),
-            || retriever.gather(&world.kernel, &world.lease, world.run, &query),
+        let (before, sends) = (world.untraced(), world.rig.destination.log());
+        let commits = world.store.records().commits();
+        let (result, entries) = hooked(&world, &retriever, &query);
+        let refused = Err(KernelError::Trace(TraceError::IdUnavailable));
+        assert_eq!((result, entries), (refused, 0), "{place}: no gap entry");
+        assert_eq!(
+            (world.untraced(), world.rig.destination.log()),
+            (before, sends),
+            "{place}: a refused call writes the entries of its requests alone"
+        );
+        assert_eq!(
+            world.store.records().commits() - commits,
+            world.logged().len() as u64,
+            "{place}: a refused call commits once for each request that left"
         );
         let moved = match ran {
             Some(ran) => ran.load(std::sync::atomic::Ordering::SeqCst),
@@ -4194,10 +4248,10 @@ fn replay_against_fresh_work_body(defect: bool) {
     let temp = world.record("temp", "temp-zqvxg", &texts[3]);
     let run = fresh(&world);
     let from = world.logged().len();
-    let (calls, put, traces) = (
+    let (calls, put, rows) = (
         sent(&world).len(),
         puts(&world),
-        world.rig.trace_entries().len(),
+        support::snapshot(world.rig.observer()),
     );
     let five = world.call_as(
         &retriever,
@@ -4232,12 +4286,12 @@ fn replay_against_fresh_work_body(defect: bool) {
     let grown = (
         sent(&world).len(),
         puts(&world) - put,
-        world.rig.trace_entries().len() - traces,
+        gained(&world, &rows, from),
     );
     assert_eq!(
         grown,
-        (calls, 1, 1),
-        "{RESTRICTED}: row 5: the step stops on the gap"
+        (calls, 1, (1, 2)),
+        "{RESTRICTED}: row 5: the step stops on the gap, behind the entries of one Bind and one Find"
     );
     let logged = world.provider.requests();
     let [bind @ Logged::Bind(_), find @ Logged::Find(_)] = &logged[from..] else {
@@ -4445,12 +4499,18 @@ fn gather_behind_restart(
     let entries = entries.collect::<Vec<_>>();
     let payloads = world.rig.blobs.stored()[stored..].to_vec();
     let gap = usize::from(result.whole().is_err());
+    let (gaps, asked) = gained(world, &before, from);
+    let left = world.logged().len() - from;
+    assert_eq!(asked, left, "{row}: one entry for each request that left");
     assert_eq!(
-        (entries.len(), puts(world) - put, payloads.len()),
+        (gaps, puts(world) - put, payloads.len()),
         (gap, gap, gap),
-        "{row}: a call writes one gap entry for each Partial and nothing else"
+        "{row}: a call writes one gap entry for each Partial and nothing else beside them"
     );
-    for entry in &entries {
+    let gaps = entries
+        .iter()
+        .filter(|entry| entry.kind.as_str() == "retrieval-gap");
+    for entry in gaps {
         let named = |(_, bytes): &(CompartmentId, Vec<u8>)| {
             let hash = tod_core::records::ContentHash::of(bytes);
             entry.payload_ref == tod_core::records::PayloadRef::Stored(hash)

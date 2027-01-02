@@ -495,7 +495,7 @@ fn word(logged: &Logged) -> &'static str {
 }
 
 /// The kind of the entry ahead of `request`, and the request's own id.
-fn asked(request: &Logged) -> (&'static str, CorrelationId) {
+pub fn asked(request: &Logged) -> (&'static str, CorrelationId) {
     match request {
         Logged::Bind(request) => ("retrieval-bind", request.call.id),
         Logged::Find(request) => ("retrieval-find", request.call.id),
@@ -504,7 +504,7 @@ fn asked(request: &Logged) -> (&'static str, CorrelationId) {
 }
 
 #[track_caller]
-fn added_traces(before: &[Versioned], after: &[Versioned]) -> Vec<TraceEntry> {
+pub fn added_traces(before: &[Versioned], after: &[Versioned]) -> Vec<TraceEntry> {
     for old in before
         .iter()
         .filter(|row| matches!(row.record(), Record::TraceEntry(_)))
