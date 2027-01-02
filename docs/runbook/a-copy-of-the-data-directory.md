@@ -34,11 +34,13 @@ what holds off whatever starts it, and who reads its process id at the stop and 
 Beside a running service each command of this page that runs under the lease ends at status 1 with no line. `tod check`
 ends at status 3 there, and so does `tod status` with no front named. None is a fault of the root: the unit still runs.
 
-Take step 1 to its good end. Then read the holders with root's rights, and end each by *End*, but for the rows that `README.md` sets apart:
+Take step 1 to its good end. Then take *the read of the holders* with root's rights, and end each process that it names by *End*, but for
+the rows that `README.md` sets apart. Its first command:
 
     fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
-Good end: status 1 with no line, or status 0 with rows of mount points alone. **A mount point at `<data>` or below it** is no stop
+Good end: its second command is good, and this one ends at status 1 with no line, or at status 0 with rows of mount points alone.
+**A mount point at `<data>` or below it** is no stop
 for the copy, which moves no directory. It is one for each start that counts on step 6 to lay this copy, as at a raise, a gain or a
 deploy, since act 2 there moves a directory and no mount: end no process then, make no such start, and hand that over. Write into the
 record of any other copy that step 6 lays it over no such root. One at `<root>/var/tod` alone is no stop. `cp -a` copies what the
@@ -47,8 +49,8 @@ room than `du -sh "$data"` prints, here and at points 2 and 4, or stop: `df -h "
 
 Without root's rights that read is no proof (`README.md`). Write its end into the deployment's record then, and go on
 only where the record names every program that can reach the root and each of them is stopped. Otherwise stop. A program that
-the record alone names ends by *End* too, with its id and the line of the `ps` of *End* in the record. Behind the signal that `ps`
-prints nothing then, at status 1. Where the record lacks that id or its end, stop, and hand it over.
+the record alone names ends by *End* too: the record holds its id and the line that `ps -o lstart=,args= -p <pid>` prints. Behind the
+signal the good end is that of *End*, in full. Where the record lacks that id or its end, stop, and hand it over.
 
 Keep the unit and every other program off the root until the read back of point 3 has ended, and say no word of `tod` on
 it before then. These lines give no other way to take a copy:

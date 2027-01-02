@@ -74,7 +74,14 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
 - *Status* is the exit status of a command, which `echo $?` prints directly behind it.
 - Run every command on the root as the user that the service runs as: a start, `tod status` and `tod replace-spool`
   refuse a data directory of another user (`kept`, `crates/tod/src/serve/setup.rs`). Run the `tod` that the unit starts.
-- *The read of the holders* is `fuser -v` on the paths that a step names. Run it with root's rights. Without them it can
+- *The read of the holders* is two commands, both with root's rights. The first is `fuser -v` on the paths that a step names. The second
+  comes right behind it, and prints each process of the host whose first thread has ended while another one still runs. For such a one
+  `fuser` prints no row, with root's rights as without them (played; no program of this repository was seen in that state):
+
+      (set -o pipefail; ps -eo pid=,nlwp=,stat=,args= | awk '$2 > 1 && $3 ~ /^Z/'); echo "$?"
+
+  The second is good at status 0 with no line, and at a line whose process its owner names as one with no path of the root open. One with
+  such a path open ends by *End*. Where nobody can name it, and at another status, stop. Without root's rights the first can
   pass by a process of another user, and by the service for the service's own user too: beside a running service it named
   no process at `<data>` and none at the paths of step 1 of `the-replacement-word.md`, and in the read of step 3 of
   `a-start-refused-by-the-word-rows.md` it named the service at the three `-shm` files alone (measured). So without
@@ -86,7 +93,8 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   process whose current directory is that path, such as your own shell: leave the directory, and read again. A row with
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
   does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
-  prints the same line for a link with no target.
+  prints the same line for a link with no target. A read that prints another fault, such as `Cannot stat` with `Permission denied`, names
+  nobody at that path, and it is no good end at status 1 or at status 0.
 - *End* a process that a read names at or below a data directory, or at `<root>/var/tod` alone, where the lock of a start stands.
   The unit's main process ends by the stop of step 1 of `a-start-refused-by-the-word-rows.md` alone. Each other one, but a service that
   a hand started, ends by `kill -KILL <pid>` alone: at every file, on a stopped root and beside a running service. Root's rights change
@@ -108,7 +116,7 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
     names the process no more, and that `grep` prints both `State:` with `Z` and `Threads:` with 1, an ended process whose parent has not
     read its end, or neither and `No such file or directory`, where `kill -0 <pid>`, which sends no signal, then prints
     `No such process`: a `/proc` that hides a live process has no such file too. At `Z` and a count above 1 its first thread has ended,
-    another one may still write, and the read can pass it by (played ahead of a KILL, with and without root's rights). At any other print,
+    another one may still write, and `fuser` can pass it by (played ahead of a KILL, with and without root's rights). At any other print,
     one of the two lines alone among them, say all of it again in this order, with no new signal, for a `tod serve` once 47 s have passed
     since its signal. Stop where the good end is not met then either.
 

@@ -40,8 +40,10 @@ had lost its end at a loss of power
 (`docs/decisions/677-a-long-pass-of-a-compartment-s-log-is-synced-in-slices-behin.md`, "The limits"). Run no word and no
 start on this root until that index file is taken away with no process on it. The way out, read on files laid by hand and
 not played on a host: take steps 1 and 3, and keep the copy aside. With root's rights `fuser -v "<the path of that index>"`
-names each process that has the index open, the one with the lock among them. End each by "A holder of a compartment's file" of
-step 5. Then say the same read of that index again. Behind its status 1 with no line take that one index file away,
+names each process that has the index open, the one with the lock among them, but for one that the second command of
+*the read of the holders* (`README.md`) prints. End each by "A holder of a compartment's file" of
+step 5. Then take that read of that index again, both commands of it. Behind status 1 of the first with no line, and a second that is good,
+take that one index file away,
 and no other file, and run check 3 of step 5. At its good end go on to step 7. At any other end, stop.
 
 **Warning:** where no such line stood ahead of the line by `index`, leave the index file where it is. There a removed index
@@ -211,8 +213,9 @@ step 6 says where both stand.
 
 Behind step 1 hold off each launcher of an independent writer or reader, and start none of them again until step 7. Quit no
 such program ahead of this read, since its own quit can lose what the kill of *End* keeps (`README.md`).
-Read the holders with root's rights, since without them status 1 with no line is no proof here (`README.md`):
-`fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`. Good end: status 1 with no line, or status 0 with rows of mount points alone. Read
+Take *the read of the holders* with root's rights, since without them status 1 with no line is no proof here (`README.md`). Its second
+command has to be good, and its first is `fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*`.
+Good end of that one: status 1 with no line, or status 0 with rows of mount points alone. Read
 those first. **One at `<data>` or below it** is a stop only where step 2 sent you to step 6, since act 2 there moves no mount: end no
 process then. On every other road read the room on the copy's volume by `df -h "${data%/*}"`, on XFS, since every byte is written to it, and
 go on to the rows of processes. End each by *End*, and read again to that end. A row with `c` alone holds no file: leave that directory. An
@@ -539,11 +542,11 @@ good end is status 1, and status 1 with no line at act 2.
 
    A mark that stands already belongs to a laying that is under way or was stopped: stop, and leave it.
 
-   With the mark standing, and ahead of act 2, read with root's rights which processes hold the root or a file of it:
+   With the mark standing, and ahead of act 2, take *the read of the holders* (`README.md`) with root's rights. Its first command:
 
        fuser -v "${data%/*}" "${data:?}" "$data"/* "$data"/*/*
 
-   Go on only at its good end: status 1 with no line, or status 0 with the row of a mount point at `<root>/var/tod`
+   Go on only where the second is good, and the first ends at status 1 with no line, or status 0 with the row of a mount point at `<root>/var/tod`
    alone. Look for a mount point first. At one at `<data>` or below it stop, and end no process, since act 2 moves a directory and
    no mount. Else, at status 0 with a process, end it by *End* of `README.md`, and run the command again. A row with `c` alone
    holds no file: leave that directory. At any other end, stop. Without root's rights status 1 with no line is no proof
