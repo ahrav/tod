@@ -428,6 +428,7 @@ pub enum Asked {
     Page(IndexEntry, Option<Key>),
     Pending(CorrelationId, Option<EventId>),
     Open(TaskId, Option<CorrelationId>),
+    Due(DueIndex, Timestamp, Option<(Timestamp, Key)>),
 }
 
 /// A key lookup records the requested key even on a miss, with `None` as its version. A page read records each
@@ -677,9 +678,9 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let call = Call::plain(Method::RecordsDue);
         let read = |_| self.inner.records_due(index, through, after, limit);
-        self.gate.pass(&call, read)
+        let asked = || Asked::Due(index, through, after.cloned());
+        self.gate.paged(Method::RecordsDue, asked, read)
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {

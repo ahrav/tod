@@ -1016,6 +1016,42 @@ pub fn lease_floor(before: &Snapshot, after: &Snapshot, opened: Timestamp) -> Ta
     tally
 }
 
+/// With `in_pass` set, each wait that is `Open` in `before` and `TimedOut` in `after` counts one `timeouts` premise.
+/// Clause `timeout.unread` fails at such a wait when `answered` returns a time below the wait's `deadline`, `after` holds
+/// no event with the wait's `correlation_id`, and `after.at()` is below `deadline` plus `REST_LEASE_MS`, a sum that
+/// saturates at `u64::MAX`.
+/// `answered` maps a wait's `correlation_id` to the store's time at the first push that names the wait at a source of the
+/// pass's worker, one ahead of the wait's registration included, and to `None` where no push up to `after` names it there.
+/// A later push leaves that time as it is.
+/// With `in_pass` clear, `timeouts` returns an empty `Tally`.
+pub fn timeouts(
+    in_pass: bool,
+    before: &Snapshot,
+    after: &Snapshot,
+    answered: impl Fn(CorrelationId) -> Option<Timestamp>,
+) -> Tally {
+    const NAME: &str = "timeouts";
+    if !in_pass {
+        return Tally::default();
+    }
+    let mut tally = rule(NAME, false);
+    for wait in before.waits().filter(|wait| wait.state == WaitState::Open) {
+        let id = wait.correlation_id;
+        let later = after.wait(id).map(|later| later.state);
+        if later != Some(WaitState::TimedOut) {
+            continue;
+        }
+        tally = tally.join(rule(NAME, true));
+        let ahead = answered(id).is_some_and(|at| at < wait.deadline);
+        let stored = || after.events().any(|event| event.correlation_id == Some(id));
+        let end = wait.deadline.as_millis().saturating_add(REST_LEASE_MS);
+        if ahead && after.at().as_millis() < end && !stored() {
+            fail(&mut tally, NAME, "timeout.unread", Key::Wait(id));
+        }
+    }
+    tally
+}
+
 pub fn pass_fence(
     held: Option<Leased>,
     guards: &[Leased],
@@ -3489,6 +3525,75 @@ mod tests {
             let tally = super::super::lease_floor(&before, &after, Timestamp::from_millis(1_000));
             let short = |id| ("lease.floor", Concern::Key(Key::Task(id)));
             assert_eq!(concerns(&tally), [renewed, granted].map(short));
+        }
+
+        #[test]
+        fn timeouts_fails_a_pass_s_timeout_beside_an_answer_pushed_ahead_of_it_and_unread() {
+            use tod_core::records::Timestamp;
+            use tod_core::records::WaitState::{Cancelled, Completed, Open, TimedOut};
+            let (own, other) = (correlation(), CorrelationId::mint(START, 2));
+            let judge = |due, in_pass, states: [_; 2], pushed: Option<_>, stored, late| {
+                let at = |ms: i64| Timestamp::as_millis(due).checked_add_signed(ms);
+                let at = |ms| Timestamp::from_millis(at(ms).expect("a time"));
+                let [before, after] = states.map(|[first, judged]: [_; 2]| {
+                    [(other.expect("an id"), first), (own, judged)].map(|(id, state)| {
+                        let mut wait = wait(state);
+                        (wait.correlation_id, wait.deadline) = (id, due);
+                        Versioned::new(Record::Wait(wait), 1 + u64::from(state != Open))
+                    })
+                });
+                let events = [(1, CorrelationId::mint(START, 9)), (4, stored)].map(|(n, names)| {
+                    let mut event = event(n, &format!("a{n}"));
+                    event.correlation_id = names;
+                    Versioned::new(Record::Event(event), 1)
+                });
+                let view = |at, rows: [&[_]; 2]| Snapshot::new(at, rows.concat(), [], []);
+                let after = view(at(late), [&after, &events]);
+                let answered = |id| if id == own { pushed } else { Some(-1) }.map(at);
+                let [stored_now, stored_before] = [&[], &events[..]].map(|held| {
+                    let before = view(START, [&before, held]);
+                    let tally = super::super::timeouts(in_pass, &before, &after, answered);
+                    (concerns(&tally), tally.premises.get("timeouts").copied())
+                });
+                assert_eq!(stored_now, stored_before, "events of an earlier commit");
+                stored_now
+            };
+            let red = vec![("timeout.unread", Concern::Key(Key::Wait(own)))];
+            let rows = [
+                ("unread", true, Some(-1), None, 29_999, &red[..]),
+                ("another's is", true, Some(-1), other, 29_999, &red),
+                ("at the deadline", true, Some(0), None, 29_999, &[]),
+                ("behind the deadline", true, Some(1), None, 29_999, &[]),
+                ("stored", true, Some(-1), Some(own), 29_999, &[]),
+                ("the term's end", true, Some(-1), None, 30_000, &[]),
+                ("behind the term", true, Some(-1), None, 30_001, &[]),
+                ("no answer", true, None, None, 29_999, &[]),
+                ("a role's own", false, Some(-1), None, 29_999, &[]),
+            ];
+            let states = |own| [[Open; 2], [Open, own]];
+            for (leg, in_pass, pushed, stored, late, end) in rows {
+                let (found, count) = judge(START, in_pass, states(TimedOut), pushed, stored, late);
+                assert_eq!(found, end, "{leg}");
+                assert_eq!(count, in_pass.then_some(1), "{leg}");
+            }
+            for later in [Open, Completed, Cancelled] {
+                let left = judge(START, true, states(later), Some(-1), None, 29_999);
+                assert_eq!(left, (vec![], Some(0)), "a wait that ends {later:?}");
+            }
+            let settled = judge(START, true, [[Open, TimedOut]; 2], Some(-1), None, 29_999);
+            assert_eq!(settled, (vec![], Some(0)), "a wait settled ahead");
+            let both = [[Open; 2], [TimedOut; 2]];
+            let both = |stored| judge(START, true, both, Some(-1), stored, 29_999);
+            assert_eq!(both(other), (red.clone(), Some(2)), "the second of two");
+            let (found, count) = both(None);
+            assert_eq!((found.len(), count), (2, Some(2)), "both of two");
+            let first = other.map(|id| ("timeout.unread", Concern::Key(Key::Wait(id))));
+            assert!(found.contains(&red[0]) && found.contains(&first.expect("an id")));
+            let due = Timestamp::from_millis(u64::MAX - 1);
+            for (late, end) in [(0, &red[..]), (1, &[])] {
+                let left = judge(due, true, states(TimedOut), Some(-1), None, late);
+                assert_eq!(left, (end.to_vec(), Some(1)), "{late} ms past {due:?}");
+            }
         }
 
         #[test]

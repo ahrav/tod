@@ -1095,17 +1095,17 @@ mod witness {
         (
             wait_cases::I6_WORKER,
             &["pass_fence", "i6_c", "end_work"],
-            &[],
+            &["timeouts"],
         ),
         (
             wait_cases::I6_PAGED,
             &["pass_fence", "i6_c", "end_work"],
-            &[],
+            &["timeouts"],
         ),
         (
             wait_cases::I6_RESTED,
             &["pass_fence", "i6_c", "end_work"],
-            &["rests"],
+            &["rests", "timeouts"],
         ),
     ];
 

@@ -47,7 +47,8 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, finished,
-    found, grounds, lease_floor, opens, over_bound, pass_fence, registration, rests, watched, woke,
+    found, grounds, lease_floor, opens, over_bound, pass_fence, registration, rests, timeouts,
+    watched, woke,
 };
 use crate::world::World;
 
@@ -472,6 +473,10 @@ pub(crate) type TestForce = Box<dyn Fn(SlotId, &Call) -> Option<Grant> + Send + 
 #[cfg(test)]
 pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call, Grant) + Send + Sync>;
 
+/// A unit test's view of each `Reading` that a slot's wrapper hands `Run::reading`.
+#[cfg(test)]
+pub(crate) type TestReading = Box<dyn Fn(&Run, SlotId, &Reading) + Send + Sync>;
+
 /// A unit test's view of the stored instants that a call of the fault phase hands the fault plan.
 #[cfg(test)]
 pub(crate) type TestTimestamps = Box<dyn Fn(&[Timestamp]) + Send + Sync>;
@@ -517,6 +522,8 @@ pub(crate) struct Hooks {
     #[cfg(test)]
     pub(crate) grant: Option<TestGrant>,
     #[cfg(test)]
+    pub(crate) reading: Option<TestReading>,
+    #[cfg(test)]
     pub(crate) instants: Option<TestTimestamps>,
     /// The answer of episode 2's claim, in place of the kernel's.
     #[cfg(test)]
@@ -532,6 +539,9 @@ pub(crate) struct Hooks {
     /// Tests can upgrade the `Weak<Run>` before the run's first step.
     #[cfg(test)]
     pub(crate) run: Option<Arc<Mutex<Weak<Run>>>>,
+    /// `drive` releases the run behind `fault_phase`, with no liveness phase.
+    #[cfg(test)]
+    pub(crate) fault_phase_only: bool,
 }
 
 /// The engine of one run: the one value behind every wrapper of the run's slots.
@@ -964,6 +974,10 @@ impl Run {
             self.judge(None, Rules::default());
         }
         self.fault_phase();
+        #[cfg(test)]
+        if self.hooks.fault_phase_only {
+            return self.release();
+        }
         crate::liveness::run(self);
         self.release();
     }
@@ -1533,6 +1547,12 @@ impl Run {
                     *held = minted(before, &after).or(*held);
                 }
             }
+            let pass = rules.pass.as_ref();
+            let scans = pass.and_then(|(slot, _)| self.core().passes.get(slot)?.scans.clone());
+            let source = scans.as_ref().map(|(source, _)| source);
+            let answered = |wait| self.world.answered(wait, source);
+            let waits = Snapshot::new(after.at(), rules.waits, [], []);
+            tally = tally.join(timeouts(pass.is_some(), &waits, &after, answered));
         }
         if let Some(mark) = &rules.finished {
             tally = tally.join(finished(mark, window));
@@ -1694,6 +1714,7 @@ impl Run {
 /// `finished` records the finishing step's mark when `done` is true and `self.world.judged()` returns `Some`.
 /// `pass` records the slot and fence guards for an applied commit between the slot's pass marks when the slot has no
 /// `Flight`. `pass_fence` checks those guards against the slot's held lease.
+/// `timeouts` judges a change when `pass` is `Some`, by the rows in `waits` as they stood just before the commit.
 /// `opened` records the store's time at the start mark of an applied commit's `Claim` or pass.
 #[derive(Default)]
 struct Rules {
@@ -1702,6 +1723,7 @@ struct Rules {
     admitted: Option<Mark>,
     finished: Option<Mark>,
     pass: Option<(SlotId, Vec<Leased>)>,
+    waits: Vec<Versioned>,
     opened: Option<Timestamp>,
 }
 
@@ -1797,6 +1819,10 @@ impl Engine for Run {
     }
 
     fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
+        #[cfg(test)]
+        if let Some(seen) = &self.hooks.reading {
+            seen(self, slot, &read());
+        }
         let core = &mut *self.core();
         let Some(flight) = core.flights.get_mut(&slot) else {
             return;
@@ -2115,6 +2141,7 @@ impl Engine for Run {
             (0, false)
         };
         let put = ahead.lone_put().filter(|_| passing && applied);
+        let waits = ahead.waits.clone();
         let claimed = put.and_then(|(id, token)| {
             let task = self.world.task(id)?;
             let hired = task
@@ -2261,6 +2288,7 @@ impl Engine for Run {
                 let rules = Rules {
                     opened: pass.as_ref().and(opened),
                     pass,
+                    waits,
                     ..Rules::default()
                 };
                 self.judged(changed, fence, rules);

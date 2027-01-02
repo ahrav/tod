@@ -11,10 +11,10 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, DeliveryId,
-    DeliveryKey, DestinationId, Event, EventStatus, EvidenceRef, Key, Link, LinkId, LinkKind,
-    Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId,
-    SubjectKind, Task, TaskId, Timestamp, WaitState, WorkerId,
+    Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
+    DeliveryId, DeliveryKey, DestinationId, Event, EventStatus, EvidenceRef, Key, Link, LinkId,
+    LinkKind, Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject,
+    SubjectId, SubjectKind, Task, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -127,6 +127,7 @@ pub struct World {
     ladders: Vec<Vec<ScopeId>>,
     judged: Option<Judged>,
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
+    answers: Mutex<BTreeMap<CorrelationId, BTreeMap<SourceId, Timestamp>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
     names: Arc<Mutex<Names>>,
     pub(crate) no_cause: bool,
@@ -284,6 +285,7 @@ impl World {
             ladders,
             judged,
             pushes: Mutex::new(BTreeMap::new()),
+            answers: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
             no_cause: false,
@@ -392,7 +394,23 @@ impl World {
         let log = pushes.entry(source.clone()).or_default();
         log.push(arrival.key().clone());
         drop(pushes);
+        if let Some(wait) = arrival.correlation_id() {
+            let mut answers = hold(&self.answers, "the world's answers");
+            let times = answers.entry(wait).or_default();
+            times
+                .entry(source.clone())
+                .or_insert_with(|| self.store_time());
+        }
         self.host.intake().push(source, arrival)
+    }
+
+    /// `answered` returns the store's time at the first `push` to `by` of an arrival whose `correlation_id` is `wait`.
+    /// With `None` in `by`, a push to any source counts.
+    pub(crate) fn answered(&self, wait: CorrelationId, by: Option<&SourceId>) -> Option<Timestamp> {
+        let answers = hold(&self.answers, "the world's answers");
+        let times = answers.get(&wait)?;
+        by.map_or_else(|| times.values().min(), |by| times.get(by))
+            .copied()
     }
 
     pub fn pushed(&self) -> usize {

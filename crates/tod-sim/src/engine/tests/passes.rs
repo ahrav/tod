@@ -6,7 +6,7 @@ use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
-use tod_core::records::{DeliveryId, DeliveryKey, EventId, Key, Timestamp, WorkerId};
+use tod_core::records::{DeliveryId, DeliveryKey, Event, EventId, Key, Timestamp, WorkerId};
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd};
 use tod_kernel::{EndCause, Kernel, KernelError, PassKind, RunLimits, WorkerPass};
 
@@ -19,7 +19,7 @@ use crate::liveness::PASS_CREDIT;
 use crate::plan_tasks::TaskPlan;
 use crate::plan_waits;
 use crate::ports::{
-    Call, Engine, Grant, Keys, Leased, Method, PassMark, Slack, SlotId, Verb, hold,
+    Asked, Call, Engine, Grant, Keys, Leased, Method, PassMark, Slack, SlotId, Verb, hold,
 };
 use crate::report::{FailureId, Oracle, Report};
 use crate::roles::worker::Stepper;
@@ -1644,5 +1644,163 @@ fn the_pass_rule_meets_the_kernel_s_read_a_renewal_outside_a_grant_and_a_second_
         ends(&report, &row, rule, &[]);
         let judged = report.premises.get("pass_fence").copied().unwrap_or(0);
         assert_eq!(judged, premises, "{row:?}");
+    }
+}
+
+/// The search targets the timeout that seed 3043 exercises in `sim/seeds.txt`.
+#[test]
+fn no_pass_times_out_a_due_wait_beside_its_unread_answer_at_a_searched_seed() {
+    const SEARCH_BOUND: u64 = 8_192;
+    let premise = "a pass whose source read failed looks in vain for a due wait's unread answer";
+    let played = |seed, oracle, masks| {
+        let (mut case, slot, stepper) = worker_s_case(seed);
+        case.slots.push(vec![Box::new(stepper)]);
+        // `read` holds `Some(None)` from a refused read to the grant of the commit that stores its failure.
+        let read: Arc<Mutex<Option<Option<Vec<Key>>>>> = Arc::default();
+        let [granted, forced, shown] = [(); 3].map(|()| Arc::clone(&read));
+        let met = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&met);
+        let mut hooks = Hooks {
+            fault_phase_only: oracle == Oracle::Off,
+            ..Hooks::default()
+        };
+        hooks.grant = Some(Box::new(move |of, call, grant| {
+            let (mut read, fails) = (hold(&granted, "read"), grant != Grant::Proceed);
+            let (reads, commits) = (call.method == Method::Read, call.method == Method::Commit);
+            let stores = *read == Some(None) && (fails || commits);
+            if of == slot && (reads || stores) {
+                *read = (fails == reads).then(|| (!reads).then(Vec::new));
+            }
+        }));
+        hooks.forced = Some(Box::new(move |of, call| {
+            let looks = of == slot && call.method == Method::PendingByCorrelation;
+            let held = hold(&forced, "read").iter().flatten().flatten().count() > 0;
+            (masks && looks && held).then_some(Grant::FailBefore)
+        }));
+        hooks.reading = Some(Box::new(move |run, of, reading| {
+            let mut read = hold(&shown, "read");
+            let Some(Some(listed)) = read.as_mut().filter(|_| of == slot) else {
+                return;
+            };
+            let now = run.world.store_time();
+            let unread = |key: &Key| {
+                let Some(Record::Wait(wait)) = run.world.read(key) else {
+                    return false;
+                };
+                let id = wait.correlation_id;
+                let named = |event: &Event| event.correlation_id == Some(id);
+                (wait.deadline..after(wait.deadline, 30_000)).contains(&now)
+                    && (run.world.answered(id, None)).is_some_and(|at| at < wait.deadline)
+                    && !run.world.snapshot().events().any(named)
+            };
+            match &reading.asked {
+                Asked::Due(_, through, _) => {
+                    let due = *through <= now && run.core().passes[&slot].current.read_intake;
+                    let keys = reading.rows.iter().map(|(key, _)| key.clone());
+                    *listed = keys.filter(|key| due && unread(key)).collect();
+                }
+                Asked::Pending(id, _) if listed.contains(&Key::Wait(*id)) => {
+                    seen.fetch_or(unread(&Key::Wait(*id)), Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }));
+        let (report, _) = execute(case, I6_WORKER, seed, oracle, hooks);
+        (report, met.load(Ordering::Relaxed))
+    };
+    let delays = crate::search::with_words(&[crate::report::Word::Delay], SEARCH_BOUND);
+    let reached = |seed| played(seed, Oracle::Off, false).1.then_some(());
+    let (seed, ()) = crate::search::first_seed(delays, premise, reached);
+    let (_, met) = played(seed, Oracle::Off, true);
+    assert!(!met, "seed {seed}: each such look fails");
+    let (report, met) = played(seed, Oracle::On, false);
+    assert!(met, "seed {seed}: {premise}");
+    passed(&report);
+    let mut listed = crate::scenarios::waits::cases().into_iter();
+    let listed = listed.find(|case| case.name == I6_WORKER);
+    let listed = (listed.expect("the listed case").run)(seed, Oracle::On);
+    assert_eq!(report, listed, "seed {seed}: the listed run");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Move {
+    Scans(usize),
+    Park(usize),
+    Push(usize, usize),
+    Tick,
+    Pass,
+    Lost,
+    Role,
+    Take,
+    Swap,
+}
+
+/// `Pass`, `Lost` and `Role` settle wait 0, and `Push(at, nth)` pushes an arrival that names wait `nth` to source `at`.
+/// `Swap` exchanges the stage's kernel with one over the host's own ports.
+#[test]
+fn a_run_judges_each_timeout_of_a_pass_s_own_commit_by_the_answers_that_its_worker_reads() {
+    use Move::{Lost, Park, Pass, Push, Role, Scans, Swap, Take, Tick};
+    let fails: [&[Move]; 8] = [
+        &[Park(0), Push(0, 0), Tick, Push(0, 0), Pass],
+        &[Park(0), Push(0, 0), Tick, Push(0, 0), Lost],
+        &[Park(0), Push(1, 0), Tick, Push(1, 1), Pass],
+        &[Push(0, 0), Park(0), Tick, Push(0, 1), Pass],
+        &[Push(0, 1), Park(0), Push(0, 0), Tick, Pass],
+        &[Scans(1), Park(0), Push(1, 0), Tick, Pass],
+        &[Scans(0), Park(0), Push(1, 0), Push(0, 0), Tick, Pass],
+        &[Swap, Park(0), Swap, Push(0, 0), Tick, Pass],
+    ];
+    let passes: [(&[Move], _); 4] = [
+        (&[Park(0), Push(0, 0), Tick, Push(0, 0), Role], None),
+        (&[Park(0), Tick, Push(0, 0), Pass], Some(1)),
+        (&[Scans(0), Park(0), Push(1, 0), Tick, Pass], Some(1)),
+        (
+            &[Park(0), Push(0, 0), Tick, Swap, Role, Swap, Take],
+            Some(0),
+        ),
+    ];
+    let fails = fails.map(|moves| (moves, true, Some(1))).into_iter();
+    let passes = passes.map(|(moves, count)| (moves, false, count));
+    for (moves, fails, count) in fails.chain(passes) {
+        let returned = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&returned);
+        let report = judged(move |mut stage| {
+            let (world, wait) = (stage.ctx.world(), |nth| plan_waits::correlation(0, nth));
+            let mut host = Kernel::new(world.host().ports(), stage.ctx.worker());
+            let settle = |kernel: &Kernel| {
+                let settled = kernel.settle_wait(wait(0), Settlement::Timeout);
+                *hold(&sink, "returned") = Some(settled);
+            };
+            for each in moves {
+                match *each {
+                    Scans(at) => stage.ctx.scans(&source(at), PageLimit::MAX),
+                    Park(nth) => drop(stage.park(nth)),
+                    Push(at, nth) => {
+                        let time = || world.answered(wait(nth), Some(&source(at)));
+                        let first = time().unwrap_or(world.store_time());
+                        let answer = arrival(&format!("w{nth}")).with_correlation_id(wait(nth));
+                        world.push(at, answer);
+                        assert_eq!(time(), Some(first));
+                    }
+                    Tick => stage.tick(1),
+                    Pass => stage.pass(None, &[], settle),
+                    Lost => {
+                        stage.fault_once(Method::Commit, Grant::ApplyAndFail);
+                        stage.pass(None, &[], settle);
+                    }
+                    Role => settle(&stage.kernel),
+                    Take => stage.pass(None, &[], |own| drop(own.intake(&source(1), 1))),
+                    Swap => std::mem::swap(&mut stage.kernel, &mut host),
+                }
+            }
+            for at in (0..2).filter(|_| !fails) {
+                stage.kernel.intake(&source(at), 3).expect("an intake");
+            }
+        });
+        ends(&report, &moves, fails.then_some("timeout.unread"), &[]);
+        assert_eq!(report.premises.get("timeouts").copied(), count, "{moves:?}");
+        let settled = (!moves.contains(&Lost)).then_some(SettleOutcome::Settled);
+        let settled = Some(settled.ok_or(KernelError::Unavailable));
+        assert_eq!(*hold(&returned, "returned"), settled, "{moves:?}");
     }
 }
