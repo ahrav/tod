@@ -24,7 +24,10 @@
       "members": {
         "v": {"shape": "Integer"},
         "command": {"shape": "String"},
-        "task": {"shape": "String"}
+        "task": {"shape": "String"},
+        "kind": {"shape": "String"},
+        "id": {"shape": "String"},
+        "source": {"shape": "String"}
       }
     },
     "OperatorAnswer": {

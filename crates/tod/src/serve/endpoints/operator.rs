@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer};
 use tod_core::records::SourceId;
 use tod_listener_https::{Admission, Answer, Code};
 
-use super::{Endpoints, read, refused};
+use super::{Endpoints, read, refused, show};
 use crate::serve::status;
 use crate::triage::route::Source;
 use crate::{cli, operator};
@@ -29,7 +29,7 @@ struct Request {
     task: Option<String>,
 }
 
-fn present<'de, D: Deserializer<'de>>(task: D) -> Result<Option<String>, D::Error> {
+pub(super) fn present<'de, D: Deserializer<'de>>(task: D) -> Result<Option<String>, D::Error> {
     String::deserialize(task).map(Some)
 }
 
@@ -48,6 +48,9 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
         Ok(bytes) => bytes,
         Err(answer) => return answer,
     };
+    if let Some(answer) = show::answer(endpoints, &bytes) {
+        return answer;
+    }
     let Some(command) = words(&bytes, root).and_then(|words| cli::parse(words).ok()) else {
         return refused();
     };
@@ -72,11 +75,15 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
         let text = String::from_utf8_lossy(text);
         text.lines().map(str::to_owned).collect()
     };
+    ran(exit, lines(&out), lines(&err))
+}
+
+pub(super) fn ran(exit: operator::Exit, out: Vec<String>, err: Vec<String>) -> Answer {
     let ran = Ran {
         v: 1,
         exit: exit as u8,
-        out: lines(&out),
-        err: lines(&err),
+        out,
+        err,
     };
     Answer {
         code: Code::Ok,

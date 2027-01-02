@@ -933,7 +933,7 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 18] = [
+    const READS: [(&str, &str); 19] = [
         ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
@@ -955,6 +955,7 @@ mod sv_02_args_refused_line {
         ("src/main.rs", "std::env::var_os(\"TOD_PRICE_IN\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_PRICE_OUT\")"),
         ("src/main.rs", "std::env::var_os(\"TOD_PROJECTS\")"),
+        ("src/main.rs", "std::env::var_os(\"INVOCATION_ID\")"),
     ];
 
     fn two_arms(text: &str) -> bool {
@@ -1092,7 +1093,7 @@ mod sv_02_args_refused_line {
         assert_eq!(files, expected.map(at), "{reads:?}");
         assert_eq!(
             counts,
-            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             "a second read in its file counts"
         );
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
@@ -1991,6 +1992,24 @@ mod sv_16_the_peer_asks_twice {
     }
 
     #[test]
+    fn the_start_hands_its_fourth_value_to_the_host_as_the_invocation_id() {
+        let bare = |text: &str| text.split_whitespace().collect::<String>();
+        let main = bare(include_str!("../src/main.rs"));
+        let serve = bare(include_str!("../src/serve.rs"));
+        let names = [
+            "TOD_TLS_KEY",
+            "TOD_TLS_CERT",
+            "TOD_FRONT_CERT",
+            "INVOCATION_ID",
+        ];
+        let names = names.map(|name| format!("std::env::var_os(\"{name}\"),"));
+        let values = format!("letvalues=[{}];", names.concat());
+        assert_eq!(main.matches(&values).count(), 1, "in this order");
+        let handed = "let[key,chain,anchor,invocation]=values.map(named);letreferences=References{key,chain,anchor};lethost=Host{invocation,..host};";
+        assert_eq!(serve.matches(handed).count(), 1, "to the host");
+    }
+
+    #[test]
     fn the_entry_takes_no_runner_and_no_peer() {
         type Entry = fn(
             Vec<OsString>,
@@ -2009,6 +2028,7 @@ mod sv_16_the_peer_asks_twice {
             stops: _,
             on_launch: _,
             fns: _,
+            invocation: _,
             read_deadline,
             read_wait: _,
         } = support::host(
@@ -2965,6 +2985,7 @@ mod an_effect_refused_for_a_missing_payload {
             shown: shown.clone(),
             ports: ports.clone(),
             root: case.root().to_path_buf(),
+            invocation: None,
             sink: Sink::new(&layout, &opened),
             settled: Arc::new(true.into()),
         };
@@ -10947,13 +10968,22 @@ mod cq_17_a_root_has_one_owning_process {
             "the held arm and held stand as the guard reads them"
         );
         let (first, second) = ("std::env::var_os(\"TOD_FRONT_FOR\"),", "front,");
+        let landed = "held((word, root, &request), &mut out, &mut err)";
+        let shown = "=> held((\"show\", &root, &request), &mut out, &mut err),";
+        let asks = "=> { let command = Command::Status { root: root.clone() }; let _ = leased(&command, &|_| true); held((\"show\", &root, &request), &mut out, &mut err) }";
         let refused = [
             main.replace(
-                "Err(Unopened::Held) => held(&command, &mut out, &mut err),",
-                "Err(Unopened::Held) => { let _ = held(&command, &mut out, &mut err); leased(&command).err().map_or(Exit::Held, |_| Exit::Held) }",
+                landed,
+                &format!(
+                    "let _ = {landed}; leased(&command).err().map_or(Exit::Held, |_| Exit::Held)"
+                ),
             ),
+            main.replace(shown, asks),
             main.replace(&format!("{first} {second}"), &format!("{second} {first}")),
-            main.replace("forward::held(command, values,", "forward::held(command, [values[1].clone(), values[0].clone(), values[2].clone()],"),
+            main.replace(
+                "forward::held(asked, values,",
+                "forward::held(asked, [values[1].clone(), values[0].clone(), values[2].clone()],",
+            ),
         ];
         for planted in &refused {
             assert_ne!(planted, main, "the plant changes the source");
@@ -10963,11 +10993,13 @@ mod cq_17_a_root_has_one_owning_process {
 
     fn guarded(main: &str) -> bool {
         let kept: String = main.split_whitespace().collect();
-        let arm = "Err(Unopened::Held)=>held(&command,&mutout,&muterr),Err(Unopened::Refused(refusal))=>{";
-        let body = "fnfront()->[Option<OsString>;2]{[std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),]}fnheld(command:&Command,out:&mutdynWrite,err:&mutdynWrite)->Exit{let[front,region]=front();letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),front,region];forward::held(command,values,Client::system(),out,err)}";
-        kept.matches(arm).count() == 1
-            && kept.matches(body).count() == 1
-            && kept.matches("held(").count() == 3
+        let arm = "Err(Unopened::Held)=>{let(word,root,request)=(command.word(),command.root(),command.request());held((word,root,&request),&mutout,&muterr)}Err(Unopened::Refused(refusal))=>{";
+        let show = "Ok(Line::Show(root,request))=>held((\"show\",&root,&request),&mutout,&muterr),Ok(Line::Operator(command))=>";
+        let body = "fnfront()->[Option<OsString>;2]{[std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),]}fnheld(asked:(&str,&Path,&str),out:&mutdynWrite,err:&mutdynWrite)->Exit{let[front,region]=front();letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),front,region];forward::held(asked,values,Client::system(),out,err)}";
+        [arm, show, body]
+            .iter()
+            .all(|text| kept.matches(text).count() == 1)
+            && kept.matches("held(").count() == 4
     }
 }
 
@@ -13756,6 +13788,7 @@ mod the_status_judges_a_root_as_a_start_does {
     #[cfg(target_os = "linux")]
     mod the_word_check_on_a_stopped_root {
         use super::*;
+        use std::ffi::OsStr;
         use std::fs::File;
         use std::os::unix::fs::{FileExt, symlink};
         use std::path::PathBuf;
@@ -14384,6 +14417,52 @@ mod the_status_judges_a_root_as_a_start_does {
         }
 
         fn stepped(case: &Case, root: &Path, acts: &[Act<'_>]) -> (Said, Vec<Called>) {
+            traced(case, &["check".as_ref(), root.as_ref()], acts)
+        }
+
+        #[test]
+        fn the_word_show_with_no_front_named_opens_nothing_of_its_root_and_asks_no_lock() {
+            let (case, data, _) = root("show-untouched");
+            let touched = |calls: &[Called]| {
+                let opened = |path: &str| Path::new(path).starts_with(&data);
+                let opens = calls
+                    .iter()
+                    .filter(|(call, path)| *call == libc::SYS_openat && opened(path));
+                let child = [libc::SYS_clone, libc::SYS_clone3].map(|call| count(calls, call, ""));
+                [
+                    opens.count(),
+                    count(calls, libc::SYS_flock, ""),
+                    child[0] + child[1],
+                ]
+            };
+            let control = touched(&stepped(&case, &data, &[]).1);
+            assert!(matches!(control, [(2..), 1, 0]), "the control: {control:?}");
+            let line = "tod show: no front is named for the root\n".to_owned();
+            let due = (Some(3), String::new(), line);
+            let (operation, wait) = ("0".repeat(64), "0".repeat(32));
+            let forms = [
+                vec![],
+                vec!["operation", &operation],
+                vec!["wait", &wait],
+                vec!["post", "intake", "a"],
+            ];
+            for held in [false, true] {
+                let _lock = held.then(|| stores::lock(&data).expect("the root's lock"));
+                for form in &forms {
+                    let mut words: Vec<&OsStr> = vec!["show".as_ref(), data.as_ref()];
+                    words.extend(form.iter().map(OsStr::new));
+                    let (said, calls) = traced(&case, &words, &[]);
+                    assert_eq!(
+                        (said, touched(&calls)),
+                        (due.clone(), [0; 3]),
+                        "{form:?}, held: {held}"
+                    );
+                }
+            }
+            case.finish();
+        }
+
+        fn traced(case: &Case, words: &[&OsStr], acts: &[Act<'_>]) -> (Said, Vec<Called>) {
             let stood = || {
                 let mut found = Vec::new();
                 entries(case.root(), &mut found);
@@ -14395,7 +14474,8 @@ mod the_status_judges_a_root_as_a_start_does {
             };
             let ahead = stood();
             let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
-            command.arg("check").arg(root).stdin(Stdio::null());
+            command.args(words).stdin(Stdio::null());
+            command.env_remove("TOD_FRONT_FOR");
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let traced = || {
                 // SAFETY: Linux ignores the arguments behind `PTRACE_TRACEME`.

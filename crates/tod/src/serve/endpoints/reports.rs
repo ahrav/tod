@@ -291,18 +291,8 @@ fn or_null(held: Option<impl Debug>) -> impl Display {
 
 fn key(line: &[u8]) -> Option<(&str, Key)> {
     let (text, rest) = line.strip_prefix(br#"{"key":""#)?.split_at_checked(64)?;
-    let digits = text
-        .iter()
-        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    if !digits || !rest.starts_with(b"\",") {
-        return None;
-    }
     let text = std::str::from_utf8(text).ok()?;
-    let mut id = [0; 32];
-    for (at, byte) in id.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[2 * at..2 * at + 2], 16).ok()?;
-    }
-    let key = Key::from_bytes(RecordKind::Operation, &id).ok()?;
+    let key = crate::cli::operation(text).filter(|_| rest.starts_with(b"\","))?;
     Some((text, key))
 }
 

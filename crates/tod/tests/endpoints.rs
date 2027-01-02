@@ -25,6 +25,7 @@ use tod::serve::wire;
 use tod::serve::wire::Wired;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
@@ -32,7 +33,7 @@ use tod_core::ports::record_store::{
 };
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, EventId, EventKind,
-    EventStatus, Key, SourceId, TaskId, Timestamp,
+    EventStatus, Key, Operation, Receipt, SourceId, TaskId, Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{EndCause, PassKind};
@@ -46,6 +47,8 @@ mod facts;
 mod pages;
 #[path = "endpoints/repair.rs"]
 mod repair;
+#[path = "endpoints/show.rs"]
+mod show;
 
 const CHILD: &str = "child";
 
@@ -104,6 +107,9 @@ struct Calls {
     key: Arc<Mutex<Option<Key>>>,
     entered: Hook,
     scanned: Hook,
+    log: Arc<Mutex<Vec<&'static str>>>,
+    /// The count of `records_with` calls up to the one that fails; 0 fails none.
+    listed: Arc<AtomicUsize>,
 }
 
 type Hook = Arc<Mutex<Option<CommitStop>>>;
@@ -122,6 +128,12 @@ impl Calls {
 
     fn one(&self) {
         self.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn said(&self, call: &'static str) {
+        self.one();
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        log.push(call);
     }
 
     fn fail_now(&self) {
@@ -162,7 +174,7 @@ impl RecordStore for Counted<dyn RecordStore> {
     }
 
     fn now(&self) -> Result<Timestamp, PortError> {
-        self.calls.one();
+        self.calls.said("now");
         if self.calls.now.swap(false, Ordering::SeqCst) {
             return Err(Calls::planted());
         }
@@ -170,7 +182,7 @@ impl RecordStore for Counted<dyn RecordStore> {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.calls.one();
+        self.calls.said("get");
         let failed = self
             .calls
             .key
@@ -234,7 +246,11 @@ impl RecordStore for Counted<dyn RecordStore> {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.calls.one();
+        self.calls.said("records_with");
+        let listed = &self.calls.listed;
+        if listed.load(Ordering::SeqCst) > 0 && listed.fetch_sub(1, Ordering::SeqCst) == 1 {
+            return Err(Calls::planted());
+        }
         self.inner.records_with(entry, after, limit)
     }
 
@@ -256,6 +272,18 @@ impl RecordStore for Counted<dyn RecordStore> {
             return Err(CommitError::Unavailable);
         }
         self.inner.commit(transaction)
+    }
+}
+
+impl Destination for Counted<dyn Destination> {
+    fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        self.calls.one();
+        self.inner.deliver(operation, payload)
+    }
+
+    fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+        self.calls.one();
+        self.inner.lookup(operation)
     }
 }
 
@@ -377,6 +405,10 @@ impl Served {
             inner: ports.blob_store,
             calls: calls.clone(),
         });
+        ports.destination = Arc::new(Counted {
+            inner: ports.destination,
+            calls: calls.clone(),
+        });
         let settled = Arc::new(AtomicBool::new(true));
         let turned = Turned(Arc::new(Mutex::new(std::time::Instant::now())));
         let (mut sink, read) = (Sink::new(&layout, &opened), turned.clone());
@@ -391,6 +423,7 @@ impl Served {
             shown: board.shown.clone(),
             ports,
             root: case.root().to_path_buf(),
+            invocation: None,
             sink,
             settled: Arc::clone(&settled),
         });
@@ -581,6 +614,7 @@ fn child() {
     let clock = StoreClock::at(if role == "late" { late } else { START });
     let (wait, wake, lines) = waking(&clock);
     let woken = !matches!(role.as_str(), "appended" | "spooled" | "late");
+    let unit = role.strip_prefix("unit=").map(str::to_owned);
     let stops = support::stops(move |stop| match (role.as_str(), stop) {
         ("appended", Stop::Appended) => park("appended"),
         ("claimed", Stop::Stepped(stepped)) if claimed(stepped) => park("claimed"),
@@ -592,6 +626,7 @@ fn child() {
     });
     let (references, client) = support::given();
     let mut host = support::host(&clock, wait, stops);
+    host.invocation = unit;
     if woken {
         host.wake = wake;
     }
@@ -3821,6 +3856,18 @@ mod held_words_go_through_the_front {
         fn call(
             &self,
             command: &Command,
+            given: (Values, Client),
+            out: &mut (dyn Write + Send),
+            reply: impl FnOnce(&[String]) -> Reply,
+        ) -> (Exit, String) {
+            let request = command.request();
+            let asked = (command.word(), command.root(), request.as_str());
+            self.asked(asked, given, out, reply)
+        }
+
+        fn asked(
+            &self,
+            asked: (&str, &Path, &str),
             (values, client): (Values, Client),
             out: &mut (dyn Write + Send),
             reply: impl FnOnce(&[String]) -> Reply,
@@ -3834,7 +3881,7 @@ mod held_words_go_through_the_front {
                 let ended = sender.clone();
                 scope.spawn(move || {
                     let mut err = Vec::new();
-                    let exit = forward::held(command, values, client, out, &mut err);
+                    let exit = forward::held(asked, values, client, out, &mut err);
                     let err = String::from_utf8(err).expect("UTF-8");
                     ended.send(Seen::Ended(exit, err)).expect("the case reads");
                 });
@@ -4401,6 +4448,69 @@ mod held_words_go_through_the_front {
             Vec::new(),
             "the control: an open of the stores is an event of the watch"
         );
+        case.finish();
+        front.finish();
+    }
+
+    #[test]
+    fn show_through_the_front_prints_the_answer_and_opens_nothing_of_its_root() {
+        let (front, case) = (Front::new(), Case::new("forward-show"));
+        let clock = StoreClock::at(START);
+        settle(&case);
+        let data = case.layout().data().to_path_buf();
+        let parts = ["", "records", "blobs", "spool"].map(|part| data.join(part));
+        let mut queue = support::watch::Queue::new(parts.to_vec(), support::watch::ALL_EVENTS);
+        let asked = ("show", data.as_path(), r#"{"v":1,"command":"show"}"#);
+        let answer = br#"{"v":1,"exit":1,"out":["unit a"],"err":[]}"#.to_vec();
+        let held = |line: &str| (Exit::Held, String::new(), format!("tod show: {line}\n"));
+        let mut absent = front.client();
+        absent.program = front.dir.root().join("absent");
+        let (own, none) = (named(&data), Default::default());
+        let rows = [
+            (
+                own.clone(),
+                front.client(),
+                Some((0, answer)),
+                (Exit::Failed, "unit a\n".into(), String::new()),
+            ),
+            (
+                own.clone(),
+                front.client(),
+                Some((255, Vec::new())),
+                failed("show", UNREAD),
+            ),
+            (
+                own.clone(),
+                front.client(),
+                Some((254, Vec::new())),
+                failed("show", REFUSAL),
+            ),
+            (
+                own,
+                absent,
+                None,
+                held("the client sent nothing to the root's front"),
+            ),
+            (
+                none,
+                front.client(),
+                None,
+                held("no front is named for the root"),
+            ),
+        ];
+        for (values, client, reply, due) in rows {
+            let mut out = Vec::new();
+            let (exit, err) = front.asked(asked, (values, client), &mut out, |_| reply);
+            assert_eq!((exit, String::from_utf8(out).unwrap(), err), due);
+            assert_eq!(
+                queue.drain(),
+                Vec::new(),
+                "the word and its client: {due:?}"
+            );
+        }
+        assert_eq!(front.starts(), 3, "one start for each call");
+        drop(support::open_records(&case.layout(), &clock));
+        assert_ne!(queue.drain(), Vec::new(), "the control: an open of a store");
         case.finish();
         front.finish();
     }
