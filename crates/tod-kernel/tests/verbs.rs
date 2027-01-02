@@ -7681,6 +7681,20 @@ fn a_row_of_another_task_gives_its_reader_that_task_s_facts_in_one_commit() {
     }
 }
 
+/// A note gives its reader the facts of each task that a cited row names, a cancelled task's among them.
+#[test]
+fn a_note_gives_its_reader_the_facts_of_each_task_that_its_cited_rows_name() {
+    let rig = Rig::new();
+    let facts = [(true, false), (false, true), (false, false)];
+    let [writer, ended, reader] = facts.map(|facts| holding(&rig, facts));
+    let effect = rig.kernel.request_effect(&writer, comment(b"x"));
+    let entry = Key::TraceEntry(rig.entry(ended.task, "bind", &[]).id);
+    assert_eq!(rig.kernel.cancel_task(ended.task), Ok(()));
+    let note = rig.note(vec![Key::Operation(effect.unwrap()), entry]);
+    assert!(rig.kernel.read(reader.task, &note).is_ok());
+    assert_eq!(facts_of(&rig, reader.task), (true, true));
+}
+
 #[test]
 fn a_task_row_that_moves_behind_its_load_gives_the_reader_what_then_stands() {
     for moves in [1, 2] {
@@ -7713,6 +7727,21 @@ fn a_row_whose_task_is_absent_or_does_not_load_is_not_served() {
         entry.task = TaskId::mint(rig.at(), rig.draw()).unwrap();
         rig.put(Record::TraceEntry(entry.clone()));
     }
+}
+
+/// A row of another task is served only after that task's facts are committed to the reader's row.
+#[test]
+fn a_failed_commit_of_another_task_s_facts_serves_nothing() {
+    let (rig, store) = Rig::over(Hooked::over);
+    let [writer, reader] = [(true, true), (false, false)].map(|facts| holding(&rig, facts));
+    let row = rig.kernel.request_effect(&writer, comment(b"x")).unwrap();
+    store.refuse_attempt_after(store.commit_attempts().len(), CommitError::Unavailable);
+    let (read, calls) = (
+        || rig.kernel.read(reader.task, &Key::Operation(row)),
+        store.records(),
+    );
+    let want = KernelError::Unavailable;
+    assert_refused(rig.observer(), calls, &rig.destination, want, read);
 }
 
 #[test]
