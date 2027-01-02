@@ -50,6 +50,7 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
     let refusal = |refusal| (call(b"body"), vec![refused(refusal)]);
     let behind = [end_with(TurnEnd::EndTurn, QUIET), vec![0]].concat();
     let of_kind_9 = [&[9][..], &call(b"body")[1..]].concat();
+    let short = end_with(TurnEnd::Failed, "{}")[..7].to_vec();
     for ((frames, replies), word) in [
         (turn(TurnEnd::Failed), "failed"),
         (turn(TurnEnd::MaxTokens), "max_tokens"),
@@ -83,6 +84,8 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
         ((vec![], vec![]), "link"),
         ((call(b"body")[..3].to_vec(), vec![]), "link"),
         ((call(b"body")[..7].to_vec(), vec![]), "link"),
+        ((short, vec![]), "link"),
+        ((vec![9], vec![]), "link"),
     ] {
         let replies = [vec![context()], replies].concat();
         let (ended, _) = played(
@@ -104,9 +107,9 @@ fn each_ending_with_no_step_names_its_task_and_its_word() {
 
 /// The peer uses nothing of a failed frame whose link the system refuses to wait for.
 #[test]
-fn a_failed_frame_ahead_of_a_refused_wait_reads_link() {
+fn a_failed_frame_ahead_of_a_refused_wait_reads_frame() {
     let ended = hosted(|_| Unwaited(vec![5, 5, 0, 0, 0, 0, 3, 0, 0, 0]));
-    assert_eq!(ended.line(), Some(expected("link")));
+    assert_eq!(ended.line(), Some(expected("frame")));
 }
 
 struct Unread;

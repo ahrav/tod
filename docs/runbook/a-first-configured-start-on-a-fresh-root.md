@@ -417,12 +417,15 @@ waits for the recorded word of whoever owns the deployment.
   that the wrapper made no process namespace or that the session's unit failed ahead of the link (not played).
   A line that ends with `failed program=` says how the session's program ended, and not why the turn failed:
   - `exit-<status>` says that the program ended by itself with that status, and `signal-<number>` that this signal ended it.
-  - `killed` says that signal 9 ended it and that the link had seen no end ahead of its own kill: the link ended it, as
-    behind a line that it does not take, or something else did in that moment. Of programs that sent themselves signal 9,
-    37 of 400 read `killed` on one loaded host and none of 800 on the idle one.
-  - A kill by the memory limit of the session's unit ended the whole unit in each of eight plays: the line read `link`, with
-    no `program=`, and no file was written. `journalctl --user -o cat -u tod-session-<task id>`, as the service's user, can
-    bear such a kill out: it then holds `Failed with result 'oom-kill'`.
+  - `signal-9` says that the link had seen the program ended ahead of its own kill. `killed` says that signal 9 ended it and
+    that the link had seen no end by then. It does not say who sent the signal: the link, as behind a line that it does not
+    take, or something else in that moment, the kernel at the memory limit among them. Of programs that sent themselves
+    signal 9, 37 of 400 read `killed` on one loaded host and none of 800 on the idle one.
+  - At the memory limit of the session's unit the kernel kills one process, and the others run on. A program that filled the
+    memory read `signal-9`, and one whose child did read its own `exit-3`, each in three of three plays with its words in
+    the file. Where the kernel takes the link, the line reads `link`, with no `program=` and no file written: three of three
+    plays of a program that filled a file system in memory. `journalctl --user -o cat -u tod-session-<task id>`, as the
+    service's user, bears such a kill out: it held `A process of this unit has been killed by the OOM killer.` in each play.
   - The last 2,048 bytes that the program wrote to its error stream stand in `<root>/var/tod/agent/errors/<task id>` as it
     wrote them (played with made programs on one host). With no file there it wrote none, or the write of the file failed.
     Under any other line of that task, or where the peer could not remove it, the file is of an earlier session.

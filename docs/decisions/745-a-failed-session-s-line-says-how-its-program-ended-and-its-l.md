@@ -17,14 +17,13 @@ link. One row joins the table of `512-the-link-and-its-parent-speak-three-kinds-
 |---|---|---|---|---|
 | link to parent | 5 | a failed turn | one byte (0 a status, 1 a signal, 2 killed), four bytes of the number, the words | 5 to 2,053 |
 
-It is the last frame, in the place of an end frame, where the turn ended `Failed`. With no end established, the landed
-end frame `failed` stands with no words. The peer uses the frame behind three checks: its form, with a status of 0 to 255
-or a signal of 1 to 64, the end of the link's output, and a link that ended with success. Behind a frame of another kind
-the link's exit status decides nothing, as before. The course hears `TurnEnd::Failed` with no document, as before.
-
-The ticket says of these checks: "Anything else is the landed fault `Frame`." Four states read `link` instead: a frame cut
-inside its body, a read of the output that fails behind the frame, a refused wait, and a link that ended with no success.
-In each the link failed in its last act or its end was not seen. 546 gives that word to the first three.
+Where the turn ended `Failed`, it is the last frame, in an end frame's place. With no end established, the landed end
+frame `failed` stands. The peer uses the frame where its form holds, with a status of 0 to 255 or a signal of 1 to 64, the
+link's output ends behind it, and the link ended with status 0. Once its kind is read, all else is the landed fault
+`Frame`, the word `frame`: a length or a body that is cut or does not read, a form out of its bounds, a byte or a failed
+read behind it, a refused wait, and a link that ended by a signal or another status. No file is written and an older one
+stays. An output that ends ahead of any frame reads `link`, and so does a cut frame of another kind, by 546. Behind
+another whole frame the link's status decides nothing. The course hears `TurnEnd::Failed` and no document.
 
 ## The field and the file
 
@@ -35,8 +34,9 @@ In each the link failed in its last act or its end was not seen. 546 gives that 
 | `failed program=killed` | signal 9 ended it, and the look had seen no end: the link ended it, or something else did in that moment |
 
 `Session::end_by_turn` looks with `try_wait`, then kills and waits. A status of a program that was ending stands, since
-a kill behind it changes nothing. The ticket's word for the third was `running`. The lead ruled `killed`, since under
-`running` the line would claim what nobody saw.
+a kill behind it changes nothing. The ticket's word for the third was `running`. The lead ruled `killed`: the look can miss
+an end that is under way, so the word says that the look saw no end, and not who sent the signal. Of programs that sent
+themselves signal 9, 37 of 400 read so on one loaded host and none of 800 on the idle one.
 
 The peer, outside the unit, writes the words as they are to `<root>/var/tod/agent/errors/<task>`, a new file of mode
 0600 in the place of the task's older one. With no words it removes the older one. A start makes `errors` at mode 0700
@@ -52,17 +52,18 @@ or prompt, and no file below `sessions`, `work` or `inputs`.
   keeps out no process of the same user. The unit covers no second root of that user, and a copied root holds the files.
 - A task has one file at most, and no rule ends a file by its age. Each other end leaves an older file where it is, and
   so does a refused removal. Else a file belongs to the last line of its task that holds `program=`.
-- Signal 9 from elsewhere reads `killed` where the program's end is not complete at the look: of programs that sent
-  themselves the signal, 37 of 400 on one loaded host and none of 800 on the idle one.
-- A kill by the unit's memory limit ends the whole unit, the link with it. So the line reads `link`, and no file is
-  written: eight of eight plays of a unit with the manager's own `OOMPolicy`, `stop`.
+- A unit holds `OOMPolicy=continue` beside the list of 545. At its memory limit the kernel kills one process, and the
+  others run on. Under the manager's own `stop` the link went too, in eight of eight plays. Now a program that filled the
+  memory read `signal-9`, and one whose child did read its own `exit-3`, each in three of three with its words in the file.
+  The unit ends with the link, at the run's limit or by a stop from outside, each played. Where the kernel takes the link,
+  the line reads `link` with no file: three of three plays of a program that filled a file system in memory.
 
 ## The sentences that end
 
 - `512-the-peer-stands-outside-the-program-inside-and-no-session-ru.md`: "two fresh pipes as its standard input and
   output, and its error stream dropped" and "Three threads and two locks." A third pipe, a thread and a lock join them.
-- `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md`: "The link's error stream and the program's stay
-  at the null device." The link's own does. That "the program's error stream is dropped" stands, as it says, ends too.
+- `546-a-session-with-no-result-leaves-one-line-with-its-task-and-o.md`: that the program's error stream stays "at the null
+  device" and "is dropped." For kind 5, "A frame that is cut reads `link`" ends too.
 - `551-the-agent-s-directories-are-fixed-names-under-the-judged-roo.md`: "A configured start makes the four directories
   where they are absent". It makes five.
 - `551-the-launch-hook-the-error-stream-s-setting-and-the-triage-ar.md`: "the link starts the program, each with the null

@@ -152,6 +152,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         "RuntimeMaxSec=600000ms",
         "KillSignal=SIGKILL",
         "MemoryMax=4294967296",
+        "OOMPolicy=continue",
         "TasksMax=256",
         "LimitCORE=0",
     ]

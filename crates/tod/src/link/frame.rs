@@ -40,6 +40,8 @@ pub enum FrameFault {
     Bound,
     Cut,
     End,
+    /// A frame of kind `FAILED` whose length or body ends early or does not read.
+    FailedCut,
 }
 
 pub fn write_call(output: &mut impl Write, body: &[u8]) -> io::Result<()> {
@@ -139,14 +141,19 @@ fn read(
     input: &mut impl Read,
     bounds: impl Fn(u8) -> Option<RangeInclusive<usize>>,
 ) -> Result<(u8, Vec<u8>), FrameFault> {
-    let mut header = [0; 5];
-    input.read_exact(&mut header).map_err(|_| FrameFault::Cut)?;
-    let [kind, length @ ..] = header;
+    let (mut kind, mut length) = ([0], [0; 4]);
+    input.read_exact(&mut kind).map_err(|_| FrameFault::Cut)?;
+    let [kind] = kind;
+    let cut = |_| match kind {
+        FAILED => FrameFault::FailedCut,
+        _ => FrameFault::Cut,
+    };
+    input.read_exact(&mut length).map_err(cut)?;
     let bounds = bounds(kind).ok_or(FrameFault::Kind)?;
     let length = usize::try_from(u32::from_le_bytes(length)).ok();
     let length = length.filter(|length| bounds.contains(length));
     let mut body = vec![0; length.ok_or(FrameFault::Bound)?];
-    input.read_exact(&mut body).map_err(|_| FrameFault::Cut)?;
+    input.read_exact(&mut body).map_err(cut)?;
     Ok((kind, body))
 }
 
@@ -250,6 +257,10 @@ mod tests {
         let mut most = Vec::new();
         write_failed(&mut most, ProgramEnd::Killed, &[7; WORDS_MAX]).expect("a failed frame");
         assert!(read_link(&mut &*most).is_ok(), "words at the bound");
+        for length in 1..12 {
+            let read = read_link(&mut &most[..length]);
+            assert_eq!(read, Err(FrameFault::FailedCut), "{length} bytes");
+        }
         for (kind, number) in [(3, 0), (2, 1), (0, -1), (0, 256), (1, 0), (1, 65)] {
             let frame = [&header(FAILED, 5)[..], &[kind], &i32::to_le_bytes(number)].concat();
             let read = read_link(&mut &*frame);

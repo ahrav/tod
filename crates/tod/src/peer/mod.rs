@@ -226,8 +226,7 @@ pub fn run_course<H: Hosting>(
                     let failed = Event::Ended(TurnEnd::Failed, Vec::new());
                     shell.hand(&mut host, failed, State::NoResult(Cause::Program(ended)))
                 }
-                Ok(false) => State::Broken(Cause::Link),
-                Err(cause) => State::Broken(cause),
+                Ok(false) | Err(_) => State::Broken(Cause::Frame),
             },
             State::Broken(cause) => {
                 let failed = Event::Ended(TurnEnd::Failed, Vec::new());
@@ -271,7 +270,9 @@ impl<H: Hosting> Session<H> {
             Ok(LinkFrame::End(end, document)) => State::EndTaken(self, end, document),
             Ok(LinkFrame::Failed { ended, words }) => State::FailedTaken(self, ended, words),
             Err(FrameFault::Cut) => self.close(Cause::Link),
-            Err(FrameFault::Kind | FrameFault::Bound | FrameFault::End) => self.close(Cause::Frame),
+            Err(FrameFault::Kind | FrameFault::Bound | FrameFault::End | FrameFault::FailedCut) => {
+                self.close(Cause::Frame)
+            }
         }
     }
 
@@ -643,6 +644,7 @@ mod tests {
             let written = written.to_vec();
             let (run, mut events) = guarded(move || {
                 let ended = Rc::new(Cell::new(false));
+                let program = matches!(cause, Cause::Program(_));
                 let hosting = Scripted {
                     written,
                     behind,
@@ -652,7 +654,8 @@ mod tests {
                 let mut replies: Vec<_> = reply.into_iter().collect();
                 replies.push(RunReply::WakeContext(context()));
                 let mut course = Seen(ended, vec![]);
-                let run = run_course(Answers(replies), Some(hosting), &mut course).0;
+                let (run, kept) = run_course(Answers(replies), Some(hosting), &mut course);
+                assert_eq!(kept.is_some(), program, "the words of {cause:?}");
                 (run, course.1)
             });
             assert_eq!(run, Ended::NoResult(context().task.id, cause));
@@ -672,6 +675,13 @@ mod tests {
         let words = b"\x05\x06\0\0\0\0\x03\0\0\0w";
         let program = Cause::Program(ProgramEnd::Exit(3));
         assert_eq!(seen(words, None, None, None, program), failed);
+        for (frame, behind, waited) in [
+            (&words[..8], broken, None),
+            (words, broken, None),
+            (words, None, broken),
+        ] {
+            assert_eq!(seen(frame, behind, waited, None, Cause::Frame), failed);
+        }
         assert_eq!(seen(&[], None, None, None, Cause::Link), failed);
         assert_eq!(seen(&longer, None, None, None, Cause::Frame), failed);
         assert_eq!(seen(&end, broken, None, None, Cause::Link), failed);

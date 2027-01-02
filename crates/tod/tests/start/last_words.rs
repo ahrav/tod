@@ -155,6 +155,9 @@ fn a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file
             // SAFETY: `setrlimit` reads `most` alone.
             let set = unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const most) };
             assert_eq!(set, 0, "a write past 1,000 bytes of a file fails");
+        } else if role == "unwaited" {
+            // SAFETY: `signal` takes the system's own ignoring action, under which `wait` finds no child.
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
         }
         let root = std::env::current_dir().expect("the case's root");
         let (image, words) = (root.join("link"), Vec::new());
@@ -188,12 +191,16 @@ fn a_failed_frame_out_of_its_form_or_of_a_link_that_failed_leaves_the_older_file
         b"\x02\x01\0\0\0\x02",
     );
     let (stays, exited) = (Some(OLDER), "failed program=exit-3");
+    let short = frame(0, CANARY)[..12].to_vec();
     for (role, frames, end, word, file) in [
         ("peer", frame(0, &[7; KEPT + 1]), "exit", "frame", stays),
         ("peer", frame(3, CANARY), "exit", "frame", stays),
         ("peer", trailed, "exit", "frame", stays),
-        ("peer", frame(0, CANARY), "exit 1", "link", stays),
-        ("peer", frame(0, CANARY), "kill -9 $$", "link", stays),
+        ("peer", vec![5], "exit", "frame", stays),
+        ("peer", short, "exit", "frame", stays),
+        ("peer", frame(0, CANARY), "exit 1", "frame", stays),
+        ("peer", frame(0, CANARY), "kill -9 $$", "frame", stays),
+        ("unwaited", frame(0, CANARY), "exit", "frame", stays),
         // The status of a link decides nothing behind a frame of another kind.
         ("peer", stopped.to_vec(), "exit 1", "max_tokens", stays),
         ("peer", frame(0, CANARY), "exit", exited, Some(CANARY)),
