@@ -20,6 +20,7 @@ const REFUSED: (&str, &str) = (
     "400 Bad Request",
     r#"{"type":"error","error":{"type":"invalid_request_error","message":"The request is refused."}}"#,
 );
+const WITHHELD: &str = "422 Unprocessable Entity";
 const TOO_LARGE: (&str, &str) = (
     "413 Content Too Large",
     r#"{"type":"error","error":{"type":"request_too_large","message":"The request is too large."}}"#,
@@ -97,7 +98,7 @@ fn exchange(
                 Ok(Shaped { body, streamed }) => 'judged: {
                     let whole = call(&body)?;
                     if let Some(document) = limit.and_then(|_| withheld(&whole)) {
-                        break 'judged ((REFUSED.0, document), 0);
+                        break 'judged ((WITHHELD, document), 0);
                     }
                     let made = streamed.then(|| events(&whole)).flatten();
                     let _ = match made {

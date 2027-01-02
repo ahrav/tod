@@ -26,42 +26,48 @@ stream for a program that asked for one, and is the whole document now. No such 
 
 **Withheld on purpose:** a complete last call behind an output limit. The link cannot tell it from a cut one.
 
-**What the program gets** is status 400 by the path of a refused body, for a stream and for a whole answer alike, with
-`invalid_request_error` and one of three fixed messages: a call is incomplete, a call is repeated, or the answer ended
-at its output limit and its last block is a tool call. The message holds nothing of the answer, and it says the limit in
-words in place of the stop word: by its source, one agent program reads the second stop word in a 400 as a context that
-is too long, which can start a new request.
+**What the program gets** is status 422, `Unprocessable Entity`, for a stream and for a whole answer alike, with an error
+document of the class `api_error` and one of three fixed messages: a call is incomplete, a call is repeated, or the
+answer ended at its output limit and its last block is a tool call. A request that the link refuses ahead of a call
+keeps its 400 and `invalid_request_error`, so a program tells an answer that was paid for and withheld from a request
+that it has to correct, by the status and by the class. The message holds nothing of the answer, and it says the limit
+in words in place of the stop word: by its source, one agent program reads the second stop word in a 400 as a context
+that is too long, which can start a new request.
 
-**The play.** The placed program got one form of an error for its second request and for each later one, twice a form:
+**The form and its plays.** The issue names two forms, the first two rows, and a stop where both make the program ask
+again more than once. By the word of the lead of the ticket lanes the last row takes the place of both and of that stop.
+The placed program got one form for its second request and for each later one, twice a form, and twice a message in the
+last two rows:
 
 | Form | Asked again | How soon | The end of its turn |
 |---|---|---|---|
 | status 500 with the JSON error document | 10 times | first after 2 s, then at gaps of 3 to 12 s, over 86 s | an error, with the last answer |
 | status 200, a stream whose one event is `error` | 10 times | the same, over 85 to 89 s | the same |
 | either of the two with a header that forbids a repeat | never | | an error, 8 to 10 ms behind the answer |
-| status 400 with `invalid_request_error` and the message "The request is refused." | never | | an error, 8 ms behind the answer |
+| status 400 with `invalid_request_error`, the document of a refused request | never | | an error, 8 ms behind the answer |
+| the same with each of the three messages | never | | an error, 7 to 8 ms behind the answer |
+| status 422 with `api_error` and each of the three messages, as the link sends them | never | | an error, 7 to 10 ms behind the answer |
 
-The last form was taken: it needs the least code and rests on no header that one release reads. The document played is
-that of a refused request. The three messages of a withheld answer were not played: that the program takes each as it
-took that one, and asks nothing again, is a reading of its source.
+The last form is taken: a 400 does not tell the two errors apart, and a 500 needs a header that one release honors.
 
 **What stays.** The kernel stores the answer as it came and charges it once. Withholding ends no run: while the run is
-open, a request behind it is a new call inside the cap. The `stop_reason` `refusal` ends the run as `ModelRefused`, with
-a bad call in the answer or without, and the 400 can then fail to reach the program. Every other answer goes on byte for
-byte. A block of another type is not judged, and neither is a name or an input that is wrong for its tool. A member that
-stands twice inside a call's own `input` is a limit: two readers can get two different arguments, no rule here sees it,
-and no check of inputs is added for it.
+open, a request behind it is a new call inside the cap. The `stop_reason` `refusal` ends the run behind its answer, with
+a bad call in it or without: as `ModelRefused` where the runner took the kernel's reply, and as `AnswerFailed` where it
+did not. In both the 422 can fail to reach the program. Every other answer goes on byte for byte. A block of another
+type is not judged, and neither is a name or an input that is wrong for its tool. A member that stands twice inside a
+call's own `input` is a limit: two readers can get two different arguments, no rule here sees it, and no check of inputs
+is added for it.
 
 **The sentences that end,** each in a run with the limit word, are of 546, and where the row says so of
-`512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`. The maker `events` changes for that error alone.
+`512-the-link-s-listener-has-one-path-three-statuses-and-no-calle.md`. The maker `events` changes for the error above
+alone. Each row below that withholds an answer leaves that error out: it goes out whole.
 
 | The sentence | Now |
 |---|---|
-| "A `text` block whose `text` is absent or no text, and a `tool_use` block with no `input`, go out whole with no delta, as a block of another type does." | the `tool_use` block goes out in no form, unless it stands in the error above |
+| "A `text` block whose `text` is absent or no text, and a `tool_use` block with no `input`, go out whole with no delta, as a block of another type does." | the `tool_use` block goes out in no form |
 | "An answer goes out whole, in the form of a request that asked no stream, where it is no JSON object in UTF-8, its `content` is no list, or a block is no object with a text `type`." | withheld where a call beside that block falls under a rule |
-| "One: the answer holds no object `usage` with `output_tokens`, since no event could give that answer back." | withheld where a call of it falls under a rule, unless it is the error above |
+| "One: the answer holds no object `usage` with `output_tokens`, since no event could give that answer back." | withheld where a call of it falls under a rule |
 | "Two: a member that the maker reads stands twice, which is `content`, `stop_reason`, `stop_sequence` or `usage` in the answer, `output_tokens` in its `usage`, and `type`, `text`, `input`, `thinking` or `signature` in a block." | withheld where a call falls under a rule in any copy; `type` or `input` twice in a `tool_use` block is itself *repeated* |
 | "Any other repeated member keeps its bytes." | withheld for `id` or `name` of a `tool_use` block |
-| "A request that the link refuses with 400 costs no provider call." | a 400 for a withheld answer stands behind a call that is stored and charged |
-| of 512: "A 400 and a 413 each carry one constant document in the provider's error form, which holds no byte of the request." | a 400 carries that document for a refused request and one of three for a withheld answer, with no byte of either |
-| of LF-4: "for a streamed message the whole body holds events; the statuses and close stand"; of 512: "200, once the answer frame arrives" | an answer frame can also give status 400 |
+| of LF-4: "the link's statuses are 200, 400 and 413 and no other", and "for a streamed message the whole body holds events; the statuses and close stand"; of 512, its title's "three statuses" and "200, once the answer frame arrives" | four: an answer frame can also give status 422 |
+| of 512: "`HTTP/1.1 200 OK`, `HTTP/1.1 400 Bad Request` or `HTTP/1.1 413 Content Too Large`" | or `HTTP/1.1 422 Unprocessable Entity`, with one of three constant documents that hold no byte of the answer |

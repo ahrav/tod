@@ -114,20 +114,22 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             };
             let error = format!("The answer is withheld: {reason}.");
             let error = REFUSED.replace("The request is refused.", &error);
+            let error = error.replace("invalid_request_error", "api_error");
             for part in ["sound-", "bad-", stop] {
                 assert!(answer.contains(part) && !error.contains(part), "{answer}");
             }
             for streamed in [true, false] {
                 let stream = answered(&mut listening, streamed, &answer);
-                assert_answer(&stream, "400 Bad Request", error.as_bytes());
+                assert_answer(&stream, "422 Unprocessable Entity", error.as_bytes());
             }
         }
         let error = "The answer is withheld: a tool call is incomplete.";
         let error = REFUSED.replace("The request is refused.", error);
+        let error = error.replace("invalid_request_error", "api_error");
         for two_types in [r#""message","type":"error""#, r#""error","type":"message""#] {
             let answer = format!(r#"{{"type":{two_types},"content":[{{"type":"tool_use"}}]}}"#);
             let stream = answered(&mut listening, false, &answer);
-            assert_answer(&stream, "400 Bad Request", error.as_bytes());
+            assert_answer(&stream, "422 Unprocessable Entity", error.as_bytes());
         }
     });
 }

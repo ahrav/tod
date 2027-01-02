@@ -25,7 +25,7 @@ const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"message
 const CALLS: u64 = 2;
 const TWO_CALLS: &str = r#"{"content":[{"type":"thinking","thinking":"so","signature":"x+/=="},{"type":"text","text":"both 😀"},{"type":"tool_use","id":"t-1","name":"read","input":{"path":"a \"b\"\\\n"}},{"type":"tool_use","id":"t-2","name":"read","input":{"path":"c"}}],"stop_reason":"tool_use","stop_sequence":"s","usage":{"input_tokens":11,"output_tokens":13}}"#;
 const CUT: &str = r#" {"type":"message","content":[{"type":"tool_use","id":"t-0","name":"list","input":{"path":"a"}},{"type":"tool_use","id":"t-1","name":"read","input":{}}],"stop_reason":"max_tokens","usage":{"input_tokens":11,"output_tokens":13}} "#;
-const WITHHELD: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The answer is withheld: it ended at its output limit, and its last block is a tool call."}}"#;
+const WITHHELD: &str = r#"{"type":"error","error":{"type":"api_error","message":"The answer is withheld: it ended at its output limit, and its last block is a tool call."}}"#;
 
 fn program(root: &Path) -> String {
     let post = Act::Post {

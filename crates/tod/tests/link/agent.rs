@@ -183,7 +183,7 @@ pub fn play() {
             Act::PostBytes { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
             Act::Refused(body, document) => {
                 let response = io::read_to_string(asked_of(&body)).expect("the answer");
-                let whole = framed("400 Bad Request", "application/json", &document);
+                let whole = framed("422 Unprocessable Entity", "application/json", &document);
                 assert_eq!(response, whole);
             }
             Act::Turn(body, answer, reversed) => turn(&body, &answer, reversed),

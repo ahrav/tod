@@ -8,9 +8,9 @@ const REBUILT: [&str; 4] = ["content", "stop_reason", "stop_sequence", "usage"];
 const READ: [&str; 5] = ["type", "text", "input", "thinking", "signature"];
 const CALL: [&str; 4] = ["type", "id", "name", "input"];
 const LIMITS: [&str; 2] = ["max_tokens", "model_context_window_exceeded"];
-const INCOMPLETE: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The answer is withheld: a tool call is incomplete."}}"#;
-const REPEATED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The answer is withheld: a tool call is repeated."}}"#;
-const CUT: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The answer is withheld: it ended at its output limit, and its last block is a tool call."}}"#;
+const INCOMPLETE: &str = r#"{"type":"error","error":{"type":"api_error","message":"The answer is withheld: a tool call is incomplete."}}"#;
+const REPEATED: &str = r#"{"type":"error","error":{"type":"api_error","message":"The answer is withheld: a tool call is repeated."}}"#;
+const CUT: &str = r#"{"type":"error","error":{"type":"api_error","message":"The answer is withheld: it ended at its output limit, and its last block is a tool call."}}"#;
 
 /// `withheld` returns the error document for an answer that holds an incomplete, a repeated or a cut tool call. It
 /// judges every copy of a repeated member, and each list of `content` for itself, since two readers can take different
