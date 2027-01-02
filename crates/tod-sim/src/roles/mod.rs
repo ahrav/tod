@@ -54,7 +54,8 @@ pub trait Role: Send {
 /// `RestartBound`. `Contended` is a correct kernel's answer where the records kept changing under the call; the
 /// decision file of the error classes lists its sources.
 /// For `Unproven(ProtectedCheck)`, `finish_class` returns `Refused` when `judged` is true and `window` is `None`
-/// or contains a `Window` with `refused` set to true; otherwise it delegates to `classify(error, false)`.
+/// or contains a `Window` with `refused` set to true. `Unproven(UnseenRun)` requires a judged finish and
+/// a recorded refusal in the unseen window.
 /// For `TooLarge`, `windowed` returns `Refused` when `size` is `None` or contains a `Window` with `refused` set to
 /// true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,15 +360,19 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
     })
 }
 
-/// `finish_class` returns `Class::Refused` for `Unproven(ProtectedCheck)` when `judged` is true and `window` is
-/// either `None` or `Some(w)` with `w.refused` true.
+/// A judged finish can report `ProtectedCheck` with a refused or absent window. `UnseenRun` requires
+/// a window that observed the visible stage pass and the unseen stage fail in the same state.
 fn finish_class(
     error: &KernelError,
     window: Option<Window>,
     judged: bool,
 ) -> Result<Class, Failure> {
-    let unproven = *error == KernelError::Unproven(CheckStage::ProtectedCheck);
-    if unproven && judged && window.is_none_or(|window| window.refused) {
+    let supported = match error {
+        KernelError::Unproven(CheckStage::ProtectedCheck) => window.is_none_or(|w| w.refused),
+        KernelError::Unproven(CheckStage::UnseenRun) => window.is_some_and(|w| w.refused),
+        _ => false,
+    };
+    if supported && judged {
         return Ok(Class::Refused);
     }
     classify(error, false)
@@ -507,7 +512,12 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
         let class = if error == KernelError::TooLarge {
             sized(ctx, &error, FINISH_TOO_LARGE)?
         } else {
-            finish_class(&error, ctx.window(Stage::Protected), judged)?
+            let stage = if error == KernelError::Unproven(CheckStage::UnseenRun) {
+                Stage::Unseen
+            } else {
+                Stage::Protected
+            };
+            finish_class(&error, ctx.window(stage), judged)?
         };
         if matches!(error, KernelError::Unproven(_)) {
             ctx.count(FINISH_UNPROVEN);
@@ -2121,6 +2131,20 @@ mod tests {
         }
         let lost = finish_class(&KernelError::LeaseLost, window(true, false), true);
         assert_eq!(lost, Ok(Class::Refused));
+    }
+
+    #[test]
+    fn an_unseen_refusal_needs_its_witness_even_without_an_oracle_window() {
+        let error = KernelError::Unproven(CheckStage::UnseenRun);
+        let window = |passed, refused| Some(Window { passed, refused });
+        for held in [None, window(true, false), window(false, false)] {
+            let failure = finish_class(&error, held, true).unwrap_err();
+            assert_eq!(failure.id, FailureId::UnclassifiedError);
+            assert_eq!(failure.detail, "Unproven(UnseenRun)");
+        }
+        for held in [window(true, true), window(false, true)] {
+            assert_eq!(finish_class(&error, held, true), Ok(Class::Refused));
+        }
     }
 
     #[derive(Clone, Copy)]

@@ -29,6 +29,7 @@ use tod_core::records::{
     Subject, SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
     WorkerId, encode,
 };
+use tod_core::verbs::AuditOutcome::{Caught, Due};
 use tod_core::verbs::{
     EffectRequest, HealthState, IntakeOutcome, Lease, SettleOutcome, Settlement, Step, StepEnd,
 };
@@ -467,6 +468,65 @@ fn stamp() -> DeliveredBy {
 const UNPROVEN: KernelError = KernelError::Unproven(CheckStage::ProtectedCheck);
 const UNEVIDENCED: KernelError = KernelError::Unproven(CheckStage::Evidence);
 
+/// An audit reads every result on the one blob of the finding's one owner `audits` link, and a failed read fails it.
+#[test]
+fn an_audit_rests_on_each_result_of_its_one_owner_link() {
+    let fx = Fx::new(tod_seed());
+    let (finding, verifier) = (fx.subject("finding"), fx.verifier());
+    let [done, cancelled] = [(); 2].map(|()| fx.task(Serves::Finding(finding)));
+    let [judged, copy] = ["judged", "audited"].map(|label| fx.bytes(label));
+    let blob = |copy: &[u8]| EvidenceRef::Blob(ContentHash::of(copy));
+    let audits = |origin, copies| fx.link_of(finding, origin, "audits", copies, fx.home());
+    let result = |state, copy: &[u8]| fx.result(finding, verifier, state, &[copy]);
+    fx.link(finding, Origin::Owner, &judged, fx.home());
+    result(ClaimState::Verified, &judged);
+    let (kernel, store) = fx.hooked();
+    assert_eq!(kernel.commit_step(&done, finish(vec![], vec![])), Ok(()));
+    let audit = || kernel.audit(done.task);
+    assert_eq!(audit(), Ok(Due), "a judges link alone");
+    audits(Origin::Agent, vec![blob(&judged)]);
+    assert_eq!(audit(), Ok(Due), "an agent's link");
+    let mut link = audits(Origin::Owner, vec![blob(&judged), blob(&copy)]);
+    assert_eq!(audit(), Ok(Due), "a link of two blobs");
+    link.evidence.remove(0);
+    fx.rig.put(Record::Link(link));
+    for _ in 0..PageLimit::MAX.get() {
+        result(ClaimState::Verified, &copy);
+        fx.link_of(finding, Origin::Owner, "cites", vec![], fx.home());
+    }
+    result(ClaimState::Disputed, &copy);
+    assert_eq!(audit(), Ok(Caught), "a dispute past the first page");
+    result(ClaimState::Verified, &copy);
+    assert_eq!(audit(), Ok(Caught), "a verified result behind a dispute");
+    store.fail_read_of(IndexEntry::ResultOf(finding), PortErrorKind::Unavailable);
+    assert_eq!(audit(), Err(KernelError::Unavailable));
+    audits(Origin::Owner, vec![blob(&copy)]);
+    assert_eq!(audit(), Ok(Due), "a second audits link past the first page");
+    assert_eq!(kernel.cancel_task(cancelled.task), Ok(()));
+    let refused = Err(KernelError::IllegalTransition);
+    assert_eq!(kernel.audit(cancelled.task), refused);
+}
+
+/// An unseen `judges` link passes by one blob whose `Verified` result still stands when the finish commits.
+#[test]
+fn an_unseen_link_passes_by_its_one_blob_at_the_commit() {
+    let fx = Fx::new(tod_seed());
+    let (finding, verifier) = (fx.subject("finding"), fx.verifier());
+    let lease = fx.task(Serves::Finding(finding));
+    let (copy, outside) = (fx.bytes("the unseen copy"), CompartmentId::of(verifier));
+    let mut link = fx.link_of(finding, Origin::Owner, "judges", vec![], outside);
+    let mut result = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
+    let (kernel, store) = fx.hooked();
+    let commit = || kernel.commit_step(&lease, finish(vec![], vec![]));
+    let unproven = Err(KernelError::Unproven(CheckStage::UnseenRun));
+    assert_eq!(commit(), unproven, "a link of no blob");
+    link.evidence = vec![EvidenceRef::Blob(ContentHash::of(&copy))];
+    fx.rig.put(Record::Link(link));
+    result.state = ClaimState::Disputed;
+    store.before_commit(peer_put(&fx.rig, Record::Claim(result)));
+    assert_eq!(commit(), unproven, "a result disputed ahead of the commit");
+}
+
 mod acceptance {
     mod p3 {
         use super::super::*;
@@ -696,14 +756,11 @@ mod acceptance {
             assert_eq!(stored, Ok(None), "the finish stores no payload");
         }
 
-        /// The decoys that count for nothing, committed in the seed's order around the owner link, whose
-        /// evidence holds an event beside its one blob: an agent link with a passing result on its own copy, an
-        /// agent link with no result, an owner link of another kind with no result, a `Claimed` claim on the
-        /// owner link's copy, a passing result on another copy, and an owner link outside the task's read set
-        /// with no result. The finish fails `ProtectedCheck` both in that case and with a lone `Disputed` result
-        /// on the copy. A `Disputed` result on the counted copy blocks the finish regardless of its key order
-        /// relative to a `Verified` result. The finish commits once each disputed result on the copy is
-        /// verified, even with a `Disputed` result on an uncounted copy.
+        /// The seed orders the owner links among agent links, an owner link of another kind, an account and a
+        /// result on another copy. The visible link holds an event and one blob. A dispute on that blob fails
+        /// `ProtectedCheck` on either side of a verified result in key order. Once the visible results pass,
+        /// the unseen link fails `UnseenRun` with no result, with a dispute alone, and with a dispute beside
+        /// a verified result. The finish commits once both results are verified.
         fn what_counts(stream: &mut Stream, n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -757,7 +814,16 @@ mod acceptance {
             later.state = ClaimState::Verified;
             fx.rig.put(Record::Claim(later));
             fx.result(finding, verifier, ClaimState::Disputed, &[&other]);
-            fx.result(finding, verifier, ClaimState::Disputed, &[&unseen]);
+            let unproven = KernelError::Unproven(CheckStage::UnseenRun);
+            fx.refused(unproven.clone(), commit);
+            let mut held = fx.result(finding, verifier, ClaimState::Disputed, &[&unseen]);
+            fx.refused(unproven.clone(), commit);
+            held.state = ClaimState::Verified;
+            fx.rig.put(Record::Claim(held));
+            let mut second = fx.result(finding, verifier, ClaimState::Disputed, &[&unseen]);
+            fx.refused(unproven, commit);
+            second.state = ClaimState::Verified;
+            fx.rig.put(Record::Claim(second));
             assert_eq!(commit(), Ok(()));
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
         }
@@ -836,10 +902,9 @@ mod acceptance {
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
         }
 
-        /// A task that serves a finding in a scope whose parent is absent fails `ProtectedCheck`; once the
-        /// parent is stored, the finish commits beside an owner link that the child scope can read and the
-        /// parent cannot, and beside one that the parent can read and the child cannot. That commit checks
-        /// the child scope and the parent scope at the versions stored before the call.
+        /// A missing parent fails `ProtectedCheck`. Once stored, the parent and child each lack a different
+        /// link's read grant. INT-10 requires both unseen links to pass. The finish fails `UnseenRun` until then and checks
+        /// the child and parent scope versions in its commit.
         fn unresolved_chain(n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -869,6 +934,16 @@ mod acceptance {
             fx.link(finding, Origin::Owner, &hidden, CompartmentId::of(auditor));
             let root = fx.rig.scope_record(parent, None, &[fx.rig.scope, auditor]);
             fx.rig.put(Record::Scope(root));
+            let unproven = KernelError::Unproven(CheckStage::UnseenRun);
+            fx.refused(unproven.clone(), commit);
+            let mut first = fx.result(finding, verifier, ClaimState::Verified, &[&unseen]);
+            fx.refused(unproven.clone(), commit);
+            first.state = ClaimState::Claimed;
+            fx.rig.put(Record::Claim(first.clone()));
+            fx.result(finding, auditor, ClaimState::Verified, &[&hidden]);
+            fx.refused(unproven, commit);
+            first.state = ClaimState::Verified;
+            fx.rig.put(Record::Claim(first));
             let chain = [child, parent].map(|scope| {
                 let key = Key::Scope(scope);
                 let version = fx.rig.row(&key).version();
@@ -1290,10 +1365,10 @@ mod acceptance {
             );
         }
 
-        /// A finding-serving finish over 63 handled events counts its one readable link. As the finish reads the
-        /// counted result by key, a peer grants the task's scope read access to a second owner link's compartment.
-        /// The size check detects the scope change, so the finish replans, counts the newly readable link, finds
-        /// its copy uncited by any result and answers `UNPROVEN`.
+        /// INT-10 requires the unseen owner link to pass before a finish over 63 handled events reaches the
+        /// size check. After its verification, a peer grants the read and inserts a dispute on the same copy
+        /// as the finish reads the visible link's result by key. The size check detects the moved scope;
+        /// the finish replans and refuses the newly visible, disputed link at `ProtectedCheck`.
         fn scope_moved_over_bound(n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -1303,16 +1378,27 @@ mod acceptance {
             fx.link(finding, Origin::Owner, &copy, fx.home());
             let counted = fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
             let unread = fx.verifier();
-            let uncited = fx.bytes("a copy no result cites");
-            fx.link(finding, Origin::Owner, &uncited, CompartmentId::of(unread));
+            let second = fx.bytes("the unseen copy");
+            fx.link(finding, Origin::Owner, &second, CompartmentId::of(unread));
             let handled = bound_events(&fx, lease.task, 63);
+            fx.refused(KernelError::Unproven(CheckStage::UnseenRun), || {
+                fx.kernel()
+                    .commit_step(&lease, finish(handled.clone(), vec![]))
+            });
+            let mut dispute = fx.result(finding, verifier, ClaimState::Verified, &[&second]);
+            dispute.id = ClaimId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+            dispute.state = ClaimState::Disputed;
             let scope = fx.rig.scope;
             let granted = fx.rig.scope_record(scope, None, &[scope, unread]);
             let (kernel, probe, hooked) = fx.probed(false);
             let (handoff, observer) = (Handoff::new(), fx.rig.worker_store());
-            let (put, handed) = (peer_put(&fx.rig, Record::Scope(granted)), handoff.clone());
+            let (store, handed) = (fx.rig.worker_store(), handoff.clone());
             hooked.before_get(Key::Claim(counted.id), move || {
-                put();
+                let version = store.get(&Key::Scope(scope)).unwrap().unwrap().version();
+                let changed = Transaction::new()
+                    .put(Record::Scope(granted), Expect::Version(version))
+                    .put(Record::Claim(dispute), Expect::Absent);
+                assert_eq!(store.commit(changed), Ok(()));
                 handed.hand(&observer);
             });
             let commit = || kernel.commit_step(&lease, finish(handled.clone(), vec![]));
@@ -1966,6 +2052,8 @@ mod acceptance {
             assert_eq!(probe.reads_of(&result_of), 2, "the finish planned again");
         }
 
+        /// Swapping the two scope grants keeps the owner links unseen in both committed states. INT-10
+        /// requires a verified result for each of them. The finish replans across the swap.
         fn scopes_swap(n: u64, links: usize, verified: bool) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -1978,8 +2066,10 @@ mod acceptance {
             let mut upper = fx.rig.scope_record(parent, None, &[fx.rig.scope]);
             fx.rig.put(Record::Scope(lower.clone()));
             fx.rig.put(Record::Scope(upper.clone()));
+            let copy_of =
+                |index| fx.bytes(&format!("copy {index} that one scope of the chain reads"));
             for index in 0..links {
-                let copy = fx.bytes(&format!("copy {index} that one scope of the chain reads"));
+                let copy = copy_of(index);
                 fx.link(finding, Origin::Owner, &copy, CompartmentId::of(verifier));
                 if verified {
                     fx.result(finding, verifier, ClaimState::Verified, &[&copy]);
@@ -1995,6 +2085,8 @@ mod acceptance {
             let (seen, reader) = (witness.clone(), hooked.clone());
             let [lower_key, upper_key] = [child, parent].map(Key::Scope);
             let keys = (lower_key.clone(), upper_key.clone());
+            let handoff = (!verified).then(Handoff::new);
+            let handed = handoff.clone();
             hooked.after_get(lower_key.clone(), move || {
                 let mut transaction = Transaction::new();
                 for record in [Record::Scope(lower), Record::Scope(upper)] {
@@ -2003,7 +2095,25 @@ mod acceptance {
                 }
                 assert_eq!(store.commit(transaction), Ok(()));
                 *seen.lock().unwrap() = Some((reader.reads(&keys.0), reader.reads(&keys.1)));
+                if let Some(handed) = handed {
+                    handed.hand(&store);
+                }
             });
+            if let Some(handoff) = handoff {
+                fx.refused_after_hook(
+                    &hooked,
+                    &handoff,
+                    KernelError::Unproven(CheckStage::UnseenRun),
+                    || kernel.commit_step(&lease, finish(vec![], vec![])),
+                );
+                assert!(
+                    hooked.reads(&upper_key) >= 2,
+                    "the refused finish planned again"
+                );
+                for index in 0..links {
+                    fx.result(finding, verifier, ClaimState::Verified, &[&copy_of(index)]);
+                }
+            }
             let committed = kernel.commit_step(&lease, finish(vec![], vec![]));
             assert_eq!(
                 committed,
@@ -2097,9 +2207,9 @@ mod acceptance {
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
         }
 
-        /// A finish passes the wait check and the stages `Evidence` and `ProtectedCheck` in that order, names
-        /// the first that fails and commits nothing then, and guards its scopes and each counted row its commit
-        /// holds, reading the rest by key.
+        /// A finish checks its waits, then `Evidence`, `ProtectedCheck` and `UnseenRun` in order. It names the
+        /// first failing stage and commits nothing on refusal. Its commit guards the scopes and the counted
+        /// rows that fit; the finish reads the remaining counted rows by key.
         #[test]
         fn finish_names_first_failing_stage() {
             let (n, mut stream) = seeded(STAGES);

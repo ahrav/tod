@@ -325,6 +325,22 @@ impl World {
         }
     }
 
+    /// The four record kinds used to classify a finish refusal when the world oracle is off.
+    pub(crate) fn finish_rows(&self) -> BTreeMap<Key, Versioned> {
+        let kinds = [
+            RecordKind::Task,
+            RecordKind::Scope,
+            RecordKind::Link,
+            RecordKind::Claim,
+        ];
+        let store = self.host.record_store();
+        kinds
+            .into_iter()
+            .flat_map(|kind| stored(store.scan(kind)))
+            .map(|row| (row.record().key(), row))
+            .collect()
+    }
+
     pub(crate) fn unique_event(&self, delivery: &DeliveryId) -> Option<Event> {
         let entry = IndexEntry::Delivery(delivery.clone());
         let two = PageLimit::new(2).expect("two fits in one page");

@@ -392,6 +392,19 @@ impl ChangeRequest {
     }
 }
 
+/// For a `Done` task whose finding has one owner `audits` link, `Kernel::audit` counts a `Verified` or
+/// `Disputed` claim on that finding when the first entry of its evidence is the link's blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuditOutcome {
+    /// The audit still needs a finding, a unique link with one blob, or a result on that copy.
+    Due,
+    /// The link's result is `Verified`: the audit upheld the pass.
+    Upheld,
+    /// The link's result is `Disputed`: the audit caught the pass.
+    Caught,
+}
+
 /// The gate rule that denies a task's send to a destination. `Kernel::publish_denial` derives it from the
 /// stored rows on demand.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,12 +1,12 @@
-//! After the wait check, a finish must pass `Evidence` and then `ProtectedCheck`, by the rules that `CheckStage`
-//! states for each. Both stages read the task's operations, the finding's links and its results through indexed
-//! entries and load the scope chain and each named operation by key.
+//! A finish checks the task's operations, then the visible and unseen owner `judges` links to its finding.
+//! An audit reads the owner `audits` link to the finding of a finished task.
 
 use tod_core::ports::record_store::{IndexEntry, PageLimit};
 use tod_core::records::{
     Claim, ClaimState, ContentHash, EvidenceRef, Key, Link, Operation, OperationId, OperationState,
-    Origin, Serves, Task,
+    Origin, Serves, SubjectId, Task,
 };
+use tod_core::verbs::AuditOutcome;
 
 use crate::gate::chain_reads;
 use crate::{CheckStage, Kernel, KernelError, Stored};
@@ -25,7 +25,7 @@ fn only_blob(evidence: &[EvidenceRef]) -> Option<ContentHash> {
 }
 
 impl Kernel {
-    /// Judges `Evidence` and then `ProtectedCheck` for `task`, whose step names the operations `requested`, and
+    /// Judges `Evidence`, `ProtectedCheck` and `UnseenRun` for `task`, whose step names the operations `requested`, and
     /// returns the keys and store versions the verdict counted: each scope of the chain first, then each counted
     /// link and the result it counted. The step's plan checks the counted rows while its commit has room and
     /// reads the rest again by key. `judge_finish` returns `None` when the two walks yield different sequences
@@ -41,7 +41,7 @@ impl Kernel {
         if self.holds_unconfirmed(task, requested)? {
             return Err(KernelError::Unproven(CheckStage::Evidence));
         }
-        self.protected_check(task)
+        self.judge_links(task)
     }
 
     /// An operation counts as evidence for `task` when it is `Confirmed` in the task's compartment.
@@ -76,29 +76,25 @@ impl Kernel {
         Ok(false)
     }
 
-    /// `protected_check` reads the scope chain first, then the owner links to the finding, then the results for
-    /// counted links. A link counts where its origin is `Owner`, its kind text is `judges` and every scope of the
-    /// chain can read its compartment; its result is the first `Verified` claim in key order whose
-    /// `evidence.first()` is the link's blob. `protected_check` requires a resolvable scope chain regardless of how many links count.
-    /// A counted link with other than one blob fails the stage before `protected_check` reads any results.
-    /// A `ProtectedCheck` refusal applies only to the scope-row versions that `scope_chain` recorded.
-    fn protected_check(&self, task: &Task) -> Result<Option<Vec<(Key, u64)>>, KernelError> {
+    /// The scope chain partitions owner `judges` links into visible and unseen links. Each stage requires
+    /// one blob per link and a `Verified` result with that blob first in its evidence. A matching `Disputed`
+    /// result fails the stage. A refusal applies to the scope versions that determined visibility.
+    fn judge_links(&self, task: &Task) -> Result<Option<Vec<(Key, u64)>>, KernelError> {
         let Serves::Finding(finding) = task.serves else {
             return Ok(Some(vec![]));
         };
-        let unproven = || KernelError::Unproven(CheckStage::ProtectedCheck);
         let mut scope_rows = Vec::new();
         let chain = self.scope_chain(task.scope, &mut scope_rows)?;
         // A refusal stands while each row that `scope_chain` recorded still holds the version it read.
-        let refuse = || -> Result<Option<Vec<(Key, u64)>>, KernelError> {
+        let refuse = |stage| -> Result<Option<Vec<(Key, u64)>>, KernelError> {
             if self.unchanged(&scope_rows)? {
-                Err(unproven())
+                Err(KernelError::Unproven(stage))
             } else {
                 Ok(None)
             }
         };
         let Some(chain) = chain else {
-            return refuse();
+            return refuse(CheckStage::ProtectedCheck);
         };
         let mut guards: Vec<(Key, u64)> = chain
             .iter()
@@ -108,25 +104,24 @@ impl Kernel {
             IndexEntry::OwnerLinkTo(finding),
             IndexEntry::ResultOf(finding),
         );
-        let (mut walked, mut counted, mut malformed) = (Vec::new(), Vec::new(), false);
+        let (mut walked, mut visible, mut unseen) = (Vec::new(), Vec::new(), Vec::new());
         self.visit_holding(&owner_links, |link: Link, version| {
             walked.push((link.id, version));
             // `OwnerLinkTo` supplies candidates; each counted link must carry `Origin::Owner`.
-            if link.origin == Origin::Owner
-                && link.kind.as_str() == JUDGES
-                && chain_reads(&chain, link.compartment)
-            {
-                match only_blob(&link.evidence) {
-                    Some(copy) => counted.push((link.id, version, copy)),
-                    None => malformed = true,
-                }
+            if link.origin == Origin::Owner && link.kind.as_str() == JUDGES {
+                let links = if chain_reads(&chain, link.compartment) {
+                    &mut visible
+                } else {
+                    &mut unseen
+                };
+                links.push((link.id, version, only_blob(&link.evidence)));
             }
         })?;
-        if malformed {
-            return refuse();
+        if visible.iter().any(|(_, _, copy)| copy.is_none()) {
+            return refuse(CheckStage::ProtectedCheck);
         }
         let link_id = |link: &Link| link.id;
-        if counted.is_empty() {
+        if visible.is_empty() && unseen.is_empty() {
             // A walk shorter than one page is one read of one committed state.
             let coherent = walked.len() < PageLimit::MAX.get()
                 || self.unmoved(&owner_links, &walked, link_id)?;
@@ -138,7 +133,10 @@ impl Kernel {
         self.visit_holding(&result_of, |claim: Claim, version| {
             results.push((claim.id, version));
             if let Some(EvidenceRef::Blob(first)) = claim.evidence.first()
-                && counted.iter().any(|&(_, _, copy)| copy == *first)
+                && visible
+                    .iter()
+                    .chain(&unseen)
+                    .any(|&(_, _, copy)| copy == Some(*first))
             {
                 cited.push((*first, claim.state, claim.id, version));
             }
@@ -150,20 +148,66 @@ impl Kernel {
         if !coherent {
             return Ok(None);
         }
-        for &(link, version, copy) in &counted {
-            let on_copy = || cited.iter().filter(|&&(first, ..)| first == copy);
-            if on_copy().any(|&(_, state, ..)| state == ClaimState::Disputed) {
-                return refuse();
+        for (stage, links) in [
+            (CheckStage::ProtectedCheck, visible),
+            (CheckStage::UnseenRun, unseen),
+        ] {
+            for (link, version, copy) in links {
+                let on_copy = || cited.iter().filter(|&&(first, ..)| Some(first) == copy);
+                if on_copy().any(|&(_, state, ..)| state == ClaimState::Disputed) {
+                    return refuse(stage);
+                }
+                let Some(&(_, _, result, result_version)) =
+                    on_copy().find(|&&(_, state, ..)| state == ClaimState::Verified)
+                else {
+                    return refuse(stage);
+                };
+                guards.push((Key::Link(link), version));
+                guards.push((Key::Claim(result), result_version));
             }
-            let Some(&(_, _, result, result_version)) =
-                on_copy().find(|&&(_, state, ..)| state == ClaimState::Verified)
-            else {
-                return refuse();
-            };
-            guards.push((Key::Link(link), version));
-            guards.push((Key::Claim(result), result_version));
         }
         Ok(Some(guards))
+    }
+
+    pub(super) fn audit_finding(
+        &self,
+        finding: SubjectId,
+    ) -> Result<Option<AuditOutcome>, KernelError> {
+        let links = IndexEntry::OwnerLinkTo(finding);
+        let results = IndexEntry::ResultOf(finding);
+        let mut copies = Vec::new();
+        let walked = self.holding_as(&links, |(link, version): (Link, _)| {
+            if link.to == finding && link.origin == Origin::Owner && link.kind.as_str() == "audits"
+            {
+                copies.push(only_blob(&link.evidence));
+            }
+            (link.id, version)
+        })?;
+        let mut answer = AuditOutcome::Due;
+        if let [Some(copy)] = copies.as_slice() {
+            let cited = self.holding_as(&results, |(claim, version): (Claim, _)| {
+                if claim.subject == finding
+                    && claim.evidence.first() == Some(&EvidenceRef::Blob(*copy))
+                {
+                    match claim.state {
+                        ClaimState::Disputed => answer = AuditOutcome::Caught,
+                        ClaimState::Verified if answer != AuditOutcome::Caught => {
+                            answer = AuditOutcome::Upheld
+                        }
+                        _ => (),
+                    }
+                }
+                (claim.id, version)
+            })?;
+            if cited.len() >= PageLimit::MAX.get()
+                && !self.unmoved(&results, &cited, |c: &Claim| c.id)?
+            {
+                return Ok(None);
+            }
+        }
+        let coherent = (copies.is_empty() && walked.len() < PageLimit::MAX.get())
+            || self.unmoved(&links, &walked, |l: &Link| l.id)?;
+        Ok(coherent.then_some(answer))
     }
 
     /// `unmoved` returns `Ok(true)` exactly when a second walk of `entry` yields the sequence of (id, store

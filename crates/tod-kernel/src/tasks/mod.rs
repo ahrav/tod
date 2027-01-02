@@ -5,10 +5,10 @@ use tod_core::ports::record_store::{
     Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
-    ContentHash, CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task,
-    TaskId, TaskState, Timestamp, Wait, WaitState,
+    ContentHash, CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState,
+    Serves, Task, TaskId, TaskState, Timestamp, Wait, WaitState,
 };
-use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
+use tod_core::verbs::{AuditOutcome, Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
 use crate::ledger::{has_version_room, operation_id};
 use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
@@ -800,6 +800,26 @@ impl Kernel {
             return Ok(Plan::Done(false));
         }
         Ok(Plan::Commit(transaction, true))
+    }
+}
+
+impl Kernel {
+    /// `Kernel::audit` reads the `audits` link of the `Done` task's finding and preserves the task record and
+    /// store version. The caller's loop selects the tasks to audit.
+    pub fn audit(&self, task: TaskId) -> Result<AuditOutcome, KernelError> {
+        self.attempt(|| {
+            let (stored, version) = self.fetch::<Task>(Key::Task(task))?;
+            if stored.state != TaskState::Done {
+                return Err(KernelError::IllegalTransition);
+            }
+            let Serves::Finding(finding) = stored.serves else {
+                return Ok(Plan::Done(AuditOutcome::Due));
+            };
+            match self.audit_finding(finding)? {
+                Some(answer) => self.answer_under(task, version, Ok(answer)),
+                None => Ok(Plan::Retry),
+            }
+        })
     }
 }
 
