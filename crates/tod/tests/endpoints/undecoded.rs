@@ -267,13 +267,6 @@ fn put(case: &Case, clock: &StoreClock, record: Record) {
     row.expect("a row of the case");
 }
 
-/// Runs `sql` on the record store with no check of a cell.
-fn run_sql(case: &Case, sql: &str) {
-    let sql = format!("PRAGMA ignore_check_constraints = ON; {sql}");
-    let engine = task_cells::engine(&case.layout().data().join("records"));
-    engine.execute_batch(&sql).expect("the case's statement");
-}
-
 fn wait(n: u128, task: &Task) -> Wait {
     let (made, due) = (task.created_at, Timestamp::from_millis(2 * START));
     let (own, home) = (task.scope, task.compartment);
@@ -288,6 +281,7 @@ fn a_pending_completion_of_a_parked_task_that_does_not_decode_refuses_the_root()
     let (case, clock) = planted("undecoded-completion", 1, 0);
     let (mut task, mut event) = first(&case, &clock);
     let own = wait(5, &task);
+    let keys = [&own, &wait(6, &task)].map(|wait| Key::Wait(wait.correlation_id));
     let elsewhere = ScopeId::mint(task.created_at, 9).expect("a scope's id");
     let (home, elsewhere) = (task.compartment, CompartmentId::of(elsewhere));
     (event.task, event.correlation_id) = (None, Some(own.correlation_id));
@@ -316,21 +310,16 @@ fn a_pending_completion_of_a_parked_task_that_does_not_decode_refuses_the_root()
         counted(pending);
     }
     // A wait's row under another key, or at no version, is no evidence of the wait that its body names.
-    for (cell, pending) in [
-        (
-            "key = CAST(substr(key, 2) || substr(key, 1, 1) AS BLOB)",
-            "no",
-        ),
-        (
-            "key = CAST(substr(key, 16) || substr(key, 1, 15) AS BLOB)",
-            "yes",
-        ),
-        ("version = 0", "no"),
-        ("version = 1", "yes"),
+    let records = case.layout().data().join("records");
+    let named = |key: &Key| format!("key = X'{}'", support::hex(&key.to_bytes()));
+    let [own, other] = &keys;
+    for (key, cell, pending) in [
+        (own, &*named(other), "no"),
+        (other, &*named(own), "yes"),
+        (own, "version = 0", "no"),
+        (own, "version = 1", "yes"),
     ] {
-        let kind = RecordKind::Wait.code();
-        let sql = format!("UPDATE record SET {cell} WHERE kind = {kind}");
-        run_sql(&case, &sql);
+        task_cells::lay_row(&records, key, cell);
         counted(pending);
     }
     case.finish();
@@ -348,13 +337,14 @@ fn a_cancel_below_the_form_level_of_an_event_changes_no_row_until_the_root_is_ra
     }
     put(&case, &clock, Record::Task(waiting));
     (1..=2).for_each(|n| cut(&case, id(n)));
-    run_sql(&case, "UPDATE meta SET form_level = 1");
+    let engine = || task_cells::engine(&case.layout().data().join("records"));
+    let lowered = engine().execute("UPDATE meta SET form_level = 1 WHERE id = 1", []);
+    assert_eq!(lowered, Ok(1));
     // The form level, and the cells of each row or the versions of the event and of the two waits.
     let read = |cells: &str| {
         let rows = format!("(SELECT * FROM record WHERE {cells} IS NOT NULL ORDER BY kind, key)");
         let sql = format!("SELECT form_level || ':' || group_concat({cells}) FROM meta, {rows}");
-        let engine = task_cells::engine(&case.layout().data().join("records"));
-        let text = engine.query_one(&sql, [], |row| row.get::<_, String>(0));
+        let text = engine().query_one(&sql, [], |row| row.get::<_, String>(0));
         text.expect("the rows")
     };
     let rows = || read("kind || hex(key) || version || hex(body)");

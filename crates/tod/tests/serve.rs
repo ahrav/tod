@@ -16546,7 +16546,11 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.lay("", &sound);
                 }
                 root.entry(7, own, PayloadRef::Stored(ContentHash::of(b"absent")));
-                root.undecode(RecordKind::TraceEntry);
+                let (kind, entry) = (RecordKind::TraceEntry.code(), TraceId::mint(at, 7));
+                let entry = entry.expect("an id");
+                let cell = "UPDATE record SET body = X'00'";
+                let cell = format!("{cell} WHERE kind = {kind} AND key = X'{entry}'");
+                change(&root.main, &cell);
                 let body = told("not judged: a stored body");
                 assert_eq!(read(), body, "the lines stand beside it");
                 root.lay("", &sound);
@@ -17688,9 +17692,9 @@ mod the_status_judges_a_root_as_a_start_does {
                         assert_eq!(root.told(&record), refused, "{record}");
                     }
                     root.lay("", &sound);
-                    let kind = RecordKind::Task.code();
+                    let (kind, own) = (RecordKind::Task.code(), root.task(9, TaskState::Done, 0));
                     let apart = format!(
-                        "UPDATE record SET claimable_from = zeroblob(8) WHERE kind = {kind}"
+                        "UPDATE record SET claimable_from = zeroblob(8) WHERE kind = {kind} AND key = X'{own}'"
                     );
                     change(&root.main, &apart);
                     let body = refusal("not judged: a stored body");

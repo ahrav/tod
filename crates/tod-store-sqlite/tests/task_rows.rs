@@ -123,11 +123,13 @@ fn a_check_of_an_undecoded_row_holds_for_a_task_s_key_at_its_version_alone() {
     let key = Key::from_bytes(RecordKind::Event, &id.to_bytes()).expect("a key");
     let (own, kind) = (RecordKind::Task.code(), RecordKind::Event.code());
     let twin = format!(
-        "PRAGMA ignore_check_constraints = ON; INSERT INTO record (kind, key, version, body) \
-         SELECT {kind}, key, version, body FROM record WHERE kind = {own} AND version = 7"
+        "INSERT INTO record (kind, key, version, body) \
+         SELECT {kind}, key, version, body FROM record WHERE kind = {own} AND key = ?1"
     );
-    let twin = task_cells::engine(&root.dir).execute_batch(&twin);
-    twin.expect("the event's row");
+    let engine = task_cells::engine(&root.dir);
+    let unchecked = engine.execute_batch("PRAGMA ignore_check_constraints = ON");
+    unchecked.expect("the connection checks no cell");
+    assert_eq!(engine.execute(&twin, [id.to_bytes()]), Ok(1));
     let guarded = |key: &Key, version| {
         let check = Transaction::new().check(key.clone(), Expect::Undecoded(version));
         store.commit(check.put(Record::Task(task(9)), Expect::Absent))

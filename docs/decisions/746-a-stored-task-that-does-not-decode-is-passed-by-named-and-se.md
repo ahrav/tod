@@ -39,8 +39,8 @@ answers `Unavailable`, the worker reads the row again, and goes on to the next t
   end those of each class and of a whole root. Above 0, `m` refuses the root at status 1 with `class=task` ahead of every other
   class, and with the ids of at most two such tasks. The counts of the reads that ran stand beside it: a class of the first three
   ends the word ahead of the fourth, and its two counts are absent then. The tasks' lines stand also where the fourth ends as
-  `not judged`. A task's row is `not judged: a stored body`, with and without a sender's record, at a version below 1, a body cell
-  that is no blob or a time of another length, and where its body decodes to another key or time. The store closes its handle there.
+  `not judged`. A task's row is `not judged: a stored body`, with or without a sender's record, at a version below 1, a body cell
+  that is no blob or a time of another length, and where its body has another key or time: it can close the store's handle.
 
 The worker and the loop's read of the alerts share one set, which takes each task that any of their loads meets undecoded.
 So a parked one is named too once its completion is served. In the period of its alerts the loop looks at the ids again in
@@ -58,9 +58,9 @@ So a mend behind that read is judged anew, also one of the bytes alone, and the 
 a mend stands: where the mended task is done, the word says that the cancel may stand in part. By invariant I3 an event whose
 correlation id names no settled wait stays pending, and the word ends at status 1 and says so. Box 5 has no event pending: in
 that state this does not keep it. No shipped source sends such an event. Else the word prints `task id=<id> state=undecoded` at
-status 0. A second call changes no row. A sound body that breaks behind its cancel is status 1.
-Every verb that adds an open wait loads the task and refuses an undecoded one. The take-in binds a completion with no such load
-and marks it `Handled` itself, since the cancel settled its wait. So no work passes from one of the last plan's lists to the other.
+status 0. A second call changes no row. A sound body that breaks behind its cancel is status 1. Each verb that adds an open wait
+loads the task and refuses an undecoded one. The take-in binds a completion with no such load and marks it `Handled`, since its wait
+is settled. So no work slips between the last plan's lists but a completion whose payload is lost, which a second cancel ends.
 
 Set aside is a derived state: no open wait and no pending event names the task. Their rows stay, cancelled and handled. A stored
 state needs a body to be written, and the row's own bytes are the only evidence of what broke. In one moment this does not keep
