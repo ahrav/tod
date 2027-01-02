@@ -93,9 +93,9 @@ invariants 3 and 6 write to no array and hold no assume. The one of invariant 2 
 its first write, and it writes each piece of an encoding into an array of 74 bytes. In scratch copies it fails at `i2:
 distinct action keys have distinct encodings` where every write is removed, where the one write of the tagged id is
 removed, and where each piece is written at the array's start. It passes with an assertion behind each write that the
-piece stands at its place, and with assertions that read both whole streams back field by field. A read back that is
-reached finds a byte of another value and passes over a lost write of the value that stood there. This limit touches no
-promise.
+piece stands at its place, and with assertions that read both whole streams back field by field. Each of these
+assertions is reached, and where both streams count the version byte but leave it out, its read back alone fails, in
+both copies. A read back passes over a lost write of the value that stood there. This limit touches no promise.
 
 ## The rule
 
@@ -104,8 +104,11 @@ It is a precaution and no guarantee.
 - An assume in a harness reads free inputs alone and stands ahead of each write.
 - A new or a changed harness comes with covers that are reached and with one break for each thing that it asserts,
   and each break is red.
-- A ticket that moves the pin plays the four sources first. Where the new pin proves one of them, the loss is still
-  there. Four refutations do not prove the new pin sound.
+- A ticket that moves the pin plays the four sources first, then each with its last assume turned into an assertion,
+  and states both results. Where the new pin proves a source as it stands here, the loss is still there. A refuted
+  `assert!(false)` shows one input whose write stands, and the asserted form finds one whose write is lost. This pin
+  refutes both forms of a source that writes by a free choice to row 0, which keeps each write, or to row 1, which
+  loses it. No result proves a pin sound.
 
 ## The formal records
 
@@ -118,14 +121,17 @@ It is a precaution and no guarantee.
   all 16, 25 and 50 inputs in the ordinary checks. It says nothing about the model's actions, their guards or the order
   of steps, and it does not stand in the place of the row `model-code-link`.
 - **The reads of the model.** The claim and the settlement alone have a read that stands apart from its commit. The
-  second assumption of `model-i2` says this now, and the limit touches the sentence of `model-i3` below. Where
-  `96-the-model-is-checked-by-tlc-on-one-finite-instance.md` has that sentence, the line behind it holds too. For the
-  three callers in `95-results-of-the-four-kani-rows.md` read five places of the kernel that call `machines::wait`.
+  second assumption of `model-i2` says this now, and the limit touches the sentence of `model-i3` below. For the three
+  callers in `95-results-of-the-four-kani-rows.md` read five places of the kernel that call `machines::wait`.
+- **Two limits of decision 96.** `96-the-model-is-checked-by-tlc-on-one-finite-instance.md` states the sentences of
+  `model-i3` and `model-i6` below as limits. The two lines "Not kept" replace them there: the first sentence says more
+  than the model does, the second more than the kernel does. Its run with a dropped fence stands.
 - **The renewal.** The header of the model says that the kernel does not hold `renew` yet, which was so when the model
   was written on 11 December 2026 and ended with the kernel's `renew` of 12 December.
 - **The inputs of `i2-operation-identity`.** "No two different inputs share an encoding" speaks of the fields that the
   action key encodes: the scope, the goal's task or the finding's subject, the kind and the destination. This limit
-  touches no promise: the row's sheet cites beside it that two tasks that serve one finding keep one id.
+  touches no promise: the row's sheet cites beside it that two tasks that serve one finding keep one id for one kind
+  and destination, which is so inside one compartment.
 
 **Four promises are not kept.** Their old words keep every byte in `verification/statements.md`, and one line behind
 each gives the reason:
