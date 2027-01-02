@@ -782,17 +782,17 @@ fn a_bound_that_a_refused_bind_alone_raises_names_the_plan_s_figure() {
 fn a_step_over_the_bound_raises_the_run_s_cap_by_its_first_read_of_each_intent_s_row() {
     const OPENED: u32 = 36;
     for (oracle, intents, then, replans, calls, credited) in [
-        (Oracle::Off, 63, StepEnd::Continue, false, 129, 63),
-        (Oracle::On, 63, StepEnd::Continue, false, 129, 63),
-        (Oracle::Off, 63, StepEnd::Continue, true, 257, 63),
-        (Oracle::Off, 62, StepEnd::Continue, false, 188, 0),
+        (Oracle::Off, 62, StepEnd::Continue, false, 128, 62),
+        (Oracle::On, 62, StepEnd::Continue, false, 128, 62),
+        (Oracle::Off, 62, StepEnd::Continue, true, 255, 62),
+        (Oracle::Off, 61, StepEnd::Continue, false, 185, 0),
         (Oracle::Off, 63, StepEnd::Finish, false, 5, 1),
     ] {
         let (mut hooks, cell) = run_handle();
         let seen = Arc::clone(&cell);
         hooks.watch = Some(Box::new(move |_, _, _, _| {
             let run = hold(&seen, "run").upgrade().expect("a live run");
-            if replans && run.spent() == OPENED + 1 + 63 {
+            if replans && run.spent() == OPENED + 1 + 62 {
                 let tasks = run.scan(RecordKind::Task);
                 crate::world::testing::put_again(run.world(), &tasks[0].key());
             }

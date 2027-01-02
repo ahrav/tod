@@ -311,7 +311,8 @@ mod tests {
     };
 
     use super::{
-        Place, Recorded, Reply, Role, entry_id, failed, host_run, kind, put_first, put_outcome, row,
+        Place, Recorded, Reply, Role, effect_id, entry_id, failed, host_run, kind, put_first,
+        put_outcome, row,
     };
 
     const TABLE: [(Recorded, FaultClass, &str, Role); 4] = [
@@ -437,6 +438,7 @@ mod tests {
         const UNKNOWN: &str = "01a3185c50005ecdcc38cafd5450e997";
         const FAILED: &str = "01a3185c5000851cc8f19fa0f07c06d4";
         const LEFT_OPEN: &str = "01a3185c50009a516a56db7a2232ae86";
+        const EFFECT: &str = "01a3185c5000e8be8c4afed24ac50e31";
         const RUN: &str = "01a3185c50000bfcf2aae1b8b866141e";
         let at = Timestamp::from_millis(1_800_000_000_000);
         let task = TaskId::mint(at, 0x7a5c).expect("a task id inside the range");
@@ -457,6 +459,8 @@ mod tests {
             let id = entry_id(role, task, of).to_string();
             assert_eq!(id, want, "the {role:?} id of {task} and {operation:?}");
         }
+        let effect = effect_id(task, 0x0102).to_string();
+        assert_eq!(effect, EFFECT, "the effect id of {task} at version 258");
         assert_eq!(host_run(task).to_string(), RUN, "the host run of {task}");
 
         let frame: [u8; 46] = [

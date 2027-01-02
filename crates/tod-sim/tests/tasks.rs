@@ -969,6 +969,7 @@ mod witness {
             ("end_work", "sim::i2::"),
             ("i6_c", "sim::i6::"),
             ("fact_paths", "sim::i11::"),
+            ("effect_entries", "sim::i2::"),
         ];
         let found = sweep(&crate::cases(), ORACLE_SEED, &WITNESSES, &premises);
         assert!(found.is_empty(), "{}", found.join("\n"));
@@ -1079,32 +1080,56 @@ mod witness {
         ),
         (
             wait_cases::I6_CRASH,
-            &["i6_c", "commit_step", "end_work"],
+            &["effect_entries", "i6_c", "commit_step", "end_work"],
             &[],
         ),
         (
             wait_cases::I6_STALE,
-            &["i6_c", "commit_step", "end_work"],
+            &["effect_entries", "i6_c", "commit_step", "end_work"],
             &["i6_h"],
         ),
         (
             wait_cases::I11,
-            &["fact_paths", "i6_c", "commit_step", "end_work"],
+            &[
+                "fact_paths",
+                "effect_entries",
+                "i6_c",
+                "commit_step",
+                "end_work",
+            ],
             &[],
         ),
         (
             wait_cases::I6_WORKER,
-            &["pass_fence", "i6_c", "end_work", "run_paths"],
+            &[
+                "pass_fence",
+                "i6_c",
+                "end_work",
+                "run_paths",
+                "effect_entries",
+            ],
             &[],
         ),
         (
             wait_cases::I6_PAGED,
-            &["pass_fence", "i6_c", "end_work", "run_paths"],
+            &[
+                "pass_fence",
+                "i6_c",
+                "end_work",
+                "run_paths",
+                "effect_entries",
+            ],
             &[],
         ),
         (
             wait_cases::I6_RESTED,
-            &["pass_fence", "i6_c", "end_work", "run_paths"],
+            &[
+                "pass_fence",
+                "i6_c",
+                "end_work",
+                "run_paths",
+                "effect_entries",
+            ],
             &["rests"],
         ),
     ];

@@ -733,7 +733,7 @@ pub const fn opens(verb: &Verb) -> bool {
 #[must_use]
 pub const fn over_bound(verb: &Verb) -> bool {
     matches!(verb, Verb::CommitStep { destinations, .. }
-        if destinations.len() + 2 > TRANSACTION_BOUND)
+        if destinations.len() + 3 > TRANSACTION_BOUND)
 }
 
 /// `least(beside)` is the minimum chain length at which a commit with `beside` entries beside the chain passes
@@ -2397,11 +2397,11 @@ mod tests {
                     waits: waits.clone(),
                     destinations: vec![to(0); count],
                 };
-                assert!(!opens(&verb(62)));
-                assert!(opens(&verb(63)));
+                assert!(!opens(&verb(61)));
+                assert!(opens(&verb(62)));
                 assert!(opens(&verb(crate::plan_tasks::BULK)));
                 let absent = snapshot(Vec::new());
-                let found = grounds(&verb(63), lease.as_ref(), &absent, true);
+                let found = grounds(&verb(62), lease.as_ref(), &absent, true);
                 let [step] = <[Ground; 1]>::try_from(found).expect("one ground of the step");
                 assert_eq!(step.stage(), crate::ports::Stage::Size);
                 step

@@ -14,7 +14,7 @@ fn the_six_invariant_cases_recover_with_clock_skew_inside_one_lease() {
     let cases = tod_sim::cases::all();
     for (name, seed, witness) in [
         (burst::I1, 4, ROW_1_ACKED),
-        (tasks::I2, 4, RECEIPT_AGAIN),
+        (tasks::I2, 23, RECEIPT_AGAIN),
         (waits::I3, 14, WAIT_AGAIN),
         (authority::I4, 63, SEND_DENIED),
         (burst::I5, 23, PROBE_FAILURE_STORED),

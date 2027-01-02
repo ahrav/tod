@@ -922,7 +922,7 @@ fn a_caller_requires_a_whole_result_before_calling_the_model_and_sending() {
             assert_eq!(step, Ok(OperationState::Confirmed));
             assert_eq!((models, spend.len(), operations.len(), sends), (1, 1, 1, 1));
             let traced = rig.runs_traced(world.lease.task, &[]);
-            assert_eq!(traced.join(" "), "checkpoint input output request");
+            assert_eq!(traced.join(" "), "checkpoint effect input output request");
             assert!(
                 matches!(spend[0].record(), Record::Spend(row) if row.settled.billionths() > 0)
             );
