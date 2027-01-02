@@ -2904,7 +2904,7 @@ mod an_effect_refused_for_a_missing_payload {
     }
 
     fn told(document: &Value) -> [Value; 2] {
-        ["status", "reason"].map(|name| document[name].clone())
+        ["status", "reason"].map(|name| document.get(name).expect(name).clone())
     }
 
     fn healthy() -> [Value; 2] {
@@ -3171,6 +3171,24 @@ mod an_effect_refused_for_a_missing_payload {
     fn a_held_pass_hides_an_unheld_operation_until_the_delivery_is_in() {
         use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
         use tod_core::records::Key;
+        let name = "an_effect_refused_for_a_missing_payload::a_held_pass_hides_an_unheld_operation_until_the_delivery_is_in";
+        if support::role().is_none() {
+            let case = Case::new("serve-unheld-held-pass-lines");
+            let child = support::rerun(name, "held pass", case.root(), &LINE);
+            let ran = support::ran_with(child, "held pass", "");
+            assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+            let text = stderr(&ran);
+            let lines = text.lines().filter_map(|line| line.rsplit(": ").next());
+            let told = "no new payload is taken in while that connection stands, log_pass_held, \
+                source_refuses_posts, log_pass_held, the service no longer reports a held pass, \
+                operations_unheld, null";
+            assert!(lines.eq(told.split(", ")), "{text}");
+            let kept = case.root().join("kept");
+            std::fs::write(&kept, b"").expect("a further entry");
+            assert!(std::panic::catch_unwind(|| case.finish_vacant()).is_err() && kept.exists());
+            std::fs::remove_file(&kept).expect("the entry goes");
+            return std::fs::remove_dir(kept.parent().unwrap()).expect("an empty directory");
+        }
         let case = Case::new("serve-unheld-held-pass");
         let (clock, layout) = (StoreClock::at(START - 1_000), case.layout());
         let plant = |opened: &Opened| {
@@ -3207,17 +3225,32 @@ mod an_effect_refused_for_a_missing_payload {
                 let answer = support::exchange(watch.address, &watch.client, &support::admitted());
                 assert_eq!(support::parts(&answer).0, "HTTP/1.1 200 OK");
                 let document = support::document(&answer);
+                eprintln!("{}", document["reason"].as_str().unwrap_or("null"));
                 let unread = document["sources"][0]["unread"].as_u64();
                 let listed = watch
                     .ran("status", None)
                     .contains(&watch.made.line().into());
                 (told(&document), unread, listed)
             };
-            let [first, second, last] = [(); 3].map(|()| Arc::clone(watch));
+            let post = |watch: &Watch| {
+                let asked = support::post("/v1/intake", br#"{"v":1,"feed":"mail","id":"b"}"#);
+                support::exchange(watch.address, &watch.client, &asked)
+            };
+            let spool = support::spool_file(&layout);
+            let state = |reason: &str, n| ([json!("degraded"), json!(reason)], Some(n), true);
+            let [first, refused, taken, second, last] = [(); 5].map(|()| Arc::clone(watch));
             vec![
                 Box::new(move || {
-                    let held = [json!("degraded"), json!("log_pass_held")];
-                    assert_eq!(read(&first), (held, Some(1), true), "both states stand");
+                    assert_eq!(read(&first), state("log_pass_held", 1), "both stand");
+                    spool.execute_batch("BEGIN IMMEDIATE").expect("the lock");
+                    assert_eq!(post(&first), support::UNAVAILABLE);
+                }),
+                Box::new(move || {
+                    assert_eq!(read(&refused), state("source_refuses_posts", 1));
+                    assert!(post(&refused).starts_with(b"HTTP/1.1 202 Accepted\r\n"));
+                }),
+                Box::new(move || {
+                    assert_eq!(read(&taken), state("log_pass_held", 2));
                     reader.execute_batch("COMMIT").expect("the reader's end");
                 }),
                 Box::new(move || {
