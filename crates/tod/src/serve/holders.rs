@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use super::host::{HostFns, XFS};
 use crate::stores::{self, Unlocked};
 
+const KIND: &str = "it is neither a file nor a directory";
+const OTHER: &str = "the open met another file than the listing";
+
 /// `Id` holds the device and the inode number.
 type Id = (u64, u64);
 /// `Wanted` maps each inode to the first of its listed paths in byte order.
@@ -19,8 +22,9 @@ type Wanted = BTreeMap<Id, OsString>;
 struct Entry {
     id: Id,
     kind: FileType,
-    /// A directory's time of modification, which moves with each name that comes or goes.
-    changed: Option<(i64, i64)>,
+    /// A directory's times of modification and of last change. Each name that comes or goes moves both, and a program
+    /// can set the first one back.
+    changed: Option<[(i64, i64); 2]>,
 }
 
 enum Met {
@@ -46,48 +50,74 @@ pub fn run(root: &Path, fns: &HostFns, proc: &Path, out: &mut dyn Write) -> io::
 }
 
 fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result<(), Met> {
-    let root = &fs::canonicalize(root).map_err(unread(root))?;
-    let above = root.parent().ok_or("no parent").map_err(unread(root))?;
-    let mut lock = |dir: &Path| {
-        let at = fs::metadata(dir).map_err(unread(dir))?;
-        *wanted = Wanted::from([(id(&at), dir.into())]);
-        stores::lock(dir).map_err(|unlocked| match unlocked {
+    // The locks and the mount table take descriptors too, so the limit rises ahead of them.
+    tod_host_os::dumps::raise_files().map_err(unread(root))?;
+    let mut asked = stores::resolve(root).map_err(unread(root))?;
+    if asked.file_name().is_none() {
+        asked = fs::canonicalize(root).map_err(unread(root))?;
+    }
+    let parts = asked.parent().zip(asked.file_name());
+    let (dir, name) = parts.ok_or("no parent").map_err(unread(root))?;
+    let above = &fs::canonicalize(dir).map_err(unread(root))?;
+    let root = &above.join(name);
+    let mut lock = |at: &Path, dir: &Path| {
+        let found = fs::metadata(at).map_err(unread(dir))?;
+        *wanted = Wanted::from([(id(&found), dir.into())]);
+        stores::lock(at).map_err(|unlocked| match unlocked {
             Unlocked::Held => Met::Held(shown(dir)),
             Unlocked::Failed(kind) => unread(dir)(kind),
         })
     };
-    // Rust drops `leases`, `own` and `_start` in this order, so both locks stand until the last lease is closed.
-    let _start = lock(above)?;
-    let own = lock(root)?;
+    // Rust drops `leases`, `own` and `start` in this order, so both locks stand until the last lease is closed.
+    let start = lock(above, above)?;
+    let beneath = start.path().join(name);
+    let found = fs::symlink_metadata(&beneath).map_err(unread(root))?;
+    if found.is_symlink() {
+        return Err(unread(root)(KIND));
+    }
+    let own = lock(&beneath, root)?;
 
-    if (fns.file_system)(root).as_deref() != Some(XFS) {
+    if (fns.file_system)(&beneath).as_deref() != Some(XFS) {
         return Err(unread(root)("it stands on no local XFS filesystem"));
     }
-    let table = proc.join("self/mountinfo");
-    let table = fs::read(&table).map_err(unread(&table))?;
-    let lines = table.trim_ascii_end().split(|byte| *byte == b'\n');
-    let mut mounts = lines.map(|line| mount_point(line).unwrap_or(root.clone()));
-    if let Some(mount) = mounts.find(|mount| mount.starts_with(root)) {
-        return Err(unread(&mount)("a mount stands there"));
+    let unmounted = || {
+        let here = fs::read_link(own.path()).map_err(unread(root))?;
+        let table = proc.join("self/mountinfo");
+        let table = fs::read(&table).map_err(unread(&table))?;
+        let lines = table.trim_ascii_end().split(|byte| *byte == b'\n');
+        let mut mounts = lines.map(|line| mount_point(line).unwrap_or(here.clone()));
+        let mount = mounts.find(|mount| mount.starts_with(&here));
+        mount.map_or(Ok(()), |at| Err(unread(&at)("a mount stands there")))
+    };
+    unmounted()?;
+    let switch = proc.join("sys/fs/leases-enable");
+    let set = fs::read(&switch).map_err(unread(&switch))?;
+    if set.trim_ascii() != b"1" {
+        return Err(unread(&switch)("the kernel grants no lease"));
     }
-    tod_host_os::dumps::raise_files().map_err(unread(root))?;
 
-    let listed = entries(root)?;
+    // `inside` reaches an entry through the descriptor of the locked directory.
+    let inside = |path: &Path| own.path().join(path.strip_prefix(root).unwrap_or(path));
+    let listed = entries(root, &inside)?;
     wanted.clear();
     for (path, at) in &listed {
         if at.kind.is_file() {
             wanted.entry(at.id).or_insert(path.clone());
         } else if !at.kind.is_dir() {
-            return Err(unread(path)("it is neither a file nor a directory"));
+            return Err(unread(path)(KIND));
         }
     }
     let mut leases: Vec<(&OsString, File)> = Vec::new();
     let first = |(path, at): &(&OsString, &Entry)| wanted.get(&at.id) == Some(*path);
     for (path, at) in listed.iter().filter(first) {
-        let lease = (fns.sole)(path.as_ref()).map_err(|_| Met::Held(shown(path)))?;
+        let open = inside(path.as_ref());
+        let lease = (fns.sole)(&open).map_err(|_| match fs::symlink_metadata(&open) {
+            Ok(now) if id(&now) == at.id => Met::Held(shown(path)),
+            _ => unread(path)(OTHER),
+        })?;
         let lease = lease.ok_or("it took no lease").map_err(unread(path))?;
         if id(&lease.metadata().map_err(unread(path))?) != at.id {
-            return Err(unread(path)("the open met another file than the listing"));
+            return Err(unread(path)(OTHER));
         }
         leases.push((path, lease));
     }
@@ -96,8 +126,12 @@ fn proof(root: &Path, fns: &HostFns, proc: &Path, wanted: &mut Wanted) -> Result
             return Err(Met::Held(shown(path)));
         }
     }
-    let again = entries(root)?;
-    if again != listed || !own.stands(root) {
+    let again = entries(root, &inside)?;
+    unmounted()?;
+    // The argument still has to lead to the two locked directories.
+    let locked = listed[root.as_os_str()].id;
+    let named = fs::symlink_metadata(dir.join(name)).is_ok_and(|now| id(&now) == locked);
+    if again != listed || !named || !start.stands(dir) {
         let changed = listed.iter().zip(&again).find(|(was, now)| was != now);
         let changed = changed.map_or(root.as_ref(), |(_, (path, _))| path.as_os_str());
         return Err(unread(changed)("an entry changed under the word"));
@@ -127,16 +161,20 @@ fn mount_point(line: &[u8]) -> Option<PathBuf> {
     Some(OsString::from_vec(path).into())
 }
 
-fn entries(root: &Path) -> Result<BTreeMap<OsString, Entry>, Met> {
+fn entries(
+    root: &Path,
+    inside: &dyn Fn(&Path) -> PathBuf,
+) -> Result<BTreeMap<OsString, Entry>, Met> {
     let (mut found, mut left) = (BTreeMap::new(), vec![root.to_owned()]);
     while let Some(path) = left.pop() {
-        let at = fs::symlink_metadata(&path).map_err(unread(&path))?;
+        let at = fs::symlink_metadata(inside(&path)).map_err(unread(&path))?;
         if at.is_dir() {
-            for name in fs::read_dir(&path).map_err(unread(&path))? {
-                left.push(name.map_err(unread(&path))?.path());
+            for name in fs::read_dir(inside(&path)).map_err(unread(&path))? {
+                left.push(path.join(name.map_err(unread(&path))?.file_name()));
             }
         }
-        let changed = at.is_dir().then(|| (at.mtime(), at.mtime_nsec()));
+        let times = [(at.mtime(), at.mtime_nsec()), (at.ctime(), at.ctime_nsec())];
+        let changed = at.is_dir().then_some(times);
         let (id, kind) = (id(&at), at.file_type());
         found.insert(path.into(), Entry { id, kind, changed });
     }
@@ -185,6 +223,7 @@ fn gone(error: &io::Error) -> bool {
 
 fn shown(path: &(impl AsRef<OsStr> + ?Sized)) -> String {
     let byte = |byte: &u8| match byte {
+        b'\\' => r"\\".to_owned(),
         b' '..=b'~' => char::from(*byte).to_string(),
         _ => format!("\\x{byte:02x}"),
     };

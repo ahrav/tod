@@ -8,6 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, parent_id};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
 use tod::serve::host::HostFns;
@@ -16,7 +17,12 @@ use tod::stores::{self, Scratch};
 const ROLE: &str = "TOD_HOLDERS_ROLE";
 const TOD: &str = env!("CARGO_BIN_EXE_tod");
 
-const CASES: [(&str, fn()); 7] = [
+const MOUNT: &str = "a mount stands there";
+const KIND: &str = "it is neither a file nor a directory";
+const OTHER: &str = "the open met another file than the listing";
+const OFF: &str = "it stands on no local XFS filesystem";
+
+const CASES: [(&str, fn()); 9] = [
     ("a_second_thread_is_named_behind_its_first_ones_end", thread),
     ("each_use_alone_reads_somebody_or_nobody", alone),
     ("two_holders_stand_in_one_answer", two),
@@ -24,6 +30,8 @@ const CASES: [(&str, fn()); 7] = [
     ("what_the_word_cannot_judge_reads_unread", unjudged),
     ("each_lease_is_read_back_while_both_locks_stand", each),
     ("what_the_word_cannot_finish_ends_at_status_3", unfinished),
+    ("what_moves_under_the_word_reads_unread", moved),
+    ("a_listing_that_fails_reads_unread", listing),
 ];
 
 pub fn main() {
@@ -143,9 +151,11 @@ fn root(name: &str) -> (PathBuf, PathBuf) {
     let scratch = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), name);
     let above = scratch.unwrap().path().to_owned();
     let data = above.join("data");
-    fs::create_dir_all(data.join("sub")).unwrap();
-    for file in ["a", "sub/c", "sub-d"] {
-        fs::write(data.join(file), "x").unwrap();
+    for dir in ["data/sub", "data-old"] {
+        fs::create_dir_all(above.join(dir)).unwrap();
+    }
+    for file in ["data/a", "data/sub/c", "data/sub-d", "data-old/f"] {
+        fs::write(above.join(file), "x").unwrap();
     }
     fs::hard_link(data.join("a"), data.join("b")).unwrap();
     let dir = File::open(&data);
@@ -157,10 +167,32 @@ fn root(name: &str) -> (PathBuf, PathBuf) {
 fn table(above: &Path, holders: &[&Holder]) -> PathBuf {
     let proc = Scratch::new(above, "proc").unwrap().path().to_owned();
     let ids = holders.iter().map(|holder| holder.0.id().to_string());
-    for id in ids.chain(["self".to_owned()]) {
+    for id in ids.chain(["self", "sys"].map(str::to_owned)) {
         symlink(Path::new("/proc").join(&id), proc.join(id)).unwrap();
     }
     proc
+}
+
+/// `lay` writes the switch of the leases at 1 and a mount table of one line, whose mount point is the path of `data`
+/// with `below` behind it.
+fn lay(data: &Path, device: &str, below: &str) -> PathBuf {
+    let own = data.with_file_name("own");
+    let line = format!("9 1 {device} / {}{below} rw - xfs x rw\n", data.display());
+    for (file, text) in [("self/mountinfo", &*line), ("sys/fs/leases-enable", "1\n")] {
+        fs::create_dir_all(own.join(file).parent().unwrap()).unwrap();
+        fs::write(own.join(file), text).unwrap();
+    }
+    own
+}
+
+/// `tree` reads each name below `dir` with its bytes, in the order of the directory.
+fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let names = fs::read_dir(dir).unwrap().map(|name| name.unwrap().path());
+    let below = names.flat_map(|path| match path.is_dir() && !path.is_symlink() {
+        true => [vec![(path.clone(), None)], tree(&path)].concat(),
+        false => vec![(path.clone(), fs::read(path).ok())],
+    });
+    below.collect()
 }
 
 type Said = (i32, String);
@@ -222,11 +254,10 @@ fn thread() {
 fn alone() {
     let (above, data) = root("holders-alone");
     let [file, inside] = ["a", "sub/c"].map(|name| data.join(name));
-    let [outside, alike] = ["outside", "data-old"].map(|name| above.join(name));
-    let (raw, spelled) = (OsStr::from_bytes(b"\xc3 \n~"), r"\xc3 \x0a~");
+    let [outside, alike] = ["outside", "data-old/f"].map(|name| above.join(name));
+    let (raw, spelled) = (OsStr::from_bytes(b"\xc3 \n~\\x0a"), r"\xc3 \x0a~\\x0a");
     let (raw, spelled) = (data.join(raw), data.join(spelled));
     fs::hard_link(&inside, &outside).unwrap();
-    fs::write(&alike, "x").unwrap();
     fs::write(&raw, "x").unwrap();
     for (role, path, at, named) in [
         ("reads", &file, &file, true),
@@ -238,17 +269,27 @@ fn alone() {
         ("sends", &file, &file, false),
     ] {
         let one = holder(role, path);
-        let (answer, whole) = match named {
-            true => (held(&[(&one, at)], at), word(&data)),
-            false => (unseen(0, at), unseen(0, at)),
-        };
         let listed = heard(&data, &HostFns::system(), &table(&above, &[&one]));
-        assert_eq!([&listed, &whole], [&answer; 2], "{role}");
+        let (mut whole, mut answer) = (word(&data), held(&[(&one, at)], at));
+        if !named {
+            // The binary counts the lists of every process of the host, so the number varies.
+            let (count, rest) = whole.1[8..].split_once(' ').unwrap();
+            assert!(count.parse::<usize>().is_ok(), "{whole:?}");
+            (whole.1, answer) = (format!("unseen: 0 {rest}"), unseen(0, at));
+        }
+        assert_eq!(listed, answer, "{role}, by a table of its own");
+        assert_eq!(whole, answer, "{role}, by the binary");
     }
+    let start = holder("locks", &above);
+    let first = held(&[(&start, &above)], &above);
+    assert_eq!(word(&above.join("unpublished")), first);
+    drop(start);
+    let before = tree(&above);
     for (role, path) in [("stands", &data), ("points", &file), ("reads", &alike)] {
         let _one = holder(role, path);
         assert_eq!(word(&data), none(), "{role}");
     }
+    assert_eq!(tree(&above), before);
     fs::remove_dir_all(above).unwrap();
 }
 
@@ -256,6 +297,7 @@ fn two() {
     let (above, data) = root("holders-two");
     let (near, far) = (data.join("sub-d"), data.join("sub/c"));
     let _bystander = holder("points", &near);
+    let _alike = holder("reads", &above.join("data-old/f"));
     let [one, other] = [&far, &near].map(|path| holder("reads", path));
     assert_eq!(word(&data), held(&[(&one, &far), (&other, &near)], &near));
     drop(other);
@@ -292,6 +334,7 @@ fn behind() {
 
 /// `run` reads back the lease of each file at every depth while it holds both locks.
 fn each() {
+    static READ: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     let (above, data) = root("holders-each");
     fs::create_dir(data.join("sub/two")).unwrap();
     fs::write(data.join("sub/two/f"), "x").unwrap();
@@ -300,29 +343,28 @@ fn each() {
         let path = fs::read_link(stores::path_of(lease))?;
         let dirs = path.ancestors().skip_while(|dir| !dir.ends_with("data"));
         assert!(dirs.take(2).all(|dir| stores::lock(dir).is_err()));
+        READ.lock().unwrap().push(path.clone());
         Ok(!path.ends_with("two/f"))
     };
     let answer = heard(&data, &fns, &table(&above, &[]));
-    assert_eq!(answer, unseen(0, &data.join("sub/two/f")));
+    let whole = ["a", "sub-d", "sub/c", "sub/two/f"].map(|name| data.join(name));
+    assert_eq!(*READ.lock().unwrap(), whole);
+    assert_eq!(answer, unseen(0, &whole[3]));
     fs::remove_dir_all(above).unwrap();
 }
 
 /// `tod holders` ends at status 3 for a socket, a mount of the root's device, a failed second listing or failed output.
 fn unfinished() {
     let (above, data) = root("holders-unfinished");
-    let [sub, odd, own] = ["data/sub", "data/odd", "own"].map(|name| above.join(name));
+    let [sub, odd] = ["sub", "odd"].map(|name| data.join(name));
     let (dir, mut fns) = (File::open(&data).unwrap(), HostFns::system());
     std::os::unix::net::UnixListener::bind(stores::path_of(&dir).join("odd")).unwrap();
-    let kind = "it is neither a file nor a directory";
-    assert_eq!(word(&data), unread(&odd, kind));
+    assert_eq!(word(&data), unread(&odd, KIND));
     fs::remove_file(&odd).unwrap();
     let dev = std::os::unix::fs::MetadataExt::dev(&dir.metadata().unwrap());
     let (dev, minor) = (libc::major(dev), libc::minor(dev));
-    let line = format!("9 1 {dev}:{minor} / {} rw - xfs x rw\n", sub.display());
-    fs::create_dir_all(own.join("self")).unwrap();
-    fs::write(own.join("self/mountinfo"), line).unwrap();
-    let mount = "a mount stands there";
-    assert_eq!(heard(&data, &fns, &own), unread(&sub, mount));
+    let own = lay(&data, &format!("{dev}:{minor}"), "/sub");
+    assert_eq!(heard(&data, &fns, &own), unread(&sub, MOUNT));
     fns.leased = |lease| {
         let sub = fs::read_link(stores::path_of(lease))?.with_file_name("sub");
         let _ = fs::set_permissions(sub, fs::Permissions::from_mode(0o0));
@@ -340,9 +382,8 @@ fn unfinished() {
 fn unjudged() {
     let (above, data) = root("holders-unjudged");
     let [file, sub, last, odd] = ["a", "sub", "sub/c", "odd"].map(|name| data.join(name));
-    let off = "it stands on no local XFS filesystem";
-    let other = Path::new("/proc/sys/fs");
-    assert_eq!(word(other), unread(other, off));
+    let other = PathBuf::from(format!("/proc/{}/task", std::process::id()));
+    assert_eq!(word(&other), unread(&other, OFF));
 
     let pipe = |path: &Path| {
         let name = CString::new(path.as_os_str().as_bytes()).unwrap();
@@ -352,9 +393,13 @@ fn unjudged() {
     let link = |path: &Path| symlink("a", path).unwrap();
     for lay in [&pipe as &dyn Fn(&Path), &link] {
         lay(&odd);
-        let kind = "it is neither a file nor a directory";
-        assert_eq!(word(&data), unread(&odd, kind));
+        assert_eq!(word(&data), unread(&odd, KIND));
         fs::remove_file(&odd).unwrap();
+    }
+    let named = above.join("named");
+    symlink("data", &named).unwrap();
+    for spelled in [&named, &named.join("")] {
+        assert_eq!(word(spelled), unread(&named, KIND));
     }
     let mode = |mode| fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
     mode(0);
@@ -363,49 +408,150 @@ fn unjudged() {
 
     let limited = |limit: &str| {
         let closed = "exec 3<&- 4<&- 5<&- 6<&- 7<&- 8<&- 9<&-";
-        let line = format!("{closed}; ulimit {limit} 7; exec \"$0\" holders \"$1\"");
+        let line = format!("{closed}; ulimit {limit}; exec \"$0\" holders \"$1\"");
         ran(Command::new("/bin/sh").args(["-c", &line, TOD]).arg(&data))
     };
-    assert_eq!(limited("-n"), unread(&last, "it took no lease"));
-    assert_eq!(limited("-S -n"), none());
+    assert_eq!(limited("-n 7"), unread(&last, "it took no lease"));
+    assert_eq!(limited("-S -n 5"), none());
 
-    let (system, proc) = (HostFns::system(), above.join("own"));
-    fs::create_dir_all(proc.join("self")).unwrap();
-    let mounted = |below: &str| {
-        let line = format!("9 1 8:1 / {}{below} rw - xfs /dev/x rw\n", data.display());
-        fs::write(proc.join("self/mountinfo"), line).unwrap();
-        heard(&data, &system, &proc)
-    };
-    let mount = "a mount stands there";
+    let system = HostFns::system();
+    let mounted = |below: &str| heard(&data, &system, &lay(&data, "8:1", below));
+    assert_eq!(mounted(""), unread(&data, MOUNT));
+    assert_eq!(mounted(r"/m\0401"), unread(&data.join("m 1"), MOUNT));
+    assert_eq!(mounted(r"\04"), unread(&data, MOUNT), "a torn line");
     assert_eq!(mounted("-old"), none());
-    assert_eq!(mounted(""), unread(&data, mount));
-    assert_eq!(mounted(r"/m\0401"), unread(&data.join("m 1"), mount));
-    assert_eq!(mounted(r"\04"), unread(&data, mount), "a torn line");
+    let (bare, own) = (above.join("bare"), above.join("own"));
+    let switch = own.join("sys/fs/leases-enable");
+    fs::create_dir(&bare).unwrap();
+    fs::write(&switch, "0\n").unwrap();
+    let refused = unread(&switch, "the kernel grants no lease");
+    assert_eq!(heard(&bare, &system, &own), refused);
 
-    let mut fns = [system; 6];
+    let mut fns = [system; 4];
     fns[0].sole = |_| Ok(None);
     fns[1].leased = |_| Err(ErrorKind::Unsupported.into());
     fns[2].sole = |path| (HostFns::system().sole)(&path.with_file_name("sub/c"));
     fns[3].file_system = |_| Some("tmpfs".to_owned());
-    fns[4].sole = |path| {
-        let came = path.with_file_name("came");
-        fs::write(&came, "x").and_then(|()| fs::remove_file(&came))?;
+    for (fns, (path, why)) in fns.iter().zip([
+        (&file, "it took no lease"),
+        (&file, "unsupported"),
+        (&file, OTHER),
+        (&data, OFF),
+    ]) {
+        assert_eq!(heard(&data, fns, Path::new("/proc")), unread(path, why));
+    }
+    fs::remove_dir_all(above).unwrap();
+}
+
+/// Each hook of `fns` changes the tree or a name of it behind the two locks of `run`.
+fn moved() {
+    let (above, data) = root("holders-moved");
+    let [file, sub] = ["a", "sub"].map(|name| data.join(name));
+    let alias = above.join("alias");
+    symlink(".", &alias).unwrap();
+    let mut fns = [HostFns::system(); 6];
+    // A name comes and goes, and the directory's time of modification is set back.
+    fns[0].sole = |path| {
+        let dir = File::open(path.parent().unwrap())?;
+        let (came, was) = (path.with_file_name("came"), dir.metadata()?);
+        while stores::stamp(&dir.metadata()?) == stores::stamp(&was) {
+            fs::write(&came, "x").and_then(|()| fs::remove_file(&came))?;
+            dir.set_modified(was.modified()?)?;
+        }
         (HostFns::system().sole)(path)
+    };
+    // Another file, which a reader has open, takes the listed name.
+    fns[1].sole = |path| {
+        let next = path.with_file_name("next");
+        fs::write(&next, "x")?;
+        let _reader = File::open(&next)?;
+        fs::rename(&next, path)?;
+        (HostFns::system().sole)(path)
+    };
+    fns[2].leased = |lease| {
+        let path = fs::read_link(stores::path_of(lease))?;
+        let data = path.ancestors().find(|dir| dir.ends_with("data"));
+        lay(data.unwrap(), "8:1", "/sub");
+        Ok(true)
+    };
+    // The argument's own name leads to another directory.
+    fns[3].file_system = |root| {
+        let alias = fs::canonicalize(root).ok()?.with_file_name("alias");
+        fs::remove_file(&alias).ok()?;
+        symlink("data-old", alias).ok()?;
+        (HostFns::system().file_system)(root)
+    };
+    // The locked data directory stands below a directory whose lock is free.
+    fns[4].file_system = |root| {
+        let data = fs::canonicalize(root).ok()?;
+        let (above, old) = (data.parent()?, data.parent()?.with_extension("old"));
+        fs::rename(above, &old).ok()?;
+        fs::create_dir(above).ok()?;
+        fs::rename(old.join("data"), &data).ok()?;
+        (HostFns::system().file_system)(&data)
     };
     fns[5].file_system = |root| {
         fs::rename(root, root.with_file_name("moved")).ok()?;
         fs::create_dir(root).ok()?;
         (HostFns::system().file_system)(root)
     };
-    for (fns, (path, why)) in fns.iter().zip([
-        (&file, "it took no lease"),
-        (&file, "unsupported"),
-        (&file, "the open met another file than the listing"),
-        (&data, off),
-        (&data, "an entry changed under the word"),
-        (&data, "an entry changed under the word"),
+    let (own, changed) = (lay(&data, "8:1", "-old"), "an entry changed under the word");
+    for (fns, (root, path, why)) in fns.iter().zip([
+        (&data, &data, changed),
+        (&data, &file, OTHER),
+        (&data, &sub, MOUNT),
+        (&alias.join("data"), &data, changed),
+        (&data, &data, changed),
+        (&data, &data, changed),
     ]) {
-        assert_eq!(heard(&data, fns, Path::new("/proc")), unread(path, why));
+        let proc = [Path::new("/proc"), &own][usize::from(why == MOUNT)];
+        assert_eq!(heard(root, fns, proc), unread(path, why));
     }
+    fs::remove_dir_all(above.with_extension("old")).unwrap();
+    fs::remove_dir_all(above).unwrap();
+}
+
+/// `run` answers `unread` where the read of an open directory fails.
+fn listing() {
+    let (above, data) = root("holders-listing");
+    let proc = table(&above, &[]);
+    let step = |code: u32, jf: u8, k: u32| libc::sock_filter {
+        code: u16::try_from(code).unwrap(),
+        jt: 0,
+        jf,
+        k,
+    };
+    let refusal = libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EIO).unwrap();
+    let filter = [
+        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        step(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            1,
+            u32::try_from(libc::SYS_getdents64).unwrap(),
+        ),
+        step(libc::BPF_RET | libc::BPF_K, 0, refusal),
+        step(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let said = std::thread::scope(|scope| {
+        let filtered = || {
+            let program = libc::sock_fprog {
+                len: 4,
+                filter: filter.as_ptr().cast_mut(),
+            };
+            // SAFETY: `program` names four initialized steps, and both outlive the calls.
+            let installed = unsafe {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                    && libc::prctl(
+                        libc::PR_SET_SECCOMP,
+                        libc::SECCOMP_MODE_FILTER,
+                        &raw const program,
+                    ) == 0
+            };
+            assert!(installed, "the host installs a filter");
+            heard(&data, &HostFns::system(), &proc)
+        };
+        scope.spawn(filtered).join().unwrap()
+    });
+    assert_eq!(said, unread(&data, "Input/output error (os error 5)"));
     fs::remove_dir_all(above).unwrap();
 }
