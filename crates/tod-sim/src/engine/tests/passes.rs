@@ -1736,3 +1736,27 @@ fn a_timeout_that_a_pass_stores_beside_an_unread_answer_fails_the_run() {
         assert_eq!(report.premises.get("timeouts"), premises, "{row:?}");
     }
 }
+
+/// `timeout.unread` counts the timed-out wait's unread answer at each source, ahead of `park`, and ahead of another wait's.
+#[test]
+fn an_unread_answer_counts_at_each_source_ahead_of_its_wait_and_ahead_of_another_wait_s() {
+    for row @ (source, ahead) in [(1, false), (0, true)] {
+        let report = judged(move |stage| {
+            let push = |nth| {
+                let answer = arrival("a0").with_correlation_id(plan_waits::correlation(0, nth));
+                stage.ctx.world().push(source, answer);
+            };
+            if ahead {
+                push(0);
+            }
+            stage.park(0);
+            if !ahead {
+                push(0);
+            }
+            stage.tick(1);
+            push(1);
+            stage.pass(None, &[], |_| stage.wake(0));
+        });
+        ends(&report, &row, Some("timeout.unread"), &[]);
+    }
+}
