@@ -817,7 +817,7 @@ fn judge<'a>(
                 match held {
                     None => return Err(Stop::Refused(CommitError::Fenced(*task))),
                     Some(Ok(held)) => match held.record() {
-                        Record::Task(held) if held.fencing_token == *token => {}
+                        Record::Task(held) if token.passes(Some(held.fencing_token)) => {}
                         _ => return Err(Stop::Refused(CommitError::Fenced(*task))),
                     },
                     Some(Err(_)) => return Err(Stop::Fault(Fault::damage(Phase::Guard))),

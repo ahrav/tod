@@ -64,6 +64,11 @@ impl Case {
         self.unreplaced();
         let inner = self.dir.join(child);
         fs::remove_dir(&inner).expect("the case's one directory is empty and removed");
+        self.finish_vacant();
+    }
+
+    pub fn finish_vacant(self) {
+        self.unreplaced();
         fs::remove_dir(&self.dir).expect("the case's directory is empty and removed");
     }
 
