@@ -144,7 +144,8 @@ impl Alert {
         self.kind().text()
     }
 
-    /// The alert's note id: `NoteId::mint(onset, draw)`, `None` where an onset other than an event's passes 2^48 - 1 ms. The draw is
+    /// The alert's note id: `NoteId::mint(onset, draw)`, `None` where an onset other than an event's passes
+    /// 2^48 - 1 ms. The draw is
     /// the first 16 bytes, as a big-endian number, of the BLAKE3 digest of the version byte and then each field
     /// as its length in 8 little-endian bytes and its bytes: the kind's code; the subject's record kind code
     /// followed by its key bytes; and for a pause the expected store version, for a budget alert the observed

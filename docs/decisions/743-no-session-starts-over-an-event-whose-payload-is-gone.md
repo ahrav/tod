@@ -35,29 +35,32 @@ before, and each time with no session. "With no grant" in issue 743, item 3, hol
 
 **The readers.** `Kernel::unheld_of_task` lists those same events behind the task's operations, so `tod status`,
 `Kernel::unheld_alerts` and the health document follow. The line reads `reason=payload_missing event=<id>` ahead of `cancel=`.
-A noted event whose payload fails to read keeps its line, since nothing shows that the payload is back; each other failed read
-ends the answer as `Unavailable`. Two ways end a line: a repeat of the delivery with the same bytes, where the payload is
-absent (entry 407), and a cancel of the task. No cancel ends the line of a task that is done: it leaves when the payload is
-back.
+Beside one such line it lists each other needed event whose payload is missing, with `recorded=no`: that line comes at once,
+and the note at the task's next grant. The walk asks for noted ones alone. A noted event whose payload fails to read keeps its
+line, since nothing shows that the payload is back, and one with no note gets none; each other failed read ends the answer as
+`Unavailable`. Two ways end a line: a repeat of the delivery with the same bytes, where the payload is absent (entry 407), and
+a cancel of the task. No cancel ends the line of a task that is done: it leaves when the payload is back.
 
 **Limits.**
 
-- Each task with an unread payload ahead of a sound one costs its claim one idle pass and the loop's wait of up to 5 s.
-- Where a later commit of a look with over 64 missing notes fails, its losses have no line while an earlier one is missing.
-- A walk that comes round to an unread task has page bounds of its own, so its pass can read twice the pages of another.
-- A walk over a listing older than another worker's note gives that task one more grant, whose look ends it.
-- An event whose read failed beside a noted loss, and that is lost too, has no line while that loss is missing.
-- A payload that goes, or an event that comes, between the look's wake context and the step costs that one session. Where an
-  earlier step of that run set the count to 0, the task also takes one more grant, whose look ends it.
+- Behind each task with an unread payload a sound one waits a pass, up to 5 s: this does not keep "a sound task pays nothing".
+- Three losses have no note until the task's next grant, which touches invariant 11, an entry for each error: one of a later
+  commit that fails, in a look with over 64 missing notes; one whose own read failed beside a noted loss; and one that goes
+  behind the look, beside a noted one, and that no refused step lists. Each has its line while a noted one is missing. From
+  that one's return to the grant it has none, and this does not keep "one alert names it".
+- A walk that comes round to an unread task has page bounds of its own, up to twice the reads of a pass: no promise is broken.
+- A walk over a listing older than another worker's note gives that task one more grant, whose look ends it. A payload that
+  goes, or an event that comes, between the look's wake context and the step costs that one session, a limit of the issue's
+  own, and one such grant more where an earlier step of that run set the count to 0. Neither grant keeps "with no grant".
 - Bytes of another hash count as missing, by entry 384, but the file adapter answers a port error for them, a failed read.
-  Over an unnoted payload that fails to read a task starts no session and is granted up to the restart bound. Issue 766 is
-  on it.
-- The read of the unheld alerts keeps its page, the first 64 pending events of a source. A page of pending events whose tasks
-  are passed by can end its source's read in a seeking pass; the next pass reads on.
+  Unnoted, they end each start, up to the restart bound. This does not keep "one alert names it", and issue 766 is on it.
+- The read of the unheld alerts keeps its page, the first 64 pending events of a source, a limit of the issue's own. A page of
+  pending events whose tasks are passed by can end its source's read in a seeking pass: a sound event behind it waits a pass.
 - The look loads a row for each listed event and a payload for each needed one. A walk makes a paged scan for each task that
   it asks, and loads a note for each needed event and a payload for each noted one. Behind a noted loss it scans the task's
   operations and loads the spend row, a checkpoint for each hold of a call and, for its own, what the sweep loads. The
-  counts of entries 473, 500 and 528 grow by these. The simulation's `PER_WAKE` and `PER_GRANT`, credits and no exact costs,
+  counts of entries 473, 500 and 528 grow by these. A listing reads the payload of each needed event of a task with a noted
+  loss, twice a `tod status` and once each period of the health document. The simulation's credits `PER_WAKE` and `PER_GRANT`
   stay: over its seeds 0 to 39,999 no run of its worker cases fails.
 
 **The sentences this ends.** Each keeps its bytes where it stands.
@@ -77,7 +80,10 @@ back.
   ends runs it with no `begin_run`.
 - 660: "An alert leaves the list where its operation is settled or its task is cancelled, with no wait for the event's
   retiring." An event's leaves it with the payload's return too, and the document's word can then end with no cancel.
-- 660: "A failed read ends the status as a failed walk does." A noted event's payload is the one exception.
+- 660: "A failed read ends the status as a failed walk does." A needed event's payload is the one exception.
+- 660: "`Kernel::unheld_alerts` answers the standing alerts of this kind, each as recorded." "An unheld alert is listed only
+  where its note stands, so it reads as recorded, and an operation whose alert has no id is not listed." An event's can be
+  listed with no note.
 - 660: "For an unheld alert, field 3 is the operation id's 32 bytes." "Now: for an unheld alert the caller passes the
   operation's scope and compartment." Both stand for an operation; an event gives its id's 16 bytes, and its own two.
 - 660: "Now: `unheld` stands for `OperationUnheld`, its subject is the task id's 32 lowercase hexadecimal digits, and its line
