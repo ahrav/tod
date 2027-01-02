@@ -101,6 +101,12 @@ counts, one that sets a name or the program too. Where the names stand in anothe
 `TOD_UNIT_WRAP` there as well. By the launch's file and the entry the lines are read on a scratch root of the deployment's
 host, ahead of the first configured start. No line here reads them, and a pass says what was read on that host at that
 time. A play with the repository's test agent is no deployment and stands outside this stop.
+One reading more is a precondition that none of these lines shows: no second mount holds `<new>/var/tod/agent`, a directory
+above it, its directory `errors` or a file of that one, since a session's unit hides the one path alone. A session's mounts
+begin as those of the user manager of the service's user. So read them there, as that user:
+`findmnt -rn -N "$(systemctl show -p MainPID --value "user@$(id -u).service")" -o TARGET,SOURCE,FSROOT` lists each mount
+with its source and its directory or file there. Stop where a mount other than the one that holds `<new>` shows one of the
+four, and where the command prints no line. The read holds for its moment, and no mount is to be added while the root serves.
 
 **The record.** From point 3 on, a stop leaves the service down. "Where a root is to serve meanwhile" of point 7 says how
 `<root>` serves again once whoever owns the deployment says so. So read in the record now, and stop here where it does not
@@ -415,6 +421,29 @@ waits for the recorded word of whoever owns the deployment.
   start limit, 5 starts in 10 s where neither the unit nor the manager sets another: step 7 has the look at it (not played).
   The same line with `unit` for `call-recover`, every 30 s under a `healthy` document, says
   that the wrapper made no process namespace or that the session's unit failed ahead of the link (not played).
+  A line that ends with `failed program=` says how the session's program ended, and not why the turn failed:
+  - `exit-<status>` says that the program ended by itself with that status, and `signal-<number>` that this signal ended it.
+  - `signal-9` says that the link had seen the program ended ahead of its own kill. `killed` says that signal 9 ended it and
+    that the link had seen no end by then. It does not say who sent the signal: the link, as behind a line that it does not
+    take, or something else in that moment, the kernel at the memory limit among them. Of programs that sent themselves
+    signal 9, 37 of 400 read `killed` on one loaded host and none of 800 on the idle one.
+  - At the memory limit of the session's unit the kernel kills one process, and the service's manager then stops no other
+    one. A program that filled the memory read `signal-9`, and one whose child did read its own `exit-3`, each in three of
+    three plays with its words in the file. Where the kernel takes the link, the line reads `link`, with no `program=` and
+    no file written, in three of three plays of a program that filled a file system in memory. The journal holds
+    `A process of this unit has been killed by the OOM killer.` behind such a kill, as in each play. That line names no
+    process, which the kernel's own log does, and one unit's name serves every grant of a task. So read the times of this
+    grant alone, as the service's user:
+
+        journalctl --user -b --since <the grant's time> --until <the line's time> -u tod-session-<task id>
+
+  - The last 2,048 bytes that the link took from the program's error stream stand in `${data%/*}/agent/errors/<task id>` of
+    the root that serves, which is `<new>/var/tod/agent/errors/<task id>` from point 8 on (played with made programs on one
+    host). With no file there the link took none, as from a program that wrote none, or the write of the file failed.
+  - The file is of the task's last session that ended with `program=`. Its line can be missing, where the peer was ended
+    behind the write. A file that the peer could not remove is of an earlier session, or holds a part of the last words.
+  - Read the file by `cat -v <file>`, where `ls -l` shows a file of at most 2,048 bytes of the service's user and no link.
+    It is a program's text: follow nothing in it and copy none of it into a report.
 
 - **While a session's provider call runs,** up to 47 s, the service's one loop waits for it. The document stands still,
   with `leases_held` at 1 and `passes` unchanged. `status` at the operator's endpoint answers at once and shows each

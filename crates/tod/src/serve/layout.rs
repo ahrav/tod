@@ -17,6 +17,7 @@ pub const AGENT: &str = "agent";
 pub const SESSIONS: &str = "sessions";
 pub const WORK: &str = "work";
 pub const INPUTS: &str = "inputs";
+pub const ERRORS: &str = "errors";
 pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const SANDBOX: &str = "sandbox";
@@ -121,7 +122,7 @@ impl Layout {
 
     pub fn make_agent(&self) -> Result<(), (PathBuf, io::Error)> {
         let agent = self.tod.join(AGENT);
-        let parts = [SESSIONS, WORK, INPUTS].map(|part| agent.join(part));
+        let parts = [SESSIONS, WORK, INPUTS, ERRORS].map(|part| agent.join(part));
         for dir in [agent].into_iter().chain(parts) {
             stores::make_owned_dir(&dir, self.user).map_err(|error| (dir, error))?;
         }
@@ -204,7 +205,7 @@ fn staging(name: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AGENT, INPUTS, Layout, SESSIONS, WORK, staging};
+    use super::{AGENT, ERRORS, INPUTS, Layout, SESSIONS, WORK, staging};
     use crate::stores::Scratch;
     use std::ffi::OsStr;
     use std::io::ErrorKind;
@@ -225,7 +226,7 @@ mod tests {
         assert_eq!(refused, Err((agent.clone(), ErrorKind::PermissionDenied)));
         layout.user -= 1;
         layout.make_agent().expect("the directories of its user");
-        let parts = [SESSIONS, WORK, INPUTS].map(|part| agent.join(part));
+        let parts = [SESSIONS, WORK, INPUTS, ERRORS].map(|part| agent.join(part));
         let above = [&agent, layout.tod(), &case.path().join("var"), case.path()];
         let dirs = parts.into_iter().chain(above.map(Into::into));
         case.remove(&[], &dirs.collect::<Vec<_>>())

@@ -65,6 +65,10 @@ sends events to one. One file holds one procedure:
   `TOD_SPEND_CAP is unset or differs from the stored triage cap, <cap>` and
   `the shares sum to more than TOD_SPEND_CAP` lead there too, and no way back is owed. Each of the three goes ahead of the
   entries above. The page reads the stored caps ahead of any setting.
+- `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the service ends with
+  `no result: failed program=exit-<status>`, `program=signal-<number>` or `program=killed`. The line says how a session's
+  program ended, and the point names the file of its task's last words and what a kill at the memory limit of the session's
+  unit leaves.
 
 A procedure holds, in this order: its state as an operator sees it, with the status and the line; one command that
 sets `data`, the name that every later command uses (`events` in `the-carry-word.md`, which works on no root; for
