@@ -933,10 +933,12 @@ id together, in this order:
   stores (`entry`, `crates/tod/src/serve.rs`). The minute is a choice of these lines and no measured bound, and a second
   `healthy` shows no sound store: `tod check`, on a root as laid (step 6), and check 1 of step 5 alone look for a damaged
   page. Behind a kill or a stop that left a log at 448 MiB ("A held log" below) the service first copies that log whole. The
-  health document, the answer of `GET /v1/health` and not `health.json`, reads `"passes":0` until the copy ends (72 s in one
-  outside run, no bound), and from 90 s on `degraded` with `pass_standing`, which is no fault there (read in the code). Each post is
-  answered 202 and waits in the spool. Read the document by what the deployment's record names,
-  and wait for a `passes` above 0. Where nothing reads it, no line tells that end: report it as unread. End the process neither
+  health document, the answer of `GET /v1/health` and not `health.json`, keeps its `passes` until the copy ends (72 s in one
+  outside run, no bound). Once its post is more than 90 s old, a document that read `healthy`, `task_undecoded` or `operations_unheld`
+  reads `degraded` with `pass_standing`, which is no fault there, and one that read another word, such as `store_clock_ahead`, keeps it
+  (read in the code). Each post is answered 202 and waits in the spool. Read the document by what the deployment's record names,
+  and wait for a `passes` above the one that it read at the first new delivery, at the same `pid`: the passes ahead of that delivery
+  count too, so a `passes` above 0 is no sign of the end. Where nothing reads it, no line tells that end: report it as unread. End the process neither
   by TERM, which waits for that copy too, nor by a kill, behind which the next start begins it anew.
 - **`unhealthy`:** the start was refused, or, with the reason `gate` while the process of its `pid` runs, the service runs
   with no trust anchor (`serve::entry`, `crates/tod/src/serve.rs`): stop at `gate`, with the unit left as it runs.
@@ -945,7 +947,10 @@ id together, in this order:
 
     journalctl -r -o cat --since "${from:?}" -u <unit>
 
-`from` includes the whole second. An earlier invocation can have printed a refusal in the same second, even with no clock
+`from` includes the whole second. Where the host's clock can have stepped back behind the start, as at a document that reads
+`store_clock_ahead`, an entry of this start can carry a time ahead of `from`, and the filter hides it. Read the invocation with no
+time then, by `journalctl -r -o cat _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value <unit>)"`, and take an empty
+answer of the command above for no evidence (not played). An earlier invocation can have printed a refusal in the same second, even with no clock
 change. Identify the invocation before acting on a line: read the manager's start boundary and the emitting process's pid
 with `-o short-iso` in place of `-o cat`, as in step 2. Count only lines attributable to the requested start or a retry
 that its restart policy launched. If you cannot attribute a line that would change the decision, stop. Among those lines
@@ -1016,7 +1021,9 @@ the engine open there and can hold the pass. Ahead of ending it read `MainPID` o
 same id end the outside one, where it is no `tod serve`, by *End* of `README.md`, beside the running service too. At another one the service
 is gone: take step 1, end the outside one by *End*, and take this step again. One at `<id>.db` alone, such as `cp` or `rsync`,
 reads bytes and holds none. Good end: the read names no outside one at `<id>.db-shm`, and the next line of that compartment
-holds `the service no longer reports a held pass`, which comes with its next commit. Behind such an end, and where it names none there from the start,
+holds `the service no longer reports a held pass`. That line tells that the document covers the compartment no more, and neither a commit
+nor a reader's end nor a take-in: it comes at the compartment's next commit, or with none where each `unread` reads 0. Where an `unread`
+stays null, the word can stand behind the reader's end. Behind such an end, and where the read names none there from the start,
 look for that line a minute on, and stop where it is absent. Read no store's file of a running root yourself.
 The document shows `log_pass_held` about 5 s behind the cut with one fed source, and up to 5 s later for each further one: on a
 root with many projects read its `host_ms` against the clock first (`README.md`). From about a minute into the hold `tod status`
@@ -1098,14 +1105,14 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   does. In seven rows, five on the second built form and two on `7ca134c7b9d6` itself, the document stood up to 331 s old
   while it read `healthy`, and its `state` first read `stale` 85 to 390 s behind the start of the hold. Every post was
   answered 202 through a hold of 600 s and handled behind its end. From the build that holds decision file 784 on, as read in the
-  code, such a document reads `degraded` with `pass_standing` once it is over 90 s old. From the build that holds
+  code, such a document reads `degraded` with `pass_standing` once its post is over 90 s old. From the build that holds
   `docs/decisions/670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md` on, as read in the code and in none
   of these rows, a hold of the log of a compartment of the blob store at its bound, 256 MiB, or 448 MiB where the first use
   left a long log and its rounds have not caught up yet, shows in the document, whose
   `status` reads `degraded` with the `reason` `log_pass_held` while a listed source or project has a delivery unread or, from
-  the build that holds decision file 784 on, an `unread` that did not read, and
-  in a line of standard error that opens with `tod serve: blobs: compartment ` and names the compartment, and both can
-  come again behind the end of the hold until that compartment's next commit (`HealthFile::listing`,
+  the build that holds decision file 784 on, an `unread` that did not read, or `source_refuses_posts` in its place behind a refused post,
+  and in a line of standard error that opens with `tod serve: blobs: compartment ` and names the compartment, and both can
+  come again behind the end of the hold until that compartment's next commit or a read of 0 in each `unread` (`HealthFile::listing`,
   `crates/tod/src/serve/health.rs`; `turned`, `crates/tod/src/serve/run.rs`). By later outside runs, each on one host, at commits not recorded here: the first such
   document came 5.0 to 5.2 s behind the cut with one path fed and 10.0 to 10.1 s with two, in six lives, and 5.5, 15.5 or
   40.5 s with eight. Behind a reader's end at 448 MiB one sync took 11.6 s, posts waited up to 0.4 s, and an end of the service
