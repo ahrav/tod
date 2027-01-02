@@ -312,31 +312,33 @@ fn the_labels_and_the_later_inputs_follow_the_new_order_in_each_scope() {
 
 #[test]
 fn a_build_and_a_directory_move_and_every_other_text_stays() {
-    let print = |build: &str, ahead: &str| {
+    let print = |[one, two]: [&str; 2], ahead: &str| {
         let (own, digits) = ("crates/a/crates/b.rs /srv/mycrates/c.rs", "7".repeat(64));
         format!(
-            "case a at seed 7\nfailure: I2.a: {build} at \"{ahead}crates/tod-sim/crates/a.rs:10:5\"\n  \
-             settle_under({ahead}crates/b.rs) {own} _{BUILD} 4294967298 alpha {digits} ({build})\n\
-             words: {build}-dirty\n"
+            "case a at seed 7\nfailure: I2.a: {one} at \"{ahead}crates/tod-sim/crates/a.rs:10:5\"\n  \
+             settle_under({ahead}crates/b.rs) {own} _{BUILD} 4294967298 alpha {digits} ({two})\n\
+             words: {one}-dirty\n"
         )
     };
     let case = |id: &str, event: &str| file(id, "distinct", ["", id], &[event.as_bytes()]);
-    let old = [7, 8].map(|seed| event("a", BUILD, seed, &print(BUILD, "/home/a-1/tod/")));
+    let (other, place) = (BUILD.replace('7', "8"), format!("/home/a-1/{BUILD}/tod/"));
+    let old = [BUILD, &other].map(|build| event("a", build, 7, &print([BUILD, &other], &place)));
     let files = [case("a", &old[0]), case("b", &old[1])].into();
-    for (seed, (.., new)) in zip([7, 8], varied(&files, &[Names], 3).expect("a result").pairs) {
-        let (own, build, given) = (value(&new.2[0]), new.build(), new.print());
-        let path = given
-            .split('"')
-            .nth(1)
-            .and_then(|path| path.split_once("crates/"));
-        let ahead = path.expect("a path").0;
-        assert!(build != BUILD && build.len() == 40 && ahead != "/home/a-1/tod/");
+    let pairs = varied(&files, &[Names], 3).expect("a result").pairs;
+    let [one, two] = [0, 1].map(|at| pairs[at].2.build());
+    let given = pairs[0].2.print();
+    let ahead = given.split('"').nth(1).expect("a path");
+    let ahead = ahead.split_once("crates/").expect("a directory").0;
+    assert!(ahead.len() == place.len() && ahead != place && !ahead.contains(BUILD) && one != two);
+    for (build, (.., new)) in zip([&one, &two], &pairs) {
+        assert!(build.len() == 40 && ![BUILD, &other].contains(&&**build));
         assert!(
             build
                 .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                .all(|byte| b"0123456789abcdef".contains(&byte))
         );
-        let whole = event(text(&own["id"]), &build, seed, &print(&build, ahead));
+        let sent = value(&new.2[0])["id"].take();
+        let whole = event(text(&sent), build, 7, &print([&one, &two], ahead));
         assert_eq!(String::from_utf8_lossy(&new.2[0]), whole);
     }
     for (build, ahead) in [
@@ -344,24 +346,27 @@ fn a_build_and_a_directory_move_and_every_other_text_stays() {
         ("t0r0", "/a/"),
         (BUILD, "my dir/tod/"),
     ] {
-        let files = [case("a", &event("a", build, 7, &print(build, ahead)))].into();
-        assert!(vary(&files, &[Names], 3).is_err(), "{build} {ahead}");
+        let event = event("a", build, 7, &print([build; 2], ahead));
+        let refused = vary(&[case("a", &event)].into(), &[Names], 3);
+        assert!(refused.is_err(), "{build} {ahead}");
     }
 }
 
 #[test]
 fn a_body_that_is_no_bundle_types_as_it_did() {
-    let whole = event("a", BUILD, 7, PRINT);
-    let bare = format!(r#"{{"artifacts":[],"build":"{BUILD}","invariant":"i","seed":"07"}}"#);
-    let bare = whole.replace(
-        &whole[whole.find(r#"{"artifacts"#).expect("a body")..],
-        &(bare + "}"),
+    let bare = format!(
+        r#"{{"v":1,"feed":"dst","id":"a","body":{{"artifacts":[],"build":"{BUILD}","invariant":"i","seed":"07"}}}}"#
     );
     let with = |from: &str, to: &str| bare.replacen(from, to, 1).into_bytes();
+    let (longest, longer) = ("i".repeat(256), "i".repeat(257));
     for (bytes, bundle, moves) in [
         (with("", ""), true, true),
         (with(r#""feed""#, r#""n":1, "n":1e400,"feed""#), true, true),
+        (with(r#""i""#, &json!(longest).to_string()), true, true),
+        (with(r#""i""#, &json!(longer).to_string()), false, true),
         (with(r#","invariant":"i""#, ""), false, true),
+        (with(r#""07""#, "7.0"), false, true),
+        (with("[]", r#"[""]"#), false, true),
         (with("dst", "issue"), false, true),
         (with(&bare[29..], r#""body":null}"#), false, true),
         (with(r#""seed":"#, r#""seed":7,"seed":"#), false, false),
@@ -371,28 +376,19 @@ fn a_body_that_is_no_bundle_types_as_it_did() {
         (Vec::new(), false, false),
     ] {
         let files = [file("a", "quiet", ["", ""], &[&bytes])].into();
-        let new = varied(&files, &[Names, Detail], 5)
-            .expect("a result")
-            .pairs
-            .remove(0)
-            .2;
-        let typed = |bytes: &[u8]| match decode(bytes) {
-            Typed::Bundle {
-                seed,
-                invariant,
-                artifacts,
-                ..
-            } => Ok((seed, invariant, artifacts)),
-            other => Err(other == Typed::Empty),
-        };
-        let (new, shown) = (&new.2[0], String::from_utf8_lossy(&bytes));
-        assert_eq!(
-            (typed(new), *new != bytes),
-            (typed(&bytes), moves),
+        let result = varied(&files, &[Names, Detail], 5).expect("a result");
+        let (_, held, new) = &result.pairs[0];
+        let (sent, shown) = (&new.2[0], String::from_utf8_lossy(&bytes));
+        let typed = decode(sent);
+        let renamed = typed != decode(&bytes);
+        assert_eq!([renamed, *sent != bytes], [bundle, moves], "{shown}");
+        assert_eq!(held.build() != new.build(), bundle, "{shown}");
+        let back = String::from_utf8_lossy(sent).replace(&new.build(), &held.build());
+        assert!(
+            !bundle || decode(back.as_bytes()) == decode(&bytes),
             "{shown}"
         );
-        assert_eq!(typed(new).is_ok(), bundle, "{shown}");
-        assert!(bundle || !moves || new.ends_with(&bytes[34..]), "{shown}");
+        assert!(bundle || !moves || sent.ends_with(&bytes[34..]), "{shown}");
     }
 }
 
@@ -471,6 +467,11 @@ fn the_word_prints_nothing_and_writes_the_cause_of_a_refusal_into_its_root() {
         (Some(2), None),
         "a root that stands"
     );
+    let bare = Command::new(env!("CARGO_BIN_EXE_tod-sim"))
+        .arg("vary")
+        .output();
+    let bare = bare.expect("the word runs");
+    assert!(bare.status.code() == Some(2) && [bare.stdout, bare.stderr].concat().is_empty());
     let edited = |edit: fn(&mut Value)| {
         let mut file = value(&first.1);
         edit(&mut file);

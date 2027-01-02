@@ -156,11 +156,7 @@ impl Event {
 
     /// Whether `old` comes out where each value that `axes` may change is put back into `self`.
     fn kept(&self, old: &Self, back: &Names, axes: &[Axis]) -> bool {
-        let most = if axes.contains(&Axis::Detail) {
-            MOST_LINES
-        } else {
-            0
-        };
+        let most = MOST_LINES * usize::from(axes.contains(&Axis::Detail));
         let mut bytes = self.bytes.clone();
         for ((path, at), (_, from)) in zip(&self.members, &old.members).rev() {
             let held = &old.bytes[from.clone()];
@@ -423,7 +419,6 @@ pub fn vary(files: &Files, axes: &[Axis], seed: u64) -> Result<Files, String> {
     let (mut map, mut waits) = (Map::new(), Vec::new());
     let changed = axes.iter().map(|axis| (axis.word(), Vec::new()));
     let mut changed: BTreeMap<_, Vec<_>> = changed.collect();
-
     for (at, ((new, label), held)) in zip(read(&new)?, &order).enumerate() {
         let about = |held: &Held| (held.scope(), held.keeper.clone(), held.case.split());
         let kept = about(&new) == about(held) && new.case.label() == label;
@@ -449,8 +444,9 @@ pub fn vary(files: &Files, axes: &[Axis], seed: u64) -> Result<Files, String> {
     }
     let counts = changed.iter().map(|(axis, cases)| (*axis, cases.len()));
     let counts: BTreeMap<_, _> = counts.collect();
-    if counts.get("order") == Some(&0) || counts.get("pauses") == Some(&0) {
-        return Err("`order` or `pauses` changed no case".to_owned());
+    let still = counts.get("order") == Some(&0) || counts.get("pauses") == Some(&0);
+    if still || map.len() != old.len() {
+        return Err("`order` or `pauses` changed no case, or a case is lost".to_owned());
     }
     let kept = json!({"pairs": map.len(), "kept": KEPT, "counts": counts, "changed": changed});
     let mut laid = Files::new();
@@ -502,7 +498,7 @@ pub fn command(args: &[String]) -> u8 {
     let root = Path::new(root);
     let ran = catch_unwind(|| {
         let (axes, seed) = choice(flags).ok_or("the axes or the seed do not parse")?;
-        let files = files(Path::new(directory)).map_err(|error| error.to_string())?;
+        let files = files(Path::new(directory)).map_err(|error| format!("{directory}: {error}"))?;
         let varied = vary(&files, &axes, seed)?;
         let mut laid = fs::create_dir(root.join("cases"));
         for (name, text) in varied {

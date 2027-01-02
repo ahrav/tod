@@ -22,7 +22,8 @@ event's bytes and put back at their places, so every other byte stays, white spa
 **Where the results stand.** The new root has mode 0700. `cases` holds the labels, `order.json` the pauses, `map.json` the
 old ids, and `kept.json` the changed cases of each axis or the cause of a refusal. All four are the keeper's. Both streams
 stay empty and the status is 0 or 2, since a count or a cause on a stream would tell of a held-back set. Two refusals
-leave no root: a line with no two paths or with an argument that is no Unicode text, and a root that could not be made.
+leave no root: a line with no two paths, where a text that opens with `-` is none, or with an argument that is no Unicode
+text; and a root that could not be made.
 
 **The proof.** Ahead of its first file the word reads its result by the reader of the old directory. It then puts each
 changed value back into each new event and compares the bytes with the old event's.
@@ -35,7 +36,8 @@ changed value back into each new event and compares the bytes with the old event
 - The source and the binary that a case names stand elsewhere, under the hash of the binary, and keep the old build's name
   where they hold one. So does an artifact's locator. It touches none: the ticket moves two places of a build alone.
 - The events go one behind the other, and a burst is no part of this. It touches none.
-- A shortened build in a print stays. It touches none: the ticket moves a build where it stands as a whole word.
+- A shortened build in a print stays, and so does a host's path that does not lead to `crates/`. It touches none: the
+  ticket moves a build that stands as a whole word, and the directory ahead of `crates/`.
 - `names` refuses a directory with a build that can be a number or a name of a print: one of fewer than 7 bytes, or one
   with no digit or no letter. It also refuses one where the text ahead of `crates/` does not open with `/`, such as the end
   of a directory with a space in its name. Both refusals keep the promise "Nothing else changes" and "every number".
