@@ -132,6 +132,13 @@ mod records {
     fn nine_records_keep_the_plain_form() {
         let sources = core_sources();
         let source = include_str!("../src/records/day_one.rs");
+        let day_one = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/records/day_one.rs");
+        assert!(
+            sources
+                .iter()
+                .any(|(path, text)| *path == day_one && text == source),
+            "the walk reads the embedded text at {day_one:?}"
+        );
         let common = "scope: ScopeId; compartment: CompartmentId; created_at: Timestamp; schema_version: SchemaVersion";
         for (name, own) in DAY_ONE_FIELDS {
             let declaration = format!("pub struct {name}");
