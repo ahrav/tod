@@ -345,9 +345,16 @@ fn open(
     if records.layout_pending() {
         steps.fold(data)?;
     }
-    let scope = registered_in(data, steps.handles(), &BTreeSet::new(), Some(health))?.scope();
-    capped(layout, records)?;
-    let compared = |_| projects::compared(records, &args.projects).err();
+    let (own, parted, read) = registered_in(data, steps.handles(), &BTreeSet::new(), Some(health))?;
+    let scope = own.scope();
+    if parted {
+        let whole = projects::divided(records, layout.triage_cap);
+        whole.map_err(|found| at_records(data, found))?;
+    } else {
+        capped(layout, records)?;
+    }
+    let unread = read.err().map(|_| projects::UNREAD.to_owned());
+    let compared = |_| unread.or_else(|| projects::compared(records, &args.projects).err());
     let differs = args.agent.as_ref().and_then(compared);
     if differs.is_some() {
         let destination = steps.sink(data, |_| Ok(()))?;
@@ -361,7 +368,7 @@ fn open(
 }
 
 #[cfg(feature = "listener-https")]
-fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
+pub(super) fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
     let (data, triage) = (layout.data(), Source::Triage.id());
     let row = records.get(&Key::SourceCursor(triage.clone()));
     let row = row.map_err(refused_at(Reason::Stores, data, stores::RECORDS))?;
@@ -399,7 +406,7 @@ pub fn judged_where(
     let fns = super::host::HostFns::system();
     let open_stores = crate::stores::open_held_as_found_on;
     let steps = super::setup::first_steps(&data, uid, &clock, lease, fns, open_stores)?;
-    registered_in(&data, steps.handles(), &Publish::new(), None)?;
+    registered_in(&data, steps.handles(), &Publish::new(), None)?.2?;
     let destination = steps.sink(&data, |_| Ok(()))?;
     if writes(steps.handles()) {
         steps.write(&data)?;
@@ -409,6 +416,7 @@ pub fn judged_where(
 
 type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;
 type Registered = Result<CompartmentId, super::health::Reason>;
+type Scanned = Result<(), super::health::Refusal>;
 
 pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
     let data = Path::new(super::layout::DATA);
@@ -417,15 +425,19 @@ pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
         blobs: &opened.blobs,
         spool: &opened.spool,
     };
-    registered_in(data, handles, publish, None).map_err(|refusal| refusal.reason())
+    let own = registered_in(data, handles, publish, None);
+    let own = own.and_then(|(own, _, read)| read.map(|()| own));
+    own.map_err(|refusal| refusal.reason())
 }
 
+/// `registered_in` returns the compartment of the scope of `intake`, `true` beside it where the store holds a project, and
+/// the refusal of a scan of the scopes that failed.
 fn registered_in(
     data: &Path,
     opened: Handles<'_>,
     publish: &Publish,
     mut health: Option<&mut super::health::HealthFile>,
-) -> Result<CompartmentId, super::health::Refusal> {
+) -> Result<(CompartmentId, bool, Scanned), super::health::Refusal> {
     let refused = |found| Err(at_records(data, found));
     let listed = projects::listed(opened.records).unwrap_or_default();
     let paired = listed.others == projects::landed();
@@ -444,7 +456,10 @@ fn registered_in(
     } else if listed.others.len() != 1 || !listed.stored.is_empty() {
         return refused("the store holds another count of source cursors than one");
     }
-    placed(data, opened, &Source::Held.id(), publish, paired, health)
+    let own = placed(data, opened, &Source::Held.id(), publish, paired, health)?;
+    let unread = || at_records(data, projects::UNREAD);
+    let scanned = listed.scanned.then_some(()).ok_or_else(unread);
+    Ok((own, !listed.stored.is_empty(), scanned))
 }
 
 fn placed(

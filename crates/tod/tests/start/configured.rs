@@ -10,7 +10,7 @@ use tod::serve::agent::{self, Names, OnLaunch};
 use tod::serve::peer::FixedPeer;
 use tod::serve::run::Woke;
 use tod::serve::wire::{self, Wired};
-use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::ports::runner::{PeerMove, ScriptedPeer};
 use tod_core::records::{
     CancelRule, CorrelationId, EventId, Key, Scope, SourceCursor, SourceId, Timestamp, Trigger,
@@ -23,7 +23,7 @@ use crate::peer::{self, GRACE, Part};
 use crate::support::{self, Case, Keys, START, StandIn, StoreClock};
 
 pub const MODEL: &str = "case.model-1";
-pub const CAP: u64 = 9_000_000_000;
+pub const CAP: u64 = 10_000_000_000;
 pub const PRICE_IN: u64 = 3;
 pub const PRICE_OUT: u64 = 7;
 pub const BODY: &str = r#"{"anthropic_version":"bedrock-2023-05-31","max_tokens":2000,"messages":[{"role":"user","content":"hi"}]}"#;
@@ -283,4 +283,21 @@ pub fn registered(records: &dyn RecordStore, source: &str) -> (SourceCursor, Sco
         panic!("a scope");
     };
     (cursor, scope)
+}
+
+pub fn caps_alone(before: &[Versioned], after: &[Versioned]) {
+    for row in before.iter().filter(|row| !after.contains(row)) {
+        let Record::Scope(was) = row.record() else {
+            continue;
+        };
+        let mut moved = after.iter();
+        let moved = moved.find(|own| own.record().key() == row.record().key());
+        let moved = moved.unwrap_or_else(|| panic!("no scope behind {was:?}"));
+        assert_eq!(moved.version(), row.version() + 1, "one put of {was:?}");
+        let Record::Scope(mut own) = moved.record().clone() else {
+            panic!("no scope behind {was:?}");
+        };
+        own.budget = was.budget;
+        assert_eq!(own, *was, "the scope with its cap alone changed");
+    }
 }

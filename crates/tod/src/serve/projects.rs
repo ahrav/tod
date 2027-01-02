@@ -4,19 +4,19 @@ use std::ffi::OsStr;
 use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{
-    CommitError, Expect, IndexEntry, Record, RecordStore, Transaction, Versioned,
+    CommitError, Expect, IndexEntry, Record, RecordKind, RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
     Alias, AliasSet, Budget, ContentHash, Cost, DeliveryKey, Key, Scope, ScopeId, ScopeName,
-    SourceCursor, SourceId, Timestamp,
+    SourceCursor, SourceId, Spend, Timestamp,
 };
 
-use super::setup::{STALE_AFTER_MS, read_root_of};
+use super::setup::{STALE_AFTER_MS, is_root};
 pub use crate::triage::projects::label;
 use crate::triage::projects::{CURSORS, alias, named, push_hex, worded};
 pub(super) use crate::triage::projects::{MOST, landed};
 
-const UNREAD: &str =
+pub(super) const UNREAD: &str =
     "the rows that TOD_PROJECTS is compared with did not read as a triage root and its projects";
 const UNTIMED: &str = "the store gave no time for the projects of TOD_PROJECTS";
 pub(super) const UNSOUND: &str =
@@ -84,15 +84,21 @@ impl Project {
 }
 
 pub(super) type Roster = Vec<(String, SourceId)>;
+type Judged<'a> = (Listed, Scope, Vec<&'a Project>, Roster);
 
 #[derive(Default)]
 pub(super) struct Listed {
     pub root: Option<Scope>,
-    /// `true` where the read of the root failed. `root` is then `None`.
-    pub root_unread: bool,
+    /// `false` also where `stray` is `true`.
     pub sound: bool,
+    /// `true` where a scope below the triage root stands behind no cursor in `stored`.
+    pub stray: bool,
+    /// `false` where the scan of the scopes failed.
+    pub scanned: bool,
     pub stored: Vec<(SourceCursor, Scope)>,
     pub others: Vec<SourceId>,
+    /// Each row of the triage root and of its projects that was read, at the version read or as absent.
+    pub read: Vec<(Key, Expect)>,
 }
 
 pub fn judged(value: Option<&OsStr>, cap: Cost) -> Result<Vec<Project>, String> {
@@ -158,44 +164,84 @@ pub(super) fn source(name: &str) -> SourceId {
     SourceId::new(&label(name)).expect("a label stands inside a source's bound")
 }
 
+/// `listed` reads each source cursor by one page and, on a root with a cursor of `triage`, each scope by one scan. Where the
+/// scan fails, it gets the scope of each cursor by its key.
 pub(super) fn listed(records: &dyn RecordStore) -> Option<Listed> {
     let page = records.records_with(&IndexEntry::Source, None, CURSORS);
     let landed = landed();
-    let triage = read_root_of(records, &landed[1]);
-    let root_unread = triage.is_err();
-    let triage = triage.ok().flatten().map(|(_, root)| root);
+    let (mut page, key) = (page.ok()?, Key::SourceCursor(landed[1].clone()));
+    let own = |row: &Versioned| row.record().key() == key;
+    if page.len() == CURSORS.get() && !page.iter().any(own) {
+        page.extend(records.get(&key).ok()?);
+    }
+    let triaged = page.iter().any(own);
+    let scan = triaged.then(|| records.scan(RecordKind::Scope));
+    let scanned = !matches!(scan, Some(Err(_)));
+    let mut rows = scan.and_then(Result::ok).unwrap_or_default();
+    let (mut cursors, mut read) = (Vec::new(), Vec::new());
+    for row in page {
+        read.push((row.record().key(), at(&row)));
+        let Record::SourceCursor(cursor) = row.into_record() else {
+            return None;
+        };
+        if !scanned {
+            rows.extend(records.get(&Key::Scope(cursor.scope)).ok().flatten());
+        }
+        cursors.push(cursor);
+    }
+    let scopes = rows.iter().filter_map(|row| match row.record() {
+        Record::Scope(scope) => Some((scope, at(row))),
+        _ => None,
+    });
+    let scopes: Vec<_> = scopes.collect();
+    let scope = |cursor: &SourceCursor| {
+        let own = scopes.iter().find(|(scope, _)| scope.id == cursor.scope);
+        own.map(|(scope, _)| Scope::clone(scope))
+    };
+    let triage = cursors.iter().find(|cursor| cursor.source == landed[1]);
+    let triage = triage.and_then(scope).filter(is_root);
     let child = |scope: &Scope| {
         triage
             .as_ref()
             .is_some_and(|root| scope.parent == Some(root.id))
     };
     let (mut stored, mut others) = (Vec::new(), Vec::new());
-    for row in page.ok()? {
-        let Record::SourceCursor(cursor) = row.into_record() else {
-            return None;
-        };
+    for cursor in cursors {
         if landed.contains(&cursor.source) {
             others.push(cursor.source);
             continue;
         }
-        let scope = records.get(&Key::Scope(cursor.scope)).ok().flatten();
-        match scope.map(Versioned::into_record) {
-            Some(Record::Scope(scope)) if child(&scope) => stored.push((cursor, scope)),
+        match scope(&cursor) {
+            Some(scope) if child(&scope) => stored.push((cursor, scope)),
             _ => others.push(cursor.source),
+        }
+    }
+    let mut stray = false;
+    for (scope, at) in scopes {
+        if child(scope) || triage.as_ref() == Some(scope) {
+            read.push((Key::Scope(scope.id), at));
+            stray |= child(scope) && stored.iter().all(|(_, own)| own.id != scope.id);
         }
     }
     let holds = |project| triage.as_ref().is_some_and(|root| sound(root, project));
     Some(Listed {
-        sound: stored.iter().all(holds),
+        sound: stored.iter().all(holds) && !stray,
+        stray,
+        scanned,
         root: triage,
-        root_unread,
         stored,
         others,
+        read,
     })
 }
 
+fn at(row: &Versioned) -> Expect {
+    Expect::Version(row.version())
+}
+
 fn sound(root: &Scope, (cursor, scope): &(SourceCursor, Scope)) -> bool {
-    scope.is_well_formed()
+    scope.id != ScopeId::STORE
+        && scope.is_well_formed()
         && scope.budget.cap().billionths() > 0
         && scope.compartment == root.compartment
         && cursor.compartment == root.compartment
@@ -221,7 +267,7 @@ fn pair(root: &Scope, project: &Project, id: ScopeId, now: Timestamp) -> (Source
 pub(super) fn admitted(records: &dyn RecordStore) -> Option<Listed> {
     let (listed, landed) = (listed(records)?, landed());
     let known = listed.others.iter().all(|other| landed.contains(other));
-    known.then_some(listed)
+    (known && listed.scanned).then_some(listed)
 }
 
 impl Listed {
@@ -236,8 +282,117 @@ impl Listed {
     }
 }
 
+fn part(scope: &Scope) -> u128 {
+    u128::from(scope.budget.cap().billionths())
+}
+
+/// `spend_of` reads the `Spend` of `scope` and puts its version or its absence into `read`.
+pub(super) fn spend_of(
+    records: &dyn RecordStore,
+    scope: &Scope,
+    read: &mut Vec<(Key, Expect)>,
+) -> Result<Option<Spend>, &'static str> {
+    let key = Key::Spend(scope.id);
+    let row = records.get(&key).map_err(|_| UNREAD)?;
+    read.push((key, row.as_ref().map_or(Expect::Absent, at)));
+    match row.map(Versioned::into_record) {
+        None => Ok(None),
+        Some(Record::Spend(row)) if row.compartment == scope.compartment => Ok(Some(row)),
+        Some(_) => Err(UNREAD),
+    }
+}
+
+fn used(row: Option<Spend>) -> u128 {
+    let sum = |row: Spend| row.sum().map_or(1 << 64, |sum| sum.billionths().into());
+    row.map_or(0, sum)
+}
+
+impl Listed {
+    /// The transaction puts each of `records` and checks every other row in `read`, each at the version read or as absent.
+    pub(super) fn guarded(&self, records: impl IntoIterator<Item = Record>) -> Transaction {
+        let mut judged = Transaction::new();
+        for record in records {
+            let key = record.key();
+            let row = self.read.iter().find(|(read, _)| *read == key);
+            judged = judged.put(record, row.map_or(Expect::Absent, |(_, at)| *at));
+        }
+        for (key, at) in &self.read {
+            if judged.puts().iter().all(|put| put.key() != *key) {
+                judged = judged.check(key.clone(), *at);
+            }
+        }
+        judged
+    }
+
+    /// `summed_to` returns `Ok(())` where the caps of `root` and of the stored projects sum to `whole`.
+    fn summed_to(
+        &mut self,
+        records: &dyn RecordStore,
+        root: &Scope,
+        whole: Option<Cost>,
+    ) -> Result<(), String> {
+        let shares: u128 = self.stored.iter().map(|(_, own)| part(own)).sum();
+        if whole.map(|cap| cap.billionths().into()) == Some(part(root) + shares) {
+            return Ok(());
+        }
+        let set = whole.map_or("unset".to_owned(), |cap| cap.billionths().to_string());
+        let least = (used(spend_of(records, root, &mut self.read)?) + shares).max(1);
+        let (sum, least) = (shown(part(root) + shares), shown(least));
+        Err(format!(
+            "TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, {sum}; it is {set}, and the least that fits is {least}"
+        ))
+    }
+
+    /// `fits` reads the `Spend` of each scope once, the root's first, and holds it to the scope's cap, and the root's to what
+    /// `gains`, the sum of the shares to gain, leaves of its cap. It returns the first failure. With no stored project and
+    /// nothing to gain it reads none.
+    fn fits(&mut self, records: &dyn RecordStore, root: &Scope, gains: u128) -> Result<(), String> {
+        let any = !self.stored.is_empty() || gains > 0;
+        let projects = self.stored.iter().map(|(_, own)| own);
+        for scope in any.then_some(root).into_iter().chain(projects) {
+            let used = used(spend_of(records, scope, &mut self.read)?);
+            let (own, part, spent) = (scope.id == root.id, part(scope), shown(used));
+            if own && gains > 0 && used + gains > part {
+                return Err(format!(
+                    "the shares of TOD_PROJECTS and the triage root's spend, {spent}, sum to more than its cap, {part}"
+                ));
+            }
+            if used > part {
+                let named = alias(scope).filter(|name| label(name) == scope.name.as_str());
+                let name = own.then_some("the triage root").or(named).ok_or(UNSOUND)?;
+                return Err(format!(
+                    "a root with projects serves no scope above its cap: {name} holds a spend with its reserved sum of {spent} over a cap of {part}"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn rooted(records: &dyn RecordStore) -> Result<(Listed, Scope), &'static str> {
+    let listed = admitted(records).ok_or(UNREAD)?;
+    let root = listed.root.clone().ok_or(UNREAD)?;
+    listed.sound.then_some((listed, root)).ok_or(UNSOUND)
+}
+
+/// `divided` returns `Ok(())` where the caps of the triage root and of its stored projects sum to `whole` and, on a root
+/// with a stored project, the `Spend` of each scope stands inside its cap.
+///
+/// # Errors
+///
+/// The refusal's text. The sum of the caps is compared ahead of each `Spend`, and the first failure is returned.
+pub(super) fn divided(records: &dyn RecordStore, whole: Option<Cost>) -> Result<(), String> {
+    let (mut listed, root) = rooted(records)?;
+    listed.summed_to(records, &root, whole)?;
+    listed.fits(records, &root, 0)
+}
+
+fn shown(figure: u128) -> String {
+    u64::try_from(figure).map_or("out of range".to_owned(), |figure| figure.to_string())
+}
+
 pub fn project_sources(records: &dyn RecordStore) -> Option<Vec<(String, SourceId)>> {
-    admitted(records)?.named()
+    admitted(records).filter(|listed| !listed.stray)?.named()
 }
 
 pub(super) fn roster(records: &dyn RecordStore) -> Result<Vec<(String, SourceId)>, &'static str> {
@@ -253,19 +408,18 @@ pub(super) fn roster(records: &dyn RecordStore) -> Result<Vec<(String, SourceId)
     Ok(stored)
 }
 
-pub(super) fn compared<'a>(
-    records: &dyn RecordStore,
+pub(super) fn compared(records: &dyn RecordStore, projects: &[Project]) -> Result<(), String> {
+    matched(&rooted(records)?.0, projects).map(drop)
+}
+
+fn matched<'a>(
+    listed: &Listed,
     projects: &'a [Project],
-) -> Result<(Scope, Vec<&'a Project>, Roster), String> {
+) -> Result<(Vec<&'a Project>, Roster), String> {
     let (mut passed_over, mut stored) = (Vec::new(), Roster::new());
-    let listed = admitted(records).ok_or(UNREAD)?;
-    let root = listed.root.ok_or(UNREAD)?;
-    if !listed.sound {
-        return Err(UNSOUND.to_owned());
-    }
     let mut lacking: Vec<_> = projects.iter().collect();
-    for (cursor, scope) in listed.stored {
-        let name = alias(&scope).ok_or(UNSOUND)?;
+    for (cursor, scope) in &listed.stored {
+        let name = alias(scope).ok_or(UNSOUND)?;
         let cap = scope.budget.cap();
         let Some(project) = projects.iter().find(|project| project.name == name) else {
             passed_over.push(format!("{name}:{}", cap.billionths()));
@@ -283,10 +437,10 @@ pub(super) fn compared<'a>(
             ));
         }
         lacking.retain(|project| project.name != name);
-        stored.push((name.to_owned(), cursor.source));
+        stored.push((name.to_owned(), cursor.source.clone()));
     }
     if passed_over.is_empty() {
-        return Ok((root, lacking, stored));
+        return Ok((lacking, stored));
     }
     let entries = passed_over.join(" ");
     Err(format!(
@@ -294,27 +448,47 @@ pub(super) fn compared<'a>(
     ))
 }
 
+/// `gaining` judges a gain of `projects` over one read: the whole, the list and then the `Spend` of each scope.
+fn gaining<'a>(
+    records: &dyn RecordStore,
+    projects: &'a [Project],
+    whole: Option<Cost>,
+) -> Result<Judged<'a>, String> {
+    check_names(projects)?;
+    let (mut listed, root) = rooted(records)?;
+    listed.summed_to(records, &root, whole)?;
+    let (lacking, roster) = matched(&listed, projects)?;
+    let gained = lacking.iter().map(|own| u128::from(own.share.billionths()));
+    listed.fits(records, &root, gained.sum())?;
+    Ok((listed, root, lacking, roster))
+}
+
 #[cfg(feature = "host-os")]
 /// Registers projects in a stopped data directory that holds a triage registration. The list must include every
-/// stored project with its existing share. The directory lease covers comparison and commit.
+/// stored project with its existing share. The directory lease covers comparison and commit. The commit lowers the cap of
+/// the triage root by the shares of the projects that it registers. Ahead of each write `gaining` judges the gain, with
+/// `whole` as the figure of `TOD_SPEND_CAP`, and a root that it refuses is left as it stood.
 ///
 /// `gain` requires a path to the data directory:
 ///
 /// ```
 /// # use tod_core::ports::{clock::Clock, entropy::Entropy, record_store::RecordStore};
-/// # fn attempt(data: &std::path::Path, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
-/// let _ = tod::serve::projects::gain(data, ids, &[]);
+/// # use tod_core::records::Cost;
+/// # fn attempt(data: &std::path::Path, whole: Cost, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
+/// let _ = tod::serve::projects::gain(data, whole, ids, &[]);
 /// # }
 /// ```
 ///
 /// ```compile_fail,E0308
 /// # use tod_core::ports::{clock::Clock, entropy::Entropy, record_store::RecordStore};
-/// # fn attempt(data: &std::path::Path, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
-/// let _ = tod::serve::projects::gain(store, ids, &[]);
+/// # use tod_core::records::Cost;
+/// # fn attempt(data: &std::path::Path, whole: Cost, store: &dyn RecordStore, ids: (&dyn Clock, &dyn Entropy)) {
+/// let _ = tod::serve::projects::gain(store, whole, ids, &[]);
 /// # }
 /// ```
 pub fn gain(
     data: &std::path::Path,
+    whole: Cost,
     ids: (&dyn Clock, &dyn Entropy),
     projects: &[Project],
 ) -> Result<(), String> {
@@ -329,67 +503,52 @@ pub fn gain(
     if !lease.stands(data) {
         return Err(UNLOCKED.to_owned());
     }
-    let opened = super::wire::judged(data, lease).map_err(|refusal| refusal.to_string())?;
-    gain_locked(&*opened.records, ids, projects)
+    let mut checked = Ok(());
+    let opened = super::wire::judged_where(data, lease, |stores| {
+        checked = gaining(stores.records, projects, Some(whole)).map(drop);
+        checked.is_ok()
+    });
+    let opened = opened.map_err(|refusal| refusal.to_string())?;
+    checked?;
+    gain_locked(&*opened.records, ids, projects, Some(whole))
 }
 
 pub(super) fn gain_locked(
     records: &dyn RecordStore,
     ids: (&dyn Clock, &dyn Entropy),
     projects: &[Project],
+    whole: Option<Cost>,
 ) -> Result<(), String> {
-    gain_roster_locked(records, ids, projects).map(drop)
+    gain_roster_locked(records, ids, projects, whole).map(drop)
 }
 
 pub(super) fn gain_roster_locked(
     records: &dyn RecordStore,
     (clock, entropy): (&dyn Clock, &dyn Entropy),
     projects: &[Project],
+    whole: Option<Cost>,
 ) -> Result<Roster, String> {
-    let read = |key: &Key| records.get(key).map_err(|_| UNREAD);
-    check_names(projects)?;
-    let (root, lacking, mut roster) = compared(records, projects)?;
+    let (mut listed, mut root, lacking, mut roster) = gaining(records, projects, whole)?;
     let gained = lacking.iter().map(|own| (own.name.clone(), own.source()));
     roster.extend(gained);
     roster.sort_unstable();
     if lacking.is_empty() {
         return Ok(roster);
     }
-    let (root_key, spend_key) = (Key::Scope(root.id), Key::Spend(root.id));
-    let judged = |row: &Versioned| *row.record() == Record::Scope(root.clone());
-    let root_row = read(&root_key)?.filter(judged).ok_or(UNREAD)?;
-    let spend_row = read(&spend_key)?;
-    let at = |row: &Versioned| Expect::Version(row.version());
-    let mut gained = Transaction::new()
-        .check(root_key, at(&root_row))
-        .check(spend_key, spend_row.as_ref().map_or(Expect::Absent, at));
-    let spent = match spend_row.map(Versioned::into_record) {
-        None => Some(Cost::from_billionths(0)),
-        Some(Record::Spend(spend)) => spend.sum(),
-        Some(_) => return Err(UNREAD.to_owned()),
-    };
-    let (sum, cap) = (
-        spent.and_then(|spent| summed(projects, spent)),
-        root.budget.cap(),
-    );
-    if sum.is_none_or(|sum| sum > cap) {
-        let spent = spent.map(|spent| spent.billionths().to_string());
-        let spent = spent.unwrap_or_else(|| "out of range".to_owned());
-        return Err(format!(
-            "the shares of TOD_PROJECTS and the triage root's spend, {spent}, sum to more than its cap, {}",
-            cap.billionths()
-        ));
-    }
     let now = records.now().map_err(|_| UNTIMED)?;
+    let mut gained = Vec::new();
     for project in lacking {
         let id = ScopeId::mint(clock.now(), entropy.next_u128())
             .filter(|id| *id != ScopeId::STORE)
             .ok_or("no scope id was minted for a project of TOD_PROJECTS")?;
         let (cursor, scope) = pair(&root, project, id, now);
-        gained = gained
-            .put(Record::Scope(scope), Expect::Absent)
-            .put(Record::SourceCursor(cursor), Expect::Absent);
+        let part = root.budget.cap().billionths() - project.share.billionths();
+        root.budget = Budget::capped_at(Cost::from_billionths(part));
+        listed.read.push((Key::Spend(id), Expect::Absent));
+        gained.extend([Record::Scope(scope), Record::SourceCursor(cursor)]);
     }
+    gained.push(Record::Scope(root));
+    let gained = listed.guarded(gained);
     let answer = records.commit(gained).map_err(|error| match error {
         CommitError::Conflict(_) | CommitError::Fenced(_) | CommitError::Invalid => {
             "the store refused the commit of the projects of TOD_PROJECTS"

@@ -24,7 +24,7 @@ use crate::support::{self, Case, LINE, Log, START, Seen, StandIn, StoreClock};
 
 const COUNT: &str = "the store holds another count of source cursors than one";
 const PLACED: &str = "the registration names another compartment, grant or publish set";
-const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
+const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 10000000000";
 const FRESH: &str = "the root holds intake alone, and a configured service needs a fresh root";
 
 fn private(name: &str) -> DestinationId {

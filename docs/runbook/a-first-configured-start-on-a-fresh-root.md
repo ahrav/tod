@@ -78,7 +78,8 @@ form and says which are needed. Read the unit's lines in the deployment's record
 build with the feature `agent`. Read there too that it sets `TOD_TLS_KEY` and `TOD_TLS_CERT`, without which a start is
 refused behind the making of the data directory (`bound`, `crates/tod/src/serve/wire.rs`), and `TOD_FRONT_CERT`, without
 which it stops at `gate` (step 7). Stop where the record does not hold them. `TOD_SPEND_CAP` is the cap in billionths of a
-dollar, and a root keeps that of its first configured start until `tod spend` moves it (row 3). Set no `TOD_PROJECTS` by
+dollar, and a root keeps that of its first configured start until `tod spend` moves it (row 3). On a root that has gained
+projects it is still the whole, the root's stored cap with each share, and never the root's part alone. Set no `TOD_PROJECTS` by
 this page: that tenth name and its refusals stand in
 `docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`.
 
@@ -89,8 +90,9 @@ new unit now, also where nothing was changed, again at point 8, and on a unit be
 refusal lines". Compare each of the nine names with the record, `TOD_SPEND_CAP` digit for digit, and see that
 `TOD_PROJECTS` is absent for this first start. On a root that has served configured, keep the deployment's recorded `TOD_PROJECTS`
 and compare it too: a restart refuses a list missing a stored project or giving it another share (`projects::compared`).
-The standing unconfigured unit is to receive none of the ten. Stop where one differs. A start compares its
-cap with the root's stored one alone, and a first configured start stores it. The read says that
+The standing unconfigured unit is to receive none of the ten. Stop where one differs. On a root with no project a start
+compares its cap with the root's stored one alone, and a first configured start stores it. On a root with projects a start
+compares it with the sum of the stored caps, the root's and each project's. The read says that
 the values were equal at its time, and no more.
 
 **The host's readings.** Stop unless the deployment's record shows each of the lines DH-2 to DH-7 of issue 533 as passed
@@ -536,7 +538,11 @@ taken out starts unconfigured and needs none of it.
   `crates/tod/tests/serve_parts.rs`). Move nothing and remove nothing there. At `<root>` itself, and at a root that has
   served, stop. A `<new>` that never served is not fresh: go to "A later try" of point 8. Played, two plays: five starts
   at status 1 with the line, and the unit `failed`.
-- **Row 3** (`capped`). The line tells what the root asks for, and gives no leave to spend. Where a cap word of `tod spend` was
+- **Row 3** (`capped`). The line tells what the root asks for, and gives no leave to spend. On a root with projects it goes on
+  behind `triage cap` with ` with the projects' shares, <sum>; it is <setting>, and the least that fits is <least>`: take
+  `a-scope-at-its-cap.md` there, whose step 3 reads it, and none of the acts below. Where the root has projects and the line ends
+  at `<cap>`, the build is from ahead of issue 790: take the head of point 9 of `a-deploy-of-a-new-build.md`, and none of the acts
+  below. Where a cap word of `tod spend` was
   said on this root, take `a-scope-at-its-cap.md`, as `README.md` has it for this line, and none of the acts below.
   - At the first configured start on `<new>`, that root is not fresh: go to "A later try" of point 8.
   - On a root that started healthy as configured before, set `TOD_SPEND_CAP` to `<cap>` with the other names in the
@@ -550,11 +556,11 @@ taken out starts unconfigured and needs none of it.
         tod spend "${data:?}" cap <billionths>
 
     Good end: status 0 with the line `spend source=triage`, where `cap_billionths=` is the figure. Then set `TOD_SPEND_CAP`
-    to it, and start the unit by step 7. The word refuses a figure below the root's spend with its reserved sum, or below
-    the sum of the shares, at status 1. At any other end read `cap_billionths=` by `tod status`, and stop where it is not
+    to it, and start the unit by step 7. The word refuses a figure below the root's spend with its reserved sum at status 1. At
+    any other end read `cap_billionths=` by `tod status`, and stop where it is not
     the figure. A line `alert kind=budget` of the root leaves behind the word, and a bundle that was denied is worked at its
-    task's next grant: up to 30 s later, or behind its rest where `alert kind=restarts` names it (point 10). With no project's
-    name the word moves the root's cap alone: `a-scope-at-its-cap.md` has a project's share.
+    task's next grant: up to 30 s later, or behind its rest where `alert kind=restarts` names it (point 10). On a root with
+    projects the word with no name takes the whole: `a-scope-at-its-cap.md` has it, and a project's share.
 
   Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure by the stored `<cap>` was not played.
 - **Row 4** (`crates/tod/src/serve/agent.rs`). Two of its lines read as quoted in the play at `6df62ae314a5`, and its

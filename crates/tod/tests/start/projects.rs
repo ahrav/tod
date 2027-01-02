@@ -24,6 +24,7 @@ use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
 
 use crate::configured::{self, CAP};
+use crate::refused_root::kept_files::{Laid, run_keeping};
 use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
 
 const COUNT: &str = "the store holds another count of source cursors than one";
@@ -34,7 +35,7 @@ const UNREAD: &str =
 const CROWDED: &str = "the store holds more than 8 projects, the most that TOD_PROJECTS names";
 const UNKNOWN: &str =
     "the commit of the projects of TOD_PROJECTS has an unknown outcome, and the root may hold them";
-const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
+const OTHER_CAP: &str = "TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, 10000000000; it is 10000000001, and the least that fits is 5000000000";
 
 const ALPHA: &str = "acme/alpha";
 const BETA: &str = "acme/beta";
@@ -157,11 +158,23 @@ fn child() {
             configured::across_exec(std::os::fd::AsRawFd::as_raw_fd(&null), true);
         }
         "cap" => names[4] = Some((CAP + 1).to_string().into()),
+        "unset" => names = Names::default(),
+        cap if cap.starts_with("cap ") => names[4] = Some(cap[4..].into()),
+        other if other.starts_with("killed at ") => {}
         other => panic!("an unknown fault {other}"),
     }
     let wait = support::done_at_first_wait();
     let mut host = support::host(&StoreClock::at(START), wait, stops);
     host.on_launch = configured::child("fixed");
+    if let Some(at) = fault.strip_prefix("killed at ") {
+        let (at, calls) = (at.parse::<usize>().expect("a reading"), AtomicUsize::new(1));
+        host.store_clock = Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == at {
+                support::signal(std::process::id(), libc::SIGKILL);
+            }
+            Timestamp::from_millis(START)
+        });
+    }
     if fault == "connection" {
         let layout = layout.clone();
         let held = Mutex::new(None);
@@ -237,6 +250,8 @@ fn spawned(case: &Case, role: &str, words: &[&str]) -> support::Ran {
 fn refused(case: &Case, role: &str, words: &[&str]) -> String {
     let ran = spawned(case, role, words);
     assert_eq!(ran.status.code(), Some(1), "{role}: {ran:?}");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert!(!out.contains(tod::serve::STARTED), "no start: {out}");
     let line = String::from_utf8(ran.stderr).expect("UTF-8");
     let one = line.strip_suffix('\n').filter(|line| !line.contains('\n'));
     one.unwrap_or_else(|| panic!("one line: {line}")).to_owned()
@@ -247,7 +262,7 @@ fn at_records(case: &Case, found: &str) -> String {
     format!("stores: {}: {found}", records.display())
 }
 
-fn refuses(case: &Case, role: &str, found: &str) {
+pub fn refuses(case: &Case, role: &str, found: &str) {
     let before = stood(case);
     let line = refused(case, role, &LINE);
     assert_eq!(line, format!("tod serve: {}", at_records(case, found)));
@@ -305,7 +320,10 @@ fn gained(before: &Rows, after: &Rows, added: usize) {
         after.iter().flatten().collect(),
     );
     assert_eq!(after.len(), before.len() + added);
-    assert!(before.iter().all(|row| after.contains(row)), "{after:?}");
+    let moved = before.iter().filter(|row| !after.contains(row));
+    assert_eq!(moved.count(), 1, "the scope of the triage root: {after:?}");
+    let whole = |rows: Vec<&Versioned>| rows.into_iter().cloned().collect::<Vec<_>>();
+    configured::caps_alone(&whole(before), &whole(after));
 }
 
 #[test]
@@ -324,10 +342,16 @@ fn a_standing_root_gains_the_projects_that_it_lacks_and_the_next_start_writes_no
 }
 
 #[test]
-fn a_kill_behind_the_gain_s_commit_leaves_the_whole_gain_and_the_next_start_writes_no_row() {
+fn a_kill_at_the_gain_s_commit_leaves_none_of_it_or_all_and_the_next_start_writes_no_row() {
     use std::os::unix::process::ExitStatusExt;
+    let twin = standing("projects-killed-twin", A);
+    let (_, last) = clocked(&twin, usize::MAX);
+    twin.finish();
     let case = standing("projects-killed", A);
     let before = stood(&case).rows;
+    let ran = spawned(&case, &format!("killed at {last}|{}", both()), &LINE);
+    assert_eq!(ran.status.signal(), Some(libc::SIGKILL), "{ran:?}");
+    assert_eq!(stood(&case).rows, before, "ahead of the commit");
     let ran = spawned(&case, &format!("killed|{}", both()), &LINE);
     assert_eq!(ran.status.signal(), Some(libc::SIGKILL), "{ran:?}");
     assert_eq!(support::status(&case.layout()).0, "starting");
@@ -429,7 +453,7 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
             "TOD_PROJECTS: one name twice",
         ),
         (
-            bare("acme/alpha:5000000000 acme/beta:4000000001"),
+            bare("acme/alpha:5000000000 acme/beta:5000000001"),
             "TOD_PROJECTS: the shares sum to more than TOD_SPEND_CAP",
         ),
         (
@@ -502,6 +526,40 @@ fn refused_everywhere(case: &Case, projects: &str, found: &str) {
     assert_eq!(words(case), said, "{found}");
     assert_eq!(stood(case), before, "{found}");
     refuses(case, &format!("none|{projects}"), found);
+}
+
+#[test]
+fn a_project_s_scope_that_no_cursor_names_ends_a_start_a_word_and_a_gain_and_writes_nothing() {
+    for (list, gained, last) in [(A, both(), BETA), ("", A.to_owned(), ALPHA)] {
+        let case = standing("projects-stray", &gained);
+        let (_, mut root) = configured::registered(&opened(&case), "triage");
+        root.budget = Budget::capped_at(Cost::from_billionths(CAP));
+        put(&opened(&case), Record::Scope(root));
+        let (cursor, scope) = pair(&case, last);
+        let (cursor, scope) = (Key::SourceCursor(cursor.source), Key::Scope(scope.id));
+        let ran = |sql: &str, key: &Key| {
+            let sql = format!("{sql} WHERE kind = {} AND key = ?1", key.kind().code());
+            let changed = store(&case.layout()).execute(&sql, [key.to_bytes()]);
+            assert_eq!(changed, Ok(1), "{key:?} of {last}");
+        };
+        ran("DELETE FROM record", &cursor);
+        refused_everywhere(&case, list, UNSOUND);
+        let ports = InMemoryPorts::new(38).worker().ports();
+        let (ids, before) = ((&*ports.clock, &*ports.entropy), stood(&case));
+        let answer = gain(case.layout().data(), Cost::from_billionths(CAP), ids, &[]);
+        assert_eq!(answer, Err(at_records(&case, UNSOUND)), "{list}");
+        assert_eq!(stood(&case), before, "{list}");
+        ran("UPDATE record SET body = x'00'", &scope);
+        let found = at_records(&case, UNREAD);
+        let unopened = |(_, line): (_, String)| line.ends_with(&format!("open: {found}\n"));
+        assert_eq!(words(&case).map(unopened), [true; 2], "{last}");
+        let line = refused(&case, &format!("none|{list}"), &LINE);
+        assert_eq!(line, format!("tod serve: {found}"));
+        let line = refused(&case, &format!("key|{list}"), &LINE);
+        let landed = line == "tod serve: listener: the key reference: absent";
+        assert_eq!(landed, list.is_empty(), "{line}");
+        case.finish();
+    }
 }
 
 fn other() -> ScopeId {
@@ -577,6 +635,9 @@ fn planted(case: &Case, at: u128, label: &str, name: &str) {
     let (mut cursor, mut scope) = configured::registered(&records, "triage");
     let root = scope.id;
     let id = ScopeId::mint(Timestamp::from_millis(START), at).expect("an id");
+    let part = scope.budget.cap().billionths() - 1;
+    scope.budget = Budget::capped_at(Cost::from_billionths(part));
+    put(&records, Record::Scope(scope.clone()));
     (scope.id, scope.scope, scope.parent) = (id, id, Some(root));
     scope.name = ScopeName::new(label).expect("a scope's name");
     scope.aliases = aliases(&[name]);
@@ -963,15 +1024,15 @@ fn spent(case: &Case, settled: u64, held: u64) {
 fn a_gain_that_the_triage_root_s_spend_leaves_no_room_for_ends_the_start() {
     let case = standing("projects-spent", A);
     spent(&case, 20, 10);
-    let over = "the shares of TOD_PROJECTS and the triage root's spend, 30, sum to more than its cap, 9000000000";
+    let over = "the shares of TOD_PROJECTS and the triage root's spend, 30, sum to more than its cap, 5000000000";
     refuses(
         &case,
-        "none|acme/alpha:5000000000 acme/beta:3999999971",
+        "none|acme/alpha:5000000000 acme/beta:4999999971",
         over,
     );
-    let room = names("acme/alpha:5000000000 acme/beta:3999999970");
+    let room = names("acme/alpha:5000000000 acme/beta:4999999970");
     assert_eq!(counts(&served(&case, room.clone())), (4, 4));
-    spent(&case, CAP, 0);
+    spent(&case, 30, 0);
     let before = stood(&case).rows;
     assert_eq!(served(&case, room), before, "a start with nothing to gain");
     case.finish();
@@ -1284,7 +1345,8 @@ fn a_gain_on_a_stopped_root_refuses_a_link_a_mark_and_a_cursor_past_the_spool() 
     let ports = InMemoryPorts::new(605).worker().ports();
     let list =
         judged(Some(worded(&both()).as_ref()), Cost::from_billionths(CAP)).expect("both projects");
-    let gain = |data: &Path| gain(data, (&*ports.clock, &*ports.entropy), &list);
+    let whole = Cost::from_billionths(CAP);
+    let gain = |data: &Path| gain(data, whole, (&*ports.clock, &*ports.entropy), &list);
     let refuses = |data: &Path, found: String| {
         let before = stood(&case);
         assert_eq!(gain(data), Err(found), "{}", data.display());
@@ -1330,6 +1392,46 @@ fn a_gain_on_a_stopped_root_refuses_a_link_a_mark_and_a_cursor_past_the_spool() 
 }
 
 #[test]
+fn a_gain_on_a_stopped_root_writes_nothing_where_its_whole_is_not_the_sum_of_the_stored_caps() {
+    let case = standing("projects-gain-whole", A);
+    let ports = InMemoryPorts::new(790).worker().ports();
+    let ids = (&*ports.clock, &*ports.entropy);
+    let cost = Cost::from_billionths;
+    let list = judged(Some(worded(&both()).as_ref()), cost(CAP)).expect("both projects");
+    let refused = |case: &Case, whole: u64, found: &str| {
+        let main = case.layout().data().join("records/store.db");
+        run_keeping(&main, "UPDATE record SET kind = kind");
+        let laid = Laid::of(case);
+        assert!(laid.logs().iter().any(|(_, length)| *length > 32));
+        let answer = gain(case.layout().data(), cost(whole), ids, &list);
+        assert_eq!(answer, Err(found.to_owned()));
+        laid.stands(found);
+    };
+    let bare = Case::new("projects-gain-bare");
+    assert!(spawned(&bare, "none|", &LINE).status.success());
+    let (_, root) = configured::registered(&opened(&bare), "triage");
+    let (elsewhere, at) = (CompartmentId::of(other()), Timestamp::from_millis(START));
+    let row = Spend::new(root.id, elsewhere, at);
+    put(&opened(&bare), Record::Spend(row));
+    refused(&bare, CAP, UNREAD);
+    bare.finish();
+    let refuses = |whole, found: &str| refused(&case, whole, found);
+    refuses(CAP + 1, OTHER_CAP);
+    let (_, root) = configured::registered(&opened(&case), "triage");
+    let mut earlier = root.clone();
+    earlier.budget = Budget::capped_at(cost(CAP));
+    put(&opened(&case), Record::Scope(earlier));
+    let sum = OTHER_CAP.replace("shares, 10000000000;", "shares, 15000000000;");
+    refuses(CAP, &sum.replace("10000000001", "10000000000"));
+    put(&opened(&case), Record::Scope(root));
+    assert_eq!(gain(case.layout().data(), cost(CAP), ids, &list), Ok(()));
+    spent(&case, CAP, 0);
+    let above = "a root with projects serves no scope above its cap: the triage root holds a spend with its reserved sum of 10000000000 over a cap of 1000000000";
+    refuses(CAP, above);
+    case.finish();
+}
+
+#[test]
 fn disjoint_public_gains_share_the_data_directory_lease() {
     configured::close_inherited();
     let case = Case::new("disjoint-gains");
@@ -1343,7 +1445,8 @@ fn disjoint_public_gains_share_the_data_directory_lease() {
     let list = |text: &str| {
         judged(Some(text.as_ref()), Cost::from_billionths(100)).expect("a list in its form")
     };
-    let run = |text: &str| gain(layout.data(), ids, &list(text));
+    let whole = Cost::from_billionths(100);
+    let run = |text: &str| gain(layout.data(), whole, ids, &list(text));
     let alpha = "acme/alpha:60";
     let beta = "acme/beta:60";
     assert_eq!(
@@ -1356,7 +1459,7 @@ fn disjoint_public_gains_share_the_data_directory_lease() {
     duplicate.extend(list("acme/beta:1"));
     for _ in 0..2 {
         assert_eq!(
-            gain(layout.data(), ids, &duplicate),
+            gain(layout.data(), whole, ids, &duplicate),
             Err("TOD_PROJECTS: one name twice".into())
         );
         duplicate.reverse();
@@ -1388,6 +1491,8 @@ fn a_project_whose_alias_holds_a_space_ends_a_start_and_both_words() {
 fn a_stored_cap_that_differs_ends_a_start_ahead_of_the_comparison_with_the_name() {
     let case = standing("projects-cap-first", A);
     refuses(&case, &format!("cap|{B}"), OTHER_CAP);
+    let unset = OTHER_CAP.replace("it is 10000000001", "it is unset");
+    refuses(&case, "unset|", &unset);
     case.finish();
 }
 

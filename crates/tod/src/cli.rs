@@ -34,7 +34,7 @@ pub enum SpendAct {
     /// The spend to carry, and the `<owner>/<name>` of the stored project whose row takes it. `None` names the triage
     /// root.
     Carry(u64, Option<String>),
-    /// The cap to set for the triage root.
+    /// `TOD_SPEND_CAP` as a whole: the cap of the triage root with the shares of its stored projects.
     Cap(NonZeroU64),
     /// The cap to set, and the `<owner>/<name>` of the stored project whose `Scope` row takes it.
     Share(NonZeroU64, String),

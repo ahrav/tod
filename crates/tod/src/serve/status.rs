@@ -44,7 +44,7 @@ pub fn projects(
     spool: &IntakeSpool,
     failure: impl Fn(&SourceId) -> Failure,
 ) -> Projects {
-    let listed = super::projects::admitted(records).filter(|listed| !listed.root_unread)?;
+    let listed = super::projects::admitted(records)?;
     let (named, triage) = (listed.named()?, Source::Triage.id());
     let root = listed.root.as_ref();
     let root = root.map(|root| spend(records, &triage, root));

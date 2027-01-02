@@ -1,5 +1,5 @@
 #[path = "../service/kept_files.rs"]
-mod kept_files;
+pub mod kept_files;
 
 use std::ffi::OsString;
 use std::fs::DirBuilder;
@@ -428,8 +428,8 @@ fn serves(case: &Case, projects: &str) {
     assert_eq!(connections(case), 2);
 }
 
-fn rescoped(records: &SqliteStore, change: impl FnOnce(&mut Scope)) {
-    let (_, mut scope) = configured::registered(records, &label("acme/beta"));
+fn rescoped(records: &SqliteStore, of: &str, change: impl FnOnce(&mut Scope)) {
+    let (_, mut scope) = configured::registered(records, of);
     change(&mut scope);
     let row = records.get(&Key::Scope(scope.id)).expect("a read");
     let version = row.expect("the scope").version();
@@ -439,7 +439,7 @@ fn rescoped(records: &SqliteStore, change: impl FnOnce(&mut Scope)) {
 
 fn replanted(case: &Case, change: impl FnOnce(&mut Scope)) {
     let records = support::open_records(&case.layout(), &StoreClock::at(START));
-    rescoped(&records, change);
+    rescoped(&records, &label("acme/beta"), change);
     close_keeping(&part(case, RECORDS), records);
 }
 
@@ -584,9 +584,10 @@ fn k11_a_start_whose_stored_cap_stops_reading_behind_the_registration_keeps_each
     walked(&case, "refused_root::child", &support::source());
     let stood = Laid::of(&case);
     let child = "refused_root::child_with_no_configuration_whose_row_is_damaged_in_the_walk";
-    let unread = format!("{OTHER_CAP}unread");
+    let [unread, stored] = ["unread", &CAP.to_string()].map(|cap| format!("{OTHER_CAP}{cap}"));
     for (key, found) in [
         (Key::Scope(scope.id), unread.as_str()),
+        (Key::SourceCursor(support::source()), stored.as_str()),
         (
             Key::SourceCursor(cursor.source),
             "unavailable: a stored record is damaged",
@@ -616,23 +617,46 @@ fn ends_with(case: &Case, (child, role): (&str, &str), found: &str) {
 
 #[test]
 fn child_whose_stored_share_moves_at_the_first_read() {
-    let Some((_, words)) = support::role() else {
+    let Some((role, words)) = support::role() else {
         return;
     };
+    let share = 4_000_000_000 - u64::from(role.ends_with(OTHER_BETA));
     let layout = Layout::new(&here()).expect("the case root resolves");
     let wait = support::done_at_first_wait();
     let mut host = support::host(&StoreClock::at(START), wait, support::no_stops());
     let (read, once) = (support::guarded_read(), Once::new());
+    let (mut names, bare) = (with_projects(&role), role == "none");
+    names[9] = names[9].take().filter(|_| !bare);
     host.read_wait = Box::new(move |ended, within| {
         once.call_once(|| {
             let records = support::open_records(&layout, &StoreClock::at(START));
-            let share = Budget::capped_at(Cost::from_billionths(3_999_999_999));
-            rescoped(&records, |scope| scope.budget = share);
+            let cap = |cap| Budget::capped_at(Cost::from_billionths(cap));
+            let (share, part) = (cap(share), cap(if bare { CAP + 1 } else { 1_000_000_001 }));
+            if !bare {
+                rescoped(&records, &label("acme/beta"), |scope| scope.budget = share);
+            }
+            rescoped(&records, "triage", |scope| scope.budget = part);
         });
         read(ended, within)
     });
-    let names = with_projects(&format!("{ALPHA} {OTHER_BETA}"));
     std::process::exit(i32::from(ended(words, host, names)));
+}
+
+#[test]
+fn a_root_s_part_that_moves_behind_the_first_check_ends_a_start_that_gains_and_one_that_does_not() {
+    let child = "refused_root::child_whose_stored_share_moves_at_the_first_read";
+    for list in [both(), format!("{ALPHA} {BETA}:w2 acme/gamma:1")] {
+        let case = killed_with_projects("refused-part-moved");
+        let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap with the projects' shares, 10000000001; it is 10000000000, and the least that fits is 9000000000";
+        ends_with(&case, (child, &list), found);
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let scopes = support::rows(&records, RecordKind::Scope).len();
+        assert_eq!(scopes, 4, "{list}");
+        case.finish();
+    }
+    let bare = killed("refused-cap-moved");
+    ends_with(&bare, (child, "none"), &format!("{OTHER_CAP}{}", CAP + 1));
+    bare.finish();
 }
 
 #[test]
@@ -640,9 +664,10 @@ fn a_start_that_a_project_refuses_never_serves_where_the_stored_share_moves_to_i
     let case = killed_with_projects("refused-moved");
     laid(&case);
     let child = "refused_root::child_whose_stored_share_moves_at_the_first_read";
-    ends_with(&case, (child, "changed"), SHARE);
+    let other = format!("{ALPHA} {OTHER_BETA}");
+    ends_with(&case, (child, &other), SHARE);
     assert_eq!(connections(&case), 0);
-    serves(&case, &format!("{ALPHA} {OTHER_BETA}"));
+    serves(&case, &other);
     case.finish();
 }
 
