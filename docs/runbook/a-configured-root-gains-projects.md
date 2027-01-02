@@ -213,21 +213,23 @@ record of the work since the copy: hand its path over, and remove it on a record
   project's new path in the same change, a `tod carry` by its new word and with its record moved away (points 3 and 7).
   Behind a swap with a session dead and its bundle undone, the second post was worked and charged under the other
   project, and no start, word or answer told of it (an outside play).
-- **One failure that several projects post.** One project pays the session, and each other reads a repeat that cites the
+- **One failure that several projects post.** One project pays the session, and behind its report each other reads a repeat that cites the
   paying project and its own. Deliveries that arrive inside one provider call are taken in together in the order of the
-  source labels, and the first of them pays. So under long calls a project can pay for a failure that another posted most
+  source labels, and the first one claimed pays, as a rule by that order. So under long calls a project can pay for a failure that another posted most
   of a minute sooner (35.0 s, under calls of 40 s, twice). A pause, a cancel, a quiet end or a kill inside one project's session costs
   that project each call that the session had made, the cut one among them where a call was in flight. At a kill that one is charged
   nothing, what it cost or its whole reservation, by what was written of it (*What a kill left* of `a-scope-at-its-cap.md`). The next bundle of that
-  failure to be worked, another project's or the cut one, gets a session from its first call where the root holds no report on it by then
-  (`held`, `crates/tod/src/triage/course.rs`; read in the code), and its project pays all of its calls: 41 and 82 in the place of 82. A
+  failure to be worked, another project's or the cut one, gets a session of its own where the root holds no report on it by then and that
+  bundle no judgment of its own (`held` and `resend`, `crates/tod/src/triage/course.rs`; read in the code), and its project pays for the
+  calls that this session makes: 41 and 82 in the place of 82 in a play. A
   cancelled bundle is worked no more. So a share bounds what the first sightings of a project cost, and a project at
-  its share still gets the judgment of a failure that another has paid for.
+  its share still gets the judgment of a failure on which the root holds another one's report.
 - **A long backlog.** Post it in parts, and wait one provider call's length or more between two parts: a part is served apart from the
-  one ahead only where a call ended between them. The projects are served in runs of up to 64 bundles, in the order of their source
+  one ahead only where a call ended between them. As a rule the projects are served in runs of up to 64 bundles, in the order of their source
   labels, and the bundles of one take-in of one project in no promised order (twelve bundles, two orders, played outside). A project
   that posts behind a busy one can wait behind each bundle of that one that is bound to a task and can be claimed ahead of its own. A take-in
-  binds up to 64 of each project, which promises no order between two projects (`take`, `crates/tod-kernel/src/worker/inbox.rs`;
+  binds up to 64 of each project, one project behind the other, and the tasks are claimed in the order of their binding. Two bound in one
+  millisecond have no promised order, and one that was cut or that rests comes later (`take`, `crates/tod-kernel/src/worker/inbox.rs`;
   `claimable_from`, `crates/tod-core/src/ports/record_store.rs`; read in the code). Every project is served. The busy one's line
   `source=<label>` counts by `pending` what is taken in and not done. The waiting one has its own `alert kind=pending` once its oldest
   pending event is older than 60 s, counted from its take-in and not from its post.

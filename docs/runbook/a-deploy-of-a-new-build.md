@@ -121,9 +121,10 @@ the way back leave the pause standing, and take step 1 at the price below.
 **What a stop without the sign costs,** inside a session's call (played). At `KillMode=mixed` it waits for the call, up to 47 s,
 and the call is charged what it cost; the journal's line then ends with `ended with no result: host`. At `control-group`, the
 manager's default, it ends the call too: the whole reservation is charged, also where the provider has answered already, and the
-cut session leaves no line in the service's journal. A kill ahead of the call's end costs the same (point 7), and so does a call
-that reaches its own bound. In each case, and behind a pause that cut it, a session runs anew and its calls are paid twice, unless the
-root holds a report on that failure by then (`held`, `crates/tod/src/triage/course.rs`; read in the code).
+cut session leaves no line in the service's journal. A kill ahead of the call's end costs the same at most (point 7), and so does a call
+that reaches its own bound. In each case, and behind a pause that cut it, a new session pays for the calls that it makes beside those of
+the cut one, unless the root holds a report on that failure by then, or the bundle a judgment of its own (`held` and `resend`,
+`crates/tod/src/triage/course.rs`; read in the code).
 
 ## 3. When to stop, and the stop
 
@@ -210,12 +211,13 @@ service that has died `tod status` reads the root itself and can end at status 0
 2. Run `tod resume "${data:?}"`. Good end: status 0 with `paused=no`. At any other end run `tod status "${data:?}"`: at
    `paused=yes` with the same `paused_at_ms` say the resume once more, and at `paused=yes` again stop. Once a line reads
    `paused=no`, strike this page's `paused_at_ms` out of the record, since a later pause can carry the same figure.
-3. The cut session's bundle can be claimed again once its lease is over by the store's clock (point 7): at once where that clock ran on a
-   minute or more since the sign, and right behind the sign within 30 s of that clock. Under a backlog it can come last, and a task at
-   rest waits longer. A minute on run `tod status "${data:?}"`, and again 10 minutes on, the most one session takes (`LIMITS`,
-   `crates/tod/src/serve/run.rs`). Where `MainPID` is the healthy start's, each of the two has to end at status 0 with every `source=`
-   line of act 1: else stop, as at any other end below. At `alert kind=pause` someone paused anew: stop. Judge each source line with
-   `pending` above
+3. The cut session's bundle can be claimed again once its lease is over by the store's clock (point 7), at the latest once that clock is
+   more than 30 s past the stop: a session that stood between two calls at the sign can renew its lease up to there. Under a backlog the
+   bundle can come last, and a task at rest waits longer. A minute on run `tod status "${data:?}"`, and again 10 minutes on, the bound of
+   one run by that clock, which a call in flight can pass (`LIMITS`, `crates/tod/src/serve/run.rs`; `advance`,
+   `crates/tod-kernel/src/worker/mod.rs`). Where `MainPID` is the healthy start's, each of the two has to end at status 0 with as many
+   `source=` lines as `sources=` on its first line says, each of act 1 among them: else stop, as at any other end below. At
+   `alert kind=pause` someone paused anew: stop. Judge each source line with `pending` above
    0 at first, but for `source=intake` beside a `source=triage`. Good end: on one a lower `pending`, or an
    `oldest_pending_age_ms` that rose by less than `at_ms` did, with no `tod cancel` said between. With no such line no session
    was seen: write so, and the deploy ends. Else go to point 9 where no alert `budget` or `restarts` stands and the lines since
@@ -228,28 +230,32 @@ The deploy ends here. `tod check` is no step of it, since it needs a stopped roo
 ## 7. Behind a kill inside a call
 
 A kill of the service or a loss of the host can fall into a session's call. Type nothing. Where nobody stopped the unit on
-purpose hold no start back: let the restart policy start it, or take step 7. A later run, and no start, charges the call whole.
+purpose hold no start back: let the restart policy start it, or take step 7. A later run, and no start, charges the call: whole where
+its request was written and no end of it, as in the table, else nothing or what it cost (*What a kill left* of `a-scope-at-its-cap.md`).
 
 Its sign is a `spend` line of `tod status` with `reserved_billionths` above 0 while the document reads `"leases_held":0`. What a
 start does goes by the time since that call *began*, which no line tells (each row played twice, by two hands, equal ends):
 
 | The start comes | The bundle can be claimed again | The reservation |
 |---|---|---|
-| under 30 s behind the call's begin | once the lease is over, 30 s behind the begin at the latest | stays on the `spend` line |
-| from 30 s to under 60 s | at once | stays on the `spend` line |
+| up to 30 s behind the call's begin | once the lease is over, right past 30 s behind the begin at the latest | stays on the `spend` line |
+| past 30 s and under 60 s | at once | stays on the `spend` line |
 | from 60 s on | at once | is charged whole by that run |
 
 A reservation that stays is charged by the first run that begins 60 s or more behind the call's begin and is of the same bundle,
 or of its project once that bundle is done or cancelled. With no further bundle there it stays on its line for good: no fault.
 Once charged it stands inside `settled_billionths`, and no line warns of it until a call finds no room: `alert kind=budget`,
 whose `onset_ms` is the scope's creation and not that call. The room stays spent until `tod spend cap` raises it, by
-`a-scope-at-its-cap.md`. The table is of a kill; the lease of a session cut by the unit's stop is over within 30 s of the call's begin.
-These are the times from which a bundle can be claimed: under a backlog it can come last, and a task with eight grants or more and no
+`a-scope-at-its-cap.md`. The table is of a kill; the lease of a session cut by the unit's stop is over right past 30 s behind the call's
+begin at the latest. These are the times from which a bundle can be claimed on a store that is not paused: under a backlog it can come
+last, its reservation then goes by the time of its run, and a task with eight grants or more and no
 step committed since rests first (`Worker::claim`, `crates/tod-kernel/src/worker/mod.rs`; `resting`,
 `crates/tod-kernel/src/leases/mod.rs`; read in the code). Each of them is of the store's clock, and a lease is over once that clock has
-passed the 30 s behind its last grant or renewal. That clock does not go back with the host's: behind a step backwards it stands until
+passed the 30 s behind its last grant or renewal. While one service runs that clock does not go back with the host's, and a start takes it
+up at the store's last write at least: behind a step backwards it stands until
 the host's has passed it, and a lease can outlast a minute of real time then (`now`, `crates/tod-store-sqlite/src/lib.rs`; read in the
-code). `store_ahead_ms` above 0 on the line `status` is how far the host's clock stands behind it.
+code). On a stopped root `store_ahead_ms` of the line `status` is how far the host's clock stands behind it. A running service keeps the
+highest host time that it read, so the figure can be too low there, and 0 too (`OsClock`, `crates/tod-host-os/src/lib.rs`; read in the code).
 
 ## 8. What a reader of the reports does
 

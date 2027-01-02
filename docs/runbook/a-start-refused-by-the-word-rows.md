@@ -43,12 +43,12 @@ not played on a host: take steps 1 and 3, and keep the copy aside. With root's r
 names each process that has the index open, the one with the lock among them, but for one in the state that *the read of the holders*
 (`README.md`) passes by. End each by "A holder of a compartment's file" of
 step 5. Then say the same read of that index again, and behind it a second read with root's rights, which prints each process of the
-host in that state (played on a made one, with no root's rights):
+host in that state, and then a status that tells a failed `ps` too (played on a made one, with no root's rights):
 
-    ps -eo pid=,nlwp=,stat=,args= | awk '$2 > 1 && $3 ~ /^Z/'
+    (set -o pipefail; ps -eo pid=,nlwp=,stat=,args= | awk '$2 > 1 && $3 ~ /^Z/'); echo "$?"
 
-At a line of it leave the index where it is, and stop: it does not say which files that process holds. Behind status 1 of the first with
-no line, and status 0 of the second with none, take that one index file away,
+At a line of it, a fault's too, or at another status than 0 leave the index where it is, and stop: it does not say which files such a
+process holds. Behind status 1 of the first with no line, and status 0 of the second with none, take that one index file away,
 and no other file, and run check 3 of step 5. At its good end go on to step 7. At any other end, stop.
 
 **Warning:** where no such line stood ahead of the line by `index`, leave the index file where it is. There a removed index
