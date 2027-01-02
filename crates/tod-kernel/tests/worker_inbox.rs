@@ -98,14 +98,16 @@ fn a_claim_walk_goes_on_at_its_key_behind_a_full_window() {
     let (read, ports) = (full.clone(), rig.ports.worker().ports());
     let look = Arc::new(move |_| read.load(Ordering::SeqCst));
     let mut worker = worker(ports, vec![rig.source.clone()]).with_room(look, 0);
-    for (at, is_full, did) in [
-        (START, false, PassKind::Idle),
-        (START + rest_ms(RESTART_BOUND), true, PassKind::Idle),
-        (START + rest_ms(RESTART_BOUND), false, PassKind::Claimed),
+    let rested = START + rest_ms(RESTART_BOUND);
+    for (at, is_full, did, midway) in [
+        (START, false, PassKind::Idle, true),
+        (rested, true, PassKind::Idle, false),
+        (rested, false, PassKind::Claimed, false),
     ] {
         rig.observer().set(Timestamp::from_millis(at));
         full.store(is_full, Ordering::SeqCst);
-        assert_eq!(worker.pass().did, did, "{at} {is_full}");
+        let passed = (worker.pass().did, worker.midway());
+        assert_eq!(passed, (did, midway), "{at} {is_full}");
     }
     assert_eq!(rig.task(tasks[4]).0.state, TaskState::Running);
 }

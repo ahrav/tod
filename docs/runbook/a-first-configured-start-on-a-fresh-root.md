@@ -402,14 +402,16 @@ waits for the recorded word of whoever owns the deployment.
   provider call." held until that launch landed. A session can start now, and its provider calls are charged.
 - **While tasks wait for a region's units,** no session starts and no line is printed: the source that waits, `triage` or a
   project's, reads `pending` above 0 with the document's `leases_held` at 0, and the health file reads `healthy`. A session
-  whose next call finds no room waits with `leases_held` at 1. The window has room again within 105 s, and the loop finds it
-  up to 5 s later (read in the code and by cases on a made clock, not played on a root).
+  whose next call finds no room waits with `leases_held` at 1. The window has room again within 105 s. The loop sleeps up to
+  5 s ahead of its next look, and a pass's own work or a renewal left due can bring that look later (read in the code, not
+  played on a root).
   `docs/decisions/744-no-session-starts-while-the-window-of-model-calls-has-no-roo.md` holds the rule and its limits. So
   the line below no longer tells of that wait. Its word names a kind of recovery and no origin (`Cause::word`,
-  `crates/tod/src/peer/mod.rs`): a fault of the provider or of its client, or a limit of this host on processes, memory or
-  open files that held the call ahead of its client's start (`failed_start`, `crates/tod-model-cli/src/attempts.rs`). It can
-  come for a task every 30 s for up to eight grants, then none for about 5 minutes: the rest is 300 s behind the eighth and
-  the ninth grant, and twice as long each time from there on, up to 9,600 s (`rest_ms`, `crates/tod-core/src/verbs.rs`).
+  `crates/tod/src/peer/mod.rs`): a fault of the provider or of its client, a limit of this host on processes, memory or
+  open files that held the call ahead of its client's start (`failed_start`, `crates/tod-model-cli/src/attempts.rs`), or
+  the adapter's own limit of 8 attempts at a time, each one that is not yet reaped among them (`Attempts::admit`, there). It
+  can come for a task every 30 s for up to eight grants, then none for about 5 minutes: the rest is 300 s behind the eighth
+  and the ninth grant, and twice as long each time from there on, up to 9,600 s (`rest_ms`, `crates/tod-core/src/verbs.rs`).
 
       tod peer: task <id> ended with no result: call-recover
 

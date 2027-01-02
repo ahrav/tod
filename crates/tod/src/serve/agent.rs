@@ -185,17 +185,15 @@ mod configured {
             });
             let version = version(GOAL, MAX_OUTPUT);
             let model = Arc::new(ModelCli::new(self.values.clone(), client, clock));
-            let looked = Arc::clone(&model);
+            let own = Arc::clone(&model);
             let full = move |len| {
-                let look = looked.room(len, MAX_OUTPUT);
-                look.is_err_and(|error| error.fault() == ModelFault::Overloaded)
+                (own.room(len, MAX_OUTPUT)).is_err_and(|e| e.fault() == ModelFault::Overloaded)
             };
-            let most = self.values.budget;
-            let most = most.saturating_sub(FRAMING + u64::from(MAX_OUTPUT));
+            let most = self.values.budget.saturating_sub(self.values.framing);
             Ok(Made {
                 runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
-                room: (Arc::new(full), most),
+                room: (Arc::new(full), most.saturating_sub(MAX_OUTPUT.into())),
                 model_access: model,
                 on_ready: Box::new(move |wake| hooked.on_ready(move || wake())),
                 jobs: None,

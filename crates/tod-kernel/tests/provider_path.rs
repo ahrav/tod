@@ -326,6 +326,18 @@ fn a_late_provider_call_of_a_run_reads_as_many_rows_as_its_first() {
 }
 
 #[test]
+fn a_first_body_at_the_turn_cap_weighs_in_the_next_claim() {
+    let requests = [vec![RunRequest::WakeContext; 200], vec![asks(0)]].concat();
+    let (send, asked) = std::sync::mpsc::channel();
+    let look = Arc::new(move |len| send.send(len).is_err());
+    let mut worker = Relay::new(requests).worker.with_room(look, 1_000);
+    let did = [(); 202].map(|()| worker.pass().did);
+    assert_eq!(did[201], PassKind::Ended(tod_kernel::EndCause::TurnCap));
+    worker.pass();
+    assert_eq!(asked.try_iter().last(), Some(body(0).len() as u64));
+}
+
+#[test]
 fn a_request_of_another_handle_between_two_calls_is_passed_over() {
     let mut relay = Relay::started((0..4).map(asks).collect());
     relay.answered(0);

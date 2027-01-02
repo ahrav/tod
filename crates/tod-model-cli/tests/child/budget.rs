@@ -358,31 +358,20 @@ fn a_call_whose_second_pass_fails_keeps_its_quotes_units_until_the_window_has_pa
 #[test]
 fn ten_looks_record_no_call_and_answer_as_the_budget_would() {
     let client = Scripted::new();
-    let (adapter, clock) = limited(&REGIONS, 100, Box::new(client.clone()));
+    let (adapter, clock) = limited(&REGIONS, 150, Box::new(client.clone()));
     let look = |len: usize| adapter.room(len as u64, LIMIT).map_err(|e| e.fault());
     let looks = |len| [(); 10].map(|()| look(len));
     assert_eq!(looks(LEN), [Ok(()); 10]);
     assert_eq!(forwarded(&adapter, 1), Ok(()));
+    clock.advance(1);
     assert_eq!(looks(LEN), [Ok(()); 10], "one region is free");
     assert_eq!(forwarded(&adapter, 2), Ok(()), "the looks took no room");
-    assert_eq!(looks(LEN), [Err(ModelFault::Overloaded); 10]);
-    assert_eq!(looks(LEN + 1), [Err(ModelFault::Invalid); 10]);
-    assert_eq!(refused(sized(&adapter, 3, LEN + 1)).0, ModelFault::Invalid);
-    clock.advance(WINDOW - 1);
+    assert_eq!(looks(LEN), [Err(ModelFault::Overloaded); 10], "50 in each");
+    assert_eq!(looks(LEN + 51), [Err(ModelFault::Invalid); 10]);
+    assert_eq!(refused(sized(&adapter, 3, LEN + 51)).0, ModelFault::Invalid);
+    clock.advance(WINDOW - 2);
     assert_eq!(look(LEN), Err(ModelFault::Overloaded));
     clock.advance(1);
-    assert_eq!(look(LEN), Ok(()));
+    assert_eq!(look(LEN), Ok(()), "the first call's region alone");
     assert_eq!(client.sent().len(), 2);
-}
-
-/// A look finds the room of either region and adds no two regions' room together.
-#[test]
-fn a_look_judges_each_region_alone() {
-    let (adapter, clock) = limited(&REGIONS, 150, Box::new(Scripted::new()));
-    assert_eq!(forwarded(&adapter, 1), Ok(()));
-    clock.advance(1);
-    assert_eq!(forwarded(&adapter, 2), Ok(()));
-    assert_eq!(refused(adapter.room(LEN as u64, LIMIT)), full());
-    clock.advance(WINDOW - 1);
-    assert_eq!(adapter.room(LEN as u64, LIMIT), Ok(()));
 }

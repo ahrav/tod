@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tod::serve::agent;
 use tod::serve::run::{Stepped, Woke};
 use tod_core::ports::clock::Clock;
-use tod_core::ports::model_access::{ModelAccess, ModelFault, ProviderRequest};
+use tod_core::ports::model_access::{ModelFault, ProviderRequest};
 use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::records::{
     Alert, CorrelationId, Cost, EventStatus, Key, ModelVersion, TaskState, Timestamp, WorkerId,
@@ -163,7 +163,7 @@ fn made(case: &Case, client: std::path::PathBuf, clock: &Arc<Stepping>) -> agent
     made.expect("the site makes its three values")
 }
 
-pub fn forwarded(model_access: &dyn ModelAccess, call: u128) -> Result<(), ModelFault> {
+pub fn forwarded(made: &agent::Made, call: u128) -> Result<(), ModelFault> {
     let model = ModelVersion::new(MODEL).expect("a model");
     let id = CorrelationId::mint(Timestamp::from_millis(1), call).expect("an id");
     let request = ProviderRequest {
@@ -171,7 +171,7 @@ pub fn forwarded(model_access: &dyn ModelAccess, call: u128) -> Result<(), Model
         model: &model,
         max_output: agent::MAX_OUTPUT,
     };
-    let answer = model_access.forward(id, &request);
+    let answer = made.model_access.forward(id, &request);
     answer.map(drop).map_err(|error| error.fault())
 }
 
@@ -187,7 +187,7 @@ fn each_region_admits_its_units_once_in_the_service_s_window() {
     let (case, clock) = (Case::new("start-window"), stepping());
     let client = Client::new(&support::keys());
     let made = made(&case, client.program(), &clock);
-    let call = |id| forwarded(&*made.model_access, id);
+    let call = |id| forwarded(&made, id);
     assert_eq!([call(1), call(2)], [Ok(()), Ok(())], "one call a region");
     assert_eq!(call(3), Err(ModelFault::Overloaded), "both are full");
     clock.at.store(START + 104_999, Ordering::SeqCst);
@@ -211,7 +211,7 @@ fn one_provider_call_ends_at_the_service_s_deadline() {
     std::fs::set_permissions(&client, mode).expect("the client runs");
     let clock = stepping();
     let made = made(&case, client, &clock);
-    let call = std::thread::spawn(move || forwarded(&*made.model_access, 1));
+    let call = std::thread::spawn(move || forwarded(&made, 1));
     let reads = || clock.reads.load(Ordering::SeqCst);
     until(|| call.is_finished() || begun.exists());
     clock.at.store(START + 44_999, Ordering::SeqCst);

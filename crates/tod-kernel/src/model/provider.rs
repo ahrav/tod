@@ -19,9 +19,9 @@ const PART_LEN: usize = 8_192;
 /// A body's manifest reserves 47 bytes of `MAX_MANIFEST_LEN` for its frame and allows 33 bytes for each blob part.
 const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 
-/// The `ModelFault` is `Some` where the call's `ModelError` became the `ModelOutcome`, and `None` for every other
-/// outcome. `ModelOutcome::OverLimit` with `Some(ModelFault::Overloaded)` says that `KeptRun::room` has no room for
-/// the call now.
+/// `ModelOutcome::OverLimit` with `Some(ModelFault::Overloaded)` says that no call was made, since `KeptRun::room` has
+/// no room for it now. In every other pair the `ModelFault` is `Some` where the call's `ModelError` became the
+/// `ModelOutcome`, and `None` elsewhere.
 type Classed = (ModelOutcome, Option<ModelFault>);
 
 /// `KeptRun` carries state between provider calls for one run in host memory.

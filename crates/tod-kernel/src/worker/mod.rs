@@ -303,9 +303,9 @@ impl Worker {
         self
     }
 
-    /// While `full` answers true, `claim` claims nothing, and a provider call stays pending where its run is prepared
-    /// behind this call and no check ahead of the call's first id refuses it. `claim` asks for the longest first call of
-    /// a run so far, and for at most `most` bytes, the longest body that has room in an empty window.
+    /// While `full` answers true, a pass claims nothing, and a provider call stays pending where its run is prepared
+    /// behind this call and no check ahead of the call's first id refuses it. Ahead of a claim, `seek` asks for the
+    /// longest first call of a run so far, and for at most `most` bytes, the longest body with room in an empty window.
     #[must_use]
     pub fn with_room(mut self, full: Look, most: u64) -> Self {
         self.room = Some((full, most));
@@ -411,7 +411,8 @@ impl Worker {
         let mut done = TakeIn::default();
         self.take_chunks(&mut open, &mut done);
         let mut all_read = self.take(Ahead::Chunks, &mut done);
-        if let Some(ended) = self.claim(now) {
+        let full = matches!(&self.room, Some((full, most)) if full(self.first_call.min(*most)));
+        if !full && let Some(ended) = self.claim(now) {
             return ended;
         }
         let acts = |done: &TakeIn| done.bound + done.settled + done.retired;
@@ -426,14 +427,15 @@ impl Worker {
             if done.stored > stored || done.lost.iter().any(|key| matches!(key, Key::Event(_))) {
                 all_read &= self.take(Ahead::LaterChunks, &mut done);
             }
-            if (acts(&done) > acted || self.claim_after.is_some())
+            if !full
+                && (acts(&done) > acted || self.claim_after.is_some())
                 && let Some(ended) = self.claim(at)
             {
                 return ended;
             }
         }
-        let between =
-            self.claim_after.is_some() || self.sources.iter().any(|(_, scan)| scan.is_some());
+        let between = (self.claim_after.is_some() && !full)
+            || self.sources.iter().any(|(_, scan)| scan.is_some());
         if all_read && between && before < MIDWAY_PASSES {
             self.midway_passes = before + 1;
         }
@@ -441,11 +443,6 @@ impl Worker {
     }
 
     fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
-        if let Some((full, most)) = &self.room
-            && full(self.first_call.min(*most))
-        {
-            return None;
-        }
         let page = self.limits.page;
         // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
         let mut after = self.claim_after.take();
@@ -635,6 +632,11 @@ impl Worker {
             }
             Ok(RunPoll::Idle) | Err(_) => return Ok(PassKind::Quiet),
         };
+        if let RunRequest::ProviderCall(body) = &request
+            && !std::mem::replace(&mut rule.called, true)
+        {
+            self.first_call = self.first_call.max(body.len() as u64);
+        }
         if seq > u64::from(self.limits.turns) {
             return Err(EndCause::TurnCap);
         }
@@ -644,11 +646,6 @@ impl Worker {
         ) && renewal_due(now, lease)
         {
             return Ok(PassKind::Quiet);
-        }
-        if let RunRequest::ProviderCall(body) = &request
-            && !std::mem::replace(&mut rule.called, true)
-        {
-            self.first_call = self.first_call.max(body.len() as u64);
         }
         let Some(answer) = relay::relay(&self.kernel, lease, request, rule)? else {
             return Ok(PassKind::Quiet);
