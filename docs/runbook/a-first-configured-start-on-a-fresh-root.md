@@ -498,7 +498,9 @@ waits for the recorded word of whoever owns the deployment.
   task had submitted
   runs on, a hold of its spend stays reserved, and an operation may have been sent: nothing tells these from the row. At status 1
   with `an event's wait is not settled` an event of the task is the completion of another task's open wait, or of none: it stays
-  pending, so hand that line over. At `the root's form level takes no event, and nothing is changed`, which a stopped root gives
+  pending, so hand that line over. At status 1 with `an open wait of the task stands` the cancel met a wait of the task that it
+  cannot end: hand that line over, and cancel nothing more there.
+  At `the root's form level takes no event, and nothing is changed`, which a stopped root gives
   that no start of this build served, start the service once and say the word again. At `the cancel stopped and may stand in part`
   a start is no act: keep a stopped root stopped, and keep the copy. Find the cause by the line of `tod check`, and say the same
   word again behind it; hand both lines over where no cause shows. What names

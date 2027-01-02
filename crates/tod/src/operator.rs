@@ -380,6 +380,7 @@ fn cancel(ports: &Ports, task: TaskId) -> Result<String, Failure> {
             refused("the cancel stopped and may stand in part")
         }
         KernelError::WaitUnsettled => refused("an event's wait is not settled"),
+        KernelError::WaitOpen => refused("an open wait of the task stands"),
         KernelError::FormLevel => refused(
             "the root's form level takes no event, and nothing is changed: start the service once, then say this again",
         ),

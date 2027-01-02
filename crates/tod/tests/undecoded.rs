@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::types::Value;
-use task_cells::{FORMS, engine, lay, row};
+use task_cells::{FORMS, engine, lay, lay_row, row};
 use tod::cli::Command;
 use tod::operator::Exit;
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -84,6 +84,7 @@ type Hook = Box<dyn FnOnce() + Send>;
 struct Watch {
     cursors: Vec<Cursor>,
     rows: Vec<TaskId>,
+    calls: Vec<Site>,
     failing: Option<(Site, PortErrorKind)>,
     /// Runs ahead of the call of its site behind as many earlier ones as the count.
     hook: Option<(Site, usize, Hook)>,
@@ -101,6 +102,7 @@ struct Watched {
 impl Watched {
     fn at(&self, site: Site) -> Result<(), PortError> {
         let mut watch = held(&self.watch);
+        watch.calls.push(site);
         match watch.hook.take() {
             Some((of, 0, hook)) if of == site => hook(),
             Some((of, left, hook)) => {
@@ -717,6 +719,50 @@ fn a_completion_whose_wait_is_not_settled_stays_pending_behind_a_cancel() {
     let line = format!("tod cancel: {task}: an event's wait is not settled\n");
     assert_eq!((exit, out, err), (Exit::Failed, vec![], line.into_bytes()));
     assert_eq!([own, open].map(|id| root.read(Key::Wait(id)).1), [2, 1]);
+    root.finish();
+}
+
+#[test]
+fn a_cancel_is_refused_and_the_mark_stays_while_an_open_wait_outside_its_index_names_the_task() {
+    let root = Root::new("undecoded-unlisted");
+    let task = root.task(1);
+    let wait = root.wait(1, task);
+    lay_row(&root.dir, &Key::Wait(wait), "open_wait_task = NULL");
+    root.breaks(task);
+    let mut worker = root.worker(FULL);
+    assert_eq!(root.served(&mut worker), NONE);
+    let (rows, dir) = (root.rows(), root.dir.clone());
+    let word = Command::Cancel { root: dir, task };
+    for call in [1, 2] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let exit = tod::operator::run(&word, &root.ports(), &mut out, &mut err);
+        let line = format!("tod cancel: {task}: an open wait of the task stands\n");
+        let read = [out, err].map(|text| String::from_utf8(text).expect("a text"));
+        assert_eq!((exit, read), (Exit::Failed, [String::new(), line]));
+        assert_eq!(root.rows(), rows, "call {call}");
+        assert_eq!(named(&root, &worker), [task], "behind call {call}");
+    }
+    root.finish();
+}
+
+#[test]
+fn a_task_with_settled_waits_alone_is_set_aside_by_one_read_for_each_page_of_them() {
+    use Site::{Bound, Row, Waits};
+    let root = Root::new("undecoded-settled");
+    let task = root.task(1);
+    for n in 1..=65 {
+        root.wait(n, task);
+    }
+    assert_eq!(root.kernel().cancel_task(task), Ok(()));
+    root.breaks(task);
+    let (kernel, rows) = (root.kernel(), root.rows());
+    held(&root.watch).calls.clear();
+    assert_eq!(kernel.cancel(task), Ok(CancelOutcome::SetAside));
+    let calls = std::mem::take(&mut held(&root.watch).calls);
+    // The second and the third `Bound` are the two pages of the waits.
+    assert_eq!(calls, [Row, Waits, Bound, Bound, Bound, Row]);
+    assert!(kernel.undecoded(|| false).is_empty());
+    assert_eq!(root.rows(), rows);
     root.finish();
 }
 

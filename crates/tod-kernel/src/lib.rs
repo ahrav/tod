@@ -153,6 +153,8 @@ pub enum KernelError {
     NotCorrelated,
     /// A cancel of a task whose body does not decode left a pending event whose correlation id names an open wait or none.
     WaitUnsettled,
+    /// A cancel of a task whose body does not decode found a wait of it that reads `Open` behind its last group.
+    WaitOpen,
     /// The record store takes no put of a kind that the call has to write, and the call wrote nothing.
     FormLevel,
     /// The blob store reports the payload an operation names as absent, or `payload_stands` reports the
@@ -231,6 +233,7 @@ impl fmt::Display for KernelError {
             Self::WrongTask => f.write_str("the record is not bound to the call's task"),
             Self::NotCorrelated => f.write_str("the event lacks the wait's correlation id"),
             Self::WaitUnsettled => f.write_str("an event's wait is not settled"),
+            Self::WaitOpen => f.write_str("an open wait of the task stands"),
             Self::FormLevel => f.write_str("the store's form level takes no such record"),
             Self::PayloadMissing => f.write_str("the payload's bytes are missing"),
             Self::TooLarge => f.write_str(

@@ -779,7 +779,8 @@ build, cancel nothing there, and stop as at any other end. Else say
   - **The arrival is ahead of the copy, or the record lacks one of the five:** "The stop of a cancel", whatever the others
     show (`docs/decisions/629-a-cancel-with-no-task-on-a-laid-root-is-read-by-its-arrival.md`).
 - **Any other end:** lay the mark again and stop, with "The hand-over of a stop" below. This cancel is still to be said: it
-  can have failed or stand in part.
+  can have failed or stand in part. But behind `an open wait of the task stands` say it no more, and hand that line over (point
+  10 of `a-first-configured-start-on-a-fresh-root.md`).
 
 **Behind the last cancel,** with each at a good end, or with none recorded: where the list is complete, go on to step 7,
 on a configured root behind the carry below.

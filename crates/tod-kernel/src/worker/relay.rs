@@ -536,6 +536,7 @@ const fn map(
         | KernelError::IllegalTransition
         | KernelError::NotCorrelated
         | KernelError::WaitUnsettled
+        | KernelError::WaitOpen
         | KernelError::FormLevel
         | KernelError::PayloadMissing
         | KernelError::TooLarge
