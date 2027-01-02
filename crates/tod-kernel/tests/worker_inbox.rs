@@ -12,10 +12,11 @@ use tod_core::ports::record_store::{
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, CorrelationId, DeliveryId, DeliveryKey, EventId, EventStatus, FencingToken, Key,
-    Position, Scope, SourceCursor, SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    CompartmentId, CorrelationId, Cost, DeliveryId, DeliveryKey, EventId, EventStatus,
+    FencingToken, InstructionVersion, Key, ModelVersion, Position, Scope, SourceCursor, SourceId,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{RESTART_BOUND, Settlement, Step, StepEnd, rest_ms};
+use tod_core::verbs::{ProviderPolicy, RESTART_BOUND, Settlement, Step, StepEnd, rest_ms};
 use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, TakeIn, Worker};
 
 fn worker(ports: Ports, sources: Vec<SourceId>) -> Worker {
@@ -96,8 +97,11 @@ fn a_claim_walk_goes_on_at_its_key_behind_a_full_window() {
         task.id
     });
     let (read, ports) = (full.clone(), rig.ports.worker().ports());
-    let look = Arc::new(move |_| read.load(Ordering::SeqCst));
-    let mut worker = worker(ports, vec![rig.source.clone()]).with_room(look, 0);
+    let look = Arc::new(move |_: u64, _: Option<&mut Option<u64>>| read.load(Ordering::SeqCst));
+    let model = ModelVersion::new("model-1").unwrap();
+    let policy = ProviderPolicy::new(model, InstructionVersion::new("rules-1").unwrap(), 64);
+    let worker = worker(ports, vec![rig.source.clone()]);
+    let mut worker = worker.with_room(policy, Cost::from_billionths(0), Some(look));
     let rested = START + rest_ms(RESTART_BOUND);
     for (at, is_full, did, midway) in [
         (START, false, PassKind::Idle, true),

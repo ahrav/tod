@@ -511,11 +511,11 @@ fn notes_with(
     let ports = service_ports(&wired.opened, &wired.fixed, clock, entropy);
     let made = wired.agent.as_ref().expect("the site's three values");
     let runner = wired.fixed.runner.clone();
-    let policy = Some(made.policy.clone());
+    let policy = Some((made.policy.clone(), None));
     let listed = projects
         .iter()
         .map(|one| SourceId::new(one).expect("a source"));
-    let stepper = Stepper::for_projects(ports, runner, policy, None, listed.collect());
+    let stepper = Stepper::for_projects(ports, runner, policy, listed.collect());
     let stepper = stepper.expect("a stepper");
     let faults = Faults::of(&wired.opened, &wired.producer);
     let board = support::board(&stepper, &wired.health, &wired.opened.spool);

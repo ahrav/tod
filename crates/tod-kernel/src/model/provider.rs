@@ -19,15 +19,19 @@ const PART_LEN: usize = 8_192;
 /// A body's manifest reserves 47 bytes of `MAX_MANIFEST_LEN` for its frame and allows 33 bytes for each blob part.
 const MOST_BODY_PARTS: usize = (MAX_MANIFEST_LEN - 47) / 33;
 
-/// `ModelOutcome::OverLimit` with `Some(ModelFault::Overloaded)` says that no call was made, since `KeptRun::room` has
-/// no room for it now. In every other pair the `ModelFault` is `Some` where the call's `ModelError` became the
+/// `ModelOutcome::OverLimit` with `Some(ModelFault::Overloaded)` says that no call was made, since the policy's `Look`
+/// has no room for it now. In every other pair the `ModelFault` is `Some` where the call's `ModelError` became the
 /// `ModelOutcome`, and `None` elsewhere.
 type Classed = (ModelOutcome, Option<ModelFault>);
 
-/// `KeptRun` carries state between provider calls for one run in host memory.
+/// A provider call's policy, and the look that the call asks for room.
+type Asked<'a> = (&'a ProviderPolicy, Option<&'a Look>);
+
+/// `KeptRun` carries state between provider calls for one run in host memory. `wait_end` is the end that the `Look`
+/// gave to the call that waits now, and `None` while no call waits.
 pub(crate) struct KeptRun {
     run: RunId,
-    room: Option<Look>,
+    wait_end: Option<u64>,
     retains: bool,
     next_request: u64,
     body: Vec<u8>,
@@ -36,10 +40,10 @@ pub(crate) struct KeptRun {
 }
 
 impl KeptRun {
-    pub(crate) const fn of(run: RunId, room: Option<Look>) -> Self {
+    pub(crate) const fn of(run: RunId) -> Self {
         Self {
             run,
-            room,
+            wait_end: None,
             retains: true,
             next_request: 0,
             body: Vec::new(),
@@ -51,7 +55,7 @@ impl KeptRun {
     fn for_one_call(run: RunId) -> Self {
         Self {
             retains: false,
-            ..Self::of(run, None)
+            ..Self::of(run)
         }
     }
 
@@ -107,34 +111,38 @@ impl Kernel {
         limit: Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let kept = &mut KeptRun::for_one_call(run);
-        let (outcome, _) = self.charged_provider_call(lease, policy, body, Some(limit), kept);
+        let (outcome, _) =
+            self.charged_provider_call(lease, (policy, None), body, Some(limit), kept);
         outcome.map(|(outcome, _)| outcome)
     }
 
     pub(crate) fn charged_provider_call(
         &self,
         lease: &Lease,
-        policy: &ProviderPolicy,
+        asked: Asked<'_>,
         body: &[u8],
         limit: Option<Cost>,
         kept: &mut KeptRun,
     ) -> (Result<Classed, KernelError>, Cost) {
         let mut charged = NOTHING;
-        let outcome = self.provider_turn(lease, policy, body, limit, &mut charged, kept);
+        let outcome = self.provider_turn(lease, asked, body, limit, &mut charged, kept);
         (outcome, charged)
     }
 
     fn provider_turn(
         &self,
         lease: &Lease,
-        policy: &ProviderPolicy,
+        (policy, room): Asked<'_>,
         body: &[u8],
         limit: Option<Cost>,
         charged: &mut Cost,
         kept: &mut KeptRun,
     ) -> Result<Classed, KernelError> {
-        let run = kept.run;
-        let (task, mut admission, store, _) = self.begun(lease, run)?;
+        let (run, mut wait_end) = (kept.run, kept.wait_end.take());
+        let (task, mut admission, store, checkpoint) = self.begun(lease, run)?;
+        if (checkpoint.scope, checkpoint.compartment) != (task.scope, task.compartment) {
+            return Err(KernelError::Contended);
+        }
         let position = self.request_position(&task, run, kept.next_request)?;
         kept.next_request = position;
         let model = &self.ports.model_access;
@@ -142,7 +150,8 @@ impl Kernel {
         if limit.is_none_or(|limit| hold > limit) {
             return Ok((ModelOutcome::OverLimit, None));
         }
-        if (kept.room.as_ref()).is_some_and(|full| full(body.len() as u64)) {
+        if room.is_some_and(|full| full(body.len() as u64, Some(&mut wait_end))) {
+            kept.wait_end = wait_end;
             return Ok((ModelOutcome::OverLimit, Some(ModelFault::Overloaded)));
         }
         let correlation = self.mint(CorrelationId::mint)?;
@@ -323,7 +332,7 @@ mod tests {
             (&[], 0),
             (&whole[..9], 0),
         ];
-        let mut kept = KeptRun::of(run(), None);
+        let mut kept = KeptRun::of(run());
         for (body, shared) in bodies {
             let parts: Vec<_> = body.chunks(PART_LEN).map(ContentHash::of).collect();
             let prefix = &body[..body.len().min(shared * PART_LEN)];

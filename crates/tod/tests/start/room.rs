@@ -112,8 +112,8 @@ impl World {
             Box::new(Session(lens.iter(), Vec::new()))
         }));
         let listed = [ALPHA, BETA].map(|one| SourceId::new(one).expect("a source"));
-        let (own, policy, room) = (runner.clone(), made.policy.clone(), made.room.clone());
-        let stepper = Stepper::for_projects(ports, own, Some(policy), Some(room), listed.into());
+        let policy = Some((made.policy.clone(), Some(made.room.clone())));
+        let stepper = Stepper::for_projects(ports, runner.clone(), policy, listed.into());
         Self {
             stepper: stepper.expect("a stepper"),
             clock,
@@ -331,6 +331,29 @@ fn a_call_that_the_provider_refuses_counts() {
     std::fs::write(world.client.program(), script).expect("a refusal");
     world.until(&GONE);
     assert!(world.refused(2, RunRefusal::Recover(ModelRecovery::BackOff)));
+    assert_eq!(world.tasks()[0].grants_since_step, 1);
+    world.finish(0);
+}
+
+/// Another caller takes the room ahead of each look. The wait ends one window behind its first look, by the account.
+#[test]
+fn a_call_at_the_end_of_its_wait_gets_the_landed_refusal_and_its_grant_counts() {
+    let mut world = World::new("start-end", 2 * UNITS, &[&[LEN; 2]]);
+    assert_eq!(forwarded(&world.made, 1), Ok(()));
+    sent(&world.wired.producer, &[("triage", "a")]);
+    assert_eq!(world.at(40_000), PassKind::Claimed);
+    world.until(&PassKind::Quiet);
+    for (id, span) in [(2, 40_000..WINDOW_MS), (3, WINDOW_MS..WINDOW_MS + 40_000)] {
+        world.holds(span, &PassKind::Quiet);
+        world.clock.advance(1);
+        world.account.advance(1);
+        assert_eq!(forwarded(&world.made, id), Ok(()), "the other caller");
+    }
+    let (_, spent, calls, _) = world.marks();
+    world.until(&GONE);
+    assert!(world.refused(3, RunRefusal::Recover(ModelRecovery::BackOff)));
+    let marks = world.marks();
+    assert_eq!((marks.2, &marks.1[0].1), (calls, &spent[0].1), "no charge");
     assert_eq!(world.tasks()[0].grants_since_step, 1);
     world.finish(0);
 }

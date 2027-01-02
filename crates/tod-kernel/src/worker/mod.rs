@@ -179,9 +179,11 @@ enum Phase {
     },
 }
 
-/// Answers whether a provider call whose body has the given length has no room now. A call that no wait gives room
+/// Answers whether a provider call whose body has the given length has no room now. Ahead of a claim the second
+/// argument is `None`, and a length above what an empty window holds counts as that one. At a call the argument holds
+/// the end of the call's wait, which the first answer `true` sets. At that end, and for a call that no window holds, it
 /// reads `false`.
-pub type Look = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+pub type Look = Arc<dyn Fn(u64, Option<&mut Option<u64>>) -> bool + Send + Sync>;
 
 pub struct Worker {
     kernel: Kernel,
@@ -213,7 +215,6 @@ pub struct Worker {
     lost: Vec<Key>,
     limits: RunLimits,
     policy: Option<Arc<relay::Policy>>,
-    room: Option<(Look, u64)>,
     /// The greatest length of a run's first provider call that `run` has polled.
     first_call: u64,
     phase: Phase,
@@ -275,7 +276,6 @@ impl Worker {
             lost: Vec::new(),
             limits,
             policy: None,
-            room: None,
             first_call: 0,
             phase: Phase::Seeking,
             held: Cell::new(None),
@@ -293,22 +293,22 @@ impl Worker {
         self
     }
 
-    /// `with_provider` replaces any policy already set on the worker.
+    /// `with_provider` replaces any policy already set on the worker, and the look that came with it.
     #[must_use]
-    pub fn with_provider(mut self, policy: ProviderPolicy, wait_budget: Cost) -> Self {
-        self.policy = Some(Arc::new(relay::Policy::Provider {
-            policy,
-            wait_budget,
-        }));
-        self
+    pub fn with_provider(self, policy: ProviderPolicy, wait_budget: Cost) -> Self {
+        self.with_room(policy, wait_budget, None)
     }
 
-    /// While `full` answers true, a pass claims nothing, and a provider call stays pending where its run is prepared
-    /// behind this call and no check ahead of the call's first id refuses it. Ahead of a claim, `seek` asks for the
-    /// longest first call of a run so far, and for at most `most` bytes, the longest body with room in an empty window.
+    /// `with_room` sets the policy as `with_provider` does. While `room` answers true, a pass claims nothing, and a
+    /// provider call of a run that is prepared behind this call stays pending where no check ahead of the call's first
+    /// id refuses it. Ahead of a claim, `seek` asks for the longest first call of a run so far.
     #[must_use]
-    pub fn with_room(mut self, full: Look, most: u64) -> Self {
-        self.room = Some((full, most));
+    pub fn with_room(mut self, policy: ProviderPolicy, budget: Cost, room: Option<Look>) -> Self {
+        self.policy = Some(Arc::new(relay::Policy::Provider {
+            policy,
+            wait_budget: budget,
+            room,
+        }));
         self
     }
 
@@ -411,7 +411,8 @@ impl Worker {
         let mut done = TakeIn::default();
         self.take_chunks(&mut open, &mut done);
         let mut all_read = self.take(Ahead::Chunks, &mut done);
-        let full = matches!(&self.room, Some((full, most)) if full(self.first_call.min(*most)));
+        let room = self.policy.as_deref().and_then(relay::Policy::room);
+        let full = room.is_some_and(|full| full(self.first_call, None));
         if !full && let Some(ended) = self.claim(now) {
             return ended;
         }
@@ -597,8 +598,7 @@ impl Worker {
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         let _ = self.kernel.clear_dead_holds(lease, run_id);
-        let room = self.room.as_ref().map(|(full, _)| Arc::clone(full));
-        Ok((run, relay::Rule::new(run_id, self.policy.clone(), room)))
+        Ok((run, relay::Rule::new(run_id, self.policy.clone())))
     }
 
     fn repeated<T>(

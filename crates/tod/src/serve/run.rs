@@ -97,7 +97,8 @@ impl Stepper {
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
     ) -> Result<Self, KernelError> {
-        Self::for_projects(ports, runner, policy, None, Vec::new())
+        let policy = policy.map(|policy| (policy, None));
+        Self::for_projects(ports, runner, policy, Vec::new())
     }
 
     /// The worker lists `Source::Held` when `policy` is `None` and `projects` is empty. Otherwise it lists
@@ -105,8 +106,7 @@ impl Stepper {
     pub fn for_projects(
         ports: Ports,
         runner: Arc<dyn Runner>,
-        policy: Option<ProviderPolicy>,
-        room: Option<(Look, u64)>,
+        policy: Option<(ProviderPolicy, Option<Look>)>,
         mut projects: Vec<SourceId>,
     ) -> Result<Self, KernelError> {
         projects.sort_unstable();
@@ -115,11 +115,8 @@ impl Stepper {
         let sources: Vec<_> = triage.into_iter().chain([Source::Held]).collect();
         let worker_sources: Vec<_> = [sources[0].id()].into_iter().chain(projects).collect();
         let mut worker = Worker::new(ports.clone(), runner, worker_sources.clone(), LIMITS)?;
-        if let Some(policy) = policy {
-            worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
-        }
-        if let Some((look, most)) = room {
-            worker = worker.with_room(look, most);
+        if let Some((policy, room)) = policy {
+            worker = worker.with_room(policy, super::agent::WAIT_BUDGET, room);
         }
         Ok(Self {
             worker,

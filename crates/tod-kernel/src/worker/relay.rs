@@ -34,7 +34,7 @@ enum Refused {
     ByVerb(KernelError),
     /// The run ends with no answer.
     Ends(EndCause),
-    /// The provider call stays pending until the run's `Look` has room.
+    /// The provider call stays pending until its policy's `Look` has room or the call's wait ends.
     Waits,
 }
 
@@ -46,7 +46,17 @@ pub(super) enum Policy {
     Provider {
         policy: ProviderPolicy,
         wait_budget: Cost,
+        room: Option<Look>,
     },
+}
+
+impl Policy {
+    pub(super) const fn room(&self) -> Option<&Look> {
+        match self {
+            Self::Provider { room, .. } => room.as_ref(),
+            Self::Model { .. } => None,
+        }
+    }
 }
 
 /// The wait rule's state for one run, in the worker's memory. `waits` holds each wait this run stored.
@@ -79,7 +89,7 @@ const fn rest(a: Cost, b: Cost) -> Cost {
 }
 
 impl Rule {
-    pub(super) const fn new(run: RunId, policy: Option<Arc<Policy>>, room: Option<Look>) -> Self {
+    pub(super) const fn new(run_id: RunId, policy: Option<Arc<Policy>>) -> Self {
         Self {
             called: false,
             policy,
@@ -87,7 +97,7 @@ impl Rule {
             index: BTreeMap::new(),
             charged: Cost::from_billionths(0),
             budgeted: false,
-            kept: KeptRun::of(run, room),
+            kept: KeptRun::of(run_id),
         }
     }
 
@@ -365,13 +375,15 @@ fn provider(
     let Some(Policy::Provider {
         policy,
         wait_budget,
+        room,
     }) = policy.as_deref()
     else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let mut class = None;
     let outcome = rule.call(kernel, lease.task, *wait_budget, |kept, limit| {
-        let (classed, charge) = kernel.charged_provider_call(lease, policy, body, limit, kept);
+        let asked = (policy, room.as_ref());
+        let (classed, charge) = kernel.charged_provider_call(lease, asked, body, limit, kept);
         let outcome = classed.map(|(outcome, fault)| {
             class = fault;
             outcome

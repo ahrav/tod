@@ -1,5 +1,6 @@
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use support::{Hooked, Rig, START, arrival, locked, wait_on};
@@ -10,7 +11,7 @@ use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
 use tod_core::ports::runner::{FailedCall, InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::records::{
     Budget, CompartmentId, ContentHash, Cost, EvidenceRef, InstructionVersion, Key, ModelVersion,
-    PayloadRef, RunId, TaskId, WaitState,
+    PayloadRef, RunId, ScopeId, TaskId, Timestamp, WaitState,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::trace::{Manifest, TraceError, TraceLabel, run_entry_id};
@@ -329,12 +330,66 @@ fn a_late_provider_call_of_a_run_reads_as_many_rows_as_its_first() {
 fn a_first_body_at_the_turn_cap_weighs_in_the_next_claim() {
     let requests = [vec![RunRequest::WakeContext; 200], vec![asks(0)]].concat();
     let (send, asked) = std::sync::mpsc::channel();
-    let look = Arc::new(move |len| send.send(len).is_err());
-    let mut worker = Relay::new(requests).worker.with_room(look, 1_000);
+    let look = Arc::new(move |len: u64, _: Option<&mut Option<u64>>| send.send(len).is_err());
+    let worker = Relay::new(requests).worker;
+    let mut worker = worker.with_room(policy(), Cost::from_billionths(0), Some(look));
     let did = [(); 202].map(|()| worker.pass().did);
     assert_eq!(did[201], PassKind::Ended(tod_kernel::EndCause::TurnCap));
     worker.pass();
     assert_eq!(asked.try_iter().last(), Some(body(0).len() as u64));
+}
+
+/// A run whose one call waits for room, and the flag that its look reads.
+fn waiting() -> (Relay, Arc<AtomicBool>) {
+    let (mut relay, full) = (Relay::new(vec![asks(0)]), Arc::new(AtomicBool::new(true)));
+    let read = full.clone();
+    let look = Arc::new(move |_: u64, _: Option<&mut Option<u64>>| read.load(Ordering::SeqCst));
+    let worker = relay.worker;
+    relay.worker = worker.with_room(policy(), Cost::from_billionths(0), Some(look));
+    let did = [relay.did(), relay.did()];
+    assert_eq!(did, [PassKind::Started, PassKind::Quiet]);
+    (relay, full)
+}
+
+#[test]
+fn a_call_whose_task_moves_while_it_waits_is_refused_with_nothing_stored_or_sent() {
+    for (moves_home, is_full) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (mut relay, full) = waiting();
+        let (rig, (mut task, _)) = (&relay.rig, relay.rig.task(relay.task));
+        let other = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        let mut scope = rig.scope_record(other, None, &[other, rig.scope]);
+        scope.budget = Budget::capped_at(Cost::from_billionths(ROOMY));
+        rig.put(Record::Scope(scope));
+        task.scope = other;
+        if moves_home {
+            task.compartment = CompartmentId::of(other);
+        }
+        rig.put(Record::Task(task));
+        full.store(is_full, Ordering::SeqCst);
+        let (refused, blobs) = relay.during(Relay::refused);
+        assert_eq!(refused, KernelError::Contended, "{moves_home} {is_full}");
+        assert_eq!((blobs, relay.sent()), (vec![], (0, 0)));
+        assert_eq!(relay.requests(), []);
+        for scope in [other, relay.rig.scope] {
+            let spend = relay.rig.observer().get(&Key::Spend(scope));
+            assert_eq!(spend, Ok(None), "no hold");
+        }
+    }
+}
+
+#[test]
+fn a_call_that_waits_over_a_renewal_is_made_once_and_charged_once() {
+    let (mut relay, full) = waiting();
+    let due = Timestamp::from_millis(START + 10_000);
+    relay.rig.observer().set(due);
+    let pass = relay.worker.pass();
+    assert_eq!((pass.renewed, pass.did), (true, PassKind::Quiet));
+    full.store(false, Ordering::SeqCst);
+    relay.answered(0);
+    assert_eq!((relay.did(), relay.sent()), (PassKind::Quiet, (0, 1)));
+    relay.holds(&[body(0)]);
+    let (holds, settled) = relay.spent();
+    assert!(holds == 0 && settled > 0, "{holds} {settled}");
 }
 
 #[test]

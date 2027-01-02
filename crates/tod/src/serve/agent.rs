@@ -55,8 +55,8 @@ pub struct Agent {
 pub struct Made {
     pub runner: Arc<dyn Runner>,
     pub policy: ProviderPolicy,
-    /// The two arguments of `Worker::with_room`.
-    pub room: (Look, u64),
+    /// The look that `Worker::with_room` takes beside `policy`.
+    pub room: Look,
     pub model_access: Arc<dyn ModelAccess>,
     pub on_ready: Box<dyn FnOnce(Wake) + Send>,
     pub jobs: Option<Arc<UnitDirectory>>,
@@ -184,16 +184,22 @@ mod configured {
                 attempts: Attempts::default(),
             });
             let version = version(GOAL, MAX_OUTPUT);
+            let (account, window) = (clock.clone(), self.values.window_ms.get());
             let model = Arc::new(ModelCli::new(self.values.clone(), client, clock));
             let own = Arc::clone(&model);
-            let full = move |len| {
-                (own.room(len, MAX_OUTPUT)).is_err_and(|e| e.fault() == ModelFault::Overloaded)
-            };
             let most = self.values.budget.saturating_sub(self.values.framing);
+            let most = most.saturating_sub(MAX_OUTPUT.into());
+            let room = move |len: u64, end: Option<&mut Option<u64>>| {
+                let len = if end.is_some() { len } else { len.min(most) };
+                let look = own.room(len, MAX_OUTPUT);
+                let full = look.is_err_and(|error| error.fault() == ModelFault::Overloaded);
+                let now = account.now().as_millis();
+                full && end.is_none_or(|end| now < *end.get_or_insert(now.saturating_add(window)))
+            };
             Ok(Made {
                 runner,
                 policy: ProviderPolicy::new(self.model.clone(), version, MAX_OUTPUT),
-                room: (Arc::new(full), most.saturating_sub(MAX_OUTPUT.into())),
+                room: Arc::new(room),
                 model_access: model,
                 on_ready: Box::new(move |wake| hooked.on_ready(move || wake())),
                 jobs: None,
