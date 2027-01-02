@@ -452,7 +452,12 @@ mod tests {
         stage.arrive(0);
         assert_eq!(stage.step().0, Did::Acted);
         assert_eq!(stage.count(witness::CLAIMED), 1);
-        assert_eq!(stage.step(), (Did::Acted, PER_WAKE), "a run's start");
+        let looked = 2;
+        assert_eq!(
+            stage.step(),
+            (Did::Acted, PER_WAKE + looked),
+            "a run's start reads the one pending event and its payload"
+        );
         assert_eq!(stage.count(witness::STARTED), 1);
         stage.rig.engine.release();
     }
@@ -496,7 +501,9 @@ mod tests {
             ];
             for nth in 1..=3 {
                 stage.wait(LEASE_TERM_MS + 1);
+                let asked = u32::from(nth > 1);
                 let sent = rows.map(|(kind, calls)| {
+                    let calls = calls + if kind == witness::CLAIMED { asked } else { 0 };
                     let leg = format!("{kind}, {unknowns} unknown, claim {nth}");
                     let first = before_calls(&stage.rig, A);
                     assert_eq!(stage.step().1, calls, "{leg}");

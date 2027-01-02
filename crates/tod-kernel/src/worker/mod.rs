@@ -5,11 +5,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{DueIndex, PageLimit};
+use tod_core::ports::record_store::{DueIndex, PageLimit, TaskRow};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, Task, TaskId, TaskState,
+    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, TaskId, TaskState,
     Timestamp, Wait, WorkerId,
 };
 use tod_core::run::RunRequest;
@@ -17,7 +17,8 @@ use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy, ProviderPolicy};
 
 use crate::intake::Taking;
 use crate::leases::resting;
-use crate::{Kernel, KernelError, Plan, unpack};
+use crate::undecoded::decoded;
+use crate::{Kernel, KernelError, Plan};
 use inbox::Ahead;
 
 mod inbox;
@@ -191,6 +192,8 @@ pub struct Worker {
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(Wait, tod_core::records::EventId)>,
     claim_after: Option<(Timestamp, Key)>,
+    /// The walk goes on behind a task whose payload, note or page failed to read, and has yet to come round to it.
+    claim_unread: bool,
     /// Maps each task whose claim returned `RestartBound` in `claim` to the fencing token of its listed row and the
     /// number of the walk that last refused or skipped it.
     resting_set: BTreeMap<TaskId, (FencingToken, u64)>,
@@ -255,6 +258,7 @@ impl Worker {
             due_after: None,
             completion_after: None,
             claim_after: None,
+            claim_unread: false,
             resting_set: BTreeMap::new(),
             claim_walk: 0,
             midway_passes: 0,
@@ -422,12 +426,14 @@ impl Worker {
 
     fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
         let page = self.limits.page;
-        // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
+        // Where `claim_kept` ends the pass, `self.claim_after` keeps its place only while `self.claim_unread` is set.
         let mut after = self.claim_after.take();
         if let Some(ended) = self.claim_kept(now) {
+            self.claim_after = after.filter(|_| self.claim_unread);
             return Some(ended);
         }
         if after.is_none() {
+            self.claim_unread = false;
             self.claim_walk += 1;
             // An entry stays while either of the two walks before this one refused or skipped its task.
             self.resting_set
@@ -438,21 +444,39 @@ impl Worker {
             let Ok(listed) = self.claimable_page(after.as_ref()) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
+            // The next page begins behind the last row listed, whether that row decodes or not.
+            let last = listed.last().filter(|_| listed.len() == page.get());
+            after = last.map(|(at, row)| (*at, row.key()));
             let (mut all_bound, mut called) = (true, false);
-            for (row, _) in &listed {
+            for (at, row) in listed {
+                let Ok(Some((row, _))) = decoded(row) else {
+                    continue;
+                };
                 let (task, token) = (row.id, row.fencing_token);
                 if let Some((refused, walk)) = self.resting_set.get_mut(&task)
                     && *refused == token
-                    && resting(row, now)
+                    && resting(&row, now)
                 {
                     *walk = self.claim_walk;
                     continue;
+                }
+                if row.grants_since_step > 0 {
+                    match self.kernel.is_passed_by(&row) {
+                        Ok(false) => {}
+                        Ok(true) => continue,
+                        Err(_) => {
+                            self.claim_after = Some((at, Key::Task(task)));
+                            self.claim_unread = true;
+                            return Some((Phase::Seeking, PassKind::Idle));
+                        }
+                    }
                 }
                 called = true;
                 match self.kernel.claim(task) {
                     Ok(lease) => {
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
                     }
+                    Err(KernelError::Unavailable) if self.kernel.broke(task) => {}
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
                     }
@@ -464,8 +488,9 @@ impl Worker {
             }
             called_pages += usize::from(called);
             passed_pages += usize::from(!called);
-            let last = listed.last().filter(|_| listed.len() == page.get());
-            after = last.map(|(row, at)| (*at, Key::Task(row.id)));
+            if after.is_none() && self.claim_unread {
+                return self.claim(now);
+            }
             if after.is_none() || !all_bound {
                 break;
             }
@@ -477,7 +502,7 @@ impl Worker {
     fn claim_kept(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
         let mut at = 0;
         while let Some(&task) = self.kept.get(at) {
-            let Ok(row) = self.kernel.load::<Task>(&Key::Task(task)) else {
+            let Ok(row) = self.kernel.load_decoded(task) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
             let held = row.map(|(row, _)| row).filter(|row| {
@@ -490,6 +515,9 @@ impl Worker {
                     Ok(lease) => {
                         self.kept.remove(at);
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
+                    }
+                    Err(KernelError::Unavailable) if self.kernel.broke(task) => {
+                        self.kept.remove(at);
                     }
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
@@ -508,15 +536,19 @@ impl Worker {
     fn claimable_page(
         &self,
         after: Option<&(Timestamp, Key)>,
-    ) -> Result<Vec<(Task, Timestamp)>, KernelError> {
-        let index = DueIndex::ClaimableFrom;
-        let rows = inbox::due_page(&self.kernel, index, after, self.limits.page)?;
-        let listed = rows.into_iter().map(|row| {
-            let at = index.time_of(row.record());
-            let (task, _) = unpack::<Task>(row)?;
-            Ok((task, at.ok_or(KernelError::Unavailable)?))
-        });
-        listed.collect()
+    ) -> Result<Vec<(Timestamp, TaskRow)>, KernelError> {
+        let (index, page) = (DueIndex::ClaimableFrom, self.limits.page);
+        self.kernel
+            .due_tasks(index, self.kernel.now()?, after, page)
+    }
+
+    /// `reader` makes a kernel over the ports of this worker under the worker id `id`. It shares the set that this worker's
+    /// loads note in.
+    #[must_use]
+    pub fn reader(&self, id: WorkerId) -> Kernel {
+        let mut reader = Kernel::new(self.kernel.ports.clone(), id);
+        reader.undecoded = Arc::clone(&self.kernel.undecoded);
+        reader
     }
 
     fn wake(
@@ -563,8 +595,16 @@ impl Worker {
     /// Submission retries reuse the submit's id and the rule that `prepare` makes with the run's id and the
     /// worker's policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
-        self.kernel.reconcile_task(lease.task)?;
-        let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
+        let sent = self.kernel.reconcile_task(lease.task);
+        let owner = {
+            let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
+            let stand = self.kernel.payloads_stand(lease, &wake.pending_events);
+            if let Err(error) = sent.and(stand) {
+                let _ = self.kernel.clear_dead_holds(lease, None);
+                return Err(error);
+            }
+            wake.task
+        };
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
@@ -574,7 +614,7 @@ impl Worker {
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
-        let _ = self.kernel.clear_dead_holds(lease, run_id);
+        let _ = self.kernel.clear_dead_holds(lease, Some(run_id));
         Ok((run, relay::Rule::new(run_id, self.policy.clone())))
     }
 

@@ -359,7 +359,7 @@ fn the_word_check_passes_a_root_killed_at_a_claim_and_at_a_finished_pass() {
         let line = String::from_utf8_lossy(&ran.stdout);
         assert_eq!(ran.status.code(), Some(0), "{point}: {ran:?}");
         assert!(line.starts_with("check records=whole "), "{point}: {line}");
-        let held = " lineless=0 shared=0 operations_unheld=0 traces_unheld=0\n";
+        let held = " lineless=0 shared=0 operations_unheld=0 traces_unheld=0 tasks_undecoded=0 pending_undecoded=0\n";
         assert!(line.ends_with(held), "{point}: {line}");
         assert!(files() == left, "{point}: the word moved a byte");
         let clock = StoreClock::at(START);

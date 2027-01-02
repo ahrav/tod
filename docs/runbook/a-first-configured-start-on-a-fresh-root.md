@@ -466,19 +466,54 @@ waits for the recorded word of whoever owns the deployment.
 - **`alert kind=pending subject=<source>`** names `triage` and each project whose oldest pending event is older than 60 s:
   the one at work and each that waits behind it. It falls once no event of that source is so old, and is by itself no sign
   of a fault (not played).
-- **`alert kind=unheld subject=<task id>`** says that a stored operation of that task has lost its payload and cannot be
+- **`alert kind=unheld subject=<task id>`** names a lost payload, and its member `reason=` says whose. With
+  `reason=payload_missing` it is an event's, and the work can come back: post that delivery again ahead of any cancel, as
+  `README.md` of this directory has it, and take nothing more from this point. This line can also leave because the task's own
+  body broke, and then the line on `undecoded` below stands: the payload is not back.
+  With `reason=operations_unheld` a stored operation of that task has lost its payload and cannot be
   sent. The document turns `degraded` at the loop's next read of these alerts, about 35 s behind the line at most where no
   call runs, and 15 s in one reading (`ALERTS_MS`, `crates/tod/src/serve/run.rs`). The line's member `cancel=` names the
   act: `tod cancel` of that task through the front, or with the service stopped. The report is lost for good, so take the
   delivery's key ahead of it from the sender's record, or write down that it is not known: what names the delivery of a
   task: no line. Behind the cancel `tod check` refuses the root for good: point 4 of the copy page, `class=operation` (not
   played).
+- **`undecoded` in the document,** or a line of the service that opens with `tod serve: records: task <id> does not decode and is
+  passed by`, says that the stored body of that task cannot be read by this build. The other tasks are served, and `tod status`
+  ends at status 0. The document names two such tasks at the most; on a stopped root `tod check` prints a line
+  `check task=<id> undecoded pending=<yes|no>` for each, ahead of its own line. While an event waits on one it ends at status 1
+  with `class=task`, also where the root fails another class or the read of the stored operations' and entries' payloads ends
+  early. The counts of the reads that ran to their end stand on the same line, and once the last such event is gone, the word
+  names that class or that read.
+  Where the deployment's record shows that a later build served this root, cancel nothing and hand over the line: the body can
+  be that build's. Else take a whole copy of the root first (the copy page), since the row is the only evidence of what broke.
+  Then say `tod cancel` of each such id, one call an id, through the front, or with the service stopped. Good end of one call:
+  status 0 with the line `task id=<id> state=undecoded`. A task that reads sound again by then is cancelled as any other. A
+  running service takes that id off at the next look that reaches it, and prints one more line for it, or prints that line at a
+  later read where the write fails. It looks for one second at each read of the alerts, due 30 s of the store's time behind the
+  last one, and the member stands while another id is held. A stopped service prints no such line. Behind the last id, on a
+  root that fails no other class,
+  `tod check` ends at status 0 with `pending_undecoded=0`, and the lines `check task=<id> undecoded pending=no` still stand ahead
+  of its own. One exception: a completion that a take-in bound to the task behind the cancel, and whose settlement then failed,
+  stays pending, and the word still ends at status 1 with that id. Say `tod cancel` of it again. The cancel ends the task's open
+  waits and the events bound to it, and the row keeps its bytes. On a stopped root a
+  completion of one of its waits that is bound to no task stays pending, and a take-in of the next start ends it. A job that the
+  task had submitted
+  runs on, a hold of its spend stays reserved, and an operation may have been sent: nothing tells these from the row. At status 1
+  with `an event's wait is not settled` an event of the task is the completion of another task's open wait, or of none: it stays
+  pending, so hand that line over. At status 1 with `an open wait of the task stands` the cancel met a wait of the task that it
+  cannot end: hand that line over, and cancel nothing more there.
+  At `the root's form level takes no event, and nothing is changed`, which a stopped root gives
+  that no start of this build served, start the service once and say the word again. At `the cancel stopped and may stand in part`
+  a start is no act: keep a stopped root stopped, and keep the copy. Find the cause by the line of `tod check`, and say the same
+  word again behind it; hand both lines over where no cause shows. What names
+  the delivery of a task: no line (read in the code and held by a case; not played).
 - **`alert kind=restarts subject=<task id>`** stands once the lease of a task's eighth grant with no step committed is over, 30 s
   or more behind that grant. Its `onset_ms` is the task's creation and not the time of the alert, and the line names no cause.
-  Where `alert kind=unheld` names the same task, its operation lost its payload, and it came here by one grant each 30 s: take
+  Where `alert kind=unheld` with `reason=operations_unheld` names the same task, it came here by one grant each 30 s: take
   the act above. On a stopped root `operations_unheld=` above 0 on the line of `tod check` tells the same (read in the code).
-  Where `alert kind=budget` stands too, take `a-scope-at-its-cap.md`. Else wait: the task is claimed again behind its rest. For 30 s behind
-  an end of the service the word prints fewer of these lines, until its last leases end: compare no count with one just behind a stop.
+  Where `alert kind=budget` stands too, take `a-scope-at-its-cap.md`. Where `reason=payload_missing` names the same task, no
+  grant behind its rest starts a session: take the act of `README.md` of this directory first. Else wait: the task is claimed
+  again behind its rest. For 30 s behind an end of the service the word prints fewer of these lines, until its last leases end: compare no count with one just behind a stop.
 - **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
   user. Before a start or a `tod resume` that lets a session run, apply point 6 to those copies and moved-aside directories.
   Leave `var/tod/client` and `var/tod/agent` in place under the service's user: the start checks their ownership
