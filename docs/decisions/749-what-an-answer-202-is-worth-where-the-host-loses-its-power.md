@@ -3,7 +3,7 @@ Area: Service
 
 An answer 202 means that the post is kept where the host loses its memory behind that answer and the volume keeps its power, as the runs
 below read it on the deployed kernel and kind of volume. The next start of the unit brings the post back as one event, one task and one
-whole payload. The runs sent each id once, to a store that was not paused. For an id sent again the first stored body stands, as before.
+whole payload. The runs sent each id once, to the source `intake` of a store that was not paused. For an id sent again the first stored body stands, as before.
 
 Issue #749 asks for the readings below. They pay the row that `223-every-start-calls-the-connections-writer-outside-the-build-o.md`
 owes ahead of a deployment, with the stand-ins named at the end, and read the spool's log beside it. They change no code. The programs
@@ -39,9 +39,9 @@ answered and the next one as unknown. Road B is stricter than what the deployed 
 **The judge** ran behind each loss and ahead of any other post: the mount, the start by the unit, the drain and the stop. A post is
 *kept* where its id has one event, one task and one payload, whose bytes are read from the blob store by key and hash to the record's
 digest. It is *lost* with no event, *doubled* with more than one, and *damaged* where the payload is absent or its bytes differ. A post
-with no answer is *unknown* and is promised nothing. On the landed build each answered post was kept, so none lacked its one task. How
-often a post was handled was read from the store alone. `tod check` ran beside the judge on road A, and on the landed build it named no
-id as absent. On road B it ran on each image of one stretch of each build, ahead of the image's start, over the posts answered by then.
+with no answer is *unknown* and is promised nothing. On the landed build each answered post was kept, so none lacked its one task. How often a post was handled was
+read from the store alone. `tod check` ran beside the judge on road A, and on the landed build it named no id as absent. On road B it ran on each image of one stretch
+of each build, ahead of the image's start, over the posts answered by then. A word of `tod check` is no proof of the bytes: the judge alone read and hashed them.
 
 ## The readings
 
@@ -49,7 +49,7 @@ On the landed build the host was lost 34 times on road A, and no post that was a
 a loss failed. Thirteen runs more ended ahead of a loss, since a program of theirs or the place of the failure was not as it had to be. They stand in no
 row: eleven were not judged, and the judge read every post kept in the other two. The kernel's log was emptied ahead of each run with a failed sync.
 
-| Road A, one loss of the host a run | Runs | Answers of 202 at the loss | Lost, doubled, damaged | Unknown | Starts refused |
+| Road A, one loss of the host a run, none in the long log's control | Runs | Answers of 202 at the loss | Lost, doubled, damaged | Unknown | Starts refused |
 |---|---|---|---|---|---|
 | Steady load, 250 posts a second, the loss 1 s behind an answer | 3 | 2,757 in each | 0, 0, 0 | 1,744 in each | 0 |
 | Steady load, 50 posts a second over 19 minutes | 1 | 56,959 | 0, 0, 0 | 47 | 0 |
@@ -68,7 +68,7 @@ row: eleven were not judged, and the judge read every post kept in the other two
 | its control | 2 | 1,253, 1,253 | 0, 0, 0 | 227, 229 | 0 |
 | A start that writes a compartment's long log again, the loss inside that write | 3 | 501, 501, 503 | 0, 0, 0 | 27, 26, 26 | 0 |
 | its control, the same start with no loss | 1 | 504 | 0, 0, 0 | 25 | 0 |
-| **The planted build,** 250 posts a second | 4 | 2,757, then 2,758 in three | 2 with no event in each, 0, 0 | 1,744, then 1,743 in three | 4 of 4 |
+| **The planted build,** 250 posts a second | 4 | 2,757, 2,758, 2,758, 2,758 | 2 with no event in each, 0, 0 | 1,744, 1,743, 1,743, 1,743 | 4 of 4 |
 
 | Road B | Posts behind the 300 | Images | Images with a lost, doubled, damaged post | Starts refused |
 |---|---|---|---|---|
@@ -80,8 +80,8 @@ row: eleven were not judged, and the judge read every post kept in the other two
   stored cursor <n> stands past the last position <m>`. So both roads tell the two builds apart.
 - **The spool's files behind a refused start** were read in two runs on road A and in the second stretch, by the landed readers of its rows and
   payloads, and as bytes for 32 of each 512 bytes of a post's own text. The two posts with no event in each run, and the one in each of 59 images,
-  stood in none of them, by no reader and with no such piece. The spool drops a row once its event stands: of the 77,901 answered posts that the
-  247 refused images count in all, every piece stood in the files for 28,899, a part for 2,717 and none for 46,285.
+  stood in none of them, by no reader and with no such piece. The spool drops a row once its event stands, and the row's bytes can stay in a file. The answered posts of
+  the 247 refused images come to 77,901, a sum over images and no count of posts: every piece stood in the files for 28,899 of them, a part for 2,717 and none for 46,285.
 - **`tod check` on road B** left each file's name, size and time as they were. Over the landed build's fourth stretch it said `records=whole` at status 0
   on 291 images. On 868 it ended at status 1 and named the last answered post alone, `open` on 498, `spooled` on 236 and `unbound` on 134, and each
   start then handled that post. It named none `absent`. Over the planted build's second stretch it said `whole` on the 9 images whose starts came up and
@@ -93,8 +93,8 @@ row: eleven were not judged, and the judge read every post kept in the other two
   `the spool's handle is dead` at the spool's. With no copy the unit started it again 5 s later. At the root and at the end of a long copy
   the file system shut down with the call, and the volume was mounted anew ahead of the start, at the root in both arms as entry 223 has it.
 - **Two calls were given a write,** since a sync with nothing to write cannot fail. A tracer held the sync of `blobs` and the one that ends a long
-  copy for 4 s, new times were set on the file, and writes were refused at the file system's own log. With no hold the second ended in 5 or 6 µs in
-  10 of 11 traced copies, in 1.0 ms in one. The runs show what the service does there, not how often such a call fails, nor what becomes of a new name.
+  copy for 4 s, new times were set on the file, and writes were refused at the file system's own log. With no hold the second took 5 µs in 4 of the 11 traced
+  copies, 6 µs in 6 and 1.0 ms in one, behind seven ranges of 0.9 ms or more. The runs show what the service does there, not how often such a call fails, nor what becomes of a new name.
 - **The spool's log.** The post whose own sync failed was answered 503, and so was each post behind it that was answered ahead of the
   restart. In the two runs with no copy each of the 1,203 posts answered 202 ahead of the failure had a passed sync of its own, joined
   by its connection's port. No post whose own sync failed was answered 202, and no post answered 503 stood in the store at the end.
@@ -108,7 +108,7 @@ row: eleven were not judged, and the judge read every post kept in the other two
   sectors. Three runs show no promise of a sector. Amazon's page (https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/storage-twp.html) has "data is
   written to storage in all-or-nothing write transactions", under requirements that no run held these writes against.
 - **A second run of one task.** A task whose run had begun at the loss was run again behind it, and its event was bound once. One such
-  task stood in 5 runs of road A and in 507 of the 4,634 images of the landed build.
+  task stood in 5 runs of road A and in 507 of the 4,634 images of the landed build: 131, 125, 125 and 126 of its four stretches.
 
 **A sync that waits while the file system shuts down.** In each of 20 runs `fdatasync` was seen waiting in the kernel twice, 500 ms
 apart. Then the device failed, whole or at the file system's own log alone, the kernel said that the file system shut down, and the call
@@ -118,10 +118,10 @@ length. Those of a write over synced bytes were absent in 5 of 5 where the whole
 **What an operator meets behind a failed write-back,** from the six controls at a file that laid the copy:
 
 - The first copy's flush ended in an I/O error in each, though its session was opened behind the failure. The next one passed.
-- At the spool's log and at the main file the read back of that next copy named the file as different, in 4 of 4, and at a compartment's log
+- At the spool's log and at the main file's first range the read back of that next copy named the file as different, in 4 of 4, and at a compartment's log
   it did not, in 2 of 2. The kernel's cache held bytes that the volume did not, and a copy by shared blocks holds the volume's. Behind
   `sync && echo 1 > /proc/sys/vm/drop_caches` the same copy read equal, in 4 of 4, and the service started from it held every post answered
-  202. `docs/runbook/a-copy-of-the-data-directory.md` said to take the copy again, and now says this act.
+  202. `docs/runbook/a-copy-of-the-data-directory.md` said to take the copy again. It now says this act for those two failures, and at every other one to keep the copy and stop.
 
 ## What the runs do not show
 
