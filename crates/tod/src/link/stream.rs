@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::members::{Member, elements, members, object, repeats, value, values};
+use super::members::{Member, elements, members, object, readable, repeats, value, values};
 
 const REBUILT: [&str; 4] = ["content", "stop_reason", "stop_sequence", "usage"];
 const READ: [&str; 5] = ["type", "text", "input", "thinking", "signature"];
@@ -10,42 +10,53 @@ const CALL: [&str; 4] = ["type", "id", "name", "input"];
 const LIMITS: [&str; 2] = ["max_tokens", "model_context_window_exceeded"];
 const INCOMPLETE: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The answer is withheld: a tool call is incomplete."}}"#;
 const REPEATED: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The answer is withheld: a tool call is repeated."}}"#;
-const CUT: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The answer is withheld: it was cut inside a tool call."}}"#;
+const CUT: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The answer is withheld: it ended at its output limit, and its last block is a tool call."}}"#;
 
 /// `withheld` returns the error document for an answer that holds an incomplete, a repeated or a cut tool call. It
-/// judges every copy of a repeated member, since two readers can take different copies.
+/// judges every copy of a repeated member, and each list of `content` for itself, since two readers can take different
+/// copies.
 #[must_use]
 pub fn withheld(answer: &[u8]) -> Option<&'static str> {
     let message = members(std::str::from_utf8(answer).ok()?)?;
-    let content = values(&message, "content").filter_map(elements).flatten();
-    let objects = content.filter(|element| element.starts_with('{'));
-    // `members` returns `None` for an object with an unpaired surrogate in a key, and such a block can be a call.
-    let Some(blocks) = objects.map(members).collect::<Option<Vec<_>>>() else {
-        return Some(INCOMPLETE);
-    };
-    let (mut ids, mut repeated) = (BTreeSet::new(), false);
-    for call in blocks.iter().filter(|block| called(block)) {
-        if !complete(call) {
+    let error = |kind: &str| text(kind).as_deref() == Some("error");
+    // `events` reads no `type` of the answer, so an error that holds a `usage` can still go out as a message's stream.
+    if each(&message, "type", error) && value(&message, "usage").is_none() {
+        return None;
+    }
+    let limit = |reason| text(reason).is_some_and(|reason| LIMITS.contains(&&*reason));
+    let limited = values(&message, "stop_reason").any(limit);
+    let lists = values(&message, "content").filter_map(elements);
+    let found: Vec<_> = lists.filter_map(|list| fault(&list, limited)).collect();
+    let order = [INCOMPLETE, REPEATED, CUT];
+    order.into_iter().find(|document| found.contains(document))
+}
+
+fn fault(list: &[&str], limited: bool) -> Option<&'static str> {
+    let (mut ids, mut repeated, mut last) = (BTreeSet::new(), false, false);
+    for block in list.iter().map(|element| readable(element)) {
+        last = values(&block, "type").any(|kind| text(kind).as_deref() == Some("tool_use"));
+        if !last {
+            continue;
+        }
+        if !complete(&block) {
             return Some(INCOMPLETE);
         }
-        repeated |= repeats(call, &CALL) || !ids.insert(value(call, "id").and_then(text));
+        repeated |= repeats(&block, &CALL) || !ids.insert(value(&block, "id").and_then(text));
     }
     if repeated {
         return Some(REPEATED);
     }
-    let limit = |reason| text(reason).is_some_and(|reason| LIMITS.contains(&&*reason));
-    let cut = values(&message, "stop_reason").any(limit);
-    (cut && blocks.last().is_some_and(|block| called(block))).then_some(CUT)
-}
-
-fn called(block: &[Member<'_>]) -> bool {
-    values(block, "type").any(|kind| text(kind).as_deref() == Some("tool_use"))
+    (limited && last).then_some(CUT)
 }
 
 fn complete(call: &[Member<'_>]) -> bool {
     let named = |value: &str| text(value).is_some_and(|text| !text.is_empty());
-    let each = |name, fits: fn(&str) -> bool| values(call, name).map(fits).min() == Some(true);
-    each("id", named) && each("name", named) && each("input", |value| value.starts_with('{'))
+    let braced = |value: &str| value.starts_with('{');
+    each(call, "id", named) && each(call, "name", named) && each(call, "input", braced)
+}
+
+fn each(members: &[Member<'_>], name: &str, fits: fn(&str) -> bool) -> bool {
+    values(members, name).map(fits).min() == Some(true)
 }
 
 fn text(value: &str) -> Option<String> {
