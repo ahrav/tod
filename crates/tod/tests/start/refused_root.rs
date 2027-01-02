@@ -383,6 +383,16 @@ fn a_start_by_both_that_a_read_of_the_agent_refuses_keeps_each_file() {
     case.finish();
 }
 
+/// A start by both that a read of the agent refuses leaves a pending layout step of the records unrun.
+#[test]
+fn a_start_by_both_that_a_read_of_the_agent_refuses_runs_no_layout_step() {
+    let (case, mut unseen) = (killed("refused-agent-layout"), configured::both());
+    kept_files::step_back(&part(&case, RECORDS).join(tod_store_sqlite::FILE_NAME));
+    unseen[0] = Some("/run/none/agent".into());
+    laid(&case).around("a start", || assert!(!started(&case, unseen)));
+    case.finish();
+}
+
 #[test]
 fn k11_a_start_with_no_configuration_keeps_each_file_of_a_configured_root() {
     let case = killed("refused-unconfigured");

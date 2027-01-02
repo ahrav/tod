@@ -385,6 +385,26 @@ fn a_grant_is_the_agent_s_behind_its_task_s_completed_investigation_and_at_most_
     assert_eq!(absent.map_err(|error| error.kind()), unavailable);
 }
 
+/// The pick of a wired root reads the rows of a task anew at each submit for it.
+#[test]
+fn a_wired_root_picks_the_runner_anew_at_each_submit_of_a_task() {
+    configured::close_inherited();
+    let (case, home) = (Case::new("launch-anew"), CompartmentId::of(scope()));
+    let wired = configured::wired(&case, configured::both(), configured::child("fixed"));
+    let wired = wired.expect("a root with both");
+    let made = wired.agent.as_ref().expect("an agent");
+    let row = Task::new(task(), serves(STORED), scope(), home, AT);
+    let (own, next) = (investigation_wait(&row), CorrelationId::mint(AT, 1));
+    let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let mut wait = Wait::new(own.expect("an id"), task(), on, AT, rule, scope(), home, AT);
+    wait.state = WaitState::Completed;
+    put(&*wired.opened.records, Record::Task(row));
+    assert!(made.runner.submit(wait.correlation_id, task()).is_ok());
+    put(&*wired.opened.records, Record::Wait(wait));
+    assert!(made.runner.submit(next.expect("an id"), task()).is_err());
+    case.finish();
+}
+
 #[path = "../../../tod-store-sqlite/tests/support/task_cells.rs"]
 mod task_cells;
 
