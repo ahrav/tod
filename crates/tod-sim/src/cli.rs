@@ -6,12 +6,15 @@
 //!
 //! `--bundles <directory>` and `--build <text>` are optional, and each requires the other. With both, each failed
 //! run tries to write one bundle file into the directory.
+//!
+//! `tod-sim vary` is the word of `vary::command`, which writes nothing to `out`.
 
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::bundle::Bundles;
 use crate::engine::panic_text;
+use crate::eval::vary;
 use crate::report::{Case, FailureId, duplicate, found, replay, told};
 use crate::seed::parse_seed;
 
@@ -33,6 +36,11 @@ pub const SEED_FILE_BOUND: usize = 64 * 1024;
 /// refused, `out` holds the reason, its control characters escaped, and `USAGE`, and no case runs. Every seed and case runs, also after a
 /// failure. With `--bundles` and `--build`, a failed run can write a bundle file in the `--bundles` directory.
 pub fn run(cases: &[Case], args: &[String], out: &mut dyn Write) -> u8 {
+    if let [word, args @ ..] = args
+        && word == "vary"
+    {
+        return vary::command(args);
+    }
     let (seeds, chosen, bundles) = match plan(cases, args) {
         Ok(plan) => plan,
         Err(reason) => {
