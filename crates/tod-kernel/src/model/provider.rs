@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, ProviderRequest};
@@ -181,7 +183,8 @@ impl Kernel {
     }
 
     /// `request_position` reads the spend row of `task.scope` once, and passes over each position that a hold's `call`
-    /// names with `run`. It takes no lock: two calls of one run at once can find one position. See
+    /// names with `run`. The walk takes no lock: two calls of one run at once can find one position, and
+    /// `reserve_placed` then returns `Contended` to the call whose plan reads the other's hold. See
     /// `docs/decisions/764-a-position-that-an-open-hold-of-the-run-names-is-taken.md`.
     fn request_position(
         &self,
@@ -191,12 +194,14 @@ impl Kernel {
     ) -> Result<u64, KernelError> {
         let spend = self.load::<Spend>(&Key::Spend(task.scope))?;
         let holds = spend.map_or_else(Vec::new, |(row, _)| row.holds);
-        let held = |position| holds.iter().any(|hold| hold.call == Some((run, position)));
+        let calls = holds.into_iter().filter_map(|hold| hold.call);
+        let own = calls.filter(|(caller, _)| *caller == run);
+        let held: BTreeSet<u64> = own.map(|(_, position)| position).collect();
         let stands = |label, position| {
             self.run_entry(run_entry_id(run, label, position), task, run, label)
                 .map(|entry| entry.is_some())
         };
-        while held(position) || stands(TraceLabel::Request, position)? {
+        while held.contains(&position) || stands(TraceLabel::Request, position)? {
             position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
         }
         for label in ENDS {

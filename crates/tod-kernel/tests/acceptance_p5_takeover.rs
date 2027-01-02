@@ -2662,6 +2662,49 @@ mod dead_holds {
     }
 
     #[test]
+    fn a_reservation_that_lands_behind_the_next_call_s_walk_keeps_its_position() {
+        let name = "a_reservation_that_lands_behind_the_next_call_s_walk_keeps_its_position";
+        let policy = provider_policy(&mut Stream::new(tod_seed(), name));
+        let second = vec![b'b'; 474];
+        let bodies = [vec![b'a'; 21], second.clone(), second.clone()];
+        for behind_the_plan in [false, true] {
+            let world = World::new();
+            world.set_cap(ROOMY);
+            let task = world.task("late reservation");
+            let mut first = started(&world, &policy, &bodies);
+            let (run, store) = (run_of(&world, task), first.store.clone());
+            let next = store.commit_attempts().len();
+            store.refuse_attempt_after(next, CommitError::Unavailable);
+            let refused = turn(first.did(), RequestKind::ProviderCall).refused;
+            assert_eq!(refused, Some(KernelError::Unavailable));
+            assert_eq!(world.spend(), None, "the reservation has not landed");
+
+            let late = store.take_refused_transaction().unwrap();
+            let peer = world.rig.worker_store();
+            let lands = move || assert_eq!(peer.commit(late), Ok(()));
+            if behind_the_plan {
+                store.before_commit(lands);
+            } else {
+                store.after_get(Key::Spend(world.rig.scope), lands);
+            }
+            let refused = turn(first.did(), RequestKind::ProviderCall).refused;
+            let hold = vec![(277_000, START, Some((run, 0)))];
+            let want = (Some(KernelError::Contended), (0, hold.clone()));
+            assert_eq!((refused, spent(&world)), want, "{behind_the_plan}");
+            answers(&mut first, 3);
+            assert_eq!(spent(&world), (602_000, hold));
+            let forwarded = world.rig.ports.model_access().forwards();
+            let sent: Vec<_> = forwarded.iter().map(|sent| &sent.body).collect();
+            assert_eq!(sent, [&second], "the call made again is sent, once");
+            assert_eq!(requested(&world, task, run), [1]);
+
+            past_the_lease(&world, task);
+            let _next = started(&world, &policy, &[]);
+            assert_eq!(spent(&world), (602_000, vec![]));
+        }
+    }
+
+    #[test]
     fn a_host_s_call_passes_over_each_position_that_its_run_s_holds_and_entries_take() {
         use tod_core::records::Hold;
         use tod_core::verbs::ModelOutcome;
