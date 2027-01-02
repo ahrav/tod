@@ -458,6 +458,43 @@ waits for the recorded word of whoever owns the deployment.
   moves one or changes its user: no line. The record then holds its place and its user. For a copy that step 6 may lay,
   point 6 says what is left as it is.
 
+## 11. Triage by the rule, and the way back
+
+Run "Set the names" first, for the root that changes. With `TOD_TRIAGE=rule` in its environment a unit judges its bundles
+with no session and no provider call: one report for each build, seed and invariant, and a `repeat` behind it
+(`docs/decisions/756-a-first-sighting-is-reported-by-the-service-itself-under-tod.md`). The build needs no feature `agent`.
+
+- `TOD_TRIAGE`: `rule`. Beside it stand `TOD_SPEND_CAP`, with the root's stored cap, and `TOD_PROJECTS` as the root holds
+  it. Each of the other eight names of the agent has to be out of the unit's lines, an empty value too.
+- `TOD_REPLAY`, optional: the line that a report shows, at most 512 bytes of printable ASCII with `{seed}` in it, such as
+  `cargo run --release --locked --bin tod-sim -- --seed {seed}`. Run it at the build that the report names.
+
+**From the agent to the rule,** on a root that serves configured. What changes the unit's lines: no line. Read it in the
+deployment's record, with the eight values that the way back needs, and stop where it does not say.
+
+1. Take step 1 on the unit, to its good end.
+2. `env -u TOD_FRONT_FOR tod status "$data"`. Good end: status 0. Write down `cap_billionths=` of `spend source=triage`.
+3. Change the unit's lines: the eight names out, `TOD_TRIAGE=rule` and, where wanted, `TOD_REPLAY` in, `TOD_SPEND_CAP` at
+   that cap and `TOD_PROJECTS` untouched. Take the read of "What a start will receive" of point 1.
+4. Start the unit by step 7. Good end: healthy, and the document lists `triage` and `intake`. A judgment that the agent
+   left at work is sent as it was composed.
+
+**The way back** is the same four acts, with the eight names in at act 3 and the two of this section out. What point 1
+asks of a configured unit's build and host holds again ahead of act 4. An earlier build serves the root with the agent's
+names, and refuses it with these two.
+
+**Where the start ends at status 1,** the root's rows stand as they were.
+
+| The line holds | Act |
+|---|---|
+| `holds an open wait, which TOD_TRIAGE=rule does not carry` | a task waits for a replay job. Take the way back; the agent's service ends the wait, at its deadline at the latest. Then begin again at act 1 |
+| `TOD_TRIAGE: beside <NAME>` | take `<NAME>` out |
+| `TOD_REPLAY: without TOD_TRIAGE` | set both or neither |
+| `TOD_TRIAGE: outside its form`, or the same of `TOD_REPLAY` | set it by the forms above |
+
+`tod serve: task <id> ended with no result: host` behind a stop names the task that was at work. The next
+start ends it, up to 30 s on, when its lease has run out.
+
 ## The refusal lines
 
 Each of these lines ends the process of a start at status 1. Read it in the journal, by "The lines of this start" of

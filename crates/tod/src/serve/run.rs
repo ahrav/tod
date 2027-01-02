@@ -97,20 +97,21 @@ impl Stepper {
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
     ) -> Result<Self, KernelError> {
-        Self::for_projects(ports, runner, policy, Vec::new())
+        let projects = policy.as_ref().map(|_| Vec::new());
+        Self::for_projects(ports, runner, policy, projects)
     }
 
-    /// The worker lists `Source::Held` when `policy` is `None` and `projects` is empty. Otherwise it lists
-    /// `Source::Triage` and then `projects` in ascending order.
+    /// The worker lists `Source::Held` when `projects` is `None`. Otherwise it lists `Source::Triage` and then the ids of
+    /// `projects` in ascending order, whatever `policy` holds.
     pub fn for_projects(
         ports: Ports,
         runner: Arc<dyn Runner>,
         policy: Option<ProviderPolicy>,
-        mut projects: Vec<SourceId>,
+        projects: Option<Vec<SourceId>>,
     ) -> Result<Self, KernelError> {
+        let triage = projects.as_ref().map(|_| Source::Triage);
+        let mut projects = projects.unwrap_or_default();
         projects.sort_unstable();
-        let triage = policy.is_some() || !projects.is_empty();
-        let triage = triage.then_some(Source::Triage);
         let sources: Vec<_> = triage.into_iter().chain([Source::Held]).collect();
         let worker_sources: Vec<_> = [sources[0].id()].into_iter().chain(projects).collect();
         let mut worker = Worker::new(ports.clone(), runner, worker_sources.clone(), LIMITS)?;

@@ -512,7 +512,7 @@ fn notes_with(
     let listed = projects
         .iter()
         .map(|one| SourceId::new(one).expect("a source"));
-    let stepper = Stepper::for_projects(ports, runner, policy, listed.collect());
+    let stepper = Stepper::for_projects(ports, runner, policy, Some(listed.collect()));
     let stepper = stepper.expect("a stepper");
     let faults = Faults::of(&wired.opened, &wired.producer);
     let board = support::board(&stepper, &wired.health, &wired.opened.spool);

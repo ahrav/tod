@@ -12,12 +12,14 @@ use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::intake::{COMMIT_BOUND, Intake};
 use tod_core::ports::model_access::InMemoryModelAccess;
+#[cfg(feature = "listener-https")]
+use tod_core::ports::record_store::{DueIndex, PageLimit, Record, Versioned};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-#[cfg(feature = "listener-https")]
-use tod_core::records::Key;
 use tod_core::records::{Authority, DeliveryId, Position, SourceCursor, SourceId};
+#[cfg(feature = "listener-https")]
+use tod_core::records::{Key, Timestamp};
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::RecordStore,
@@ -85,10 +87,11 @@ pub struct Wired {
     /// `producer` reference while `Opened::lease` holds the data directory.
     pub producer: Arc<IntakeSpool>,
     /// `Made::runner` holds clones of `Opened::records` and `Opened::blobs`, so `agent` precedes `opened` to release them
-    /// while `Opened::lease` holds the data directory.
+    /// while `Opened::lease` holds the data directory. `fixed` precedes `opened` too, since the runner of `peer::by_rule`
+    /// holds the same clones.
     pub agent: Option<Made>,
-    pub opened: Opened,
     pub fixed: Fixed,
+    pub opened: Opened,
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
     pub reader: Reader,
@@ -140,7 +143,8 @@ pub fn wire(
         Err(error) => return said(root.display(), error),
     };
     let clock = Arc::new(OsClock::system());
-    layout.triage_cap = args.agent.as_ref().map(|(agent, _)| agent.cap);
+    let cap = args.agent.as_ref().map(|(agent, _)| agent.cap);
+    layout.triage_cap = cap.or(args.rule.as_ref().map(|(cap, _)| *cap));
     if let Err((dir, error)) = layout.made() {
         let (entry, found) = setup::unmade(dir, &error);
         return said(entry, found);
@@ -190,7 +194,7 @@ pub fn wire(
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
-            if made.is_some() {
+            if layout.triage_cap.is_some() {
                 projects::compared(&*opened.records, &args.projects)
                     .map_err(|found| at_records(layout.data(), found))?;
             }
@@ -213,8 +217,8 @@ pub fn wire(
             layout,
             health,
             producer: Arc::new(producer),
+            fixed: fixed(args, &opened),
             opened,
-            fixed: Fixed::default(),
             agent,
             clock,
             entropy,
@@ -228,6 +232,19 @@ pub fn wire(
             super::said(refusal);
             None
         }
+    }
+}
+
+#[cfg(feature = "listener-https")]
+fn fixed(args: &Args, opened: &Opened) -> Fixed {
+    let Some((_, rule)) = &args.rule else {
+        return Fixed::default();
+    };
+    let stores = (opened.records.clone() as _, opened.blobs.clone() as _);
+    let tell = |line| _ = super::said(line);
+    Fixed {
+        runner: Arc::new(peer::by_rule(stores, rule.clone(), Arc::new(tell))),
+        ..Fixed::default()
     }
 }
 
@@ -348,7 +365,8 @@ fn open(
     let scope = registered_in(data, steps.handles(), &BTreeSet::new(), Some(health))?.scope();
     capped(layout, records)?;
     let compared = |_| projects::compared(records, &args.projects).err();
-    let differs = args.agent.as_ref().and_then(compared);
+    let differs = layout.triage_cap.and_then(compared);
+    let differs = differs.or_else(|| args.rule.as_ref().and_then(|_| waited(records)));
     if differs.is_some() {
         let destination = steps.sink(data, |_| Ok(()))?;
         return Ok((steps.opened(destination), entropy, producer, differs));
@@ -376,6 +394,21 @@ fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
         format!("TOD_SPEND_CAP is unset or differs from the stored triage cap, {cap}")
     };
     Err(at_records(data, found))
+}
+
+#[cfg(feature = "listener-https")]
+fn waited(records: &SqliteStore) -> Option<String> {
+    const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
+    let through = Timestamp::from_millis(u64::MAX);
+    let open = records.records_due(DueIndex::OpenWaitDeadline, through, None, ONE);
+    match open.map(|open| open.into_iter().next().map(Versioned::into_record)) {
+        Ok(None) => None,
+        Ok(Some(Record::Wait(wait))) => Some(format!(
+            "task {} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended",
+            wait.task
+        )),
+        _ => Some("the open waits did not read".to_owned()),
+    }
 }
 
 pub(super) fn at_records(data: &Path, found: impl std::fmt::Display) -> super::health::Refusal {

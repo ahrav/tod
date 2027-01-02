@@ -156,7 +156,7 @@ impl Snapshot {
 
 type Read = Result<Inputs, PortError>;
 
-pub(super) fn snapshot(
+pub(crate) fn snapshot(
     records: &dyn RecordStore,
     blobs: &dyn BlobStore,
     task: TaskId,

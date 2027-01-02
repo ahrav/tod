@@ -46,6 +46,8 @@ mod facts;
 mod pages;
 #[path = "endpoints/repair.rs"]
 mod repair;
+#[path = "endpoints/rule.rs"]
+mod rule;
 
 const CHILD: &str = "child";
 
@@ -102,6 +104,7 @@ struct Calls {
     summary: Arc<AtomicBool>,
     refuse_commit: Arc<Mutex<Option<CommitStop>>>,
     key: Arc<Mutex<Option<Key>>>,
+    blob: Arc<AtomicBool>,
     entered: Hook,
     scanned: Hook,
 }
@@ -271,6 +274,9 @@ impl BlobStore for Counted<dyn BlobStore> {
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
         self.calls.one();
+        if self.calls.blob.swap(false, Ordering::SeqCst) {
+            return Err(Calls::planted());
+        }
         self.inner.get(compartment, hash)
     }
 }

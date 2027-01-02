@@ -78,13 +78,35 @@ pub(super) enum Judgment {
     },
 }
 
-/// `serde_json::to_vec` writes the members of `judgment` first, then `home`, then `cited`.
+/// `serde_json::to_vec` writes the members of `judgment` first, then `home`, `cited`, `by` and `replay`, each where it is
+/// set.
 #[derive(Serialize)]
 struct Placed<'a> {
     #[serde(flatten)]
     judgment: &'a Judgment,
-    home: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     cited: BTreeSet<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay: Option<String>,
+}
+
+pub(crate) const SEED: &str = "{seed}";
+
+/// `line` writes the decimal digits of `seed` at each `SEED` of `replay`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub replay: Option<String>,
+}
+
+impl Rule {
+    fn line(&self, seed: u64) -> Option<String> {
+        let line = self.replay.as_ref()?;
+        Some(line.replace(SEED, &seed.to_string()))
+    }
 }
 
 impl Judgment {
@@ -95,15 +117,28 @@ impl Judgment {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn payload(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("each member of a judgment has a JSON form")
     }
 
-    pub(super) fn payload_of(&self, home: &str, repeated: Option<&str>) -> Vec<u8> {
+    pub(super) fn payload_of(
+        &self,
+        home: Option<&str>,
+        repeated: Option<&str>,
+        rule: Option<&Rule>,
+    ) -> Vec<u8> {
+        let (by, replay) = match (self, rule) {
+            (Self::New { observed, .. }, Some(rule)) => (Some("rule"), rule.line(observed.seed)),
+            _ => (None, None),
+        };
+        let cited = home.map(|home| [home].into_iter().chain(repeated).collect());
         let placed = Placed {
             judgment: self,
             home,
-            cited: [home].into_iter().chain(repeated).collect(),
+            cited: cited.unwrap_or_default(),
+            by,
+            replay,
         };
         serde_json::to_vec(&placed).expect("each member of a judgment has a JSON form")
     }
@@ -362,7 +397,8 @@ mod tests {
         });
         let [first, second] = ["B", "a"].map(|name| name.repeat(NAME_MAX));
         for (home, other) in [(&first, &second), (&second, &first)] {
-            let written = String::from_utf8(report.payload_of(home, Some(other))).unwrap();
+            let written =
+                String::from_utf8(report.payload_of(Some(home), Some(other), None)).unwrap();
             let landed = String::from_utf8(report.payload()).unwrap();
             let landed = landed.strip_suffix('}').unwrap();
             let members = format!(r#","home":"{home}","cited":["{first}","{second}"]}}"#);

@@ -36,6 +36,7 @@ use crate::support::{self, Case, Keys, Log, START, Seen, StoreClock};
 
 mod account;
 mod members;
+mod rule;
 
 const ALPHA: &str = "acme/alpha";
 const BETA: &str = "acme/beta";

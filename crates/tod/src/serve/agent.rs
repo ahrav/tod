@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use tod_core::ports::model_access::ModelAccess;
@@ -7,6 +8,7 @@ use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion};
 use tod_core::verbs::{LEASE_TERM_MS, ProviderPolicy};
 
 use super::run::Wake;
+use crate::triage::judgment::{Rule, SEED};
 #[cfg(feature = "agent")]
 pub use {tod_model_cli::Values, tod_runner_child::Launch, tod_sandbox_unit::UnitDirectory};
 
@@ -34,8 +36,8 @@ const TRIAGE_REQUESTS: u32 = 36;
 const _: () = assert!(super::run::LIMITS.turns > TRIAGE_REQUESTS);
 
 /// Callers supply `Names` in this order: `agent`, `env`, `wrap`, `model`, `cap`, `regions`, `units`, `input`,
-/// `output`, `projects`.
-pub type Names = [Option<OsString>; 10];
+/// `output`, `projects`, `triage`, `replay`.
+pub type Names = [Option<OsString>; 12];
 pub type OnLaunch = Arc<dyn Fn(Launch) -> Launch + Send + Sync>;
 
 #[cfg(not(feature = "agent"))]
@@ -75,9 +77,66 @@ pub fn judged(names: Names) -> Result<Option<Agent>, String> {
     Err("agent: the feature agent: absent from this build".to_owned())
 }
 
+const REPLAY_MAX: usize = 512;
+const CAP: &str = "TOD_SPEND_CAP";
+const NINE: [&str; 9] = [
+    "TOD_AGENT",
+    "TOD_AGENT_ENV",
+    "TOD_UNIT_WRAP",
+    "TOD_MODEL",
+    CAP,
+    "TOD_MODEL_REGIONS",
+    "TOD_REGION_UNITS",
+    "TOD_PRICE_IN",
+    "TOD_PRICE_OUT",
+];
+
+/// `ruled` returns `Ok(None)` where `triage` and `replay` are both `None`. With `triage` set it takes `cap` and `replay`,
+/// and refuses each other name of `NINE`.
+pub fn ruled(names: &Names) -> Result<Option<(Cost, Rule)>, String> {
+    let [.., triage, replay] = names;
+    if triage.is_none() {
+        return match replay {
+            Some(_) => Err("agent: TOD_REPLAY: without TOD_TRIAGE".to_owned()),
+            None => Ok(None),
+        };
+    }
+    needed("TOD_TRIAGE", triage, |text| (text == "rule").then_some(()))?;
+    let mut set = NINE.iter().zip(names).filter(|(_, value)| value.is_some());
+    if let Some((name, _)) = set.find(|(name, _)| **name != CAP) {
+        return Err(format!("agent: TOD_TRIAGE: beside {name}"));
+    }
+    let cap = needed(CAP, &names[4], count)?;
+    let line = |_| needed("TOD_REPLAY", replay, template);
+    let replay = replay.as_ref().map(line).transpose()?;
+    Ok(Some((Cost::from_billionths(cap.get()), Rule { replay })))
+}
+
+fn template(text: &str) -> Option<String> {
+    let printable = text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+    let formed = printable && text.len() <= REPLAY_MAX && text.contains(SEED);
+    formed.then(|| text.to_owned())
+}
+
+const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";
+
+type Form<T> = fn(&str) -> Option<T>;
+
+fn needed<T>(name: &str, value: &Option<OsString>, form: Form<T>) -> Result<T, String> {
+    let absent = || format!("agent: {name}: absent");
+    let value = value.as_ref().ok_or_else(absent)?;
+    let admitted = |text: &&str| !text.contains('\0') && !text.contains(NO_UNIT);
+    let formed = value.to_str().filter(admitted).and_then(form);
+    formed.ok_or_else(|| format!("agent: {name}: outside its form"))
+}
+
+fn count(text: &str) -> Option<NonZeroU64> {
+    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+    text.parse().ok().filter(|_| digits)
+}
+
 #[cfg(feature = "agent")]
 mod configured {
-    use std::num::NonZeroU64;
     use std::path::{Path, PathBuf};
 
     use tod_core::port_error::PortError;
@@ -90,10 +149,8 @@ mod configured {
     use crate::descriptors::{Refusal, child_runner};
     use crate::triage::session::GOAL;
 
-    const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";
-
     pub fn judged(names: &Names) -> Result<Agent, String> {
-        let [agent, env, wrap, model, cap, regions, units, input, out, _] = names;
+        let [agent, env, wrap, model, cap, regions, units, input, out, ..] = names;
         let words = needed("TOD_AGENT", agent, program)?;
         let pairs = match env {
             Some(_) => needed("TOD_AGENT_ENV", env, pairs)?,
@@ -105,7 +162,7 @@ mod configured {
         let model = needed("TOD_MODEL", model, |text| {
             ModelVersion::new(text).ok().filter(|_| fits_model(text))
         })?;
-        let cap = needed("TOD_SPEND_CAP", cap, count)?;
+        let cap = needed(CAP, cap, count)?;
         let regions = needed("TOD_MODEL_REGIONS", regions, |text| {
             let regions = text.split(' ').map(str::to_owned).collect();
             text.split(' ').all(fits_region).then_some(regions)
@@ -132,16 +189,6 @@ mod configured {
         })
     }
 
-    type Form<T> = fn(&str) -> Option<T>;
-
-    fn needed<T>(name: &str, value: &Option<OsString>, form: Form<T>) -> Result<T, String> {
-        let absent = || format!("agent: {name}: absent");
-        let value = value.as_ref().ok_or_else(absent)?;
-        let admitted = |text: &&str| !text.contains('\0') && !text.contains(NO_UNIT);
-        let formed = value.to_str().filter(admitted).and_then(form);
-        formed.ok_or_else(|| format!("agent: {name}: outside its form"))
-    }
-
     fn program(text: &str) -> Option<Vec<String>> {
         let words: Vec<_> = text.split(' ').map(str::to_owned).collect();
         (text.starts_with('/') && words.iter().all(|word| !word.is_empty())).then_some(words)
@@ -153,11 +200,6 @@ mod configured {
             (!name.is_empty()).then(|| (name.to_owned(), value.to_owned()))
         };
         text.split(' ').map(pair).collect()
-    }
-
-    fn count(text: &str) -> Option<NonZeroU64> {
-        let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-        text.parse().ok().filter(|_| digits)
     }
 
     impl Agent {

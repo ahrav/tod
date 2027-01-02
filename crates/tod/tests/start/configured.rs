@@ -44,6 +44,8 @@ pub fn names() -> Names {
         text(&PRICE_IN.to_string()),
         text(&PRICE_OUT.to_string()),
         None,
+        None,
+        None,
     ]
 }
 

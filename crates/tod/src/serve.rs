@@ -44,6 +44,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+use tod_core::records::Cost;
 #[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
@@ -60,6 +62,8 @@ use self::{
     host::HostFns,
     run::{StopAsked, Wait, Wake},
 };
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+use crate::triage::judgment::Rule;
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 
@@ -317,16 +321,26 @@ pub fn entry(
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
-type Configured = (Option<agent::Agent>, Vec<projects::Project>);
+type Configured = (
+    Option<agent::Agent>,
+    Option<(Cost, Rule)>,
+    Vec<projects::Project>,
+);
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn configured(names: Names) -> Result<Configured, String> {
     let named = names[9].clone();
-    let Some(agent) = agent::judged(names)? else {
-        return Ok((None, Vec::new()));
+    let rule = agent::ruled(&names)?;
+    let agent = match rule {
+        Some(_) => None,
+        None => agent::judged(names)?,
     };
-    let projects = projects::judged(named.as_deref(), agent.cap)?;
-    Ok((Some(agent), projects))
+    let ruled = rule.as_ref().map(|(cap, _)| *cap);
+    let Some(cap) = agent.as_ref().map(|agent| agent.cap).or(ruled) else {
+        return Ok((None, None, Vec::new()));
+    };
+    let projects = projects::judged(named.as_deref(), cap)?;
+    Ok((agent, rule, projects))
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
@@ -336,9 +350,10 @@ fn served(
     host: Host,
     references: References,
     client: &Path,
-    (agent, projects): Configured,
+    (agent, rule, projects): Configured,
 ) -> u8 {
     args.agent = agent.map(|agent| (agent, host.on_launch));
+    args.rule = rule;
     args.projects = projects;
     let reads = Reads {
         references,
@@ -364,9 +379,9 @@ fn served(
         (made.on_ready)(host.wake.clone());
         made.policy
     });
-    let sources = args.projects.iter().map(projects::Project::source);
-    let mut stepper = match Stepper::for_projects(ports.clone(), runner, policy, sources.collect())
-    {
+    let sources = || args.projects.iter().map(projects::Project::source);
+    let triage = wired.layout.triage_cap.map(|_| sources().collect());
+    let mut stepper = match Stepper::for_projects(ports.clone(), runner, policy, triage) {
         Ok(stepper) => stepper,
         Err(error) => {
             let records = wired.layout.data().join(crate::stores::RECORDS);

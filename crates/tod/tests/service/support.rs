@@ -319,6 +319,14 @@ pub fn operator_ports(layout: &Layout, clock: &StoreClock) -> Ports {
     tod::operator::ports(Arc::new(opened.records), Arc::new(opened.blobs))
 }
 
+/// `by_rule` names `TOD_TRIAGE=rule` beside a cap of 9000000000, `TOD_PROJECTS` and `TOD_REPLAY`.
+pub fn by_rule(projects: Option<&str>, replay: Option<&str>) -> tod::serve::agent::Names {
+    let mut names = tod::serve::agent::Names::default();
+    (names[4], names[10]) = (Some("9000000000".into()), Some("rule".into()));
+    (names[9], names[11]) = (projects.map(Into::into), replay.map(Into::into));
+    names
+}
+
 pub fn pause(layout: &Layout, clock: &StoreClock) {
     operator::pause(&operator_ports(layout, clock)).expect("the pause commits");
 }
