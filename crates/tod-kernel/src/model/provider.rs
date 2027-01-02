@@ -88,6 +88,14 @@ impl Kernel {
     /// `provider_call` commits a `TraceLabel::Request` entry. `model_call` returns `KernelError::Contended` when its
     /// selected position for the same `task` and `run` holds that `TraceLabel::Request` entry.
     ///
+    /// `provider_call` returns `KernelError::Unavailable` where the checkpoint entry of `run` and the task name two
+    /// scopes.
+    ///
+    /// The call takes the first position with no `TraceLabel::Request` entry of `run` and no hold whose `call` names
+    /// `run` and that position. Where `reserve_placed` reads such a hold behind that walk, `provider_call` returns
+    /// `KernelError::Contended` ahead of the send. The calls of one `run` are made one behind the other:
+    /// `docs/decisions/764-a-position-that-an-open-hold-of-the-run-names-is-taken.md`.
+    ///
     /// Commit order and refusals:
     /// `docs/decisions/241-provider-call-is-a-second-caller-of-the-model-access-port.md`.
     ///
@@ -133,7 +141,10 @@ impl Kernel {
         kept: &mut KeptRun,
     ) -> Result<Classed, KernelError> {
         let run = kept.run;
-        let (task, mut admission, store, _) = self.begun(lease, run)?;
+        let (task, mut admission, store, checkpoint) = self.begun(lease, run)?;
+        if checkpoint.scope != task.scope {
+            return Err(KernelError::Unavailable);
+        }
         let position = self.request_position(&task, run, kept.next_request)?;
         kept.next_request = position;
         let model = &self.ports.model_access;

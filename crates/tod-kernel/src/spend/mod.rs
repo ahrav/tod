@@ -75,7 +75,8 @@ impl Kernel {
     /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. It
     /// returns the scope whose spend row took the hold.
     ///
-    /// `reserve_placed` returns `Contended` where a hold in the spend row that a plan reads names `call`.
+    /// `reserve_placed` returns `Contended` where `call` is `Some` and a hold in the spend row that a plan reads has the
+    /// same `call`, both its run and its position.
     pub(crate) fn reserve_placed(
         &self,
         lease: &Lease,
@@ -119,7 +120,7 @@ impl Kernel {
                 None => (Spend::new(scope_id, scope.compartment, now), Expect::Absent),
             };
             if call.is_some() && row.holds.iter().any(|held| held.call == call) {
-                return Err(KernelError::Contended);
+                return refuse(KernelError::Contended);
             }
             let fenced = Transaction::new()
                 .fence(lease.task, lease.token)

@@ -437,12 +437,10 @@ fn an_answered_call_reads_the_spend_row_three_times_and_a_failed_first_read_refu
         relay.answered(0);
         let made = port_calls(&relay);
         let made = [0, 1, 2, 3, 4].map(|at| made[at] - before[at]);
-        let rule =
-            "the row's reads, all reads by key, the commits, the clock's reads, the blob calls";
+        let rule = "the row's reads, all reads by key, the commits, the store's clock reads, the blob calls";
         assert_eq!(made, [3, 15, 4, 4, 3], "call {call}: {rule}");
     }
-    let (spent, sent) = (relay.spent(), relay.sent());
-    let before = port_calls(&relay);
+    let (spent, sent, before) = (relay.spent(), relay.sent(), port_calls(&relay));
     let store = relay.store.clone();
     store.fail_get_of(row.clone(), PortErrorKind::Unavailable);
     assert_eq!(relay.refused(), KernelError::Unavailable);

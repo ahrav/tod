@@ -5779,18 +5779,19 @@ mod acceptance {
                     kernel.reserve_spend(&held, id, hold.amount).unwrap();
                 });
                 let outcome = handle.call(&case, &lease, &append);
-                assert!(
-                    matches!(outcome, Ok(ModelOutcome::Answered { .. })),
-                    "{outcome:?}"
-                );
+                let Ok(ModelOutcome::Answered { charge, .. }) = outcome else {
+                    panic!("{outcome:?}")
+                };
                 assert_eq!(ran.load(Ordering::SeqCst), 1, "the hook ran once");
-                let cost = case.entry(TraceLabel::Output, 0).unwrap().cost.billionths();
-                let quoted = handle.quotes.seen()[0].3.billionths();
-                if later == 0 {
-                    case.spent(&[], cost);
-                } else {
-                    case.spent(&[quoted], 0);
-                }
+                let cost = handle.quotes.last_answer().cost;
+                let quoted = handle.quotes.seen()[0].3;
+                assert!(cost < quoted);
+                assert_eq!(case.entry(TraceLabel::Output, 0).unwrap().cost, cost);
+                let held = vec![quoted.billionths()];
+                let want = [(cost, vec![], cost), (quoted, held, NOTHING)];
+                let (charged, holds, settled) = &want[usize::from(later > 0)];
+                assert_eq!(charge, *charged);
+                case.spent(holds, settled.billionths());
             }
         }
 
