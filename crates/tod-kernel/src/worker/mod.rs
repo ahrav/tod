@@ -540,7 +540,8 @@ impl Worker {
         };
         self.held.set(Some((run, lease.task)));
         let submitted = self.runner.submit(run, lease.task).map_err(|e| e.kind());
-        let fault = submitted.map_or_else(port_fault, |_| (FaultClass::Conflict, "conflict"));
+        let failed = submitted.err();
+        let fault = failed.map_or((FaultClass::Conflict, "conflict"), port_fault);
         match submitted {
             Ok(Submitted::Duplicate) | Err(PortErrorKind::Unavailable | PortErrorKind::Refused)
                 if first =>
@@ -572,8 +573,8 @@ impl Worker {
     /// The wake ends as `NotStarted` whether or not its entry was stored.
     fn not_started(&self, lease: &Lease, fault: Fault, met: Option<Key>) -> EndCause {
         let named = ("wake", &lease.token.get().to_le_bytes()[..]);
-        let inputs = [Some(Key::Task(lease.task)), met].into_iter().flatten();
-        let inputs = inputs.collect();
+        let task = std::iter::once(Key::Task(lease.task));
+        let inputs = task.chain(met).collect();
         let _ = self.record(lease, |place, now| {
             decided(place, named, inputs, Some(fault), now)
         });

@@ -24,7 +24,7 @@ its kind, its task and the value that the table names. `decided` of the kernel's
 - **A failed wake** ends as before, whether or not its entry was stored. A lookup that fails ahead of a send again counts as
   an unavailable send.
 - **The rig.** `ended_rows` asks the entry of each `TimedOut` wait and each `Cancelled` task that the engine saw `bind` make, and
-  fails as `I11.W9`. `run_paths` judges the path of every entry of the table. An entry of the first two kinds stands for no error
+  fails as `I11.W9`. `run_paths` judges the path of every entry of the table. An entry of the first three kinds stands for no error
   of an operation under `I11.W6`. The edited-value case holds 19 edits, where file 803 says 18.
 
 These statements end; the rest of each file stands. File 138: "a denied action writes nothing" holds for the verb, and the

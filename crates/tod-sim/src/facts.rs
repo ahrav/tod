@@ -32,12 +32,12 @@ fn failed(entry: &TraceEntry) -> bool {
     matches!(entry.outcome, Some(Outcome::Failed { .. }))
 }
 
-/// `answers` returns true for an entry that a worker stores ahead of its answer to a run: one of the kind `refused`,
-/// or one with the code `destination-unavailable`.
-fn answers(entry: &TraceEntry) -> bool {
+/// `by_worker` returns true for an entry that a worker commits on its own: one of the kind `refused` or `wake`, or
+/// one with the code `destination-unavailable`.
+fn by_worker(entry: &TraceEntry) -> bool {
     let unavailable = matches!(&entry.outcome, Some(Outcome::Failed { code, .. })
         if code.as_str() == "destination-unavailable");
-    unavailable || entry.kind.as_str() == "refused"
+    unavailable || matches!(entry.kind.as_str(), "refused" | "wake")
 }
 
 /// `traced` returns true where `entry` traces to the event recorded in `paths.starts` for `task` and the snapshot
@@ -50,7 +50,7 @@ fn traced(after: &Snapshot, paths: &Paths, entry: TraceId, task: TaskId) -> bool
 }
 
 /// Each operation with a receipt contributes one receipt fact. Each operation that is `Failed` or `Unknown`, or
-/// that stands in `paths.open` outside `Dispatched`, contributes one error fact. An entry for which `answers` holds
+/// that stands in `paths.open` outside `Dispatched`, contributes one error fact. An entry for which `by_worker` holds
 /// stands for no error fact. A fact with no standing entry fails `I11.W5` for a receipt or `I11.W6` for an error at the operation's key. A standing entry fails `I11.W7`
 /// at the entry's key unless it traces to the event recorded in `paths.starts` for its task and the snapshot
 /// associates that event with the same task.
@@ -70,7 +70,7 @@ pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
             let stands = |entry: &&TraceEntry| {
                 let own = entry.task == operation.task && entry.inputs.contains(&key);
                 let fits = if is_error {
-                    failed(entry) && !answers(entry)
+                    failed(entry) && !by_worker(entry)
                 } else {
                     entry.kind.as_str() == "receipt" && !failed(entry)
                 };
@@ -96,7 +96,7 @@ pub fn fact_paths(after: &Snapshot, paths: &Paths) -> Tally {
 }
 
 /// `run_paths` judges each trace entry whose task `paths.starts` holds, apart from the entries with an `outcome`
-/// under the labels `bind`, `receipt` and `send` for which `answers` does not hold. An entry fails `I11.W2` at its
+/// under the labels `bind`, `receipt` and `send` for which `by_worker` does not hold. An entry fails `I11.W2` at its
 /// key unless its cause is the task's `bind` entry, which cites the task's event, and the entry traces to that event.
 pub fn run_paths(after: &Snapshot, paths: &Paths) -> Tally {
     let mut violations = Vec::new();
@@ -104,7 +104,7 @@ pub fn run_paths(after: &Snapshot, paths: &Paths) -> Tally {
     for entry in after.trace_entries() {
         let of_a_verb = entry.outcome.is_some()
             && matches!(entry.kind.as_str(), "bind" | "receipt" | "send")
-            && !answers(entry);
+            && !by_worker(entry);
         let start = paths.starts.get(&entry.task);
         let Some(start) = start.filter(|_| !of_a_verb) else {
             continue;
@@ -768,14 +768,14 @@ mod tests {
         assert_eq!(fixture.run_judged(), (2, vec![Concern::Key(by_key(42))]));
     }
 
-    /// An entry that a worker stores ahead of its answer stands for no error of its operation, and its own path is
-    /// judged.
+    /// An entry that a worker commits on its own stands for no error of its operation, and its own path is judged.
     #[test]
-    fn an_answer_s_entry_stands_for_no_error_and_keeps_the_rule_of_a_run() {
+    fn an_entry_of_a_worker_stands_for_no_error_and_keeps_the_rule_of_a_run() {
         let code = |text| FaultCode::new(text).expect("a code");
         let refused = Outcome::failed(FaultClass::DeniedByPolicy, code("publish"));
         let gone = Outcome::failed(FaultClass::Unavailable, code("destination-unavailable"));
-        for (label, outcome) in [("refused", refused), ("send", gone)] {
+        let ended = Outcome::failed(FaultClass::Unavailable, code("unavailable"));
+        for (label, outcome) in [("refused", refused), ("send", gone), ("wake", ended)] {
             let mut fixture = Fixture::new();
             fixture.entry(22, 2, label, by(12), ops(2), Some(outcome));
             let error = Concern::Key(Key::Operation(operation_id(2)));
