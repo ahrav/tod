@@ -104,6 +104,10 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "--property",
         "BindReadOnlyPaths=/srv/tod/builds/0123/tod-sim",
         "--property",
+        "BindReadOnlyPaths=/srv/tod/agent/root/sys:/sys",
+        "--property",
+        "BindReadOnlyPaths=/sys/fs/cgroup",
+        "--property",
         "TemporaryFileSystem=/run:ro",
         "--property",
         "TemporaryFileSystem=/tmp:ro",
@@ -113,6 +117,10 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "TemporaryFileSystem=/dev/shm:ro",
         "--property",
         "TemporaryFileSystem=/dev/mqueue:ro",
+        "--property",
+        "TemporaryFileSystem=/dev/pts:ro",
+        "--property",
+        "TemporaryFileSystem=/dev/hugepages:ro",
         "--property",
         "TemporaryFileSystem=/srv/tod/agent/work/0123:size=1073741824",
         "--property",
@@ -226,8 +234,17 @@ fn a_command_whose_first_word_env_would_read_as_a_pair_or_an_option_is_refused()
     assert_eq!(empty.words(), None, "a command of no word");
 }
 
-const FIXED: [&str; 5] = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"];
-const HOMES: [&str; 3] = ["/home", "/root", "/run/user"];
+const FIXED: [&str; 7] = [
+    "/run",
+    "/tmp",
+    "/var/tmp",
+    "/dev/shm",
+    "/dev/mqueue",
+    "/dev/pts",
+    "/dev/hugepages",
+];
+/// A path may stand below each of these and at none.
+const HOMES: [&str; 4] = ["/home", "/root", "/run/user", "/sys"];
 
 fn at_and_below(paths: &[&str]) -> Vec<String> {
     let both = |path: &&str| [(*path).to_owned(), format!("{path}/1000")];

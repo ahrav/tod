@@ -958,6 +958,10 @@ const KILL: Option<u32> = if cfg!(any(target_arch = "aarch64", target_arch = "ri
 };
 
 fn refuse_kill(link: &mut Command, kill: u32) {
+    refuse(link, kill, libc::EPERM as u32);
+}
+
+fn refuse(link: &mut Command, call: u32, errno: u32) {
     #[repr(C)]
     struct Step(u16, u8, u8, u32);
     #[repr(C)]
@@ -968,13 +972,12 @@ fn refuse_kill(link: &mut Command, kill: u32) {
     const NO_NEW_PRIVS: i32 = 38;
     const SECCOMP: i32 = 22;
     const BY_FILTER: usize = 2;
-    const EPERM: u32 = 1;
     const STEPS: u16 = 4;
     let install = move || {
         let steps: [Step; STEPS as usize] = [
             Step(0x20, 0, 0, 0),
-            Step(0x15, 0, 1, kill),
-            Step(0x06, 0, 0, 0x0005_0000 | EPERM),
+            Step(0x15, 0, 1, call),
+            Step(0x06, 0, 0, 0x0005_0000 | errno),
             Step(0x06, 0, 0, 0x7fff_0000),
         ];
         let filter = Filter(STEPS, steps.as_ptr());

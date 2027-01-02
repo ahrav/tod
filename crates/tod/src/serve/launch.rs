@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -33,6 +33,8 @@ pub enum Unlaunched {
     ReadGrant,
     Session(session::Unlaunched),
     Files(ErrorKind),
+    /// The program's path leads to an entry that is no regular file.
+    Program,
 }
 
 impl From<Unlaunched> for PortError {
@@ -53,6 +55,7 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// An error of the kind `InvalidData` refuses `TOD_AGENT_SHOW` or `TOD_UNIT_WRAP`, and its text holds no value.
     pub fn new(
         agent: &Agent,
         layout: &Layout,
@@ -65,23 +68,30 @@ impl Launcher {
         let program = fs::canonicalize(first).unwrap_or_else(|_| first.into());
         let mut seen = vec![&*program];
         seen.extend(agent.show.iter().map(Path::new));
-        let refused = |found: String| Err(io::Error::new(ErrorKind::InvalidInput, found));
+        let refused = |kind, found: String| Err(io::Error::new(kind, found));
         // `Unit::words` binds a path below `builds` of the cover. No path of the configuration gets that exception.
         let shown = |path: &Path| {
             !path.starts_with(&cover) && hosted(&["/usr/bin/env".to_owned()], &[path], &cover)
         };
-        if !shown(&program) {
-            return refused("TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program".to_owned());
+        if !shown(&program) || no_file(&program) {
+            let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
+            return refused(ErrorKind::InvalidInput, found.to_owned());
         }
-        let listed = |path: &Path| shown(path) && narrow(path) && unwritten(path, layout.user());
+        let resolved = |path: &Path| fs::canonicalize(path).is_ok_and(|at| at.as_os_str() == path);
+        let listed = |path: &Path| shown(path) && resolved(path) && !broad(path, path.is_file());
         if let Some(at) = agent.show.iter().position(|path| !listed(path.as_ref())) {
             let at = at + 1;
-            return refused(format!(
-                "TOD_AGENT_SHOW: path {at} is none that a session's unit shows"
-            ));
+            let found = format!("TOD_AGENT_SHOW: path {at} is none that a session's unit shows");
+            return refused(ErrorKind::InvalidData, found);
         }
-        if !hosted(&agent.wrap, &seen, &cover) {
-            return refused("TOD_UNIT_WRAP: no session's unit shows its first word".to_owned());
+        // The unit starts the wrapper by its configured path, so a link there leads on below the unit's own root.
+        let held = |at: PathBuf| {
+            seen.contains(&&*at) || hosted(&[at.display().to_string()], &seen, &cover)
+        };
+        let led = || fs::canonicalize(&agent.wrap[0]).map_or(true, held);
+        if !hosted(&agent.wrap, &seen, &cover) || !led() {
+            let found = "TOD_UNIT_WRAP: no session's unit shows its first word";
+            return refused(ErrorKind::InvalidData, found.to_owned());
         }
         let mut options: Vec<OsString> = Vec::new();
         for word in &agent.wrap {
@@ -111,6 +121,9 @@ impl Launcher {
 
     pub fn launch(&self, task: TaskId) -> Result<Launch, Unlaunched> {
         self.granted(task)?;
+        if no_file(self.settings.program[0].as_ref()) {
+            return Err(Unlaunched::Program);
+        }
         let failed = |error: io::Error| Unlaunched::Files(error.kind());
         let name = task.to_string();
         let session = self.settings.sessions.join(&name);
@@ -155,18 +168,15 @@ fn publishes_alone(authority: &Authority, to: &DestinationId) -> bool {
     authority.publish_set().eq([to]) && !is_owner_bound(to)
 }
 
-/// An entry directly below `/` or `/home` would show a whole tree of the host or a user's home. `narrow` also refuses a
-/// path that is absent or differs from the path it resolves to.
-fn narrow(path: &Path) -> bool {
-    let broad = ["/", "/home"].map(|at| Some(Path::new(at)));
-    let resolved = fs::canonicalize(path).is_ok_and(|found| found.as_os_str() == path);
-    resolved && !broad.contains(&path.parent())
+/// An absent path passes, since a program can be installed behind the start.
+fn no_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|found| !found.is_file())
 }
 
-/// `unwritten` reads the write bits of the group and of others as the service's user's own.
-fn unwritten(path: &Path, user: u32) -> bool {
-    let bits = |found: &fs::Metadata| if found.uid() == user { 0o222 } else { 0o022 };
-    fs::metadata(path).is_ok_and(|found| found.mode() & bits(&found) == 0)
+/// An entry directly below `/` can show a whole tree of the host, and a directory directly below `/home` a user's home.
+fn broad(path: &Path, file: bool) -> bool {
+    let directly = |at: &str| path.parent() == Some(at.as_ref());
+    directly("/") || (directly("/home") && !file)
 }
 
 pub(super) fn hosted(wrap: &[String], seen: &[&Path], cover: &Path) -> bool {
@@ -252,11 +262,18 @@ mod tests {
         assert!(publishes_alone(&alone(&sink()), &sink()));
     }
 
-    /// Each entry directly below `/home` is too broad to be shown, whoever may write it.
+    /// A file directly below `/home` is no user's home.
     #[test]
-    fn each_entry_directly_below_home_is_broad_whoever_may_write_it() {
-        for home in std::fs::read_dir("/home").into_iter().flatten().flatten() {
-            assert!(!super::narrow(&home.path()), "{home:?}");
+    fn an_entry_directly_below_the_root_and_a_directory_directly_below_home_are_broad() {
+        for (path, file, broad) in [
+            ("/srv", false, true),
+            ("/held", true, true),
+            ("/home/svc", false, true),
+            ("/home/held", true, false),
+            ("/home/svc/conf", false, false),
+            ("/srv/home/svc", false, false),
+        ] {
+            assert_eq!(super::broad(path.as_ref(), file), broad, "{path} {file}");
         }
     }
 }

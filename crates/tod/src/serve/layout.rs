@@ -20,6 +20,8 @@ pub const WORK: &str = "work";
 pub const INPUTS: &str = "inputs";
 pub const ERRORS: &str = "errors";
 pub const ROOT: &str = "root";
+/// `tod_sandbox_unit::unit::Unit::words` binds this directory of the sessions' root at the unit's `/sys`.
+pub const SYS: &str = "root/sys";
 pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const SANDBOX: &str = "sandbox";
@@ -125,7 +127,7 @@ impl Layout {
     pub fn make_agent(&self) -> Result<(), (PathBuf, io::Error)> {
         let agent = self.tod.join(AGENT);
         let root = agent.join(ROOT);
-        let parts = [SESSIONS, WORK, INPUTS, ERRORS, ROOT].map(|part| agent.join(part));
+        let parts = [SESSIONS, WORK, INPUTS, ERRORS, ROOT, SYS].map(|part| agent.join(part));
         for dir in [agent].into_iter().chain(parts) {
             stores::make_owned_dir(&dir, self.user).map_err(|error| (dir, error))?;
         }
@@ -230,12 +232,12 @@ fn staging(name: &OsStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AGENT, ERRORS, INPUTS, Layout, ROOT, SESSIONS, WORK, bare, staging};
+    use super::{AGENT, ERRORS, INPUTS, Layout, ROOT, SESSIONS, SYS, WORK, bare, staging};
     use crate::stores::Scratch;
     use std::ffi::OsStr;
     use std::fs;
     use std::io::ErrorKind;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     #[test]
     fn a_directory_of_the_agent_of_another_owner_than_the_layout_s_user_is_refused() {
@@ -253,7 +255,7 @@ mod tests {
         assert_eq!(refused, Err((agent.clone(), ErrorKind::PermissionDenied)));
         layout.user -= 1;
         layout.make_agent().expect("the directories of its user");
-        let parts = [SESSIONS, WORK, INPUTS, ERRORS, ROOT].map(|part| agent.join(part));
+        let parts = [SESSIONS, WORK, INPUTS, ERRORS, SYS, ROOT].map(|part| agent.join(part));
         let above = [&agent, layout.tod(), &case.path().join("var"), case.path()];
         let dirs = parts.into_iter().chain(above.map(Into::into));
         case.remove(&[], &dirs.collect::<Vec<_>>())
@@ -270,11 +272,19 @@ mod tests {
         layout.make_agent().expect("an empty root");
         let root = layout.tod().join(AGENT).join(ROOT);
         fs::create_dir_all(root.join("home/svc/tod")).expect("a mount point");
-        fs::write(root.join("home/held"), "").expect("a mount point of a file");
+        let (file, apart) = (root.join("home/held"), root.join("home/svc/tod"));
+        fs::write(&file, "").expect("a mount point of a file");
+        let stood = |path| fs::symlink_metadata(path).expect("it stands").ino();
+        let before = [&file, &apart].map(stood);
         layout.make_agent().expect("a manager's mount points");
+        assert_eq!([&file, &apart].map(stood), before, "a start leaves them");
         let refused = |user| bare(root.clone(), user).map_err(|(path, error)| (path, error.kind()));
         let named = |name: &str| Err((root.join(name), ErrorKind::InvalidData));
+        fs::remove_dir(root.join("sys")).expect("an empty directory");
         assert_eq!(refused(layout.user + 1), named("home"), "another user");
+        fs::write(apart.join("file"), "").expect("a file with no directory beside it");
+        let alone = bare(apart.clone(), layout.user + 1).map_err(|(path, _)| path);
+        assert_eq!(alone, Err(apart.join("file")), "a file of another user");
         let (byte, link) = (root.join("home/svc/tod/byte"), root.join("home/svc/link"));
         fs::write(&byte, "1").expect("a file of one byte");
         assert_eq!(refused(layout.user), named("home/svc/tod/byte"));

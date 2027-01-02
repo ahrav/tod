@@ -150,11 +150,15 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         &format!("BindReadOnlyPaths={image}"),
         "BindReadOnlyPaths=/opt/program",
         "BindReadOnlyPaths=/etc/program",
+        "BindReadOnlyPaths=/srv/tod/agent/root/sys:/sys",
+        "BindReadOnlyPaths=/sys/fs/cgroup",
         "TemporaryFileSystem=/run:ro",
         "TemporaryFileSystem=/tmp:ro",
         "TemporaryFileSystem=/var/tmp:ro",
         "TemporaryFileSystem=/dev/shm:ro",
         "TemporaryFileSystem=/dev/mqueue:ro",
+        "TemporaryFileSystem=/dev/pts:ro",
+        "TemporaryFileSystem=/dev/hugepages:ro",
         "TemporaryFileSystem=/srv/tod/agent/work/0123:size=1073741824",
         "WorkingDirectory=/srv/tod/agent/work/0123",
         "RuntimeMaxSec=600000ms",
@@ -229,7 +233,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
 
 /// The case supplies dollar-free words behind `--`, so `MANAGER` hands them to `exec` verbatim.
 const MANAGER: &str = r#"#!/bin/sh
-while [ "$1" != -- ]; do shift; done
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
 exec "$@" 2>"$0.errors"
 "#;
@@ -453,17 +457,21 @@ fn a_sessions_unit_reads_its_two_host_facts_from_the_process() {
     let mut unit = unit("/srv/session", &SETTINGS);
     let made = fs::metadata(&scripted.client).expect("a file of this process");
     assert_eq!((unit.user)().expect("the user's id"), made.uid());
+    unit.settings.cover = scripted.scratch.path().into();
     let absent = unit.own_names().expect("a live launch");
     assert!(absent.is_err(), "a root that does not stand");
     let root = scripted.scratch.path().join("agent/root");
     fs::create_dir_all(&root).expect("the sessions' root");
-    unit.settings.cover = scripted.scratch.path().into();
     let names = ["user", "mnt", "net", "pid"].map(|kind| {
         let name = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");
         format!("{}\n", name.display())
     });
     let made = fs::metadata(&root).expect("the sessions' root");
-    let root = format!("root:[{}:{}]\n", made.dev(), made.ino());
+    let root = format!(
+        "root:[{}:{}]\nkeys:absent\nrun:bare\n",
+        made.dev(),
+        made.ino()
+    );
     let own = unit.own_names().expect("a live launch").expect("the names");
     assert_eq!(String::from_utf8(own), Ok(names.concat() + &root));
     fs::remove_dir(scripted.scratch.path().join("agent/root")).expect("the root leaves");

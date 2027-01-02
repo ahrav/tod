@@ -15,7 +15,16 @@ const SYSTEM: [&str; 6] = [
     "-/lib64",
     "-/etc/ld.so.cache",
 ];
-const COVERED: [&str; 5] = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"];
+/// `PrivateDevices=yes` binds the host's own `/dev/pts` and `/dev/hugepages` below the unit's `/dev`.
+const COVERED: [&str; 7] = [
+    "/run",
+    "/tmp",
+    "/var/tmp",
+    "/dev/shm",
+    "/dev/mqueue",
+    "/dev/pts",
+    "/dev/hugepages",
+];
 const HOMES: [&str; 3] = ["/home", "/root", "/run/user"];
 /// A unit binds a shown path below this directory of its cover over the cover.
 const BUILDS: &str = "builds";
@@ -37,7 +46,8 @@ pub struct Unit<'a> {
 
 impl Unit<'_> {
     /// `words` compares `root`, `cover`, `session`, `image`, `seen` and `place` by text alone. The caller supplies
-    /// host-resolved paths. `words` returns `None` if `wrap` or `command` is empty or a `plain` check fails.
+    /// host-resolved paths and a `root` that holds the directory `sys`. `words` returns `None` if `wrap` or `command` is
+    /// empty or a `plain` check fails.
     #[must_use]
     pub fn words(&self) -> Option<Vec<OsString>> {
         let name = self.name;
@@ -49,7 +59,7 @@ impl Unit<'_> {
         let image = plain(self.image)?;
         let seen: Option<Vec<&str>> = self.seen.iter().copied().map(plain).collect();
         let seen = seen?;
-        let fixed = || COVERED.into_iter().chain(HOMES);
+        let fixed = || COVERED.into_iter().chain(HOMES).chain(["/sys"]);
         let outside = |path: &str| path == cover || !within(path, cover);
         if [root, place, session].into_iter().any(outside) {
             return None;
@@ -103,6 +113,10 @@ impl Unit<'_> {
         for path in SYSTEM.into_iter().chain(binds) {
             property(&format!("BindReadOnlyPaths={path}"));
         }
+        // A manager of release 252 drops `TemporaryFileSystem=/sys` beside `MountAPIVFS=yes` and keeps the host's `/sys`. It
+        // takes a bind there in the place of its own mount.
+        property(&format!("BindReadOnlyPaths={root}/sys:/sys"));
+        property("BindReadOnlyPaths=/sys/fs/cgroup");
         for path in COVERED {
             property(&format!("TemporaryFileSystem={path}:ro"));
         }

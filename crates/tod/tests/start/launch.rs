@@ -5,6 +5,7 @@ use std::iter;
 use std::num::NonZeroU32;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use tod::cli::{self, Line};
@@ -40,6 +41,10 @@ use crate::support::{self, Case, START, StandIn, StoreClock};
 
 const GOAL: &[u8] = include_bytes!("../../goal/triage.md");
 const AT: Timestamp = Timestamp::from_millis(5);
+const UNSHOWN: &str = "TOD_AGENT_SHOW: path 1 is none that a session's unit shows";
+const UNWRAPPED: &str = "TOD_UNIT_WRAP: no session's unit shows its first word";
+/// The agent's directory, by an empty name, and each one that a configured start makes below it.
+const PARTS: &str = " errors inputs root root/sys sessions work";
 /// `STORED` preserves a locator, two unknown members, and extra whitespace that distinguish it from `TYPED`.
 const STORED: &str = "{ \"v\":1, \"feed\":\"dst\",\"id\":\"d-1\", \"extra\": [1],\n \"body\" : {\"seed\": \"300\" ,\
     \"invariant\":\"i\\u0022 2\",\"artifacts\":[\"https://signed.example/?key=canary\"],\
@@ -369,7 +374,7 @@ fn a_launch_leaves_the_files_of_another_task_as_they_stood() {
 
 #[test]
 fn configured_child() {
-    let Some((program, _)) = support::role() else {
+    let Some((program, words)) = support::role() else {
         return;
     };
     let root = std::env::current_dir().expect("the case's root");
@@ -378,6 +383,9 @@ fn configured_child() {
     let host = support::host(&StoreClock::at(START), wait, support::no_stops());
     let mut names = configured::names();
     names[0] = Some(program.into());
+    if let [show, wrap] = &words[..] {
+        (names[2], names[10]) = (Some(wrap.clone()), Some(show.clone()));
+    }
     let status = configured::entry(&root, host, &client, names);
     std::process::exit(i32::from(status));
 }
@@ -665,13 +673,11 @@ fn a_start_holds_each_path_of_the_setting_and_the_wrapper_s_first_word_against_t
     let layout = service.0.layout();
     let root = fs::canonicalize(service.0.root()).expect("the case's root");
     let at = |name: &str| root.join(name).display().to_string();
-    let entry = |name: &str, mode: u32| {
+    let entry = |name: &str| {
         fs::write(root.join(name), "").expect("a file");
-        let mode = fs::Permissions::from_mode(mode);
-        fs::set_permissions(root.join(name), mode).expect("the file's mode");
         at(name)
     };
-    let (held, near) = (entry("held", 0o400), entry("var/tod2", 0o400));
+    let (held, near) = (entry("held"), entry("var/tod2"));
     symlink(&held, root.join("led")).expect("a link");
     fs::create_dir(root.join("var/tod/builds")).expect("a directory of builds");
     let made = |show: &str, wrap: &str| {
@@ -682,18 +688,15 @@ fn a_start_holds_each_path_of_the_setting_and_the_wrapper_s_first_word_against_t
         made.err().map(|error| error.to_string())
     };
     let eight = ["/usr/bin"; 8].join(" ");
-    for show in ["/usr/bin", &eight, &held, &near] {
+    for show in ["/usr/bin", &eight, &held, &near, "/dev/null"] {
         assert_eq!(made(show, "/usr/bin/w"), None, "{show}");
     }
     let mut refused = vec![
         at("led"),
         at("absent"),
         format!("{held}/"),
-        entry("own", 0o600),
-        entry("shared", 0o420),
-        entry("a:b", 0o400),
-        entry("var/tod/builds/held", 0o400),
-        "/dev/null".to_owned(),
+        entry("a:b"),
+        entry("var/tod/builds/held"),
         at("var/tod"),
         at("var/tod/agent"),
         at("var"),
@@ -701,24 +704,52 @@ fn a_start_holds_each_path_of_the_setting_and_the_wrapper_s_first_word_against_t
     ];
     refused.extend(["/usr", "/dev/shm", "/var/tmp", "/dev"].map(str::to_owned));
     let homes = fs::read_dir("/home").into_iter().flatten().flatten();
-    refused.extend(homes.map(|home| home.path().display().to_string()));
+    let homes = homes.map(|home| home.path()).filter(|home| home.is_dir());
+    refused.extend(homes.map(|home| home.display().to_string()));
     for show in refused {
         let found = made(&format!("/usr/bin {show}"), "/usr/bin/w");
         let line = "TOD_AGENT_SHOW: path 2 is none that a session's unit shows";
         assert_eq!(found.as_deref(), Some(line), "{show}");
     }
     fs::create_dir(root.join("shown")).expect("a directory");
-    let shown = entry("shown/w", 0o500);
-    let mode = fs::Permissions::from_mode(0o500);
-    fs::set_permissions(root.join("shown"), mode).expect("the directory's mode");
+    let shown = entry("shown/w");
     assert_eq!(made(&at("shown"), &format!("{shown} -a")), None, "below it");
     let (covered, home) = (at("var/tod/w"), ["/home", "none", "w"].join("/"));
     for wrap in [&*shown, &covered, &home, "/opt/none/w", "/opt/agent"] {
-        let line = "TOD_UNIT_WRAP: no session's unit shows its first word";
-        assert_eq!(made(&shown, wrap).as_deref(), Some(line), "{wrap}");
+        assert_eq!(made(&shown, wrap).as_deref(), Some(UNWRAPPED), "{wrap}");
     }
-    let mode = fs::Permissions::from_mode(0o700);
-    fs::set_permissions(root.join("shown"), mode).expect("the directory's mode");
+    let link = at("shown/link");
+    symlink(&held, &link).expect("a link out of the shown directory");
+    assert_eq!(made(&at("shown"), &link).as_deref(), Some(UNWRAPPED));
+    assert_eq!(made(&[&at("shown"), &*held].join(" "), &link), None);
+    service.finish();
+}
+
+/// The setting and the wrapper each name the cover itself here, whose path opens the line on `TOD_AGENT`.
+#[test]
+fn the_service_s_line_on_the_setting_and_on_the_wrapper_holds_no_value() {
+    let case = Case::new("start-launch-show-entry");
+    let tod = case.root().join("var/tod").display().to_string();
+    let wrapped = ["/usr/bin", &*tod];
+    for (words, found) in [([&*tod, "/usr/bin/w"], UNSHOWN), (wrapped, UNWRAPPED)] {
+        let test = "launch::configured_child";
+        let ran = support::spawn(test, "/opt/agent", case.root(), &words);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let line = format!("tod serve: stores: agent: {found}\n");
+        assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    }
+    case.finish();
+}
+
+#[test]
+fn a_pipe_in_the_sessions_root_is_no_mount_point_though_its_length_reads_0() {
+    let service = Service::new("start-launch-pipe");
+    let pipe = service.agent().join("root/pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.expect("the program mkfifo").success());
+    let refused = service.0.layout().make_agent();
+    let refused = refused.map_err(|(path, error)| (path, error.kind()));
+    assert_eq!(refused, Err((pipe, ErrorKind::InvalidData)));
     service.finish();
 }
 
@@ -730,14 +761,12 @@ fn a_first_path_of_the_setting_below_the_cover_of_a_linked_root_ends_the_start()
     let (link, held) = (root.join("link"), root.join("var/tod/held"));
     symlink(&root, &link).expect("a link to the root");
     fs::write(&held, "").expect("a file below the cover");
-    fs::set_permissions(&held, fs::Permissions::from_mode(0o400)).expect("the file's mode");
     let (mut names, layout) = (configured::names(), Layout::new(&link).expect("the link"));
     names[10] = Some(held.into());
     let (records, blobs) = stored(&["private"], EMPTY);
     let made = launcher_on(names, &layout, (Arc::new(records), Arc::new(blobs)));
     let found = made.err().map(|error| error.to_string());
-    let line = "TOD_AGENT_SHOW: path 1 is none that a session's unit shows";
-    assert_eq!(found.as_deref(), Some(line));
+    assert_eq!(found.as_deref(), Some(UNSHOWN));
     service.finish();
 }
 
@@ -763,6 +792,7 @@ fn a_start_judges_the_program_by_the_path_that_its_name_leads_to() {
     };
     let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
     assert_eq!(made(&plain), Some(found.to_owned()));
+    assert_eq!(made(&root.join("dir")), Some(found.to_owned()));
     assert_eq!(made(&root.join("dir/../installed")), None);
     service.finish();
 }
@@ -789,6 +819,9 @@ fn a_root_and_a_program_behind_a_link_are_handed_to_the_unit_by_the_paths_they_l
     let launch = launcher.launch(task()).expect("a launch");
     let words = words(&service, &installed, &["/usr/lib", "/usr/bin"]);
     assert_eq!(launch, launched(&service, words));
+    fs::remove_file(&installed).expect("the program leaves");
+    fs::create_dir(&installed).expect("a directory in the program's place");
+    assert_eq!(launcher.launch(task()), Err(Unlaunched::Program));
     service.finish();
 }
 
@@ -805,7 +838,7 @@ fn a_configured_start_alone_makes_the_agent_s_directories_and_judges_each_as_its
         names(&agent),
         ["errors", "inputs", "root", "sessions", "work"]
     );
-    for dir in ["", "errors", "inputs", "root", "sessions", "work"].map(|part| agent.join(part)) {
+    for dir in PARTS.split(' ').map(|part| agent.join(part)) {
         assert_eq!(mode(&dir), 0o700, "{}", dir.display());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("a wider mode");
         assert!(
@@ -1061,7 +1094,7 @@ fn a_configured_start_that_another_cap_ends_makes_no_directory_of_the_agent() {
     let start = |names| configured::wired(&case, names, configured::child("fixed"));
     assert!(start(configured::names()).is_some(), "a first start");
     let agent = case.root().join("var/tod/agent");
-    for part in ["errors", "inputs", "root", "sessions", "work", ""] {
+    for part in PARTS.split(' ').rev() {
         fs::remove_dir(agent.join(part)).expect("an empty directory of the agent");
     }
     let mut other = configured::names();
@@ -1084,7 +1117,7 @@ fn a_link_in_the_place_of_a_directory_of_the_agent_ends_a_configured_start() {
     assert!(start(configured::names()).is_some(), "a first start");
     let agent = case.root().join("var/tod/agent");
     let aside = case.root().join("aside");
-    for dir in ["", "errors", "inputs", "root", "sessions", "work"].map(|part| agent.join(part)) {
+    for dir in PARTS.split(' ').map(|part| agent.join(part)) {
         let dir: PathBuf = dir.components().collect();
         fs::rename(&dir, &aside).expect("the directory leaves");
         symlink(&aside, &dir).expect("a link in the directory's place");
