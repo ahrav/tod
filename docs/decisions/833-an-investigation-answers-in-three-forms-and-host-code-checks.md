@@ -37,8 +37,11 @@ the file is the one of the list's entry: who says that this failure is that find
 
 **A gate of form.** By these checks a reader can check a cause. They prove none.
 
-**The sentence that ends, for an investigation alone.** `522-a-held-report-ends-its-finding-s-later-tasks-as-repeat.md`
-says "A session has no act for a repeat." An investigation has `same`. Every other session has none, as before.
+**The sentences that end.** `522-a-held-report-ends-its-finding-s-later-tasks-as-repeat.md` says "A session has no act for a
+repeat." That ends for an investigation alone, which has `same`. `523-a-session-makes-at-most-32-provider-calls-and-can-ask-a-repl.md`
+says of a `replay` "every other member reads `Form`", and entry 522 on the payload says so of a member other than `act`
+and `cause`: the four new members now read `Parts`. Entry 522 on the prompt says that the goal file names "each act that
+`check` admits at the same commit and no other act": it names each but the three of an investigation, whose goal comes later.
 
 **The limits.**
 
