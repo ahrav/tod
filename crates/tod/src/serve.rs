@@ -173,13 +173,22 @@ fn down(health: &mut HealthFile, refusal: Refusal) -> u8 {
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn said(line: impl Display) -> u8 {
+    said_by(line, std::time::Instant::now() + run::IDLE);
+    1
+}
+
+/// `said_by` returns `true` once the whole line is written. It returns `false` when a write fails or `until` passes first.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn said_by(line: impl Display, until: std::time::Instant) -> bool {
+    if std::time::Instant::now() >= until {
+        return false;
+    }
     let line = format!("tod serve: {line}\n");
     let descriptor = std::io::stderr()
         .as_fd()
         .try_clone_to_owned()
         .map(std::fs::File::from)
         .map(Arc::new);
-    let until = std::time::Instant::now() + run::IDLE;
     let retry = || {
         let left = until.saturating_duration_since(std::time::Instant::now());
         if !left.is_zero() {
@@ -236,7 +245,7 @@ fn said(line: impl Display) -> u8 {
                         Err(_) => break,
                     }
                 }
-                return 1;
+                return bytes.is_empty();
             }
         }
     }
@@ -246,31 +255,31 @@ fn said(line: impl Display) -> u8 {
         .is_err()
     {
         if !retry() {
-            return 1;
+            return false;
         }
     }
     let (written, acknowledged) = mpsc::channel();
     let writer = move || {
-        let _ = match descriptor {
+        let put = match descriptor {
             Ok(mut file) => file.write_all(line.as_bytes()),
             Err(_) => std::io::stderr().write_all(line.as_bytes()),
         };
         WRITING.store(false, Ordering::Release);
-        let _ = written.send(());
+        let _ = written.send(put.is_ok());
     };
     if std::thread::Builder::new().spawn(writer).is_ok() {
-        let _ =
-            acknowledged.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        acknowledged.recv_timeout(left) == Ok(true)
     } else {
         WRITING.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         if let Some((mut file, line)) = regular
             && host::file_limit() == Some(host::UNLIMITED)
         {
-            let _ = file.write_all(line.as_bytes());
+            return file.write_all(line.as_bytes()).is_ok();
         }
+        false
     }
-    1
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
@@ -317,16 +326,27 @@ pub fn entry(
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
-type Configured = (Option<agent::Agent>, Vec<projects::Project>);
+type Configured = (
+    Option<agent::Agent>,
+    Option<agent::Ruled>,
+    Vec<projects::Project>,
+);
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn configured(names: Names) -> Result<Configured, String> {
-    let named = names[9].clone();
-    let Some(agent) = agent::judged(names)? else {
-        return Ok((None, Vec::new()));
+    let [_, _, _, _, _, _, _, _, _, named, _, _] = &names;
+    let named = named.clone();
+    let rule = agent::ruled(&names)?;
+    let agent = match rule {
+        Some(_) => None,
+        None => agent::judged(names)?,
     };
-    let projects = projects::judged(named.as_deref(), agent.cap)?;
-    Ok((Some(agent), projects))
+    let ruled = rule.as_ref().map(|(cap, _)| *cap);
+    let Some(cap) = agent.as_ref().map(|agent| agent.cap).or(ruled) else {
+        return Ok((None, None, Vec::new()));
+    };
+    let projects = projects::judged(named.as_deref(), cap)?;
+    Ok((agent, rule, projects))
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
@@ -336,9 +356,10 @@ fn served(
     host: Host,
     references: References,
     client: &Path,
-    (agent, projects): Configured,
+    (agent, rule, projects): Configured,
 ) -> u8 {
     args.agent = agent.map(|agent| (agent, host.on_launch));
+    args.rule = rule;
     args.projects = projects;
     let reads = Reads {
         references,
@@ -362,11 +383,11 @@ fn served(
     let policy = wired.agent.map(|made| {
         (ports.model_access, runner) = (made.model_access, made.runner);
         (made.on_ready)(host.wake.clone());
-        made.policy
+        (made.policy, Some(made.room))
     });
-    let sources = args.projects.iter().map(projects::Project::source);
-    let mut stepper = match Stepper::for_projects(ports.clone(), runner, policy, sources.collect())
-    {
+    let sources = || args.projects.iter().map(projects::Project::source);
+    let triage = wired.layout.triage_cap.map(|_| sources().collect());
+    let mut stepper = match Stepper::for_projects(ports.clone(), runner, policy, triage) {
         Ok(stepper) => stepper,
         Err(error) => {
             let records = wired.layout.data().join(crate::stores::RECORDS);
@@ -521,6 +542,11 @@ mod tests {
 
     use super::{STARTED, args, start_under};
     use crate::stores::Scratch;
+
+    #[test]
+    fn a_line_at_its_deadline_starts_no_write() {
+        assert!(!super::said_by("a line", std::time::Instant::now()));
+    }
 
     const CASE: &str = "serve::tests::a_start_whose_core_dumps_cannot_be_ended_ends_at_status_1_and_touches_no_path";
     const CHILD: &str = "core-dumps-child";

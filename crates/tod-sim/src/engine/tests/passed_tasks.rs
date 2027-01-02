@@ -1106,8 +1106,9 @@ fn a_claim_of_the_kernel_s_worker_earns_its_run_s_calls_and_one_under_the_slot_s
                 let count = ctx.counters().get(kind).copied();
                 assert_eq!(count, Some(u64::from(nth)), "{kind}, claim {nth}");
             }
-            let ends = (calls + nth * SENT, credit + nth * SENT, Some(nth));
-            assert_eq!(read(), ends, "claim {nth}");
+            let asked = nth - 1;
+            let ends = (calls + nth * SENT + asked, credit + nth * SENT, Some(nth));
+            assert_eq!(read(), ends, "claim {nth}, one page read behind a grant");
             run_out();
         }
         let own = Kernel::new(ctx.ports(), ctx.worker());

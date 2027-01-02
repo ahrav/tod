@@ -45,8 +45,12 @@ no landed line gives a command for any of them.
 
 - *The names.* The standing unit has none of the nine names set and no `TOD_PROJECTS`, since a start with that name and
   none of the nine is refused (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
+  It has neither `TOD_TRIAGE` nor `TOD_REPLAY` set: with none of the nine, a start with either is refused too (`ruled`,
+  `crates/tod/src/serve/agent.rs`).
   The new unit has its names, with `TOD_SPEND_CAP` as the cap that the root stores: `cap_billionths=` on the line
-  `spend source=triage` of `tod status`.
+  `spend source=triage` of `tod status`. Where it judges by the rule, its names are `TOD_TRIAGE=rule` and that cap, with
+  `TOD_PROJECTS` and `TOD_REPLAY` as the record has them, and none of the other eight (point 11 of
+  `a-first-configured-start-on-a-fresh-root.md`).
 - *The pause.* The configured root is not paused. A paused service claims no task, so point 2 would not end. Whoever set
   the pause decides on its end.
 - *What a session can read,* in these lines *the reach read.* Point 2 starts sessions. A session's unit hides

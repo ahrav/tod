@@ -5,16 +5,16 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tod_core::message::is_owner_bound;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::record_store::{Record, RecordStore, Versioned};
-use tod_core::records::{Authority, DestinationId, Key, TaskId};
+use tod_core::ports::record_store::RecordStore;
+use tod_core::records::TaskId;
 use tod_sandbox_unit::unit::Unit;
 
 use super::agent::{Agent, Launch, MAX_OUTPUT};
 use super::layout::{AGENT, DATA, ERRORS, INPUTS, Layout, SESSIONS, WORK};
-use super::setup::sink;
+pub use super::peer::Unlaunched;
+use super::peer::granted;
 use crate::session::{PROMPT_MAX, Settings, launch_into_absent};
 use crate::triage::inputs::Snapshot;
 use crate::triage::session::{self, GOAL};
@@ -25,15 +25,6 @@ const BUNDLE: &str = "bundle.json";
 const PATH_MAX: usize = 4_096;
 const _: () = assert!(GOAL.len() + PATH_MAX < PROMPT_MAX);
 const _: () = assert!(matches!(GOAL, [.., b'\n']));
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Unlaunched {
-    Read(PortError),
-    Publish,
-    ReadGrant,
-    Session(session::Unlaunched),
-    Files(ErrorKind),
-}
 
 impl From<Unlaunched> for PortError {
     fn from(_: Unlaunched) -> Self {
@@ -94,7 +85,7 @@ impl Launcher {
     }
 
     pub fn launch(&self, task: TaskId) -> Result<Launch, Unlaunched> {
-        self.granted(task)?;
+        granted(&*self.records, task)?;
         let failed = |error: io::Error| Unlaunched::Files(error.kind());
         let name = task.to_string();
         let session = self.settings.sessions.join(&name);
@@ -113,30 +104,6 @@ impl Launcher {
         let launch = Launch::new(IMAGE).env("XDG_RUNTIME_DIR", &self.runtime);
         Ok(words.into_iter().fold(launch.host_errors(), Launch::arg))
     }
-
-    fn granted(&self, task: TaskId) -> Result<(), Unlaunched> {
-        let row = |key| self.records.get(&key).map_err(Unlaunched::Read);
-        let task = row(Key::Task(task))?.map(Versioned::into_record);
-        let Some(Record::Task(task)) = task else {
-            return Err(Unlaunched::Publish);
-        };
-        let scope = row(Key::Scope(task.scope))?.map(Versioned::into_record);
-        let Some(Record::Scope(scope)) = scope else {
-            return Err(Unlaunched::Publish);
-        };
-        if !publishes_alone(&scope.authority, &sink()) {
-            return Err(Unlaunched::Publish);
-        }
-        let own = Authority::empty().with_read(task.compartment);
-        if scope.authority != own.with_publish(sink()) {
-            return Err(Unlaunched::ReadGrant);
-        }
-        Ok(())
-    }
-}
-
-fn publishes_alone(authority: &Authority, to: &DestinationId) -> bool {
-    authority.publish_set().eq([to]) && !is_owner_bound(to)
 }
 
 pub(super) fn hosted(wrap: &[String], program: &Path) -> bool {
@@ -205,21 +172,4 @@ fn private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut new = OpenOptions::new();
     let file = new.write(true).create_new(true).mode(0o600).open(path);
     file?.write_all(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use tod_core::message::OWNER;
-    use tod_core::records::{Authority, DestinationId};
-
-    use super::publishes_alone;
-    use crate::serve::setup::sink;
-
-    #[test]
-    fn a_scope_that_publishes_to_the_owner_alone_is_refused_against_the_owner() {
-        let owner = DestinationId::new(OWNER).expect("a destination");
-        let alone = |to: &DestinationId| Authority::empty().with_publish(to.clone());
-        assert!(!publishes_alone(&alone(&owner), &owner));
-        assert!(publishes_alone(&alone(&sink()), &sink()));
-    }
 }

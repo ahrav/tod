@@ -3,11 +3,11 @@ use std::fs::File;
 use std::num::NonZeroU64;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
-use std::process::Command;
 use std::sync::Arc;
 
 use tod::serve::agent::{self, Agent, Names, OnLaunch};
 use tod::serve::wire::{self, Wired};
+use tod::triage::judgment::Rule;
 use tod_core::ports::record_store::Record;
 use tod_core::records::{CorrelationId, Cost, ModelVersion, Serves, Task, TaskId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
@@ -16,35 +16,10 @@ use tod_model_cli::{REAP_MS, Values};
 use crate::configured::{self, CAP, MODEL, PRICE_IN, PRICE_OUT, UNITS};
 use crate::support::{self, Case, LINE, START, StandIn, StoreClock};
 
-const KEYS: [&str; 9] = [
-    "TOD_AGENT",
-    "TOD_AGENT_ENV",
-    "TOD_UNIT_WRAP",
-    "TOD_MODEL",
-    "TOD_SPEND_CAP",
-    "TOD_MODEL_REGIONS",
-    "TOD_REGION_UNITS",
-    "TOD_PRICE_IN",
-    "TOD_PRICE_OUT",
-];
+const KEYS: [&str; 9] = *support::NAMES.first_chunk().expect("nine names");
 
 fn refused(values: &Names, key: &str, found: &str) {
-    let case = Case::new("start-refused");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
-    command.arg("serve").args(LINE).current_dir(case.root());
-    for (key, value) in KEYS.into_iter().zip(values) {
-        match value {
-            Some(value) => command.env(key, value),
-            None => command.env_remove(key),
-        };
-    }
-    let ran = support::ran_with(command, "tod", "");
-    let line = format!("tod serve: agent: {key}: {found}\n");
-    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
-    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-    assert!(ran.stdout.is_empty(), "{ran:?}");
-    assert_eq!(support::listing(case.root()), [], "{key}: {found}");
-    case.finish();
+    support::refused_start(values, &format!("{key}: {found}"));
 }
 
 #[test]
@@ -215,7 +190,7 @@ fn of_several_names_absent_or_outside_their_form_the_line_names_the_first_of_the
     }
     for at in 0..KEYS.len() {
         let mut values = configured::names();
-        values[at..].fill(Some(OsString::new()));
+        values[at..KEYS.len()].fill(Some(OsString::new()));
         refused(&values, KEYS[at], "outside its form");
     }
 }
@@ -227,13 +202,63 @@ fn listening(case: &Case, names: Names, port: u16, key: bool) -> Option<Wired> {
     let mut args = tod::serve::args::parse(support::words(&line)).expect("the deployment's line");
     let stand_in = StandIn::serving(&support::keys());
     let (clock, stops) = (StoreClock::at(START), support::no_stops());
-    args.agent = judged(names).map(|agent| (agent, configured::child("fixed")));
+    args.rule = agent::ruled(&names).expect("each name stands in its form");
+    let agent = args.rule.is_none().then(|| judged(names)).flatten();
+    args.agent = agent.map(|agent| (agent, configured::child("fixed")));
     let mut reads = support::reads(&stand_in);
     if !key {
         reads.references.key = None;
     }
     let fns = support::fns();
     wire::wire(&args, case.root(), &clock.host(), &stops, reads, fns)
+}
+
+#[test]
+fn a_library_caller_meets_the_refusals_of_the_entry_ahead_of_any_path() {
+    let said = |at: usize, text: &str| {
+        let mut names = configured::names();
+        names[at] = Some(text.into());
+        agent::judged(names).expect_err("a refusal")
+    };
+    assert_eq!(said(10, "rule"), "agent: TOD_TRIAGE: beside TOD_AGENT");
+    assert_eq!(said(11, "{seed}"), "agent: TOD_REPLAY: without TOD_TRIAGE");
+    let (case, clock) = (Case::new("start-library"), StoreClock::at(START));
+    let of = Cost::from_billionths;
+    let rule = |cap| Some((of(cap), Rule::default()));
+    let own = |cap| {
+        let own = judged(configured::names()).expect("an agent");
+        Some((Agent { cap, ..own }, configured::child("fixed")))
+    };
+    let log = case.root().join("said");
+    let both = (own(of(9)), rule(9), "TOD_TRIAGE: beside TOD_AGENT");
+    let zero = |agent, rule| (agent, rule, "TOD_SPEND_CAP: outside its form");
+    for (agent, rule, found) in [both, zero(None, rule(0)), zero(own(of(0)), None)] {
+        let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
+        (args.agent, args.rule) = (agent, rule);
+        let stand_in = StandIn::serving(&support::keys());
+        let (reads, fns, at) = (support::reads(&stand_in), support::fns(), clock.host());
+        let root = case.root().join("none");
+        let wired = || wire::wire(&args, &root, &at, &support::no_stops(), reads, fns).is_none();
+        assert!(crate::refused_root::kept_files::captured(&log, wired));
+        let said = std::fs::read_to_string(&log).expect("the diagnostic");
+        assert_eq!(said, format!("tod serve: agent: {found}\n"));
+        assert!(!root.exists());
+    }
+    case.finish();
+}
+
+#[test]
+fn a_listener_refused_under_the_rule_leaves_a_fresh_root_with_no_data() {
+    let (case, names) = (Case::new("start-rule-fresh"), support::by_rule(None, None));
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = held.local_addr().expect("its address").port();
+    for (port, key) in [(0, false), (port, true)] {
+        assert!(listening(&case, names.clone(), port, key).is_none());
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("listener"), "port {port}");
+        assert!(!case.layout().data().exists(), "port {port}");
+    }
+    case.finish();
 }
 
 #[test]

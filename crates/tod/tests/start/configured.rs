@@ -44,6 +44,8 @@ pub fn names() -> Names {
         text(&PRICE_IN.to_string()),
         text(&PRICE_OUT.to_string()),
         None,
+        None,
+        None,
     ]
 }
 
@@ -237,9 +239,12 @@ pub fn wait(keys: &Keys, phases: Vec<Phase<'static>>) -> tod::serve::run::Wait {
 }
 
 pub fn wired(case: &Case, names: Names, launch: OnLaunch) -> Option<Wired> {
+    wired_at(case, &StoreClock::at(START), names, launch)
+}
+
+pub fn wired_at(case: &Case, clock: &StoreClock, names: Names, launch: OnLaunch) -> Option<Wired> {
     let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-    let stand_in = StandIn::serving(&support::keys());
-    let (clock, stops) = (StoreClock::at(START), support::no_stops());
+    let (stand_in, stops) = (StandIn::serving(&support::keys()), support::no_stops());
     let agent = agent::judged(names).expect("each name stands in its form");
     args.agent = agent.map(|agent| (agent, launch));
     let (reads, fns) = (support::reads(&stand_in), support::fns());

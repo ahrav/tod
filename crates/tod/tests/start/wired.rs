@@ -1,5 +1,7 @@
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Cursor, Sink};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -104,6 +106,7 @@ impl Case {
         at: usize,
         named: fn(&Report) -> (u32, u64),
         depth: usize,
+        behind: impl Fn() + Send + Sync + 'static,
     ) -> Arc<AtomicUsize> {
         let kills = Arc::new(AtomicUsize::new(0));
         let (calls, counted) = (AtomicUsize::new(0), Arc::clone(&kills));
@@ -118,6 +121,7 @@ impl Case {
                     assert_eq!(above, Some(std::process::id()), "{pid} at depth {depth}");
                     kill9(pid);
                     counted.fetch_add(1, Ordering::SeqCst);
+                    behind();
                 }
             }
         };
@@ -197,7 +201,9 @@ pub fn part(_: &str, _: u64) -> Part {
     Part::Host(Box::new(|| {
         let output = File::options().write(true).open("/dev/fd/3");
         let output = output.expect("the run's pipe at descriptor 3");
-        let host = session_peer::host::over(io::stdin(), output);
+        let input = io::stdin().as_fd().try_clone_to_owned();
+        let input = File::from(input.expect("the run's input"));
+        let host = session_peer::host::over(input, output);
         session_peer::run(host, Some(KilledAheadOfItsStep));
     }))
 }
@@ -240,7 +246,7 @@ fn one_session_takes_its_task_from_the_wake_to_done_through_every_process() {
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_fresh_session_finishes_behind_a_kill_of_the_peer_inside_a_call() {
     let mut case = Case::new("wired-peer", launch);
-    let kills = case.kill_in_call(2, |report| report.grandparent, 1);
+    let kills = case.kill_in_call(2, |report| report.grandparent, 1, || {});
     let armed = case.run_to_its_end();
     let admitted = [(EndCause::AnswerFailed, 2), (EndCause::PeerGone, 3)];
     assert!(admitted.contains(&armed), "{armed:?}");
@@ -253,8 +259,18 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_peer_inside_a_call() {
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_fresh_session_finishes_behind_a_kill_of_the_link_inside_a_call() {
     let mut case = Case::new("wired-link", launch);
-    let kills = case.kill_in_call(1, |report| report.parent, 2);
-    assert_eq!(case.run_to_its_end(), (EndCause::PeerGone, 2));
+    let ready = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&ready);
+    let counts = move || _ = calls.fetch_add(1, Ordering::SeqCst);
+    case.wired.runner.on_ready(counts);
+    // The runner is ready at each of two requests and at the run's end, so the call is answered behind that end.
+    let ended = move || {
+        while ready.load(Ordering::SeqCst) < 3 {
+            std::thread::yield_now();
+        }
+    };
+    let kills = case.kill_in_call(1, |report| report.parent, 2, ended);
+    assert_eq!(case.run_to_its_end(), (EndCause::AnswerFailed, 1));
     let [one, two, three] = BODIES;
     case.finished_by_a_fresh_session(&[one, one, two, three]);
     assert_eq!(kills.load(Ordering::SeqCst), 1);
@@ -272,7 +288,7 @@ fn a_fresh_session_finishes_behind_a_kill_of_the_peer_ahead_of_its_step() {
 fn assert_shell_table(working: &Path, held: &[u32]) {
     let table = working.join("table");
     let table = std::fs::read_to_string(table).expect("the shell's descriptor table");
-    let mut streams = Vec::new();
+    let (mut streams, mut pipes) = (Vec::new(), BTreeSet::new());
     for (entry, target) in table.lines().filter_map(|line| line.split_once(" -> ")) {
         let number = entry.rsplit(' ').next().expect("a descriptor's name");
         let number: u32 = number.parse().expect("a descriptor's number");
@@ -283,8 +299,10 @@ fn assert_shell_table(working: &Path, held: &[u32]) {
         };
         assert!(expected, "descriptor {number} of the shell is {target}");
         streams.push(number);
+        pipes.extend((number <= 2).then_some(target));
     }
     streams.sort_unstable();
     streams.truncate(3);
     assert_eq!(streams, [0, 1, 2], "{table}");
+    assert_eq!(pipes.len(), 3, "each stream is a pipe of its own: {table}");
 }

@@ -69,14 +69,18 @@ pub const SPIN: usize = 64;
 
 /// A wait and stop points with a guard on spinning: each wait resets a count of steps, and a step past `SPIN`
 /// panics.
-pub fn guarded(mut wait: Wait, stops: Stops) -> (Wait, Stops) {
+pub fn guarded(wait: Wait, stops: Stops) -> (Wait, Stops) {
+    guarded_within(SPIN, wait, stops)
+}
+
+pub fn guarded_within(spin: usize, mut wait: Wait, stops: Stops) -> (Wait, Stops) {
     let steps = Arc::new(AtomicU64::new(0));
     let counted = Arc::clone(&steps);
     let guarded: Stops = Arc::new(move |stop: Stop<'_>| {
         if let Stop::Stepped(_) = stop {
             let count = counted.fetch_add(1, Ordering::SeqCst) + 1;
             assert!(
-                count <= SPIN as u64,
+                count <= spin as u64,
                 "the loop took {count} steps with no wait"
             );
         }
@@ -233,7 +237,11 @@ pub fn tasks(records: &dyn RecordStore) -> Vec<Task> {
 }
 
 pub fn ended(records: &dyn RecordStore, count: usize) {
-    let events = events(records);
+    ended_of(records, &events(records), count);
+}
+
+/// `ended_of` takes `events` for the events of the tasks of `records`.
+pub fn ended_of(records: &dyn RecordStore, events: &[Event], count: usize) {
     assert_eq!(events.len(), count, "{events:?}");
     assert!(
         events
@@ -317,6 +325,71 @@ pub fn source() -> SourceId {
 pub fn operator_ports(layout: &Layout, clock: &StoreClock) -> Ports {
     let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
     tod::operator::ports(Arc::new(opened.records), Arc::new(opened.blobs))
+}
+
+/// `by_rule` names `TOD_TRIAGE=rule` beside a cap of 9000000000, `TOD_PROJECTS` and `TOD_REPLAY`.
+pub fn by_rule(projects: Option<&str>, replay: Option<&str>) -> tod::serve::agent::Names {
+    let mut names = tod::serve::agent::Names::default();
+    (names[4], names[10]) = (Some("9000000000".into()), Some("rule".into()));
+    (names[9], names[11]) = (projects.map(Into::into), replay.map(Into::into));
+    names
+}
+
+pub const NAMES: [&str; 12] = [
+    "TOD_AGENT",
+    "TOD_AGENT_ENV",
+    "TOD_UNIT_WRAP",
+    "TOD_MODEL",
+    "TOD_SPEND_CAP",
+    "TOD_MODEL_REGIONS",
+    "TOD_REGION_UNITS",
+    "TOD_PRICE_IN",
+    "TOD_PRICE_OUT",
+    "TOD_PROJECTS",
+    "TOD_TRIAGE",
+    "TOD_REPLAY",
+];
+
+/// `name` sets each of `NAMES` that `values` holds in the environment of `command` and takes the others out.
+pub fn name(command: &mut Command, values: &tod::serve::agent::Names) {
+    for (key, value) in NAMES.into_iter().zip(values) {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+}
+
+/// The built binary under `values` ends at status 1 with the one line `found` and makes no path.
+pub fn refused_start(values: &tod::serve::agent::Names, found: &str) {
+    let case = Case::new("start-refused");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg("serve").args(LINE).current_dir(case.root());
+    name(&mut command, values);
+    let ran = ran_with(command, "tod", "");
+    let line = format!("tod serve: agent: {found}\n");
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    assert_eq!(listing(case.root()), [], "{found}");
+    case.finish();
+}
+
+/// Each entry pairs an operation's id with its judgment, in the sink's order.
+pub fn lines(layout: &Layout) -> Vec<(String, String)> {
+    let sink = layout.data().join(tod::serve::layout::SINK);
+    let text = fs::read_to_string(sink).expect("the sink's lines");
+    let read = |line: &str| {
+        let line: serde_json::Value = serde_json::from_str(line).expect("a line of the sink");
+        let [key, digits] = ["key", "payload"].map(|name| line[name].as_str().expect("a text"));
+        let byte = |at| u8::from_str_radix(&digits[at..at + 2], 16).expect("a byte");
+        let bytes = (0..digits.len()).step_by(2).map(byte).collect();
+        (
+            key.to_owned(),
+            String::from_utf8(bytes).expect("a judgment"),
+        )
+    };
+    text.lines().map(read).collect()
 }
 
 pub fn pause(layout: &Layout, clock: &StoreClock) {
@@ -1263,7 +1336,11 @@ impl Up {
 }
 
 pub fn spool_file(layout: &Layout) -> rusqlite::Connection {
-    let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
+    standing_db(&layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME))
+}
+
+/// Opens the database that stands at `file`, and refuses an absent one and a link in its path.
+pub fn standing_db(file: &Path) -> rusqlite::Connection {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
     rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case")
@@ -1396,5 +1473,7 @@ pub fn scanned_beside(
     Ok(held)
 }
 
+#[path = "twelve.rs"]
+pub mod twelve;
 #[path = "watch.rs"]
 pub mod watch;

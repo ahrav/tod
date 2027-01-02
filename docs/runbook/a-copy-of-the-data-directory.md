@@ -311,7 +311,9 @@ so whatever starts the new unit stays held off beside it. Any other end of eithe
 lost `var/tod` among them: keep both units held off, record the path and the end, and take no further copy until whoever
 owns the deployment has answered, since nothing shows that this root has a mark that lasts.
 
-- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. The word changed no
+- **Good end:** status 0 with a last line that opens with `check records=whole` and holds `serves=1`. Lines
+  `check task=<id> undecoded pending=no` can stand ahead of it, one for each task whose stored body this build cannot read and
+  that no event waits on, such as one set aside by `tod cancel`; they say nothing against the copy. The word changed no
   file. Status 0 says that the record store's trees are whole and that the reads below found no fault across the stores and
   the sink. It does not say that a start admits the root: the word passes a log with whole commits behind a frame that
   fails, which `tod status` and a start refuse. Go on with the senders' records below, and then with `tod status`.
@@ -337,6 +339,9 @@ owns the deployment has answered, since nothing shows that this root has a mark 
   nothing on it, and hand it over with the line. Whoever owns the deployment decides on a start on a second copy of it, laid
   in a root that no sender reaches and paused first where it is configured. Where the room holds no second copy, stop. A
   healthy start there does not show that the copy is whole.
+- **A line that holds `class=task`:** an event waits on a task whose stored body this `tod` cannot read. Act as at any other end
+  below, and keep the copy: this end does not show whether a start ran. The lines `check task=<id> undecoded pending=yes` name
+  each such task. Point 10 of `a-first-configured-start-on-a-fresh-root.md` has the act for `<root>`; then take a new copy.
 - **Status 3:** another process held the lease, so a start may have run on this root, and the root may no longer be as laid.
   Stop the new unit by step 1, and lay the mark again. Record the path as a root that a start may have run on, with the time
   of this end, and not as a discarded copy: arrivals that such a start answered stand there alone, and a task of the copy can

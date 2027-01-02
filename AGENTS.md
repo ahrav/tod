@@ -50,6 +50,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `crates/tod-front/tests/wiring.rs` stands as the platform's parameter reader, so it needs `localhost` to give
   `127.0.0.1` and port 2773 free on each loopback address of `localhost`, where two runs on one host can meet, and it
   fails on a refused bind unless `TOD_SERVE_WAIVED_ARMS` lists the key `reader-port`, with which it asserts nothing.
+  Three cases of `crates/tod/tests/service/rule.rs` serve through the built binary, with a stand-in mounted over
+  `/usr/bin/aws`. They fail where that file is absent or where `unshare` gives no user and mount namespace, unless
+  `TOD_SERVE_WAIVED_ARMS` lists the key `client-mount`; each is then passed over with a line on standard error.
 
   The cases of the package `tod` are judged under nextest, which gives each case a process of its own: under plain
   `cargo test` the cases of one test binary run as threads of one process, where a case that watches a directory or

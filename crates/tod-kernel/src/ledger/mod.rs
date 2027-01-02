@@ -552,21 +552,27 @@ impl Kernel {
     /// [`CommitError::Unavailable`](tod_core::ports::record_store::CommitError::Unavailable) leaves open whether
     /// the outcome commit applied.
     pub fn reconcile_task(&self, task: TaskId) -> Result<(), KernelError> {
-        let open = self.select_indexed(&IndexEntry::OperationTask(task), |row| {
+        for id in self.open_operations(task)? {
+            self.reconcile(id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_operations(&self, task: TaskId) -> Result<Vec<OperationId>, KernelError> {
+        self.select_indexed(&IndexEntry::OperationTask(task), |row| {
             let Record::Operation(operation) = row.record() else {
                 return Err(KernelError::Unavailable);
             };
+            if operation.task != task {
+                return Err(KernelError::Unavailable);
+            }
             Ok(match operation.state {
                 OperationState::Dispatched | OperationState::Unknown => Some(operation.id),
                 OperationState::Intended | OperationState::Confirmed | OperationState::Failed => {
                     None
                 }
             })
-        })?;
-        for id in open {
-            self.reconcile(id)?;
-        }
-        Ok(())
+        })
     }
 }
 

@@ -733,6 +733,7 @@ mod the_built_binary {
     fn ran(case: &Case, words: &[&str], given: &[(&str, &[u8])]) -> (Option<i32>, String, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
         command.args(words).current_dir(case.root());
+        support::name(&mut command, &Default::default());
         for name in NAMES {
             command.env_remove(name);
         }

@@ -254,7 +254,7 @@ fn a_start_whose_first_listing_does_not_read_ends_there_and_no_document_of_it_ho
     let ports = support::operator_ports(&layout, &service.clock);
     let (clock, runner) = (ports.clock.clone(), Arc::new(tod::serve::peer::runner()));
     let sources = [ALPHA, BETA].map(|name| source(&label(name)));
-    let stepper = Stepper::for_projects(ports, runner, None, sources.into());
+    let stepper = Stepper::for_projects(ports, runner, None, Some(sources.into()));
     let mut stepper = stepper.expect("a stepper");
     assert_eq!(stepper.list_projects(), Err(UNSOUND));
     let line = tod::serve::args::parse(support::line()).expect("the service's line");

@@ -8,11 +8,11 @@ use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::ports::failure_bundles::{MAX_BUILD_LEN, MAX_INVARIANT_LEN, finding};
 use tod_core::ports::record_store::{
-    IndexEntry, PageLimit, Record, RecordKind, RecordStore, Versioned,
+    IndexEntry, PageLimit, Record, RecordKind, RecordStore, TaskRow, Versioned,
 };
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryKey, Event, EventId, EventStatus, Key,
-    Operation, OperationId, OperationState, Serves, SubjectId, Task, TaskId, Wait, WaitState,
+    CompartmentId, ContentHash, CorrelationId, DeliveryKey, Event, EventId, EventStatus, Operation,
+    OperationId, OperationState, Serves, SubjectId, Task, TaskId, Wait, WaitState,
 };
 
 use super::envelope::{Typed, decode};
@@ -156,12 +156,13 @@ impl Snapshot {
 
 type Read = Result<Inputs, PortError>;
 
-pub(super) fn snapshot(
+pub(crate) fn snapshot(
     records: &dyn RecordStore,
     blobs: &dyn BlobStore,
     task: TaskId,
 ) -> Result<Snapshot, PortError> {
-    let task = records.get(&Key::Task(task))?.map(Versioned::into_record);
+    let task = records.task_row(task).and_then(TaskRow::sound)?;
+    let task = task.map(Versioned::into_record);
     let Some(Record::Task(task)) = task else {
         return Ok(None.into());
     };
@@ -259,7 +260,7 @@ fn delivered(records: &dyn RecordStore, blobs: &dyn BlobStore, task: TaskId) -> 
 }
 
 fn typed(blobs: &dyn BlobStore, task: &Task, event: &Event) -> Read {
-    if !owns(task, event.task, event.compartment) {
+    if event.scope != task.scope || !owns(task, event.task, event.compartment) {
         return Ok(None);
     }
     let payload = blobs.get_within(task.compartment, &event.payload_hash, ENVELOPE_MAX)?;
@@ -498,6 +499,11 @@ mod tests {
         foreign.task = TaskId::mint(AT, 8);
         assert_eq!(typed(&stores.blobs, &stores.task, &foreign), Ok(None));
         assert_eq!(typed(&Bounded(None), &stores.task, &foreign), Ok(None));
+        let mut strayed = stores.event(1, BUNDLE.as_bytes());
+        strayed.scope = scope(2);
+        assert_eq!(typed(&Bounded(None), &stores.task, &strayed), Ok(None));
+        strayed.correlation_id = Some(job(1));
+        assert_eq!(typed(&Bounded(None), &stores.task, &strayed), Ok(None));
         let mut away = stores.event(1, BUNDLE.as_bytes());
         away.compartment = CompartmentId::of(scope(2));
         assert_eq!(typed(&Bounded(None), &stores.task, &away), Ok(None));

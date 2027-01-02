@@ -5,11 +5,12 @@ pub use wire::{over, run};
 mod wire {
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, ErrorKind, Read, Write};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
     use tod_core::run::{RunReply, RunRequest};
+    use tod_host_os::nowait;
     use tod_runner_child::wire::{read_reply, request_frame};
 
     use crate::cli::{Inputs, UnitSettings};
@@ -25,7 +26,7 @@ mod wire {
         output: O,
     }
 
-    impl<I: Read, O: Write> HostSide for Wire<I, O> {
+    impl<I: Read + AsFd, O: Write> HostSide for Wire<I, O> {
         fn send(&mut self, request: &RunRequest) -> io::Result<()> {
             let frame = request_frame(request).map_err(|_| ErrorKind::InvalidData)?;
             self.output.write_all(&frame)?;
@@ -35,9 +36,16 @@ mod wire {
         fn reply(&mut self) -> io::Result<Option<RunReply>> {
             read_reply(&mut self.input).map_err(|_| ErrorKind::InvalidData.into())
         }
+
+        fn link_alone(&self, link: BorrowedFd<'_>) -> io::Result<bool> {
+            let ready = nowait::wait_either_readable([self.input.as_fd(), link]);
+            ready.map(|[answer, _]| !answer)
+        }
     }
 
-    pub fn over(input: impl Read, output: impl Write) -> impl HostSide {
+    /// The peer's wait beside a link sees the descriptor of `input` alone. A `File` reads with no buffer, so each answer that
+    /// is not read yet stands there.
+    pub fn over(input: impl Read + AsFd, output: impl Write) -> impl HostSide {
         Wire { input, output }
     }
 
@@ -64,6 +72,11 @@ mod wire {
         match (test, &unit, &inputs) {
             (true, Some(_), _) => return Ended::UnitInTest,
             (false, None, Some(_)) => return Ended::OutsideTest,
+            // No link starts, so nothing waits beside this input and the peer needs no further descriptor.
+            (false, None, None) => {
+                let host = over(io::stdin().lock(), io::stdout().lock());
+                return crate::peer::run(host, None::<LinkProcess>);
+            }
             _ => {}
         }
         let task = inputs.as_ref().map(|inputs| inputs.task);
@@ -74,10 +87,13 @@ mod wire {
                 Err(_) => return Ended::NoResult(*task, Cause::Host),
             },
         };
+        let Ok(input) = io::stdin().as_fd().try_clone_to_owned() else {
+            return task.map_or(Ended::NoStep, |task| Ended::NoResult(task, Cause::Host));
+        };
         // The run needs its inputs, so their read comes ahead of a handle that the words alone need.
         let cover = unit.as_ref().map(|unit| &*unit.cover);
         let errors = inputs.and_then(|inputs| errors_of(&inputs, cover));
-        let host = over(io::stdin().lock(), io::stdout().lock());
+        let host = over(File::from(input), io::stdout().lock());
         let (ended, words) = match unit {
             Some(unit) => {
                 let hosting = SessionUnit::new(link.image, link.words, unit);
