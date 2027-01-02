@@ -154,6 +154,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         "RuntimeMaxSec=600000ms",
         "KillSignal=SIGKILL",
         "MemoryMax=4294967296",
+        "MemorySwapMax=0",
         "OOMPolicy=continue",
         "TasksMax=256",
         "LimitCORE=0",
@@ -214,6 +215,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
         panic!("the words of a launch: {line:?}");
     };
     let launched = SessionUnit::new(kill::image(), own, unit);
+    fs::remove_file(scripted.client.with_extension("words")).expect("the first start's words");
     scripted.start(launched).expect("the client runs");
     assert_eq!(scripted.wrote("words"), Some(expected));
     scripted.finish();

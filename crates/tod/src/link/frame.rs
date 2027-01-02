@@ -18,6 +18,18 @@ const FAILED: u8 = 5;
 /// The bytes of a failed turn's body ahead of its words: the kind of end, then the status or the signal.
 const ENDED: usize = 5;
 
+/// The highest signal that ends a process: Linux numbers 127 of them on MIPS, where a wait tells no end by the last.
+const SIGNAL_MAX: i32 = if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6"
+)) {
+    126
+} else {
+    64
+};
+
 const ENDS: [TurnEnd; 6] = [
     TurnEnd::Failed,
     TurnEnd::EndTurn,
@@ -39,6 +51,7 @@ pub enum FrameFault {
     Kind,
     Bound,
     Cut,
+    /// An end byte that is none of the six, or a kind and number of a program's end that no child can have.
     End,
     /// A frame of kind `FAILED` whose length or body ends early or does not read.
     FailedCut,
@@ -69,8 +82,14 @@ pub fn write_failed(output: &mut impl Write, ended: ProgramEnd, words: &[u8]) ->
         ProgramEnd::Signal(signal) => (1, signal),
         ProgramEnd::Killed => (2, 0),
     };
-    let body = [&[kind][..], &number.to_le_bytes(), words].concat();
-    write(output, FAILED, &body)
+    if words.len() > WORDS_MAX {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    output.write_all(&header(FAILED, (ENDED + words.len()) as u32))?;
+    output.write_all(&[kind])?;
+    output.write_all(&number.to_le_bytes())?;
+    output.write_all(words)?;
+    output.flush()
 }
 
 pub fn write_answer(output: &mut impl Write, body: &[u8]) -> io::Result<()> {
@@ -112,7 +131,7 @@ fn failed(body: &[u8]) -> Result<LinkFrame, FrameFault> {
         body.split_first_chunk::<ENDED>().ok_or(FrameFault::Bound)?;
     let ended = match (kind, i32::from_le_bytes(*number)) {
         (0, status @ 0..=255) => ProgramEnd::Exit(status),
-        (1, signal @ 1..=64) => ProgramEnd::Signal(signal),
+        (1, signal @ 1..=SIGNAL_MAX) => ProgramEnd::Signal(signal),
         (2, 0) => ProgramEnd::Killed,
         _ => return Err(FrameFault::End),
     };
@@ -244,7 +263,10 @@ mod tests {
             ([0, 0, 0, 0, 0], ProgramEnd::Exit(0)),
             ([0, 255, 0, 0, 0], ProgramEnd::Exit(255)),
             ([1, 1, 0, 0, 0], ProgramEnd::Signal(1)),
-            ([1, 64, 0, 0, 0], ProgramEnd::Signal(64)),
+            (
+                [1, SIGNAL_MAX as u8, 0, 0, 0],
+                ProgramEnd::Signal(SIGNAL_MAX),
+            ),
             ([2, 0, 0, 0, 0], ProgramEnd::Killed),
         ] {
             let mut frame = Vec::new();
@@ -257,11 +279,21 @@ mod tests {
         let mut most = Vec::new();
         write_failed(&mut most, ProgramEnd::Killed, &[7; WORDS_MAX]).expect("a failed frame");
         assert!(read_link(&mut &*most).is_ok(), "words at the bound");
+        let mut past = Vec::new();
+        let written = write_failed(&mut past, ProgramEnd::Killed, &[7; WORDS_MAX + 1]);
+        assert!(written.is_err() && past.is_empty(), "words past the bound");
         for length in 1..12 {
             let read = read_link(&mut &most[..length]);
             assert_eq!(read, Err(FrameFault::FailedCut), "{length} bytes");
         }
-        for (kind, number) in [(3, 0), (2, 1), (0, -1), (0, 256), (1, 0), (1, 65)] {
+        for (kind, number) in [
+            (3, 0),
+            (2, 1),
+            (0, -1),
+            (0, 256),
+            (1, 0),
+            (1, SIGNAL_MAX + 1),
+        ] {
             let frame = [&header(FAILED, 5)[..], &[kind], &i32::to_le_bytes(number)].concat();
             let read = read_link(&mut &*frame);
             assert_eq!(read, Err(FrameFault::End), "{kind} {number}");

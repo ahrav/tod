@@ -76,7 +76,8 @@ pub enum FormError {
     /// `decode` read a whole body and bytes remain after it.
     TrailingBytes,
     /// The tag's or a field's bytes break the wire format: a varint longer than its type, an option or `bool`
-    /// byte above 1, or text outside UTF-8.
+    /// byte above 1, or text outside UTF-8. `decode` also gives it for a `Spend` whose tag is between 1 and
+    /// `kind.level()`, in at most `MAX_BODY_LEN` bytes.
     Malformed,
     /// A field holds a value its type refuses: a variant past the enum's last, or a value the type's stored
     /// conversion refuses, such as an empty label, a counter below its initial value, or a `PortError` detail
@@ -299,9 +300,10 @@ fn serialize_body<F: Flavor>(record: &Record, output: F) -> Result<F::Output, Fo
 /// The record of `kind` that `bytes` hold, read as the shape of `kind`.
 ///
 /// For a
-/// body at the kind's level, the record is the one value whose `encode` gives `bytes`. For an `Event` or
-/// `TraceEntry` with a tag below `kind.level()`, `decode` returns a record with `schema_version` set to
-/// `kind.level()`. The refusals, in the order `decode` makes
+/// body at the kind's level, the record is the one value whose `encode` gives `bytes`. On a successful read of an
+/// `Event`, `TraceEntry` or `Spend` with the tag 1, `decode` sets `schema_version` to `kind.level()`. A `Spend`
+/// with a tag between 1 and `kind.level()` and at most `MAX_BODY_LEN` bytes is `Malformed`. The refusals, in the
+/// order `decode` makes
 /// them: `Truncated` for bytes that end inside the tag, and `Malformed` for a tag varint longer than a `u64`;
 /// `ZeroTag` for a tag of 0; for a tag above `kind.level()`, `NotCanonical` where the tag carries a
 /// needless byte and `NewerThanReader` otherwise; `TooLarge` for more than `MAX_BODY_LEN` bytes; `Truncated` for

@@ -4,7 +4,7 @@ pub mod host;
 pub mod unit;
 
 use std::ffi::OsString;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, Read, Write};
 use std::mem;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::PathBuf;
@@ -200,8 +200,10 @@ pub fn run<H: Hosting>(host: impl HostSide, hosting: Option<H>) -> Ended {
     run_course(host, hosting, &mut Plain::default()).0
 }
 
-/// Returns the run's ending, and the last bytes of the program's error stream where the link's last frame was
-/// `LinkFrame::Failed`. The bytes are a program's text: `run_course` hands them to its caller alone.
+/// Returns the run's ending, and the last bytes of the program's error stream where the link's last frame was a whole
+/// `LinkFrame::Failed`, the output ended behind it and `Hosting::end` returned success: `Some` of no byte for a program
+/// that wrote none, and `None` at every other end. The bytes are a program's text: `run_course` hands them to its caller
+/// and not to `course`.
 pub fn run_course<H: Hosting>(
     mut host: impl HostSide,
     hosting: Option<H>,
@@ -242,8 +244,7 @@ pub fn run_course<H: Hosting>(
             State::FailedTaken(session, ended, words) => match session.end_behind_frame() {
                 Ok(true) => {
                     shell.words = Some(words);
-                    let failed = Event::Ended(TurnEnd::Failed, Vec::new());
-                    shell.hand(&mut host, failed, State::NoResult(Cause::Program(ended)))
+                    State::Broken(Cause::Program(ended))
                 }
                 Ok(false) | Err(_) => State::Broken(Cause::Frame),
             },
@@ -371,12 +372,13 @@ impl<H: Hosting> Session<H> {
 
     fn end_behind_frame(mut self) -> Result<bool, Cause> {
         drop(self.input);
-        let rest = self.output.read_exact(&mut [0]);
+        // A failed read of the kind `UnexpectedEof` is no end, so the count tells the two apart.
+        let rest = io::copy(&mut self.output.by_ref().take(1), &mut io::sink());
         drop(self.output);
         let ended = H::end(self.child).map_err(|_| Cause::Link);
         match rest {
-            Ok(()) => Err(Cause::Frame),
-            Err(error) if error.kind() == ErrorKind::UnexpectedEof => ended,
+            Ok(0) => ended,
+            Ok(_) => Err(Cause::Frame),
             Err(_) => Err(Cause::Link),
         }
     }
@@ -739,12 +741,15 @@ mod tests {
             (&words[..8], broken, None),
             (words, broken, None),
             (words, None, broken),
+            (words, Some(ErrorKind::UnexpectedEof), None),
         ] {
             assert_eq!(seen(frame, behind, waited, None, Cause::Frame), failed);
         }
         assert_eq!(seen(&[], None, None, None, Cause::Link), failed);
         assert_eq!(seen(&longer, None, None, None, Cause::Frame), failed);
-        assert_eq!(seen(&end, broken, None, None, Cause::Link), failed);
+        for behind in [broken, Some(ErrorKind::UnexpectedEof)] {
+            assert_eq!(seen(&end, behind, None, None, Cause::Link), failed);
+        }
         assert_eq!(seen(&end, None, broken, None, Cause::Link), failed);
         assert_eq!(seen(&call, None, None, None, Cause::Host), failed);
         assert_eq!(seen(&call, None, None, denied, call_denied), refused);

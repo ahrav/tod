@@ -17,7 +17,7 @@ id and records nothing. It answers `Ok`, `Overloaded` with no room now, or `Inva
   room. A call that reads `Invalid` is relayed at once. The scope's cap is judged in the write of the hold and the
   body's form by the adapter, so a call that one of these refuses waits for room first.
 - *A task that moves while its call waits.* Each poll holds the task's scope and compartment against those of the run's
-  checkpoint, ahead of the quote. Where they differ the call reads `Contended`, with no blob, no hold and no send.
+  checkpoint, ahead of the quote. Where they differ the call reads `Unavailable`, with no blob, no hold and no send.
 
 **What a first call weighs.** The worker keeps the longest first body of a run that it has polled, and 0 bytes ahead of
 the first one, which leaves the framing and the output limit. Each claim holds that length against the longest body of

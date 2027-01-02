@@ -55,7 +55,7 @@ fn task() -> TaskId {
     TaskId::mint(AT, 7).expect("a time inside the id range")
 }
 
-fn other() -> TaskId {
+pub fn other() -> TaskId {
     TaskId::mint(AT, 8).expect("a time inside the id range")
 }
 
@@ -330,6 +330,52 @@ fn a_task_whose_row_or_scope_is_absent_or_unread_is_not_launched_and_leaves_no_f
         let ports: Ports = (Arc::new(Unread(records, key)), Arc::new(blobs));
         refused(ports, Unlaunched::Read(away()));
     }
+    service.finish();
+}
+
+#[path = "../../../tod-store-sqlite/tests/support/task_cells.rs"]
+mod task_cells;
+
+#[test]
+fn a_task_whose_body_stopped_decoding_is_not_launched_and_the_store_s_handle_stands() {
+    use tod_store_sqlite::SqliteStore;
+    let service = Service::new("start-launch-undecoded");
+    let layout = service.0.layout();
+    let (made, blobs) = stored(&["private"], STORED);
+    let dir = service.0.root().join("store");
+    let records = SqliteStore::create(&dir, Arc::new(|| AT)).expect("a store");
+    for kind in [RecordKind::Scope, RecordKind::Event, RecordKind::Task] {
+        for row in made.scan(kind).expect("the made rows") {
+            put(&records, row.into_record());
+        }
+    }
+    let (records, blobs) = (Arc::new(records), Arc::new(blobs));
+    let ports: Ports = (records.clone(), blobs.clone());
+    let launcher = launcher_on(configured::names(), &layout, ports).expect("the root resolves");
+    assert!(launcher.launch(task()).is_ok(), "the sound body");
+    task_cells::lay(&dir, task(), task_cells::FORMS[1]);
+    let Err(Unlaunched::Read(granted)) = launcher.launch(task()) else {
+        panic!("the launch is refused at its first read of the task");
+    };
+    assert_eq!(granted.kind(), PortErrorKind::Refused);
+    let settings = session::Settings {
+        sessions: service.agent(),
+        working: service.agent(),
+        pairs: Vec::new(),
+        program: Vec::new(),
+    };
+    let none = |_: &session::Settings, _: TaskId, _: &[u8]| -> session::Launched {
+        panic!("a session is launched")
+    };
+    let stores = (&*records as &dyn RecordStore, &*blobs as &dyn BlobStore);
+    let behind = triage::session::launch_with(none, &settings, stores, task());
+    let refused = triage::session::Unlaunched::Read(granted);
+    assert_eq!(
+        behind.map(|(words, _)| words),
+        Err(refused),
+        "the read behind the grant"
+    );
+    assert!(records.fault().is_none());
     service.finish();
 }
 

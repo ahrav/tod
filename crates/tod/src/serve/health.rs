@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
-use tod_core::records::{CompartmentId, SourceId};
+use tod_core::records::{CompartmentId, SourceId, TaskId};
 
 use super::Stops;
 use super::args::Region;
@@ -17,6 +17,7 @@ use super::layout::{DATA, HEALTH, Layout, TOD};
 use super::stop::Stop;
 use crate::operator::{LastWord, Process};
 use crate::render::UNHELD;
+use crate::stores::RECORDS;
 use crate::triage::route;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,8 +126,10 @@ pub struct HealthFile {
     stops: Stops,
     last: Option<Status>,
     /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded` with reason
-    /// `UNHELD`.
+    /// `UNHELD` when none of `source_refuses_posts`, `log_pass_held` and `task_undecoded` holds.
     pub(super) unheld: bool,
+    /// The tasks that the loop's last `Kernel::undecoded` returned.
+    pub(super) undecoded: BTreeSet<TaskId>,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
     tried: Option<u8>,
@@ -144,6 +147,7 @@ impl HealthFile {
             stops,
             last: None,
             unheld: false,
+            undecoded: BTreeSet::new(),
             kept: None,
             staged: None,
             tried: None,
@@ -428,6 +432,15 @@ struct Document<'a> {
     gate: Gate,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     projects: Vec<Project<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undecoded: Option<Undecoded>,
+}
+
+#[derive(serde::Serialize)]
+struct Undecoded {
+    store: &'static str,
+    count: usize,
+    tasks: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -485,18 +498,20 @@ impl HealthDocument {
 }
 
 impl HealthFile {
-    /// `document` derives `status` and `reason` solely from `last`, `unheld`, and `written`.
+    /// `document` derives `status` and `reason` from `last`, `undecoded`, `unheld`, `written` and
+    /// `figures.append_failure_kind`.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         self.listing(&[(route::Source::Held, *figures)], &[], &[]).0
     }
 
-    /// `listing` returns the document and the held compartments that its status covers. When `last` is
-    /// `Status::Healthy`, `pass_held` has an entry and a listed source or project has `unread` above 0, the document
-    /// reads `degraded` with the reason `log_pass_held`, and the slice is `pass_held`. In every other case the slice is
-    /// empty: the document reads `degraded` with the reason `UNHELD` when `last` is `Status::Healthy` and `unheld` is
-    /// true, and otherwise reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
-    /// `written`.
+    /// When `last` is `Status::Healthy`, the document reads `degraded` with the first reason that holds:
+    /// `source_refuses_posts` when a listed source or project has an `append_failure_kind`, `log_pass_held` when
+    /// `pass_held` has an entry and a listed source or project has `unread` above 0, `task_undecoded` when `undecoded` has
+    /// an entry, `UNHELD` when `unheld` is true. In
+    /// every other case it reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
+    /// `written`. `listing` also returns `pass_held` when `last` is `Status::Healthy` and the condition of
+    /// `log_pass_held` holds, whichever reason the document shows, and an empty slice otherwise.
     pub(super) fn listing<'a>(
         &self,
         sources: &[(route::Source, Figures)],
@@ -505,13 +520,17 @@ impl HealthFile {
     ) -> (HealthDocument, &'a [CompartmentId]) {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
-        let (word, reason) = if self.unheld && status == Status::Healthy {
-            ("degraded", Some(UNHELD.to_owned()))
-        } else {
-            (status.word(), reason(status, self.written))
+        let undecoded = !self.undecoded.is_empty();
+        let (word, reason) = match status {
+            Status::Healthy if undecoded => ("degraded", Some("task_undecoded".to_owned())),
+            Status::Healthy if self.unheld => ("degraded", Some(UNHELD.to_owned())),
+            _ => (status.word(), reason(status, self.written)),
         };
+        let sample = self.undecoded.iter().take(2);
         let listed = sources.iter().map(|(_, figures)| figures);
         let mut listed = listed.chain(projects.iter().map(|(_, _, figures)| figures));
+        let mut all = listed.clone();
+        let refuses = status == Status::Healthy && all.any(|one| one.append_failure_kind.is_some());
         let degraded = status == Status::Healthy
             && !pass_held.is_empty()
             && listed.any(|figures| figures.unread > Some(0));
@@ -520,6 +539,8 @@ impl HealthFile {
         } else {
             (word, reason.as_deref(), &pass_held[..0])
         };
+        let refused = ("degraded", Some("source_refuses_posts"));
+        let (word, reason) = if refuses { refused } else { (word, reason) };
         let host_ms = self.clock.now().as_millis();
         let document = Document {
             v: 1,
@@ -548,6 +569,11 @@ impl HealthFile {
                 name,
                 source: Source::of(source.as_str(), figures),
             })),
+            undecoded: undecoded.then(|| Undecoded {
+                store: RECORDS,
+                count: self.undecoded.len(),
+                tasks: sample.map(TaskId::to_string).collect(),
+            }),
         };
         let bytes = serde_json::to_vec(&document).expect("the document's members encode");
         (HealthDocument(bytes), covered)
@@ -593,6 +619,14 @@ impl Shown {
         held(&self.route).entry(source.clone()).or_default().kind = kind;
     }
 
+    /// `still` copies every route under one lock. The returned `Shown` shares `slot` and `appending` with `self` and owns
+    /// the copied `route`, so a later `fail` on `self` leaves it unchanged.
+    pub(super) fn still(&self) -> Self {
+        let mut still = self.clone();
+        still.route = Arc::new(std::sync::Mutex::new(held(&self.route).clone()));
+        still
+    }
+
     /// When `route.kind` is `Some`, `sample` preserves `route.since_ms` if set and assigns `at_ms` otherwise. When
     /// `route.kind` is `None`, `sample` clears `route.since_ms`.
     pub(super) fn sample(&self, source: &SourceId, at_ms: Option<u64>) -> Failure {
@@ -635,7 +669,7 @@ mod tests {
     use std::sync::Arc;
 
     use tod_core::ports::clock::InMemoryClock;
-    use tod_core::records::{CompartmentId, ScopeId, SourceId, Timestamp};
+    use tod_core::records::{CompartmentId, ScopeId, SourceId, TaskId, Timestamp};
 
     use super::{Figures, HealthFile, Reason, Status, judge};
     use crate::operator::Process;
@@ -680,16 +714,14 @@ mod tests {
         assert_eq!(judge(denied(), false), Process::Unknown);
     }
 
-    #[test]
-    fn a_held_pass_beside_an_unread_delivery_degrades_whatever_each_other_figure_reads() {
+    /// A healthy file, and the figures of a source with one unread delivery.
+    fn made() -> (HealthFile, Figures) {
         let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
         let args = args::parse(words.map(Into::into)).expect("the words of a start");
         let layout = Layout::new(Path::new("/")).expect("a layout");
         let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1)));
         let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
         file.last = Some(Status::Healthy);
-        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
-        let held = [CompartmentId::of(scope)];
         let read = Figures {
             at_ms: Some(1),
             paused: Some(false),
@@ -707,6 +739,14 @@ mod tests {
             refused_verified: 0,
             passes: 1,
         };
+        (file, read)
+    }
+
+    #[test]
+    fn a_held_pass_beside_an_unread_delivery_degrades_whatever_each_other_figure_reads() {
+        let (file, read) = made();
+        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
+        let held = [CompartmentId::of(scope)];
         for figures in [
             read,
             Figures {
@@ -728,7 +768,9 @@ mod tests {
         ] {
             let (document, told) = file.listing(&[(route::Source::Held, figures)], &[], &held);
             let text = String::from_utf8(document.bytes().to_vec()).expect("a text");
-            let opening = r#"{"v":1,"status":"degraded","reason":"log_pass_held","#;
+            let refused = figures.append_failure_kind;
+            let reason = refused.map_or("log_pass_held", |_| "source_refuses_posts");
+            let opening = &format!(r#"{{"v":1,"status":"degraded","reason":"{reason}","#);
             assert!(text.starts_with(opening), "{text}");
             assert_eq!(told, held, "{figures:?}");
         }
@@ -781,6 +823,14 @@ mod tests {
                 assert!(landed.contains(&format!(r#""status":"{}""#, status.word())));
                 let (document, covered) = file.listing(&sources, &projects, &held);
                 let text = String::from_utf8(document.bytes().to_vec()).expect("a text");
+                let mut failed = sources;
+                failed[0].1.append_failure_kind = Some("outcome_unknown");
+                let (refused, told) = file.listing(&failed, &projects, &held);
+                let word = r#""degraded","reason":"source_refuses_posts""#;
+                let whole = landed.replace(r#""healthy","reason":null"#, word);
+                let whole = whole.replacen(r#"kind":null"#, r#"kind":"outcome_unknown""#, 1);
+                let refused = (refused.bytes(), told);
+                assert_eq!(refused, (whole.as_bytes(), covered), "{counts:?}");
                 if status != Status::Healthy || !counts.contains(&Some(1)) {
                     let plain = (landed, &held[..0]);
                     assert_eq!((text, covered), plain, "{status:?} {counts:?}");
@@ -792,6 +842,38 @@ mod tests {
                 let degraded = (format!("{opening}{rest}"), &held[..]);
                 assert_eq!((text, covered), degraded, "{counts:?}");
             }
+        }
+    }
+
+    #[test]
+    fn an_undecoded_task_is_told_behind_a_held_pass_and_ahead_of_an_unheld_operation() {
+        let (mut file, mut figures) = made();
+        let at = Timestamp::from_millis(1);
+        let passes = [CompartmentId::of(ScopeId::mint(at, 1).expect("an id"))];
+        let tasks = [1, 2, 3].map(|draw| TaskId::mint(at, draw).expect("an id"));
+        file.unheld = true;
+        let gate = Status::Unhealthy(Reason::Gate);
+        for (last, count, held, reason) in [
+            (Status::Healthy, 3, &passes[..], "log_pass_held"),
+            (Status::Healthy, 2, &passes, "source_refuses_posts"),
+            (Status::Healthy, 1, &[], "task_undecoded"),
+            (Status::Healthy, 0, &[], "operations_unheld"),
+            (gate, 2, &passes, "gate"),
+        ] {
+            file.last = Some(last);
+            file.undecoded = tasks[..count].iter().copied().collect();
+            figures.append_failure_kind = (reason == "source_refuses_posts").then_some("refused");
+            let listed = [(route::Source::Held, figures)];
+            let (document, _) = file.listing(&listed, &[], held);
+            let document: serde_json::Value =
+                serde_json::from_slice(document.bytes()).expect("a document");
+            let word = ["degraded", "unhealthy"][usize::from(last == gate)];
+            assert_eq!(document["status"], word);
+            assert_eq!(document["reason"], reason);
+            let first = Vec::from_iter(tasks[..count].iter().take(2).map(TaskId::to_string));
+            let member = serde_json::json!({ "store": "records", "count": count, "tasks": first });
+            let member = (count > 0).then_some(&member);
+            assert_eq!(document.get("undecoded"), member, "{reason}");
         }
     }
 
@@ -833,6 +915,15 @@ mod tests {
             let unheld = String::from_utf8(file.document(&figures).0).unwrap();
             assert_eq!(unheld.contains(degraded), last == Some(Status::Healthy));
             assert_eq!(unheld, sound.replace(healthy, degraded), "{last:?}");
+            let mut figures = figures;
+            figures.append_failure_kind = Some("unavailable");
+            let sound = unheld.replace("operations_unheld", "source_refuses_posts");
+            let sound = sound.replace(r#"kind":null"#, r#"kind":"unavailable""#);
+            for unheld in [true, false] {
+                file.unheld = unheld;
+                let refused = String::from_utf8(file.document(&figures).0).unwrap();
+                assert_eq!(refused, sound, "{last:?} {unheld}");
+            }
         }
         let line = file.line(Status::Healthy, None, 1);
         assert!(line.contains(healthy), "the file's word: {line}");

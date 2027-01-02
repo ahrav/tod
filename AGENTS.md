@@ -74,9 +74,11 @@ A change passes the workspace's checks before its pull request leaves draft. Run
 - `cargo nextest run -p tod --features test-no-unit --test link --test session`, the cases that set the test variable
   `TOD_SESSION_TEST_NO_UNIT`, under the switch that the feature `test-no-unit` compiles in. A build without the feature
   shows those of `link` as ignored, and no build without debug assertions holds it. The line passes where the host lets a
-  process with no privilege install a seccomp filter, permits `PTRACE_SEIZE` on a process of the same user (Yama's
-  `ptrace_scope` at 0 or 1) and holds the program `/bin/cp`: in `crates/tod/tests/link.rs` the cases of a refused kill
-  start the link under such a filter, the case of a killed program under a tracer seizes that program, and the case of a
+  process with no privilege install a seccomp filter, permits `PTRACE_SEIZE` on a process of the same user and
+  `PTRACE_TRACEME` (Yama's `ptrace_scope` at 0 or 1) and holds the programs `/bin/cat` and `/bin/cp`: in
+  `crates/tod/tests/link.rs` the cases of a refused kill start the link under such a filter, the case of a killed program
+  under a tracer seizes that program, the case of a stop that is no end starts a program that its link traces, the case of
+  a refused wait for the program's output leaves `/bin/cat` behind, and the case of a
   literal `{port}` starts `/bin/cp`. The target's live links also need what the workspace's line states for them: no
   capability, and `unshare` or the key `link-own-procfs`
 - `cargo nextest run -p tod --features agent,test-no-unit --test start`, every case of that target, the wired cases of a
@@ -84,7 +86,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   switch as ignored, all wired cases among them. Two cases in `crates/tod/tests/start/triage_arm.rs` and two in
   `crates/tod/tests/start/session_unit.rs` run only their switch-independent rows there. A check of `start` needs both
   lines. Both require the same target path and a process whose permitted and effective capability sets are empty, and, among other programs,
-  `/bin/sh`, `/bin/cat` and `mkfifo` on the `PATH`. This line needs `/bin/ls`, `grep` and `sleep` besides
+  `/bin/sh`, `/bin/cat` and `mkfifo` on the `PATH`. This line needs `/bin/ls`, `dd`, `grep`, `sleep` and `timeout` besides
 - `cargo nextest run -p tod --features agent --lib --test serve --test serve_parts --test serve_kill --test endpoints
   --test serve_failed_write --test shadow --test deploy_contract --test drill --test load --test link`, the library's own
   cases, the other test targets that start the service, in the build that holds the feature `agent`, where a service with

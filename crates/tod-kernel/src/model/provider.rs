@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
+
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelFault, ProviderRequest};
 use tod_core::ports::record_store::Transaction;
 use tod_core::records::{
-    ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, RunId, Task,
+    ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, RunId, Spend, Task,
 };
 use tod_core::trace::{
     MAX_MANIFEST_LEN, Manifest, ManifestError, TraceError, TraceLabel, run_entry_id,
@@ -93,8 +95,13 @@ impl Kernel {
     /// `provider_call` commits a `TraceLabel::Request` entry. `model_call` returns `KernelError::Contended` when its
     /// selected position for the same `task` and `run` holds that `TraceLabel::Request` entry.
     ///
-    /// `provider_call` returns `KernelError::Contended` ahead of the quote where the scope or the compartment of the task
-    /// differs from that of the run's checkpoint.
+    /// `provider_call` returns `KernelError::Unavailable` ahead of the quote where the scope or the compartment of the
+    /// task differs from that of the run's checkpoint.
+    ///
+    /// The call takes the first position with no `TraceLabel::Request` entry of `run` and no hold whose `call` names
+    /// `run` and that position. Where `reserve_placed` reads such a hold behind that walk, `provider_call` returns
+    /// `KernelError::Contended` ahead of the send. The calls of one `run` are made one behind the other:
+    /// `docs/decisions/764-a-position-that-an-open-hold-of-the-run-names-is-taken.md`.
     ///
     /// Commit order and refusals:
     /// `docs/decisions/241-provider-call-is-a-second-caller-of-the-model-access-port.md`.
@@ -144,7 +151,7 @@ impl Kernel {
         let (run, mut wait_end) = (kept.run, kept.wait_end.take());
         let (task, mut admission, store, checkpoint) = self.begun(lease, run)?;
         if (checkpoint.scope, checkpoint.compartment) != (task.scope, task.compartment) {
-            return Err(KernelError::Contended);
+            return Err(KernelError::Unavailable);
         }
         let position = self.request_position(&task, run, kept.next_request)?;
         kept.next_request = position;
@@ -198,17 +205,26 @@ impl Kernel {
         }
     }
 
+    /// `request_position` reads the spend row of `task.scope` once, and passes over each position that a hold's `call`
+    /// names with `run`. The walk takes no lock: two calls of one run at once can find one position, and
+    /// `reserve_placed` then returns `Contended` to the call whose plan reads the other's hold. See
+    /// `docs/decisions/764-a-position-that-an-open-hold-of-the-run-names-is-taken.md`.
     fn request_position(
         &self,
         task: &Task,
         run: RunId,
         mut position: u64,
     ) -> Result<u64, KernelError> {
+        let spend = self.load::<Spend>(&Key::Spend(task.scope))?;
+        let holds = spend.map_or_else(Vec::new, |(row, _)| row.holds);
+        let calls = holds.into_iter().filter_map(|hold| hold.call);
+        let own = calls.filter(|(caller, _)| *caller == run);
+        let held: BTreeSet<u64> = own.map(|(_, position)| position).collect();
         let stands = |label, position| {
             self.run_entry(run_entry_id(run, label, position), task, run, label)
                 .map(|entry| entry.is_some())
         };
-        while stands(TraceLabel::Request, position)? {
+        while held.contains(&position) || stands(TraceLabel::Request, position)? {
             position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
         }
         for label in ENDS {

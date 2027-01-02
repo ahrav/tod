@@ -516,7 +516,10 @@ impl Linked {
 
     fn failed(&self) -> ProgramEnd {
         match self.frame() {
-            LinkFrame::Failed { ended, .. } => ended,
+            LinkFrame::Failed { ended, words } => {
+                assert!(!support::found(&words, &[DOCUMENT.into()]), "no document");
+                ended
+            }
             frame => panic!("a failed turn's frame: {frame:?}"),
         }
     }
