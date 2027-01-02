@@ -14,10 +14,11 @@ const CUT: &str = r#"{"type":"error","error":{"type":"invalid_request_error","me
 
 /// `withheld` returns the error document for an answer that holds an incomplete, a repeated or a cut tool call. It
 /// judges every copy of a repeated member, and each list of `content` for itself, since two readers can take different
-/// copies.
+/// copies. `None` hands the answer on and vouches for no call: an answer that is no JSON object in UTF-8 goes on
+/// unjudged, and so does one that holds a `type`, `error` in each `type` it holds, and no `usage`.
 #[must_use]
 pub fn withheld(answer: &[u8]) -> Option<&'static str> {
-    let message = members(std::str::from_utf8(answer).ok()?)?;
+    let message = readable(std::str::from_utf8(answer).ok()?);
     let error = |kind: &str| text(kind).as_deref() == Some("error");
     // `events` reads no `type` of the answer, so an error that holds a `usage` can still go out as a message's stream.
     if each(&message, "type", error) && value(&message, "usage").is_none() {

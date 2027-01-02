@@ -11,19 +11,23 @@ pub(super) struct Member<'a> {
 }
 
 pub(super) fn members(text: &str) -> Option<Vec<Member<'_>>> {
-    keyed(text)?.into_iter().collect()
+    keyed(text, true)?.into_iter().collect()
 }
 
 /// `readable` gives no member for a value that is no object, and it passes over a member whose key holds an unpaired
 /// surrogate, since such a key equals no field's name.
 pub(super) fn readable(text: &str) -> Vec<Member<'_>> {
-    keyed(text).into_iter().flatten().flatten().collect()
+    keyed(text, false).into_iter().flatten().flatten().collect()
 }
 
-fn keyed(text: &str) -> Option<Vec<Option<Member<'_>>>> {
+fn keyed(text: &str, strict: bool) -> Option<Vec<Option<Member<'_>>>> {
     split(text, ['{', '}'], |text| {
-        let (IgnoredAny, rest) = read(text)?;
-        let key = serde_json::from_str(&text[..text.len() - rest.len()]).ok();
+        let quoted = text.trim_start_matches(SPACE).starts_with('"');
+        let (key, rest) = match read(text) {
+            Some((key, rest)) => (Some(key), rest),
+            None if strict || !quoted => return None,
+            None => (None, read::<IgnoredAny>(text)?.1),
+        };
         let rest = rest.trim_start_matches(SPACE).strip_prefix(':')?;
         let (value, tail) = element(rest)?;
         let next = tail.trim_start_matches(SPACE);

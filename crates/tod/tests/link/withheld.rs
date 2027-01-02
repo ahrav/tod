@@ -66,16 +66,29 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             r#"incomplete tool_use "id":"bad-id","input":{"a":"bad-canary"}"#,
             r#"incomplete tool_use "id":"bad-id","name":"","input":{"a":"bad-canary"}"#,
             r#"incomplete tool_use "id":"bad-id","name":7,"input":{}"#,
+            r#"incomplete tool_use "id":"\ud83d","name":"bad-name","input":{}"#,
+            r#"incomplete tool_use "id":"bad-id","name":"\ud83d","input":{}"#,
             r#"incomplete max_tokens "id":"sound-id","name":"bad-name""#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":["bad-canary"]"#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":"{}""#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":7"#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":null"#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":true"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name"},7,{"type":"text""#,
             r#"incomplete tool_use "id":"","id":"bad-id","name":"bad-name","input":{}"#,
+            r#"incomplete tool_use "id":"bad-id","id":"","name":"bad-name","input":{}"#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name","name":"","input":{}"#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":{},"input":null"#,
             r#"incomplete tool_use "\ud83d":1,"id":"bad-id","name":"bad-name""#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name"},{"type":"tool_use","id":"t","name":"n","input":{}"#,
+            r#"incomplete tool_use "id":"t","name":"n","input":{}},{"typ\u0065":"tool_use","id":"bad-id","name":"bad-name""#,
             r#"incomplete tool_use "id":"mid-id","name":"n","input":{}},7,{"type":"tool_use","id":"bad-id""#,
             r#"incomplete tool_use "id":"sound-id","name":"n","input":{}},{"type":"tool_use","id":"bad-id""#,
             r#"incomplete tool_use "id":"sound-id","name":"n","input":{}}],"content":[{"type":"tool_use","id":"bad-id""#,
             r#"incomplete max_tokens "id":"bad-id"}],"content":[{"type":"tool_use","id":"t","name":"n","input":{}"#,
             r#"incomplete tool_use "id":"bad-id"}],"type":"error","a":[{"b":1"#,
+            r#"incomplete tool_use "id":"bad-id"}],"type":"message","a":[{"b":1"#,
+            r#"incomplete tool_use "id":"bad-id"}],"\ud83d":[{"b":1"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name"}],"content":[{"type":"text""#,
             r#"repeated tool_use "id":"sound\u002did","name":"bad-name","input":{}"#,
             r#"repeated tool_use "id":"mid-id","name":"n","input":{}},{"type":"tool_use","id":"sound\u002did","name":"bad-name","input":{}"#,
@@ -83,8 +96,11 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             r#"repeated tool_use "id":"bad-id","name":"bad-1","name":"bad-2","input":{}"#,
             r#"repeated tool_use "id":"bad-id","name":"bad-name","input":{"a":1},"input":{}"#,
             r#"repeated tool_use "type":"text","id":"bad-id","name":"bad-name","input":{}"#,
+            r#"repeated tool_use "id":"t","name":"n","input":{}},{"type":"text","type":"tool_use","id":"bad-id","name":"n","input":{}"#,
+            r#"repeated tool_use "id":"sound-id","name":"bad-name","input":{}}],"\ud83d":[{"b":1"#,
             r#"cut max_tokens "id":"bad-id","name":"bad-name","input":{"a":"bad-canary"}"#,
             r#"cut model_context_window_exceeded "id":"bad-id","name":"bad-name","input":{}"#,
+            r#"cut max_tokens "id":"bad-id","name":"n","input":{}}],"type":"message","a":[{"b":1"#,
             r#"cut max_tokens "id":"bad-id","name":"n","input":{}}],"content":[{"type":"text""#,
             r#"cut tool_use "id":"bad-id","name":"n","input":{}}],"stop_reason":"max_tokens","a":[{"b":1"#,
         ] {
@@ -94,7 +110,8 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             let reason = match reason {
                 "cut" => "it ended at its output limit, and its last block is a tool call",
                 "repeated" => "a tool call is repeated",
-                _ => "a tool call is incomplete",
+                "incomplete" => "a tool call is incomplete",
+                _ => panic!("no reason: {reason}"),
             };
             let error = format!("The answer is withheld: {reason}.");
             let error = REFUSED.replace("The request is refused.", &error);
@@ -106,11 +123,13 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
                 assert_answer(&stream, "400 Bad Request", error.as_bytes());
             }
         }
-        let two_types = r#"{"type":"message","type":"error","content":[{"type":"tool_use"}]}"#;
-        let stream = answered(&mut listening, false, two_types);
         let error = "The answer is withheld: a tool call is incomplete.";
         let error = REFUSED.replace("The request is refused.", error);
-        assert_answer(&stream, "400 Bad Request", error.as_bytes());
+        for two_types in [r#""message","type":"error""#, r#""error","type":"message""#] {
+            let answer = format!(r#"{{"type":{two_types},"content":[{{"type":"tool_use"}}]}}"#);
+            let stream = answered(&mut listening, false, &answer);
+            assert_answer(&stream, "400 Bad Request", error.as_bytes());
+        }
     });
 }
 
@@ -144,6 +163,7 @@ fn every_other_answer_goes_on_byte_for_byte() {
             (format!("{SOUND}],\"content\":[{SOUND}"), "tool_use", ""),
             (text.replacen('{', r#"{"\ud83d":1,"#, 1), "end_turn", ""),
             (SOUND.replacen('{', r#"{"\ud83d":1,"#, 1), "tool_use", ""),
+            (format!(r#"{SOUND}],"\ud83d":[1"#), "tool_use", ""),
         ] {
             let answer = message(&content, stop);
             let stream = answered(&mut listening, false, &answer);
@@ -159,9 +179,12 @@ fn every_other_answer_goes_on_byte_for_byte() {
         }
         let error =
             r#"{"type":"error","error":{"type":"api_error"},"content":[{"type":"tool_use"}]}"#;
-        for streamed in [true, false] {
-            let stream = answered(&mut listening, streamed, error);
-            assert_answer(&stream, "200 OK", error.as_bytes());
+        let no_json = r#"{1:2,"content":[{"type":"tool_use"}]}"#;
+        for whole in [error, no_json] {
+            for streamed in [true, false] {
+                let stream = answered(&mut listening, streamed, whole);
+                assert_answer(&stream, "200 OK", whole.as_bytes());
+            }
         }
     });
 }

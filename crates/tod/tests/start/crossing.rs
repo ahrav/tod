@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tod::link::stream::events;
-use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::blob_store::BoundedBlob;
+use tod_core::ports::record_store::{Record, RecordKind, Versioned};
 use tod_core::records::{EventStatus, Key, PayloadRef, TaskState};
 use tod_core::trace::TraceLabel;
 use tod_sim::bundle::Bundle;
@@ -22,8 +23,8 @@ const BUNDLE: &str = r#"{"v":1,"feed":"dst","id":"d-1","body":{"build":"b","seed
 const HELD: &str = r#"{"v":1,"feed":"tracker","id":"t-1","body":{"item":7}}"#;
 const ASKED: &str = r#"{"model":"other","max_tokens":9000,"stream":true,"messages":[{"role":"user","content":"one"}]}"#;
 const CALLS: u64 = 2;
-const TWO_CALLS: &str = r#"{"content":[{"type":"thinking","thinking":"so","signature":"x+/=="},{"type":"text","text":"both 😀"},{"type":"tool_use","id":"t-1","name":"read","input":{"path":"a \"b\"\\\n"}},{"type":"tool_use","id":"t-2","name":"read","input":{"path":"c"}}],"stop_reason":"tool_use","usage":{"input_tokens":11,"output_tokens":13}}"#;
-const CUT: &str = r#" {"content":[{"type":"tool_use","id":"t-0","name":"list","input":{"path":"a"}},{"type":"tool_use","id":"t-1","name":"read","input":{}}],"stop_reason":"max_tokens","usage":{"input_tokens":11,"output_tokens":13}} "#;
+const TWO_CALLS: &str = r#"{"content":[{"type":"thinking","thinking":"so","signature":"x+/=="},{"type":"text","text":"both 😀"},{"type":"tool_use","id":"t-1","name":"read","input":{"path":"a \"b\"\\\n"}},{"type":"tool_use","id":"t-2","name":"read","input":{"path":"c"}}],"stop_reason":"tool_use","stop_sequence":"s","usage":{"input_tokens":11,"output_tokens":13}}"#;
+const CUT: &str = r#" {"type":"message","content":[{"type":"tool_use","id":"t-0","name":"list","input":{"path":"a"}},{"type":"tool_use","id":"t-1","name":"read","input":{}}],"stop_reason":"max_tokens","usage":{"input_tokens":11,"output_tokens":13}} "#;
 const WITHHELD: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The answer is withheld: it ended at its output limit, and its last block is a tool call."}}"#;
 
 fn program(root: &Path) -> String {
@@ -238,6 +239,12 @@ fn ran(name: &str, first: &str, acts: Vec<Act>) -> (Case, StoreClock, Client) {
     (case, clock, client)
 }
 
+fn bodies(client: &Client) -> Vec<Value> {
+    let bodies = client.read("bodies");
+    let bodies = serde_json::Deserializer::from_str(&bodies).into_iter();
+    bodies.map(|body| body.expect("a body")).collect()
+}
+
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn two_calls_of_one_tool_come_back_each_under_its_own_id_in_either_order() {
@@ -247,9 +254,7 @@ fn two_calls_of_one_tool_come_back_each_under_its_own_id_in_either_order() {
     for (reversed, results) in [(false, [&one, &two]), (true, [&two, &one])] {
         let turn = Act::Turn(ASKED.to_owned(), TWO_CALLS.to_owned(), reversed);
         let (case, _, client) = ran("start-two-calls", TWO_CALLS, vec![turn]);
-        let bodies = client.read("bodies");
-        let bodies = serde_json::Deserializer::from_str(&bodies).into_iter();
-        let bodies: Vec<Value> = bodies.map(|body| body.expect("a body")).collect();
+        let bodies = bodies(&client);
         assert_eq!(bodies.len(), 2, "{bodies:?}");
         let asked = json!({"role": "assistant", "content": answer["content"]});
         let turns = json!([asked, {"role": "user", "content": results}]);
@@ -264,35 +269,42 @@ fn two_calls_of_one_tool_come_back_each_under_its_own_id_in_either_order() {
 fn a_withheld_answer_is_stored_whole_and_charged_once_ahead_of_a_second_call() {
     let refused = Act::Refused(ASKED.to_owned(), WITHHELD.to_owned());
     let post = Act::Post {
-        body: ASKED.to_owned(),
+        body: ASKED.replace("one", "two"),
         answer: events(ANSWER.as_bytes()).expect("the answer's stream"),
     };
     let (case, clock, client) = ran("start-withheld", CUT, vec![refused, post]);
     assert_eq!(client.read("calls").lines().count(), 2);
-    let records = support::open_records(&case.layout(), &clock);
-    let blobs = support::operator_ports(&case.layout(), &clock).blob_store;
+    let said = |said| json!([{"role": "user", "content": said}]);
+    let bodies = bodies(&client);
+    let asked: Vec<_> = bodies.iter().map(|body| &body["messages"]).collect();
+    assert_eq!(asked, [&said("one"), &said("two")]);
+    let ports = support::operator_ports(&case.layout(), &clock);
+    let (records, blobs) = (&*ports.record_store, &ports.blob_store);
     let mut outputs = Vec::new();
-    for row in support::rows(&records, RecordKind::TraceEntry) {
+    for row in support::rows(records, RecordKind::TraceEntry) {
         if let Record::TraceEntry(entry) = row
             && entry.kind == TraceLabel::Output.kind()
-            && let PayloadRef::Stored(hash) = entry.payload_ref
         {
-            let output = blobs.get(entry.compartment, &hash).expect("a read");
-            outputs.push((entry.cost.billionths(), output.expect("a stored output")));
+            let PayloadRef::Stored(hash) = entry.payload_ref else {
+                panic!("an output that is not stored: {entry:?}");
+            };
+            let output = blobs.get_within(entry.compartment, &hash, CUT.len() as u64);
+            outputs.push((entry.cost.billionths(), output.expect("a read")));
         }
     }
-    outputs.sort();
+    outputs.sort_by_key(|(cost, _)| *cost);
     let sound = 2 * PRICE_IN + 5 * PRICE_OUT;
     let withheld = 11 * PRICE_IN + 13 * PRICE_OUT;
-    assert_eq!(outputs, [(sound, ANSWER.into()), (withheld, CUT.into())]);
-    let scope = configured::registered(&records, "triage").1.id;
+    let [answer, cut] = [ANSWER, CUT].map(|whole| BoundedBlob::Within(whole.into()));
+    assert_eq!(outputs, [(sound, answer), (withheld, cut)]);
+    let scope = configured::registered(records, "triage").1.id;
     let spend = records.get(&Key::Spend(scope)).expect("a read");
     let Some(Record::Spend(spend)) = spend.map(Versioned::into_record) else {
         panic!("the triage scope's spend");
     };
     assert_eq!(spend.settled.billionths(), sound + withheld);
     assert_eq!(spend.holds, [], "no hold stands");
-    drop((records, blobs));
+    drop(ports);
     client.finish();
     case.finish();
 }

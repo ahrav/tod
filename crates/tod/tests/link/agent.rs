@@ -360,7 +360,14 @@ pub fn framed(status: &str, kind: &str, body: &str) -> String {
 struct Fold {
     rest: Vec<u8>,
     message: Value,
+    open: bool,
+    input: Option<String>,
     stopped: bool,
+}
+
+fn merge(held: &mut Value, given: &Value) {
+    let given = given.as_object().expect("an object").clone();
+    held.as_object_mut().expect("an object").extend(given);
 }
 
 impl Fold {
@@ -379,41 +386,49 @@ impl Fold {
     }
 
     fn ended(self) -> Value {
-        assert!(self.stopped && self.rest.is_empty(), "a stream cut short");
+        let whole = self.stopped && !self.open && self.rest.is_empty();
+        assert!(whole, "a stream cut short");
         self.message
     }
 
     fn event(&mut self, event: &Value) {
-        let at = event["index"].as_u64().unwrap_or(0) as usize;
-        let (message, delta) = (&mut self.message, &event["delta"]);
-        match (&*text(&event["type"]), delta["type"].as_str()) {
-            ("message_start", _) => *message = event["message"].clone(),
-            ("content_block_start", _) => {
-                let content = message["content"].as_array_mut().expect("a list");
-                content.push(event["content_block"].clone());
+        let (kind, delta) = (text(&event["type"]), &event["delta"]);
+        match &*kind {
+            "message_start" => return self.message = event["message"].clone(),
+            "message_delta" => {
+                merge(&mut self.message, delta);
+                return merge(&mut self.message["usage"], &event["usage"]);
             }
-            ("message_delta", _) => {
-                message["stop_reason"] = delta["stop_reason"].clone();
-                message["usage"]["output_tokens"] = event["usage"]["output_tokens"].clone();
+            "message_stop" => return self.stopped = true,
+            _ => {}
+        }
+        let content = self.message["content"].as_array_mut().expect("a list");
+        if kind == "content_block_start" {
+            content.push(event["content_block"].clone());
+        }
+        let at = content.len() - 1;
+        let follows = self.open != (kind == "content_block_start");
+        assert!(follows && event["index"] == at, "out of order: {event}");
+        self.open = kind != "content_block_stop";
+        let block = &mut content[at];
+        match (&*kind, delta["type"].as_str()) {
+            ("content_block_start", None) => {}
+            ("content_block_delta", Some("input_json_delta")) => {
+                *self.input.get_or_insert_default() += &text(&delta["partial_json"]);
             }
-            ("message_stop", _) => self.stopped = true,
-            (_, Some("input_json_delta")) => {
-                let held = &mut message["content"][at]["input"];
-                let input = held.as_str().unwrap_or_default().to_owned();
-                *held = (input + &text(&delta["partial_json"])).into();
+            (
+                "content_block_delta",
+                Some(said @ ("text_delta" | "thinking_delta" | "signature_delta")),
+            ) => {
+                let name = said.strip_suffix("_delta").expect("a delta");
+                block[name] = (text(&block[name]) + &text(&delta[name])).into();
             }
-            ("content_block_stop", _) => {
-                if let Some(Value::String(input)) = message["content"][at].get("input") {
-                    let input = serde_json::from_str(input).expect("the input is JSON");
-                    message["content"][at]["input"] = input;
+            ("content_block_stop", None) => {
+                if let Some(input) = self.input.take() {
+                    block["input"] = serde_json::from_str(&input).expect("the input is JSON");
                 }
             }
-            (_, Some(kind)) => {
-                let name = kind.strip_suffix("_delta").expect("a delta");
-                let held = &mut message["content"][at][name];
-                *held = (text(held) + &text(&delta[name])).into();
-            }
-            _ => {}
+            _ => panic!("an unknown event: {event}"),
         }
     }
 }
