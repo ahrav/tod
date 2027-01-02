@@ -1317,6 +1317,7 @@ mod ep_8_operator_answer_is_the_command {
             host: Some(Box::new(|| Timestamp::from_millis(0))),
             service: None,
             spooled: Some(tod::serve::status::read(&spool, None, None)),
+            ..Default::default()
         };
         let exit = tod::operator::run_with(&command, &ports, &zero, &mut out, &mut err);
         let lines = |text: &[u8]| {
@@ -3956,6 +3957,7 @@ mod held_words_go_through_the_front {
             host: Some(Box::new(|| Timestamp::from_millis(0))),
             service: None,
             spooled: Some(tod::serve::status::read(&spool, None, None)),
+            ..Default::default()
         };
         let exit = tod::operator::run_with(&command, &ports, &zero, &mut out, &mut err);
         let lines = |text: &[u8]| {

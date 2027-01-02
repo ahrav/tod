@@ -5,8 +5,8 @@ use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
 use tod_core::records::{
-    CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, ScopeId, Task,
-    TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, Event, EventStatus, Key, Note, NoteId,
+    ScopeId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
 };
 use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::verbs::{
@@ -406,6 +406,15 @@ impl Kernel {
 
     fn job_report(&self, wait: &Wait) -> Result<Option<JobReport>, KernelError> {
         let job = wait.correlation_id;
+        let Some(command) = self.command_of(wait)? else {
+            return Ok(None);
+        };
+        let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
+        Ok(Some(JobReport::new(job, command, presence)))
+    }
+
+    fn command_of(&self, wait: &Wait) -> Result<Option<ContentHash>, KernelError> {
+        let job = wait.correlation_id;
         let Some(id) = call_note_id(CallKind::Tool, job, wait.created_at) else {
             return Ok(None);
         };
@@ -413,11 +422,45 @@ impl Kernel {
         let serves = |(note, _): &(Note, u64)| {
             note.compartment == wait.compartment && note.sources == [Key::Wait(job)]
         };
-        let Some((note, _)) = note.filter(serves) else {
+        Ok(note.filter(serves).map(|(note, _)| note.body))
+    }
+
+    /// For a key of `TakeIn::lost`, `held_by_loss` returns the task of the `Open` wait that the loss holds and the
+    /// `created_at` of the row at `key`. A `Key::Wait` holds its wait while the blob store reads the call's command as absent,
+    /// and a `Key::Event` holds the wait of its `correlation_id` while the event is `Pending` and `payload_stands` returns
+    /// `PayloadMissing`. It returns `Ok(None)` in every other state. It reads rows and blobs alone.
+    ///
+    /// # Errors
+    ///
+    /// The error of the first row or blob that fails to read.
+    pub fn held_by_loss(&self, key: &Key) -> Result<Option<(TaskId, Timestamp)>, KernelError> {
+        let event = match key {
+            Key::Event(_) => self.load::<Event>(key)?.map(|(event, _)| event),
+            _ => None,
+        };
+        let job = match (key, &event) {
+            (Key::Wait(job), _) => Some(*job),
+            (_, Some(event)) if event.status == EventStatus::Pending => event.correlation_id,
+            _ => None,
+        };
+        let Some(job) = job else { return Ok(None) };
+        let open = self.load::<Wait>(&Key::Wait(job))?;
+        let Some((wait, _)) = open.filter(|(wait, _)| wait.state == WaitState::Open) else {
             return Ok(None);
         };
-        let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
-        Ok(Some(JobReport::new(job, note.body, presence)))
+        let (missing, since) = match event {
+            Some(event) => (!self.holds_payload(&event)?, event.created_at),
+            None => {
+                let Some(command) = self.command_of(&wait)? else {
+                    return Ok(None);
+                };
+                let blobs = &self.ports.blob_store;
+                let stored = blobs.get_within(wait.compartment, &command, 0);
+                let stored = stored.map_err(unavailable)?;
+                (stored == BoundedBlob::Absent, wait.created_at)
+            }
+        };
+        Ok(missing.then_some((wait.task, since)))
     }
 
     pub fn job_log(

@@ -297,7 +297,7 @@ impl Kernel {
         Ok(standing)
     }
 
-    fn holds_payload(&self, event: &Event) -> Result<bool, KernelError> {
+    pub(crate) fn holds_payload(&self, event: &Event) -> Result<bool, KernelError> {
         match self.payload_stands(event) {
             Err(KernelError::PayloadMissing) => Ok(false),
             stands => stands.map(|()| true),

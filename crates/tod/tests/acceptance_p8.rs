@@ -1116,6 +1116,7 @@ mod acceptance {
                     host: Some(host),
                     service: None,
                     spooled: None,
+                    ..Default::default()
                 };
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
@@ -1160,6 +1161,7 @@ mod acceptance {
                 })),
                 service: Some(word),
                 spooled: None,
+                ..Default::default()
             };
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
@@ -1206,6 +1208,7 @@ mod acceptance {
                 host: None,
                 service: beside.service.clone(),
                 spooled: None,
+                ..Default::default()
             };
             let ports = memory.ports(memory.records.worker());
             let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -2317,6 +2320,7 @@ mod acceptance {
                     host: None,
                     service: None,
                     spooled: Some(spooled.clone()),
+                    ..Default::default()
                 };
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);

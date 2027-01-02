@@ -57,6 +57,15 @@ sends events to one. One file holds one procedure:
   compartment. Say `tod status` once more over a line that stays: where it stays again, the payload can be there and fail each
   read, and no repeat mends that. Where the sender cannot post, `tod cancel` ends the task and the line. Where that word answers
   `the task is done`, the line stays until the payload is back, and nothing waits for it.
+
+  Two more lines read `recorded=no`, and `tod status` prints them beside a running service alone. Each leaves some 35 s and the
+  pass under way behind its end. `subject=` is the task that waits, and `-` says that no read gave it. In the log each has one
+  line, which ends with `payload missing: event <id>` or with `command missing: wait <id>`.
+  - `reason=payload_missing` with no `recorded=yes` line of the same task: `event=` is the completion of an open wait. Have the
+    same completion sent again under its key and to its source, with the same bytes, which replaces a payload that is absent.
+    Or restore the root. The wait does not end at its deadline by itself. `tod cancel` of the task ends it.
+  - `reason=command_missing wait=<id>`: the stored command of a tool call is gone, and no act but the root restored brings it
+    back. Say `tod cancel` of the task, or let the call's deadline end the wait. The id behind `wait=` is no task's.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line

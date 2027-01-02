@@ -43,6 +43,13 @@ impl Reason {
     }
 }
 
+pub(super) fn one_line(text: String) -> String {
+    if text.contains(['\r', '\n']) {
+        return text.replace('\r', "\\r").replace('\n', "\\n");
+    }
+    text
+}
+
 /// `Refusal` displays `<word>: <entry>: <found>` on one line, escaping carriage returns and line feeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -53,12 +60,7 @@ pub struct Refusal {
 impl Refusal {
     #[must_use]
     pub fn new(reason: Reason, entry: impl fmt::Display, found: impl fmt::Display) -> Self {
-        let text = format!("{}: {entry}: {found}", reason.word());
-        let text = if text.contains(['\r', '\n']) {
-            text.replace('\r', "\\r").replace('\n', "\\n")
-        } else {
-            text
-        };
+        let text = one_line(format!("{}: {entry}: {found}", reason.word()));
         Self { reason, text }
     }
 
@@ -127,6 +129,8 @@ pub struct HealthFile {
     /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded` with reason
     /// `UNHELD` when neither `source_refuses_posts` nor `log_pass_held` holds.
     pub(super) unheld: bool,
+    /// The lines of `tod status` for the lost keys that hold work back. A line here counts as `unheld` in the document.
+    pub(super) lost: Arc<[String]>,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
     tried: Option<u8>,
@@ -144,6 +148,7 @@ impl HealthFile {
             stops,
             last: None,
             unheld: false,
+            lost: Arc::default(),
             kept: None,
             staged: None,
             tried: None,
@@ -475,7 +480,7 @@ struct Gate {
 }
 
 /// `HealthFile::document` produces the serialized JSON that `Shown` accepts.
-pub struct HealthDocument(Vec<u8>);
+pub struct HealthDocument(Vec<u8>, Arc<[String]>);
 
 impl HealthDocument {
     #[must_use]
@@ -505,7 +510,8 @@ impl HealthFile {
     ) -> (HealthDocument, &'a [CompartmentId]) {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
-        let (word, reason) = if self.unheld && status == Status::Healthy {
+        let unheld = self.unheld || !self.lost.is_empty();
+        let (word, reason) = if unheld && status == Status::Healthy {
             ("degraded", Some(UNHELD.to_owned()))
         } else {
             (status.word(), reason(status, self.written))
@@ -554,13 +560,15 @@ impl HealthFile {
             })),
         };
         let bytes = serde_json::to_vec(&document).expect("the document's members encode");
-        (HealthDocument(bytes), covered)
+        (HealthDocument(bytes, Arc::clone(&self.lost)), covered)
     }
 }
 
+type Slot = (Arc<[u8]>, Arc<[String]>);
+
 #[derive(Clone)]
 pub struct Shown {
-    slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
+    slot: Arc<std::sync::Mutex<Slot>>,
     route: Arc<std::sync::Mutex<BTreeMap<SourceId, Route>>>,
     pub(super) routed: bool,
     appending: Arc<std::sync::Mutex<()>>,
@@ -579,7 +587,7 @@ impl Shown {
     #[must_use]
     pub fn new(first: HealthDocument) -> Self {
         Self {
-            slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
+            slot: Arc::new(std::sync::Mutex::new((first.0.into(), first.1))),
             route: Arc::default(),
             routed: false,
             appending: Arc::default(),
@@ -621,15 +629,21 @@ impl Shown {
     }
 
     pub fn show(&self, document: HealthDocument) {
-        *self.slot() = Arc::from(document.0);
+        *self.slot() = (document.0.into(), document.1);
+    }
+
+    /// The lines of `HealthFile::lost` that the loop showed with the document of `bytes`.
+    #[must_use]
+    pub fn lost(&self) -> Arc<[String]> {
+        Arc::clone(&self.slot().1)
     }
 
     #[must_use]
     pub fn bytes(&self) -> Arc<[u8]> {
-        Arc::clone(&self.slot())
+        Arc::clone(&self.slot().0)
     }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
         held(&self.slot)
     }
 }

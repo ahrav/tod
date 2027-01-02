@@ -66,6 +66,7 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
         host: Some(Box::new(move || clock.now())),
         service: None,
         spooled,
+        lost: endpoints.shown.lost(),
     };
     let exit = operator::run_over(&command, ports, &beside, &projects, &mut out, &mut err);
     let lines = |text: &[u8]| {

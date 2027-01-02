@@ -4,20 +4,22 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::compute::Compute;
 use tod_core::ports::destination::Destination;
 use tod_core::ports::record_store::{
     DueIndex, Expect, IndexEntry, PageLimit, Record, RecordStore, Versioned,
 };
 use tod_core::ports::runner::InMemoryRunner;
+use tod_core::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Sandbox};
 use tod_core::records::{
     Alert, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId, DeliveryKey,
-    EffectKind, Event, EventId, EventKind, EventStatus, Hold, Key, Operation, OperationId,
+    EffectKind, Event, EventId, EventKind, EventStatus, Hold, Key, Note, Operation, OperationId,
     OperationState, RunId, ScopeId, Serves, Spend, Task, TaskId, TaskState, Timestamp, TraceEntry,
     Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::RunRequest;
 use tod_core::trace::{TraceLabel, run_entry_id};
-use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND, StepEnd};
+use tod_core::verbs::{CallKind, LEASE_TERM_MS, RESTART_BOUND, StepEnd, call_note_id};
 use tod_kernel::{
     EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, StandingAlert, Turn, Worker,
 };
@@ -639,4 +641,77 @@ fn a_kept_task_s_claim_leaves_the_walk_behind_an_unread_task() {
     let run = [(); 6].map(|()| stage.worker.pass().did);
     assert_eq!([&run[0], &run[5]], [&PassKind::Claimed; 2], "{run:?}");
     assert_eq!(stage.grants(sound), 1, "behind the kept task's run");
+}
+
+#[test]
+fn a_loss_holds_its_wait_while_the_wait_is_open_and_the_bytes_are_gone() {
+    use WaitState::{Completed, Open, TimedOut};
+    let stage = Stage::new();
+    let (task, at, home) = (stage.task(), stage.rig.at(), stage.home);
+    let wait = |state| {
+        let (job, scope) = (stage.rig.correlation(), stage.rig.scope);
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let mut wait = Wait::new(job, task, trigger, at, rule, scope, home, at);
+        wait.state = state;
+        stage.rig.put(Record::Wait(wait));
+        job
+    };
+    let call = |state, command: &[u8]| {
+        let (job, scope) = (wait(state), stage.rig.scope);
+        let id = call_note_id(CallKind::Tool, job, at).unwrap();
+        let body = stage.blobs.inner.put(home, command).unwrap();
+        let mut note = Note::new(id, body, scope, home, at);
+        note.sources = vec![Key::Wait(job)];
+        stage.rig.put(Record::Note(note));
+        Key::Wait(job)
+    };
+    let completion = |state, body| Key::Event(stage.event(task, body, Some(wait(state))));
+    let handled = completion(Open, GONE[0]);
+    let Key::Event(id) = handled else {
+        panic!("{handled:?}")
+    };
+    let mut event = stage.rig.event(id);
+    event.status = EventStatus::Handled;
+    stage.rig.put(Record::Event(event));
+    let again = call(Open, GONE[0]);
+    let Key::Wait(job) = again else {
+        panic!("{again:?}")
+    };
+    let instance = stage.rig.ports.compute().provision(task, at).unwrap();
+    let sandbox = stage.rig.ports.sandbox();
+    sandbox.submit(instance, job, &[COMMAND_V1]).unwrap();
+    assert_eq!(sandbox.probe(ResourceHandle::Job(job)), Presence::Live);
+    stage.lose(&GONE);
+    let unread = [call(Open, b"unread"), completion(Open, b"unread")];
+    locked(&stage.blobs.unread).insert((home, ContentHash::of(b"unread")));
+    let (held, none) = (Ok(Some((task, at))), Ok(None));
+    for (what, key, answer) in [
+        ("an absent command", call(Open, GONE[0]), &held),
+        ("of a job that runs again", again, &held),
+        ("of an ended call", call(TimedOut, GONE[0]), &none),
+        ("a command of other bytes", call(Open, GONE[1]), &none),
+        ("a whole command", call(Open, b"held"), &none),
+        (
+            "a wait with no note of a call",
+            Key::Wait(wait(Open)),
+            &none,
+        ),
+        ("an absent payload", completion(Open, GONE[0]), &held),
+        ("a payload of other bytes", completion(Open, GONE[1]), &held),
+        ("of an ended wait", completion(Completed, GONE[0]), &none),
+        ("of a handled event", handled, &none),
+        ("a whole payload", completion(Open, b"held"), &none),
+        (
+            "an event of no wait",
+            Key::Event(stage.event(task, GONE[0], None)),
+            &none,
+        ),
+        ("a task's key", Key::Task(task), &none),
+    ] {
+        assert_eq!(stage.kernel.held_by_loss(&key), *answer, "{what}");
+    }
+    for key in unread {
+        let answer = stage.kernel.held_by_loss(&key);
+        assert_eq!(answer, Err(KernelError::Unavailable), "{key:?}");
+    }
 }

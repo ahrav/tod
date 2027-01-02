@@ -20,7 +20,7 @@ pub fn escape(text: &str) -> String {
     escaped
 }
 
-fn dash(value: Option<impl ToString>) -> String {
+pub(crate) fn dash(value: Option<impl ToString>) -> String {
     value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
@@ -98,6 +98,7 @@ pub fn store(form_level: u64, layout: i64) -> String {
 }
 
 pub(crate) const UNHELD: &str = "operations_unheld";
+pub(crate) const CANCEL: &str = "cancel=tod_cancel_through_the_front_or_with_service_stopped";
 
 #[must_use]
 pub fn alert(standing: &StandingAlert) -> String {
@@ -122,10 +123,7 @@ pub fn alert(standing: &StandingAlert) -> String {
         Alert::EventUnheld { event, .. } => format!("payload_missing event={event}"),
         _ => return line,
     };
-    let _ = write!(
-        line,
-        " reason={reason} cancel=tod_cancel_through_the_front_or_with_service_stopped"
-    );
+    let _ = write!(line, " reason={reason} {CANCEL}");
     line
 }
 
