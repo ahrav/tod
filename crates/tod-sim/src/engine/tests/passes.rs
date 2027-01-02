@@ -361,14 +361,28 @@ fn a_pass_s_commit_starts_a_task_from_the_one_event_it_binds_to_it() {
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     use tod_core::records::{
         CompartmentId, ContentHash, Event, EventId, EventKind, Key, ScopeId, Serves, Task, TaskId,
+        TraceEntry, TraceId,
     };
-    with_a_stopped_plan(|ctx, _, run| {
+    with_a_stopped_plan(|ctx, kernel, run| {
+        let arrived = ctx.world().pending_events(&source(0)).remove(0).id;
+        kernel.bind(arrived).expect("a bind");
+        let world = ctx.world().snapshot();
+        let entry = world.trace_entries().next().expect("a first entry");
         let at = crate::engine::STORE_START;
         let scope = ScopeId::mint(at, 1).expect("an id");
         let home = CompartmentId::of(scope);
         let task = |n| TaskId::mint(at, n).expect("an id");
         let event = |n| EventId::mint(at, n).expect("an id");
-        let commit = |put: Option<u128>, events: &[(u128, u128)]| {
+        let trace = |n| TraceId::mint(at, n).expect("an id");
+        let traced = |put: Option<u128>, events: &[(u128, u128)], entries: &[(u128, u128)]| {
+            let entries = entries.iter().map(|&(n, of)| {
+                let (id, task) = (trace(n), task(of));
+                Record::TraceEntry(TraceEntry {
+                    id,
+                    task,
+                    ..entry.clone()
+                })
+            });
             let rows = put.map(|n| Record::Task(Task::new(task(n), Serves::Goal, scope, home, at)));
             let bound = events.iter().map(|&(n, of)| {
                 let key = DeliveryKey::new(&format!("e{n}")).expect("a valid key");
@@ -380,14 +394,16 @@ fn a_pass_s_commit_starts_a_task_from_the_one_event_it_binds_to_it() {
                 Record::Event(row)
             });
             let held = |key: &Key| ctx.world().stored(key).map(|row| row.version());
-            let puts = rows.into_iter().chain(bound);
+            let puts = rows.into_iter().chain(bound).chain(entries);
             let puts = puts.fold(Transaction::new(), |puts, row| {
                 let expect = held(&row.key()).map_or(Expect::Absent, Expect::Version);
                 puts.put(row, expect)
             });
             ctx.store().commit(puts).expect("the commit applies");
         };
+        let commit = |put, events: &[(u128, u128)]| traced(put, events, &[]);
         let start = |n| run.core().paths.starts.get(&task(n)).copied();
+        let first = |n| run.core().paths.firsts.get(&task(n)).copied();
         ctx.marked(None, &[], || {
             commit(Some(20), &[(30, 20), (31, 20)]);
             assert_eq!(start(20), None, "two events of one task");
@@ -399,6 +415,20 @@ fn a_pass_s_commit_starts_a_task_from_the_one_event_it_binds_to_it() {
             assert_eq!(start(22), Some(event(34)), "one event of the task");
             commit(Some(22), &[(36, 22)]);
             assert_eq!(start(22), Some(event(34)), "a later event");
+            commit(Some(20), &[(37, 20)]);
+            assert_eq!(start(20), None, "a later put of a task with no start");
+            traced(Some(22), &[(38, 22)], &[(50, 22)]);
+            assert_eq!(
+                first(22),
+                None,
+                "an entry behind the commit that made the task"
+            );
+            traced(Some(23), &[(39, 23)], &[(51, 20), (52, 23)]);
+            traced(Some(23), &[(40, 23)], &[(53, 23)]);
+            assert_eq!(first(23), Some(trace(52)), "the one entry of the task");
+            traced(Some(24), &[(41, 24)], &[(54, 24), (55, 24)]);
+            let held = (start(24), first(24));
+            assert_eq!(held, (Some(event(41)), None), "two entries of the task");
             answers(PassKind::Claimed)
         });
     });

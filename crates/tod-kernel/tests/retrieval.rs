@@ -4,7 +4,7 @@ use tod_core::ports::record_store::{CommitError, Record};
 use tod_core::ports::retrieval::{
     Content, Entry, Fault, Hit, Logged, MemoryKey, Provenance, Refusal, Retrieval, Revision,
 };
-use tod_core::records::{Cause, CompartmentId, ContentHash, Key, PayloadRef, RunId, TraceEntry};
+use tod_core::records::{CompartmentId, ContentHash, Key, PayloadRef, RunId, TraceEntry};
 use tod_kernel::{Gap, GapKind, GatherQuery, Gathered, Item, KernelError, Reason, Retention};
 
 #[path = "support/retrieval.rs"]
@@ -844,21 +844,12 @@ fn a_part_gives_its_keys_and_the_accessor_gives_the_gaps_alone() {
         panic!()
     };
     let task = world.rig.task(world.lease.task).0;
-    let context = (
-        entry.scope,
-        entry.compartment,
-        entry.cost.billionths(),
-        &entry.cause,
-    );
-    let first = world.rig.entry(task.id, "bind", &[]);
-    let first = Cause::By(Key::TraceEntry(first.id));
-    assert_eq!(context, (task.scope, task.compartment, 0, &first));
+    let context = (entry.scope, entry.compartment, entry.cost.billionths());
+    assert_eq!(context, (task.scope, task.compartment, 0));
     let traced = world.rig.runs_traced(task.id, &[]);
     let requests = "retrieval-bind retrieval-find";
-    assert_eq!(
-        traced.join(" "),
-        format!("checkpoint {requests} retrieval-gap retrieval-read")
-    );
+    let labels = format!("checkpoint {requests} retrieval-gap retrieval-read");
+    assert_eq!(traced.join(" "), labels);
 }
 
 #[test]
