@@ -48,6 +48,9 @@ impl Kernel {
     /// read, so a lowered cap or a stale lease refuses the commit. The first over-cap denial for a scope
     /// version records the budget alert's note.
     ///
+    /// The caller gives each reservation a `correlation` of its own. Once a hold is settled, `reserve_spend` admits its
+    /// id again, and a later `settle_spend` under that id settles the later hold.
+    ///
     /// # Errors
     ///
     /// `reserve_spend` returns `TaskCancelled` ahead of the lease's errors, and `IllegalTransition` for a task
@@ -180,6 +183,7 @@ impl Kernel {
         Ok(task.scope)
     }
 
+    /// `settle_spend` finds the hold by `correlation` alone and compares neither its amount nor its `reserved_at`.
     /// If the spend row is missing, or `Spend::settle` finds no hold under `correlation`, `settle_spend` returns
     /// `Ok(())` and skips the commit.
     ///

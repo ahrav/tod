@@ -5760,6 +5760,41 @@ mod acceptance {
         }
 
         #[test]
+        fn a_turn_settles_a_hold_placed_again_under_its_id_in_its_own_millisecond_alone() {
+            let mut draws = stream(
+                "a_turn_settles_a_hold_placed_again_under_its_id_in_its_own_millisecond_alone",
+            );
+            let (policy, append) = (policy_at_64(&mut draws), text(&mut draws, "go:"));
+            for later in [0, 1] {
+                let case = Case::new(policy.clone(), ROOMY);
+                let (handle, peer) = (case.handle(), case.handle());
+                let lease = handle.worker.lease(&case.rig, case.scope);
+                handle.kernel().begin_run(&lease, case.run, &[]).unwrap();
+                let (store, scope, held) = (case.rig.worker_store(), case.scope, lease.clone());
+                let ran = case.inside_the_send(move || {
+                    let hold = spend_in(&store, scope).holds.remove(0);
+                    let (kernel, id) = (peer.kernel(), hold.correlation);
+                    kernel.settle_spend(scope, id, NOTHING).unwrap();
+                    store.advance(later);
+                    kernel.reserve_spend(&held, id, hold.amount).unwrap();
+                });
+                let outcome = handle.call(&case, &lease, &append);
+                assert!(
+                    matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                    "{outcome:?}"
+                );
+                assert_eq!(ran.load(Ordering::SeqCst), 1, "the hook ran once");
+                let cost = case.entry(TraceLabel::Output, 0).unwrap().cost.billionths();
+                let quoted = handle.quotes.seen()[0].3.billionths();
+                if later == 0 {
+                    case.spent(&[], cost);
+                } else {
+                    case.spent(&[quoted], 0);
+                }
+            }
+        }
+
+        #[test]
         fn an_end_commit_that_meets_a_peer_s_hold_is_planned_again() {
             let mut draws = stream("an_end_commit_that_meets_a_peer_s_hold_is_planned_again");
             let policy = policy_at_64(&mut draws);
