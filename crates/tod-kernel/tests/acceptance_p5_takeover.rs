@@ -3510,6 +3510,8 @@ mod dead_holds {
         let faults = entries(&world, cut, TraceLabel::Fault);
         let seen: Vec<_> = faults.iter().map(|one| (one.run, one.cost)).collect();
         assert_eq!(seen, [(run, Cost::from_billionths(quote(&bodies[0])))]);
+        let own = world.rig.runs_traced(cut, &[]);
+        assert_eq!(own.join(" "), "checkpoint fault request");
         assert_eq!(entries(&world, starts, TraceLabel::Fault), []);
     }
 

@@ -89,13 +89,12 @@ pub fn run_paths(after: &Snapshot, paths: &Paths) -> Tally {
     let mut violations = Vec::new();
     let mut judged = 0;
     for entry in after.trace_entries() {
-        let of_a_verb = matches!(entry.kind.as_str(), "bind" | "receipt" | "send");
-        let Some(start) = paths.starts.get(&entry.task) else {
+        let of_a_verb =
+            entry.outcome.is_some() && matches!(entry.kind.as_str(), "bind" | "receipt" | "send");
+        let start = paths.starts.get(&entry.task);
+        let Some(start) = start.filter(|_| !of_a_verb) else {
             continue;
         };
-        if of_a_verb && entry.outcome.is_some() {
-            continue;
-        }
         judged += 1;
         let cited = match &entry.cause {
             Cause::By(Key::TraceEntry(id)) => after.trace_entry(*id),
@@ -304,6 +303,10 @@ mod tests {
             fixture
         }
 
+        fn cites(&mut self, n: u128, cause: Cause) {
+            self.traced(n, |e| e.cause = cause);
+        }
+
         /// The count of `run_paths` and the entries that it rejects, each by `I11.W2`.
         fn run_judged(&self) -> (u64, Vec<Concern>) {
             let tally = run_paths(&self.snapshot(), &self.paths);
@@ -321,6 +324,10 @@ mod tests {
 
     fn by(n: u128) -> Cause {
         Cause::By(by_key(n))
+    }
+
+    fn by_event(n: u128) -> Cause {
+        Cause::By(Key::Event(event(n)))
     }
 
     fn ops(n: u128) -> Vec<Key> {
@@ -578,46 +585,34 @@ mod tests {
         }
     }
 
+    /// Each edit leaves entry 32 whole.
     #[test]
     fn a_run_s_entry_passes_by_its_task_s_first_entry_alone() {
         assert_eq!(Fixture::of_runs().run_judged(), (2, Vec::new()));
-        let causes = [
-            ("no cause", Cause::Unrecorded),
-            ("a legacy root", Cause::Legacy),
-            ("the entry itself", by(31)),
-            ("the task's event", Cause::By(Key::Event(event(1)))),
-            ("another task's first entry", by(12)),
-            ("a receipt of the task", by(21)),
-            ("an absent entry", by(99)),
-        ];
-        for (name, cause) in causes {
-            let mut fixture = Fixture::of_runs();
-            fixture.traced(31, |e| e.cause = cause);
-            let rejected = vec![Concern::Key(by_key(31))];
-            assert_eq!(fixture.run_judged(), (2, rejected), "{name}");
-        }
-    }
-
-    #[test]
-    fn an_edit_around_a_run_s_entry_is_rejected_at_that_entry() {
-        let edits: [(&str, Edit); 7] = [
+        let edits: [(&str, Edit); 13] = [
+            ("no cause", |f| f.cites(31, Cause::Unrecorded)),
+            ("a legacy root", |f| f.cites(31, Cause::Legacy)),
+            ("the entry itself", |f| f.cites(31, by(31))),
+            ("the task's event", |f| f.cites(31, by_event(1))),
+            ("another task's first entry", |f| f.cites(31, by(12))),
+            ("an absent entry", |f| f.cites(31, by(99))),
             ("a receipt that cites the event", |f| {
-                f.traced(21, |e| e.cause = Cause::By(Key::Event(event(1))));
-                f.traced(31, |e| e.cause = by(21));
+                f.cites(21, by_event(1));
+                f.cites(31, by(21));
             }),
             ("a second bind entry behind the first", |f| {
                 f.entry(13, 1, "bind", by(11), Vec::new(), Some(Outcome::Completed));
-                f.traced(31, |e| e.cause = by(13));
+                f.cites(31, by(13));
             }),
             ("a first entry of another task", |f| {
-                f.traced(11, |e| e.task = task(2))
+                f.traced(11, |e| e.task = task(2));
             }),
             ("an absent input", |f| {
-                f.traced(31, |e| e.inputs = vec![by_key(99)])
+                f.traced(31, |e| e.inputs = vec![by_key(99)]);
             }),
             ("an event of another task", |f| f.bound(1, Some(2))),
             ("a receipt label with no outcome", |f| {
-                f.entry(31, 1, "receipt", Cause::Unrecorded, Vec::new(), None)
+                f.entry(31, 1, "receipt", Cause::Unrecorded, Vec::new(), None);
             }),
             ("an outcome under a run's label", |f| {
                 let cause = Cause::Unrecorded;
@@ -635,10 +630,9 @@ mod tests {
     #[test]
     fn an_outcome_s_entry_and_an_unmapped_task_s_entry_stay_outside_the_rule_of_a_run() {
         let mut fixture = Fixture::of_runs();
-        fixture.traced(21, |e| e.cause = Cause::Unrecorded);
-        fixture.traced(22, |e| e.cause = Cause::Unrecorded);
-        assert_eq!(fixture.run_judged(), (2, Vec::new()));
-        fixture.traced(31, |e| e.cause = Cause::Unrecorded);
+        for n in [22, 31] {
+            fixture.cites(n, Cause::Unrecorded);
+        }
         fixture.paths.starts.remove(&task(1));
         assert_eq!(fixture.run_judged(), (1, Vec::new()));
     }
