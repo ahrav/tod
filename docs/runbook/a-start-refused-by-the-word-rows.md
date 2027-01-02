@@ -991,7 +991,9 @@ health file can keep `healthy` with the pid of a stopped process while the unit 
 `tod serve: blobs: compartment <id>: `, or the health document, the answer of `GET /v1/health` and not `health.json`, reads `degraded`
 with the reason `log_pass_held`. A connection of the engine outside the service, such as `sqlite3` inside a read transaction, holds a
 read or a lock on that compartment, and its log stands at its cut, the length at which the service empties it: 256 MiB, or 448 MiB
-behind a first use that left a long log. Each post is answered 202 and waits in the spool. Leave the service as it runs, and with root's rights run:
+behind a first use that left a long log. The hold refuses no post by itself: a post answered 202 is kept in the spool, and no other answer says
+so. A refused post can put `source_refuses_posts` in the place of `log_pass_held` in the document and hides none of the unit's lines.
+Leave the service as it runs, and with root's rights run:
 
     fuser -v "${data:?}"/blobs/*.db*
 
