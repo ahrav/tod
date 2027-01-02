@@ -90,7 +90,7 @@ val i3 = firstStands and not(hist.appliedTwice)
 // workers' pending reads hold at most three. Wait and operation versions are counters.
 pure def taskEdge(src: str, dst: str, opened: bool): bool = or {
   src == "Pending" and Set("Running", "Cancelled").contains(dst),
-  src == "Running" and (Set("Running", "Done", "Cancelled").contains(dst) or (dst == "Waiting" and opened)),
+  src == "Running" and (Set("Running", "Cancelled").contains(dst) or (dst == "Waiting" and opened) or (dst == "Done" and not(opened))),
   src == "Waiting" and Set("Running", "Pending", "Cancelled").contains(dst),
 }
 val occupiedVersions = Set(task.ver, me("w1").p.taskV, me("w2").p.taskV)
