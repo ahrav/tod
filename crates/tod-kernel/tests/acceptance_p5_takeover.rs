@@ -3515,6 +3515,31 @@ mod dead_holds {
         assert_eq!(entries(&world, starts, TraceLabel::Fault), []);
     }
 
+    /// The fault of a request with no cause cites the first entry of the request's task where another task's start
+    /// settles the call.
+    #[test]
+    fn the_fault_of_an_older_request_cites_its_own_task_where_another_task_s_start_settles_it() {
+        let name = "the_fault_of_an_older_request_cites_its_own_task_where_another_task_s_start_settles_it";
+        let mut draws = Stream::new(tod_seed(), name);
+        let policy = provider_policy(&mut draws);
+        let bodies = [drawn_bytes(&mut draws, 1, 400)];
+        let world = World::new();
+        world.set_cap(quote(&bodies[0]));
+        let cut = world.task("cut");
+        let mut first = started(&world, &policy, &bodies);
+        dies_in_its_call(&mut first, 3);
+        let mut request = entries(&world, cut, TraceLabel::Request).remove(0);
+        request.cause = tod_core::records::Cause::Unrecorded;
+        let old = request.id;
+        world.rig.put(Record::TraceEntry(request));
+        world.rig.kernel.cancel_task(cut).unwrap();
+        world.at(START + 60_000);
+        world.task("starts");
+        let _second = started(&world, &policy, &[]);
+        let own = world.rig.runs_traced(cut, &[old]);
+        assert_eq!(own, ["checkpoint", "fault"]);
+    }
+
     #[test]
     fn a_dead_call_whose_request_is_placed_elsewhere_is_charged_with_no_entry() {
         let name = "a_dead_call_whose_request_is_placed_elsewhere_is_charged_with_no_entry";
