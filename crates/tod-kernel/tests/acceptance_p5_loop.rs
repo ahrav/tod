@@ -10045,11 +10045,14 @@ mod acceptance {
                 let mut read = Vec::new();
                 for _ in 0..3 {
                     fx.did();
-                    let conflicts = fx.store.ran().before_commit;
-                    read.push((fx.rig.wait(awaited).state, conflicts));
+                    let firings = fx.store.ran().before_commit;
+                    read.push((fx.rig.wait(awaited).state, firings));
                 }
                 let states = [WaitState::Open, WaitState::Open, WaitState::Completed];
                 assert_eq!(read, states.map(|state| (state, 8)));
+                let refused = Err(CommitError::Conflict(Key::Task(fx.rig.wait(awaited).task)));
+                let tried = fx.store.commit_attempts();
+                assert_eq!(tried.iter().filter(|tried| **tried == refused).count(), 8);
             }
 
             #[test]
@@ -10122,17 +10125,17 @@ mod acceptance {
                     handled(&mut fx, "seen");
                     let awaited = due_wait(&fx);
                     let due = fx.now() - START;
-                    push(&fx, "seen", backlog);
                     let pasts = [1, LEASE_TERM_MS - 1, LEASE_TERM_MS, LEASE_TERM_MS + 1];
                     let read = pasts.map(|past| {
+                        push(&fx, "seen", if past == 1 { backlog } else { 200 });
                         fx.at(due + past);
                         fx.rig.ports.intake().fail_next_reads(&side, 1);
                         fx.did();
-                        push(&fx, "seen", 200);
                         fx.rig.wait(awaited).state
                     });
                     let expected = [Open, Open, at_the_end, TimedOut];
-                    assert_eq!(read, expected, "{backlog} unread at the first due sight");
+                    let what = "unread at the start of the first due pass";
+                    assert_eq!(read, expected, "{backlog} {what}");
                 }
             }
 
@@ -10166,8 +10169,13 @@ mod acceptance {
                         fx.at(now);
                         fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
                         let (records, end) = (fx.rig.worker_store(), START + end);
-                        let pass = move || records.set(Timestamp::from_millis(end));
-                        let [first, second] = [(); 2].map(|()| fx.store.clone());
+                        let [first, second, third] = [(); 3].map(|()| fx.store.clone());
+                        let reads = third.clock_reads();
+                        let pass = move || {
+                            let reads = third.clock_reads() - reads;
+                            assert_eq!(reads, 2, "the stored failure's and the due page's");
+                            records.set(Timestamp::from_millis(end));
+                        };
                         let behind_due_page = move || second.after_read(pass);
                         fx.store
                             .after_read(move || first.after_read(behind_due_page));
