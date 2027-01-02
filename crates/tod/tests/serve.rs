@@ -2904,7 +2904,7 @@ mod an_effect_refused_for_a_missing_payload {
     }
 
     fn told(document: &Value) -> [Value; 2] {
-        ["status", "reason"].map(|name| document[name].clone())
+        ["status", "reason"].map(|name| document.get(name).expect(name).clone())
     }
 
     fn healthy() -> [Value; 2] {
@@ -3171,6 +3171,24 @@ mod an_effect_refused_for_a_missing_payload {
     fn a_held_pass_hides_an_unheld_operation_until_the_delivery_is_in() {
         use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
         use tod_core::records::Key;
+        let name = "an_effect_refused_for_a_missing_payload::a_held_pass_hides_an_unheld_operation_until_the_delivery_is_in";
+        if support::role().is_none() {
+            let case = Case::new("serve-unheld-held-pass-lines");
+            let child = support::rerun(name, "held pass", case.root(), &LINE);
+            let ran = support::ran_with(child, "held pass", "");
+            assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+            let text = stderr(&ran);
+            let lines = text.lines().filter_map(|line| line.rsplit(": ").next());
+            let told = "no new payload is taken in while that connection stands, log_pass_held, \
+                source_refuses_posts, log_pass_held, the service no longer reports a held pass, \
+                operations_unheld, null";
+            assert!(lines.eq(told.split(", ")), "{text}");
+            let kept = case.root().join("kept");
+            std::fs::write(&kept, b"").expect("a further entry");
+            assert!(std::panic::catch_unwind(|| case.finish_vacant()).is_err() && kept.exists());
+            std::fs::remove_file(&kept).expect("the entry goes");
+            return std::fs::remove_dir(kept.parent().unwrap()).expect("an empty directory");
+        }
         let case = Case::new("serve-unheld-held-pass");
         let (clock, layout) = (StoreClock::at(START - 1_000), case.layout());
         let plant = |opened: &Opened| {
@@ -3207,17 +3225,32 @@ mod an_effect_refused_for_a_missing_payload {
                 let answer = support::exchange(watch.address, &watch.client, &support::admitted());
                 assert_eq!(support::parts(&answer).0, "HTTP/1.1 200 OK");
                 let document = support::document(&answer);
+                eprintln!("{}", document["reason"].as_str().unwrap_or("null"));
                 let unread = document["sources"][0]["unread"].as_u64();
                 let listed = watch
                     .ran("status", None)
                     .contains(&watch.made.line().into());
                 (told(&document), unread, listed)
             };
-            let [first, second, last] = [(); 3].map(|()| Arc::clone(watch));
+            let post = |watch: &Watch| {
+                let asked = support::post("/v1/intake", br#"{"v":1,"feed":"mail","id":"b"}"#);
+                support::exchange(watch.address, &watch.client, &asked)
+            };
+            let spool = support::spool_file(&layout);
+            let state = |reason: &str, n| ([json!("degraded"), json!(reason)], Some(n), true);
+            let [first, refused, taken, second, last] = [(); 5].map(|()| Arc::clone(watch));
             vec![
                 Box::new(move || {
-                    let held = [json!("degraded"), json!("log_pass_held")];
-                    assert_eq!(read(&first), (held, Some(1), true), "both states stand");
+                    assert_eq!(read(&first), state("log_pass_held", 1), "both stand");
+                    spool.execute_batch("BEGIN IMMEDIATE").expect("the lock");
+                    assert_eq!(post(&first), support::UNAVAILABLE);
+                }),
+                Box::new(move || {
+                    assert_eq!(read(&refused), state("source_refuses_posts", 1));
+                    assert!(post(&refused).starts_with(b"HTTP/1.1 202 Accepted\r\n"));
+                }),
+                Box::new(move || {
+                    assert_eq!(read(&taken), state("log_pass_held", 2));
                     reader.execute_batch("COMMIT").expect("the reader's end");
                 }),
                 Box::new(move || {
@@ -17656,6 +17689,79 @@ mod a_seeking_pass_over_the_file_store {
             assert_eq!(row().version(), first.version() + commits, "{age}");
             assert_eq!(row() == first, commits == 0, "{age}");
         }
+        case.finish();
+    }
+}
+
+mod a_due_wait_beside_a_planted_failed_read {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tod::serve::{run::Stepper, setup, wire};
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::intake::{Batch, Intake};
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{
+        CancelRule, CompartmentId, CorrelationId, Key, Position, Serves, SourceId, Task, TaskId,
+        TaskState, Timestamp, Trigger, Wait, WaitState,
+    };
+
+    struct FailsFirst(Arc<dyn Intake>, AtomicBool);
+
+    impl Intake for FailsFirst {
+        fn read(&self, source: &SourceId, at: Position, max: usize) -> Result<Batch, PortError> {
+            if self.1.swap(true, Ordering::SeqCst) {
+                return self.0.read(source, at, max);
+            }
+            let kind = PortErrorKind::Unavailable;
+            Err(PortError::new(kind, "the planted first read fails"))
+        }
+
+        fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+            self.0.ack(source, through)
+        }
+
+        fn last(&self, source: &SourceId) -> Result<Position, PortError> {
+            self.0.last(source)
+        }
+    }
+
+    #[test]
+    fn is_completed_by_its_answer_at_the_service_s_next_step() {
+        let case = Case::new("serve-due-beside-unread");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let records = &wired.opened.records;
+        let (at, due) = [START, START + 1_000].map(Timestamp::from_millis).into();
+        let (_, root) = setup::intake_root(&**records).expect("the registration");
+        let (scope, home) = (root.id, CompartmentId::of(root.id));
+        let id = TaskId::mint(at, 0x771).expect("a task id");
+        let awaited = CorrelationId::mint(at, 0x771).expect("a correlation id");
+        let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(awaited, id, trigger, due, rule, scope, home, at);
+        let mut task = Task::new(id, Serves::Goal, scope, home, at);
+        task.state = TaskState::Waiting;
+        let rows = Transaction::new()
+            .put(Record::Task(task), Expect::Absent)
+            .put(Record::Wait(wait), Expect::Absent);
+        records.commit(rows).expect("the parked task and its wait");
+        let answer = support::arrival("answer").with_correlation_id(awaited);
+        let pushed = wired.opened.spool.append(&support::source(), &answer);
+        pushed.expect("the answer stands ahead of the deadline");
+        clock.advance(1_000);
+        let (host_clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+        let mut ports = wire::service_ports(&wired.opened, &wired.fixed, host_clock, entropy);
+        ports.intake = Arc::new(FailsFirst(ports.intake, AtomicBool::new(false)));
+        let mut stepper = Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker");
+        let read = [(); 2].map(|()| {
+            stepper.step();
+            let row = records.get(&Key::Wait(awaited)).expect("a read");
+            match row.expect("the wait's row").into_record() {
+                Record::Wait(wait) => wait.state,
+                other => panic!("{other:?} under a wait's key"),
+            }
+        });
+        assert_eq!(read, [WaitState::Open, WaitState::Completed]);
+        drop((stepper, wired));
         case.finish();
     }
 }

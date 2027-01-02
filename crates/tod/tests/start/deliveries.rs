@@ -53,7 +53,7 @@ fn posted(door: &Door, rows: &[(&str, &str, &str)]) {
 }
 
 fn members(health: &Value, name: &str) -> [Value; 2] {
-    [0, 1].map(|at| health["sources"][at][name].clone())
+    [0, 1].map(|at| health["sources"][at].get(name).expect(name).clone())
 }
 
 fn word(door: &Door, command: &str) -> Vec<String> {
@@ -362,8 +362,11 @@ fn a_failed_append_shows_on_the_row_of_its_own_source() {
                 assert_eq!(post(door, failing), support::UNAVAILABLE);
             }),
             Box::new(move |door| {
-                let kinds = members(&door.health(), "append_failure_kind");
+                let health = door.health();
+                let kinds = members(&health, "append_failure_kind");
                 assert_eq!(kinds, refused(own), "{source}");
+                let word = [&health["status"], &health["reason"]];
+                assert_eq!(word, ["degraded", "source_refuses_posts"], "{source}");
                 posted(door, &[other]);
                 stepped.advance(7);
             }),
@@ -371,6 +374,8 @@ fn a_failed_append_shows_on_the_row_of_its_own_source() {
                 let health = door.health();
                 let kinds = members(&health, "append_failure_kind");
                 assert_eq!(kinds, refused(own), "behind the other's success");
+                let word = [&health["status"], &health["reason"]];
+                assert_eq!(word, ["degraded", "source_refuses_posts"], "{source}");
                 let mut ages = [Value::Null, Value::Null];
                 ages[own] = 7.into();
                 assert_eq!(members(&health, "append_failure_age_ms"), ages);
@@ -424,28 +429,44 @@ fn an_old_event_raises_an_alert_under_triage_alone_from_the_loop_and_from_the_st
     case.finish();
 }
 
+/// Finding 309: a source at the end of its range fails the append, and the next pass shows it in `status` and `reason`.
 #[test]
 fn a_failed_append_of_the_held_source_shows_on_the_row_of_intake() {
     let (case, clock) = (Case::new("start-append-held"), StoreClock::at(START));
-    let layout = case.layout();
+    let (layout, (sent, ahead)) = (case.layout(), std::sync::mpsc::channel());
+    let told = |health: &Value| {
+        assert_eq!(health["sources"].as_array().map(Vec::len), Some(2));
+        let word = ["status", "reason"].map(|name| health.get(name).expect(name).clone());
+        let kinds = members(health, "append_failure_kind");
+        serde_json::json!([word, members(health, "source"), kinds])
+    };
     let phases: Vec<Phase<'static>> = vec![
         Box::new(move |door| {
             let ceiling = i64::try_from((START << 20) + (1 << 20)).expect("a position");
             let planted = support::spool_file(&layout).execute(
                 "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
-                rusqlite::params![b"intake", ceiling],
+                rusqlite::params![b"intake", ceiling - 1],
             );
-            planted.expect("a source at its ceiling");
+            planted.expect("a source with one position left");
+            posted(door, &[("mail", "last", "null")]);
+        }),
+        Box::new(move |door| {
+            sent.send(door.health()).expect("the document ahead");
             let answer = door.post(
                 "/v1/intake",
                 br#"{"v":1,"feed":"mail","id":"a","body":null}"#,
             );
             assert_eq!(answer, support::UNAVAILABLE);
         }),
-        Box::new(|door| {
+        Box::new(move |door| {
             let health = door.health();
-            let kinds = [0, 1].map(|at| health["sources"][at]["append_failure_kind"].clone());
-            assert_eq!(kinds, [serde_json::Value::Null, "refused".into()]);
+            let ahead = ahead.recv().expect("a document");
+            let (named, word) = (["triage", "intake"], ["degraded", "source_refuses_posts"]);
+            let healthy = serde_json::json!([["healthy", null], named, [null, null]]);
+            assert_eq!(told(&ahead), healthy);
+            assert_eq!(health["passes"], ahead["passes"].as_u64().unwrap() + 1);
+            let refuses = serde_json::json!([word, named, [null, "refused"]]);
+            assert_eq!(told(&health), refuses);
         }),
     ];
     let names = configured::names();
