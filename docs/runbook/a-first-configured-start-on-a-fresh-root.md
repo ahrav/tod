@@ -485,13 +485,15 @@ is not set (`TOD_AGENT_ENV` can be one). Stop where the record does not say.
 4. Start the unit by step 7. Good end: healthy, and the document lists `triage` and `intake`. Lift the pause of act 1, and
    nobody else's. A judgment that the agent left at work is sent as it was composed.
 
-**The way back** is the same four acts with no pause, since the rule makes no call. At act 3 the two names of this section go
-out and read as absent, and the eight come back as written down: one that was not set stays out, since an empty one is
-refused. `TOD_SPEND_CAP` is the cap of act 2, and `TOD_PROJECTS` stays as it is now, with each project gained since and the
-path words by which the senders post today. What point 1 asks of a configured unit's build and host holds again ahead of act 4.
+**The way back** is the same four acts, with no pause, since the rule makes no call. Where the pause of act 1 still stands, as
+behind a start that the rule refused, lift it behind the healthy start of act 4, by the `paused_at_ms` that act 1 wrote down and
+no other: a paused agent ends no task. At act 3 the two names of this section go out and read as absent, and the eight come
+back as written down: one that was not set stays out, since an empty one is refused. `TOD_SPEND_CAP` is the cap of act 2, and
+`TOD_PROJECTS` stays as it is now, with the path words by which the senders post today and each project gained since, also by a
+start that failed behind its gain. What point 1 asks of a configured unit's build and host holds again ahead of act 4.
 
-**Where a start by the rule ends at status 1** with a line of this table or of row 3 or 4 below, the rows and the sink stand as
-they were. Behind another line they can have changed. An agent's start can raise the store ahead of row 3: row 1 says how to read it.
+**Where a start by the rule ends at status 1** with a line of this table, of row 3 or 4 below or on a reference of its listener, the
+rows and the sink stand as they were. Behind another they can have changed. An agent's start can raise the store: see row 1.
 
 | The line holds | Act |
 |---|---|

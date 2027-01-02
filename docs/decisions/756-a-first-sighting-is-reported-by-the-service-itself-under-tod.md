@@ -30,13 +30,12 @@ Each of the other eight of the agent's nine names ends the start, set to an empt
 `tod serve: agent: TOD_REPLAY: without TOD_TRIAGE`, whatever else is set. The other lines are the landed `absent` and
 `outside its form`, and `TOD_PROJECTS` keeps its own, such as `one name twice`. The name that no value of the agent may hold
 can stand in `TOD_REPLAY`, whose form is the table's alone. With both names unset the landed judgment follows. A library
-caller meets the same: `agent::judged` begins with `ruled`, and `wire` refuses an agent beside a rule, or a cap of 0.
+caller meets these lines too: it asks `agent::ruled` first, and `agent::judged` for an agent alone.
 
 **No agent is no longer no triage.** Whether a service has the triage source is read from the configured cap
-(`Layout::triage_cap`) for the two compares with the stored rows and for the worker's list. `Stepper::for_projects` takes
-`None` for a service with no triage, and no longer reads it out of a policy or a project. The door, the alerts and the
-health document follow that list, so they read as a configured service's do. What tells the two modes apart is the unit's
-environment and the member `by` of a report.
+(`Layout::triage_cap`) for the compare with the stored cap and for the worker's list. `Stepper::for_projects` lists `triage`
+where it is given a list of projects, an empty one too, or a provider's policy. With neither it lists `intake` alone. The
+door, the alerts and the health document follow that list. The unit's environment and a report's `by` tell the modes apart.
 
 ## The peer
 
@@ -47,8 +46,9 @@ asks a session, the peer hands it `{"act":"new"}`. The worker keeps the lease, t
 - **A failed read is no absent report.** A failed read of the authority or the snapshot leaves the launch's line,
   `tod serve: task <id>: no session is launched: ..`, and no step is asked. A failed read of the first report is a refusal
   other than `Denied`, and the course ends there.
-- **A run that ends with no step** leaves `tod serve: task <id> ended with no result: host`, also where the worker ended
-  it. So a stop of the service can leave this line for the one task at work. The next grant begins from the rows.
+- **A run that ends with no step** behind its submit leaves `tod serve: task <id> ended with no result: host`, at a stop of
+  the service too. The next grant begins from the rows. The kernel looks for the receipt of a dispatched report ahead of the
+  submit: where that look fails, the grant ends with no line.
 
 ## The two members
 
@@ -68,12 +68,16 @@ was composed, and a `Dispatched` one is settled under its id (`523-a-killed-run-
 The agent's directories `var/tod/agent` and `data/sandbox` stay as they are.
 
 **An open wait is refused.** The rule has no store of jobs, and the worker would take a job at work for gone. So a start by
-the rule compares the stored cap and reads the body of each stored wait on the held store as it stands. Both come ahead of a
-pending layout step, of the client's directory, of each reference and of the sink's repair. The first checks of the stores,
-the spool and the sink come ahead of both, each with its own line. At an open wait the start ends at status 1 with no row
-changed: `task <id> holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait
-has ended`. Every task of a root with a triage source is a task of triage, so the read asks for no source. A failed read of the
-waits ends the start too. The read holds every wait in memory at once, one for each replay job that the root ever had.
+the rule reads each stored wait and ends at an open one: `task <id> holds an open wait, which TOD_TRIAGE=rule does not carry:
+the root goes on with the agent until that wait has ended`. A failed read of them ends it too. On a root with a triage source
+each task is one of triage, so the read asks for no source. It holds every wait that the root ever had in memory at once.
+
+**What a refused start by the rule leaves.** Behind the first checks of the stores, the spool and the sink it looks at the
+stored cap, the waits, the registration, the projects and the listener with its key, in this order. All come ahead of a
+pending layout step, the sink's repair and the connection rows, and the first four ahead of the client's directory. On a
+fresh root the listener comes ahead of `data`. So a refusal there changes no row and no file that holds a byte, an index
+apart. An empty log can come or go, and each start writes the health document. A start that fails behind these looks, as at
+the write of `healthy`, keeps what it wrote: a project that it gained stays, and the way back names it.
 
 ## An earlier build
 
@@ -92,3 +96,5 @@ unconfigured start does, by the line on the stored cap. With the agent's names a
   every root. That holds for the agent; a report of the rule has the two members there too.
 - `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`: `TOD_PROJECTS` with none of the nine names is
   refused. With `TOD_TRIAGE` it stands beside `TOD_SPEND_CAP` alone.
+- `623-a-refused-start-or-word-keeps-each-store-s-main-file-and-log.md`: the order of a start, with a pending layout step
+  ahead of the registration and the listener behind the writes, holds for the agent and with no name set.
