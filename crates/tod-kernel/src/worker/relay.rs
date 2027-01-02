@@ -176,7 +176,11 @@ impl Rule {
             Option<Cost>,
         ) -> (Result<ModelOutcome, KernelError>, Cost),
     ) -> Result<ModelOutcome, Refused> {
-        if !self.reload(kernel, task).map_err(Refused::ByRelay)? {
+        // A request that the reload answers leaves no moment of its wait to the next one.
+        let waits_since = self.kept.waits_since.take();
+        let open = self.reload(kernel, task).map_err(Refused::ByRelay)?;
+        self.kept.waits_since = waits_since;
+        if !open {
             let limit = Some(Cost::from_billionths(u64::MAX));
             return verb(charged_call(&mut self.kept, limit).0);
         }
@@ -555,6 +559,7 @@ const fn map(
         | KernelError::IllegalTransition
         | KernelError::NotCorrelated
         | KernelError::WaitUnsettled
+        | KernelError::WaitOpen
         | KernelError::FormLevel
         | KernelError::PayloadMissing
         | KernelError::TooLarge

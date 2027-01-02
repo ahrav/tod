@@ -29,11 +29,11 @@ type Classed = (ModelOutcome, Option<ModelFault>);
 /// A provider call's policy, and the look that the call asks for room.
 type Asked<'a> = (&'a ProviderPolicy, Option<&'a Look>);
 
-/// `KeptRun` carries state between provider calls for one run in host memory. `wait_end` is the end that the `Look`
-/// gave to the call that waits now, and `None` while no call waits.
+/// `KeptRun` carries state between provider calls for one run in host memory. `waits_since` is the moment of the first
+/// `Look` with no room for the request that waits now, and `None` while no request waits.
 pub(crate) struct KeptRun {
     run: RunId,
-    wait_end: Option<u64>,
+    pub(crate) waits_since: Option<u64>,
     retains: bool,
     next_request: u64,
     body: Vec<u8>,
@@ -45,7 +45,7 @@ impl KeptRun {
     pub(crate) const fn of(run: RunId) -> Self {
         Self {
             run,
-            wait_end: None,
+            waits_since: None,
             retains: true,
             next_request: 0,
             body: Vec::new(),
@@ -95,8 +95,10 @@ impl Kernel {
     /// `provider_call` commits a `TraceLabel::Request` entry. `model_call` returns `KernelError::Contended` when its
     /// selected position for the same `task` and `run` holds that `TraceLabel::Request` entry.
     ///
-    /// `provider_call` returns `KernelError::Unavailable` ahead of the quote where the scope or the compartment of the
-    /// task differs from that of the run's checkpoint.
+    /// Behind its reads of the task and of the run's checkpoint, `provider_call` returns `KernelError::Unavailable` ahead
+    /// of the quote where the scopes or the compartments of the two differ, also where no call waited. No verb moves a
+    /// stored task. A write that moves the compartment alone behind the reservation's plan leaves a hold, which the call's
+    /// own settle or the next start clears, and a payload with no entry. Nothing is sent.
     ///
     /// The call takes the first position with no `TraceLabel::Request` entry of `run` and no hold whose `call` names
     /// `run` and that position. Where `reserve_placed` reads such a hold behind that walk, `provider_call` returns
@@ -148,7 +150,7 @@ impl Kernel {
         charged: &mut Cost,
         kept: &mut KeptRun,
     ) -> Result<Classed, KernelError> {
-        let (run, mut wait_end) = (kept.run, kept.wait_end.take());
+        let (run, mut waits_since) = (kept.run, kept.waits_since.take());
         let (task, mut admission, store, checkpoint) = self.begun(lease, run)?;
         if (checkpoint.scope, checkpoint.compartment) != (task.scope, task.compartment) {
             return Err(KernelError::Unavailable);
@@ -160,8 +162,8 @@ impl Kernel {
         if limit.is_none_or(|limit| hold > limit) {
             return Ok((ModelOutcome::OverLimit, None));
         }
-        if room.is_some_and(|full| full(body.len() as u64, Some(&mut wait_end))) {
-            kept.wait_end = wait_end;
+        if room.is_some_and(|full| full(body.len() as u64, Some(&mut waits_since))) {
+            kept.waits_since = waits_since;
             return Ok((ModelOutcome::OverLimit, Some(ModelFault::Overloaded)));
         }
         let correlation = self.mint(CorrelationId::mint)?;

@@ -7,7 +7,7 @@ use tod::serve::run::{LIMITS, Stepped, Stepper, Woke};
 use tod::serve::wire::{Wired, service_ports};
 use tod::session::Settings;
 use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::model_access::ModelRecovery;
+use tod_core::ports::model_access::{ModelFault, ModelRecovery};
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, RunEvent, ScriptedPeer};
 use tod_core::records::{
@@ -46,8 +46,9 @@ const PARK: usize = 1;
 /// The calls of each run.
 type Runs = &'static [&'static [usize]];
 
-/// Makes one call of each length, reports its events and finishes. It exits at a refusal and at a foreign answer.
-struct Session(std::slice::Iter<'static, usize>, Vec<EventId>);
+/// Makes one call of each length, reports its events and finishes. It exits at a refusal and at a foreign answer. The flag
+/// says that the last request was a call.
+struct Session(std::slice::Iter<'static, usize>, Vec<EventId>, bool);
 
 impl ScriptedPeer for Session {
     fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
@@ -59,6 +60,8 @@ impl ScriptedPeer for Session {
             DestinationId::new("private").expect("a name"),
             format!("{:?}", self.1).into_bytes(),
         );
+        let called = std::mem::take(&mut self.2);
+        let own = matches!(reply, Some(RunReply::Model(answer)) if answer == ANSWER.as_bytes());
         let end = Timestamp::from_millis(START + 5_000);
         let id = CorrelationId::mint(end, 7).expect("an id");
         let wait = WaitRequest::new(id, Trigger::CompletionEvent, end, CancelRule::WithTask);
@@ -68,12 +71,15 @@ impl ScriptedPeer for Session {
             None => RunRequest::WakeContext,
             Some(RunReply::Effect(..)) => step(vec![], StepEnd::Finish),
             Some(RunReply::Refused(_)) => return PeerMove::Exit,
-            Some(RunReply::Model(answer)) if answer != ANSWER.as_bytes() => return PeerMove::Exit,
+            Some(_) if called != own => return PeerMove::Exit,
             Some(_) => match self.0.next() {
                 None => RunRequest::RequestEffect(report),
                 Some(&OPEN) => RunRequest::RegisterWait(wait),
                 Some(&PARK) => step(vec![wait], StepEnd::Park),
-                Some(len) => RunRequest::ProviderCall(format!("{BODY:<len$}").into_bytes()),
+                Some(len) => {
+                    self.2 = true;
+                    RunRequest::ProviderCall(format!("{BODY:<len$}").into_bytes())
+                }
             },
         })
     }
@@ -130,7 +136,7 @@ impl World {
         let runs = Mutex::new(runs.iter());
         runner.on_submit(Box::new(move |_| {
             let lens = runs.lock().expect("the runs").next().expect("a run");
-            Box::new(Session(lens.iter(), Vec::new()))
+            Box::new(Session(lens.iter(), Vec::new(), false))
         }));
         let listed = [ALPHA, BETA].map(|one| SourceId::new(one).expect("a source"));
         let waits = Arc::new(AtomicBool::new(false));
@@ -380,12 +386,22 @@ fn a_call_at_the_end_of_its_wait_gets_the_landed_refusal_and_its_grant_counts() 
         world.account.advance(1);
         assert_eq!(forwarded(&world.made, id), Ok(()), "the other caller");
     }
-    let (_, spent, calls, _) = world.marks();
+    let (entries, spent, calls, _) = world.marks();
     world.until(&GONE);
     assert!(world.refused(3, RunRefusal::Recover(ModelRecovery::BackOff)));
     let marks = world.marks();
     assert_eq!((marks.2, &marks.1[0].1), (calls, &spent[0].1), "no charge");
+    assert_eq!(marks.0, entries + 2, "a request and a fault");
+    assert!(marks.1[0].0 > spent[0].0, "a hold came and went");
     assert_eq!(world.tasks()[0].grants_since_step, 1);
+    // At the clock's greatest moment no window passes, and a wait that begins there goes on. The two calls that fill the
+    // region end at their own time limit.
+    world.account.advance(u64::MAX);
+    let filled = [4, 5].map(|id| forwarded(&world.made, id));
+    assert_eq!(filled, [Err(ModelFault::Unknown); 2]);
+    let mut since = None;
+    assert!((world.made.room)(LEN as u64, Some(&mut since)));
+    assert_eq!(since, Some(u64::MAX), "the moment of the look");
     world.finish(0);
 }
 

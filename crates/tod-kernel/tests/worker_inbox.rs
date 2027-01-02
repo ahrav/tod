@@ -79,6 +79,38 @@ fn duplicate_sources_keep_first_visit_order_and_one_page_each() {
     );
 }
 
+fn looking(rig: &Rig, page: usize, full: impl Fn() -> bool + Send + Sync + 'static) -> Worker {
+    let look = Arc::new(move |_: u64, _: Option<&mut Option<u64>>| full());
+    let model = ModelVersion::new("model-1").unwrap();
+    let policy = ProviderPolicy::new(model, InstructionVersion::new("rules-1").unwrap(), 64);
+    let limits = RunLimits::new(200, 600_000, PageLimit::new(page).unwrap());
+    let (ports, sources) = (rig.ports.worker().ports(), vec![rig.source.clone()]);
+    let worker = Worker::new(ports, Arc::new(InMemoryRunner::default()), sources, limits);
+    let worker = worker.unwrap();
+    worker.with_room(policy, Cost::from_billionths(0), Some(look))
+}
+
+/// The second chunk of each pass holds the delivery that comes behind the first look. Room comes between the two or goes.
+#[test]
+fn each_round_of_a_pass_looks_for_room_ahead_of_its_claim() {
+    for (looks, did) in [
+        ([true, false], PassKind::Claimed),
+        ([true, true], PassKind::Idle),
+        ([false, true], PassKind::Idle),
+    ] {
+        let rig = Rig::new();
+        rig.leased_task("held");
+        rig.ports.intake().push(&rig.source, arrival("held"));
+        let (host, source) = (rig.ports.worker(), rig.source.clone());
+        let left = Mutex::new(looks.into_iter());
+        let mut worker = looking(&rig, 2, move || {
+            host.intake().push(&source, arrival("second"));
+            locked(&left).next().expect("two looks")
+        });
+        assert_eq!(worker.pass().did, did, "{looks:?}");
+    }
+}
+
 /// The rests of the first four tasks end while the window is full, so a walk from the first page would claim one.
 #[test]
 fn a_claim_walk_goes_on_at_its_key_behind_a_full_window() {
@@ -96,12 +128,8 @@ fn a_claim_walk_goes_on_at_its_key_behind_a_full_window() {
         }
         task.id
     });
-    let (read, ports) = (full.clone(), rig.ports.worker().ports());
-    let look = Arc::new(move |_: u64, _: Option<&mut Option<u64>>| read.load(Ordering::SeqCst));
-    let model = ModelVersion::new("model-1").unwrap();
-    let policy = ProviderPolicy::new(model, InstructionVersion::new("rules-1").unwrap(), 64);
-    let worker = worker(ports, vec![rig.source.clone()]);
-    let mut worker = worker.with_room(policy, Cost::from_billionths(0), Some(look));
+    let read = full.clone();
+    let mut worker = looking(&rig, 1, move || read.load(Ordering::SeqCst));
     let rested = START + rest_ms(RESTART_BOUND);
     for (at, is_full, did, midway) in [
         (START, false, PassKind::Idle, true),

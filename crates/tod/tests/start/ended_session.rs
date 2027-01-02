@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use tod::link::DOCUMENT_MAX;
@@ -84,12 +85,33 @@ fn waiting(name: &str, acts: &[Act]) -> (World, Sessions, Report) {
     (world, sessions, report)
 }
 
+/// Kills `pid` by a handle on it. Ahead of the signal the three processes of `report` stand behind the handle, each by its
+/// start time and its parent, so the handle is on the process that the report names.
+fn killed(report: &Report, pid: u32) -> bool {
+    // SAFETY: `pidfd_open` takes a process id and no flag.
+    let handle = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    let handle = i32::try_from(handle).expect("a descriptor");
+    assert!(handle >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: The call above returned this descriptor, and nothing else owns it.
+    let handle = unsafe { OwnedFd::from_raw_fd(handle) };
+    let ((parent, parent_started), (above, above_started)) = (report.parent, report.grandparent);
+    assert_eq!(agent::process(report.pid), (parent, report.started));
+    assert_eq!(agent::process(parent), (above, parent_started));
+    assert_eq!(agent::process(above).1, above_started);
+    let (send, none) = (
+        libc::SYS_pidfd_send_signal,
+        std::ptr::null::<libc::siginfo_t>(),
+    );
+    // SAFETY: `handle` is open, and a null `siginfo_t` asks for the one that `kill` would give.
+    unsafe { libc::syscall(send, handle.as_raw_fd(), libc::SIGKILL, none, 0) == 0 }
+}
+
 /// A process of the session is killed while the call waits. The window's end then gives its room to the neighbor. The
 /// program's last words stand in the file of the task where its own end is told.
 fn ends(process: fn(&Report) -> u32, word: &str) {
     let (mut world, sessions, report) = waiting("start-ended", &[]);
     let marks = world.marks();
-    assert!(support::signal(process(&report), 9), "a signal");
+    assert!(killed(&report, process(&report)), "a signal");
     let gone = world.reads(|did| *did == GONE);
     let stands = world.marks() == marks;
     let found = (gone, stands, world.window(), world.marks().2);
@@ -129,6 +151,10 @@ fn a_whole_turn_that_ends_while_its_call_waits_brings_one_report_behind_the_call
     let mut document = r#"{"act":"new","cause":"a guess"}"#.to_owned();
     document.extend(std::iter::repeat_n(' ', DOCUMENT_MAX - document.len()));
     let (result, end) = (Act::Result(document), Act::End("end_turn".to_owned()));
+    let (pipe, _) = std::io::pipe().expect("a pipe as the link's output is one");
+    // SAFETY: `F_GETPIPE_SZ` takes no argument, and `pipe` is open.
+    let holds = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    assert!(holds < DOCUMENT_MAX as i32 + 6, "the pipe holds the frame");
     let (mut world, sessions, report) = waiting("start-whole", &[Act::Wait, result, end]);
     let marks = world.marks();
     let gate = Path::new(&report.dir).join("gate");
@@ -140,6 +166,7 @@ fn a_whole_turn_that_ends_while_its_call_waits_brings_one_report_behind_the_call
     assert_eq!(found, (true, true, CALLED), "the call waits on and is made");
     assert_eq!(world.marks().2, 2);
     assert!(world.reads(|did| *did == FINISHED));
-    world.finish(1);
+    let saved = support::hex(br#""suspected_cause":"a guess""#);
+    assert!(world.finish(1).contains(&saved), "the saved document");
     sessions.finish();
 }

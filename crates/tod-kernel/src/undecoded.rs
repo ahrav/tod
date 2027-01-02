@@ -102,7 +102,8 @@ impl Kernel {
     /// Plans one group of the act that sets `task` aside: the cancel of its open waits, and behind the last of them the
     /// move of its bound pending events to `Handled`. Each group checks that the row stands undecoded at `version`, and
     /// the last plan reads it again. A pending event of `task` is `FormLevel`, ahead of any commit, where the store takes no
-    /// put of an event.
+    /// put of an event. An open wait of `task` that `WaitTask` lists and `OpenWaitTask` leaves out is `WaitOpen`, ahead of the
+    /// first event.
     pub(crate) fn aside(&self, task: TaskId, version: u64) -> Result<Plan<End>, KernelError> {
         let (store, entry) = (&self.ports.record_store, IndexEntry::PendingEventTask(task));
         if !store.takes(RecordKind::Event) {
@@ -115,6 +116,26 @@ impl Kernel {
         if let Plan::Commit(waits, _) = self.cancel_open_waits(read(), task)? {
             return Ok(Plan::Commit(waits, End::InPart));
         }
+        let stands = || {
+            let undecoded = |row| matches!(row, Some(TaskRow::Undecoded { version: now, .. }) if now == version);
+            self.task_row(task).map(undecoded)
+        };
+        let look = self.visit_rows(&IndexEntry::WaitTask(task), |row| {
+            let (wait, _) = unpack::<Wait>(row)?;
+            let open = wait.state == WaitState::Open;
+            if open {
+                Err(KernelError::WaitOpen)
+            } else {
+                Ok(())
+            }
+        });
+        if look == Err(KernelError::WaitOpen) {
+            let listed = || store.open_waits_of_task(task, None, ONE);
+            if !stands()? || !listed().map_err(unavailable)?.is_empty() {
+                return Ok(Plan::Retry);
+            }
+        }
+        look?;
         let (mut group, mut after, mut last, mut left) = (read(), None, false, false);
         while !last && group.puts().is_empty() {
             let page = store.records_with(&entry, after.as_ref(), GROUP);
@@ -138,8 +159,7 @@ impl Kernel {
         if !group.puts().is_empty() {
             return Ok(Plan::Commit(group, End::InPart));
         }
-        let row = self.task_row(task)?;
-        if !matches!(row, Some(TaskRow::Undecoded { version: now, .. }) if now == version) {
+        if !stands()? {
             return Ok(Plan::Retry);
         }
         let whole = (!left).then_some(Plan::Done(End::SetAside));

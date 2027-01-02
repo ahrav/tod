@@ -1,11 +1,27 @@
 use std::iter;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use tod::link::ProgramEnd::Exit;
 use tod::peer::Cause::{Call, Frame, Host, Link, Program, Turn};
-use tod::peer::{Course, Event, Move, host::over, run_course};
+use tod::peer::{Course, Event, Move, host, host::over, run_course};
 
 use super::*;
+use crate::support::{self, Case};
+
+/// Under this flag the system refuses the peer's wait on two descriptors, by a limit of one.
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Sets the process's limit of descriptors. Those that stand stay open.
+fn limited(most: u64) {
+    let (rlim_cur, rlim_max) = (most, most);
+    let most = libc::rlimit { rlim_cur, rlim_max };
+    // SAFETY: `setrlimit` reads `most` alone.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const most) },
+        0
+    );
+}
 
 /// A link that wrote its frames ahead of the peer's first read. With `true` its output stays open behind them.
 struct Written(Vec<u8>, bool, PipeWriter);
@@ -22,6 +38,9 @@ impl Hosting for Written {
     }
 
     fn watched(output: &PipeReader) -> Option<BorrowedFd<'_>> {
+        if REFUSED.load(SeqCst) {
+            limited(1);
+        }
         Some(output.as_fd())
     }
 
@@ -68,7 +87,7 @@ fn crossed(
     replied(&mut host, &[&[context()], ahead].concat());
     let silent = late.is_some() && frames.is_empty();
     let link = Written([&call(b"x"), frames].concat(), silent, written);
-    let wired = over(OwnedFd::from(input).into(), output);
+    let wired = over(fs::File::from(OwnedFd::from(input)), output);
     let run = thread::spawn(move || run_course(wired, Some(link), &mut Asking).0);
     let mut next = || wire::read_request(&mut asked).expect("a request or the end");
     let call = RunRequest::ProviderCall(b"x".to_vec());
@@ -106,6 +125,38 @@ fn the_host_s_answer_goes_ahead_of_the_link_s_end_and_a_silent_link_is_waited_ou
         let expected = (unfinished(cause), further, answer.to_vec());
         assert_eq!(crossed(ahead, late, frames), expected, "{ahead:?} {late:?}");
     }
+}
+
+/// The answer stands on the wire as the system refuses the wait. A peer with no session has no descriptor to spare.
+#[test]
+fn a_refused_wait_ends_the_run_as_a_host_fault_and_a_plain_peer_needs_no_descriptor() {
+    let name = "peer_loop::crossed_end::a_refused_wait_ends_the_run_as_a_host_fault_and_a_plain_peer_needs_no_descriptor";
+    if let Some((role, _)) = support::role() {
+        if role == "refused" {
+            REFUSED.store(true, SeqCst);
+            let ended = crossed(&[model(b"a")], None, &end(TurnEnd::MaxTokens));
+            eprintln!("{}", ended == (unfinished(Host), 0, vec![]));
+        } else {
+            limited(3);
+            let (image, words) = Default::default();
+            eprintln!(
+                "{:?}",
+                host::run(LinkProcess { image, words }, None, None, false)
+            );
+        }
+        std::process::exit(0);
+    }
+    let case = Case::new("peer-limits");
+    let context = wire::reply_frame(&context()).expect("the reply encodes");
+    fs::write(case.root().join("context"), context).expect("the peer's input");
+    for (role, said) in [("refused", "true\n"), ("plain", "OutsideTest\n")] {
+        let mut peer = support::rerun(name, role, case.root(), &[]);
+        peer.stdin(fs::File::open(case.root().join("context")).expect("the input"));
+        let ran = guarded("the peer", move || peer.stdout(Stdio::null()).output());
+        let errors = String::from_utf8(ran.expect("the peer's exit").stderr);
+        assert_eq!(errors.as_deref(), Ok(said), "{role}");
+    }
+    case.finish();
 }
 
 #[test]
