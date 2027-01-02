@@ -99,6 +99,8 @@ impl Scripted {
         };
         guarded("the scripted client", move || {
             let (input, mut output, client) = unit.start()?;
+            let watched = SessionUnit::watched(&output);
+            assert!(watched.is_some(), "the peer sees the client end");
             drop(input);
             output.read_to_end(&mut Vec::new())?;
             SessionUnit::end(client).map(drop)

@@ -62,6 +62,7 @@ pub enum Act {
     Post { body: String, answer: String },
     PostBytes { body: String, answer: Vec<u8> },
     Ask(usize),
+    Send(String),
     Withhold,
     Cut,
     Result(String),
@@ -180,6 +181,7 @@ pub fn play() {
             Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer.as_bytes()),
             Act::PostBytes { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
             Act::Ask(length) => held.push(asked_of(&"b".repeat(length))),
+            Act::Send(body) => held.push(asked_of(&body)),
             Act::Withhold => {
                 let mut stream = connected();
                 let head = "POST /messages HTTP/1.1\r\ncontent-length: 8\r\n\r\n";

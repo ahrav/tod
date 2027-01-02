@@ -69,7 +69,8 @@ time of a grant, holds where there is room. Those of the first three files and o
 
 **Limits.**
 - A session that waits keeps the one worker. The neighbor is served behind it, in the order of the index, and behind a
-  parked task under a live lease (entry 272). The call of a session that ends while it waits is still made and paid.
+  parked task under a live lease (entry 272). Where the session ends meanwhile, its run ends and the call is not made
+  (entry 783).
 - A task that would end with no model call, such as a repeat that cites its report, waits for room too.
 - A share of turns for each project is another piece of work. On a second project one worker filled the window with
   calls of 1 s and of 1.5 s, and not of 2 s (findings 399 and 407). Two ways out by hand were found (416 and 417).

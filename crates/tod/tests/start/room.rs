@@ -1,9 +1,11 @@
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use tod::serve::agent::{self, WINDOW_MS};
 use tod::serve::run::{LIMITS, Stepped, Stepper, Woke};
 use tod::serve::wire::{Wired, service_ports};
+use tod::session::Settings;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::model_access::ModelRecovery;
 use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
@@ -14,13 +16,16 @@ use tod_core::records::{
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, RESTART_BOUND, Step, StepEnd, WaitRequest};
-use tod_kernel::{EndCause, PassKind, RequestKind, Turn};
+use tod_kernel::{EndCause, Look, PassKind, RequestKind, Turn};
 
 use crate::calls::forwarded;
 use crate::configured::{self, ANSWER, BODY, Client, Door, PRICE_IN, PRICE_OUT};
 use crate::crossing::BUNDLE;
 use crate::deliveries::{gained, sent};
 use crate::support::{self, Case, Log, START, StoreClock};
+
+#[path = "ended_session.rs"]
+mod ended_session;
 
 const ALPHA: &str = "p-e34aecf15fe84f1e11c304b7";
 const BETA: &str = "p-91f7cf5e76b86afaf1a0b29a";
@@ -37,6 +42,9 @@ const CALLED: PassKind = PassKind::Relayed(Turn {
 /// In a run's list, `OPEN` registers a wait that ends at 5,000 ms, and `PARK` parks the task on that wait.
 const OPEN: usize = 0;
 const PARK: usize = 1;
+
+/// The calls of each run.
+type Runs = &'static [&'static [usize]];
 
 /// Makes one call of each length, reports its events and finishes. It exits at a refusal and at a foreign answer.
 struct Session(std::slice::Iter<'static, usize>, Vec<EventId>);
@@ -77,6 +85,8 @@ struct World {
     account: Arc<InMemoryClock>,
     client: Client,
     made: agent::Made,
+    /// Set once a call was looked at with no room.
+    waits: Arc<AtomicBool>,
     runner: Arc<InMemoryRunner>,
     stepper: Stepper,
     wired: Wired,
@@ -85,7 +95,12 @@ struct World {
 
 impl World {
     /// A region admits `budget` units a window, at a framing 9 above the service's. Run `n` makes the calls `runs[n]`.
-    fn new(name: &str, budget: u64, runs: &'static [&'static [usize]]) -> Self {
+    fn new(name: &str, budget: u64, runs: Runs) -> Self {
+        Self::hosting(name, budget, runs, None)
+    }
+
+    /// With `settings` each run is the built peer over the built link.
+    fn hosting(name: &str, budget: u64, runs: Runs, settings: Option<Settings>) -> Self {
         configured::close_inherited();
         let (case, clock) = (Case::new(name), StoreClock::at(START));
         let client = Client::new(&support::keys());
@@ -95,11 +110,17 @@ impl World {
         let mut agent = agent.expect("an agent");
         agent.values.framing += 9;
         let account = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
-        let (program, own) = (client.program(), account.clone());
-        let made = agent.made(|_| unreachable!(), program, case.root(), own);
-        let made = made.expect("the site makes its values");
         let wired = configured::wired_at(&case, &clock, names, configured::child("fixed"));
         let wired = wired.expect("the configured root wires");
+        let (program, own, hosted) = (client.program(), account.clone(), settings.is_some());
+        let stores = (wired.opened.records.clone(), wired.opened.blobs.clone());
+        let launch = move |id| {
+            let settings = settings.as_ref().expect("a hosted session");
+            let stores = (&*stores.0 as _, &*stores.1 as _);
+            Ok(ended_session::launch(settings, stores, id))
+        };
+        let made = agent.made(launch, program, case.root(), own);
+        let made = made.expect("the site makes its values");
         gained(&*wired.opened.records, ALPHA, 1);
         gained(&*wired.opened.records, BETA, 2);
         let (own, entropy) = (wired.clock.clone(), wired.entropy.clone());
@@ -112,14 +133,24 @@ impl World {
             Box::new(Session(lens.iter(), Vec::new()))
         }));
         let listed = [ALPHA, BETA].map(|one| SourceId::new(one).expect("a source"));
-        let policy = Some((made.policy.clone(), Some(made.room.clone())));
-        let stepper = Stepper::for_projects(ports, runner.clone(), policy, listed.into());
+        let waits = Arc::new(AtomicBool::new(false));
+        let (seen, room) = (waits.clone(), made.room.clone());
+        let look: Look = Arc::new(move |len, end| {
+            let (call, full) = (end.is_some(), room(len, end));
+            seen.fetch_or(call && full, Ordering::SeqCst);
+            full
+        });
+        let policy = Some((made.policy.clone(), Some(look)));
+        let own = made.runner.clone();
+        let runs_by = if hosted { own } else { runner.clone() };
+        let stepper = Stepper::for_projects(ports, runs_by, policy, listed.into());
         Self {
             stepper: stepper.expect("a stepper"),
             clock,
             account,
             client,
             made,
+            waits,
             runner,
             wired,
             case,
@@ -194,7 +225,7 @@ impl World {
         let lines = std::fs::read_to_string(sink).expect("the sink");
         let found = (lines.lines().count(), lines.matches('\n').count());
         assert_eq!(found, (reports, reports), "whole lines: {lines}");
-        drop((self.stepper, self.wired));
+        drop((self.stepper, self.made, self.wired));
         self.client.finish();
         self.case.finish();
         lines

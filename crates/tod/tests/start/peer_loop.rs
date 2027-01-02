@@ -22,6 +22,8 @@ use crate::agent::{self, Act};
 use crate::peer::identity::Identity;
 use crate::peer::{guarded, task};
 
+#[path = "crossed_end.rs"]
+mod crossed_end;
 #[path = "no_result.rs"]
 mod no_result;
 
