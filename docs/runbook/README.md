@@ -97,13 +97,14 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
     pause" and "The sign" of point 2 of `a-deploy-of-a-new-build.md` first. With no front say no pause (not played).
   - *Another person's program:* stop, since its owner ends it, by this rule too. The read changed nothing on the root.
     Write its process id and the line of that `ps` into the deployment's record, ask whose it is, and hand this rule over with it.
-  - *Behind the signal,* the KILL or the plain `kill <pid>`, say two reads in this order: the read again, and `ps -o s=,nlwp= -p <pid>`,
-    the state of the process and the count of its threads. Good end: the read has no fault and names the process no more, and that `ps`
-    prints `Z` and a count of 1, an ended process whose parent has not read its end, or nothing, at status 1, where `kill -0 <pid>`, which
-    sends no signal, then prints `No such process`: a `ps` that cannot read a live process prints nothing too. At `Z` and a count above 1
-    its first thread has ended, another one may still write, and the read can pass it by (played ahead of a KILL, with root's rights and
-    without them). At any other print than the good end say all of it again in this order, with no new signal, for a `tod serve` once 47 s
-    have passed since its signal. Stop where the good end is not met then either.
+  - *Behind the signal,* the KILL or the plain `kill <pid>`, say two reads in this order: the read again, and
+    `grep -E '^(State|Threads):' /proc/<pid>/status`, the process's state and the count of its threads. Good end: the read has no fault and
+    names the process no more, and that `grep` prints both `State:` with `Z` and `Threads:` with 1, an ended process whose parent has not
+    read its end, or neither and `No such file or directory`, where `kill -0 <pid>`, which sends no signal, then prints
+    `No such process`: a `/proc` that hides a live process has no such file too. At `Z` and a count above 1 its first thread has ended,
+    another one may still write, and the read can pass it by (played ahead of a KILL, with and without root's rights). At any other print,
+    one of the two lines alone among them, say all of it again in this order, with no new signal, for a `tod serve` once 47 s have passed
+    since its signal. Stop where the good end is not met then either.
 
   Two programs stand outside this rule, since neither has a store's file open. The flush session of step 3 of
   `a-start-refused-by-the-word-rows.md` ends by its `quit`. A pass of `the-carry-word.md` that you started ends by `kill <pid>`. A mark
