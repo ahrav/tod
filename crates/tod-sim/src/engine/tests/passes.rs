@@ -1686,6 +1686,36 @@ fn the_engine_hands_its_judge_of_charges_each_commit_and_each_clean_start() {
     }
 }
 
+/// The judge keeps a sent call's bill and the loss of its answer where the slot hires its next worker.
+#[test]
+fn a_lost_answer_s_hold_is_judged_by_its_send_behind_a_new_hire() {
+    use tod_core::records::{CompartmentId, ContentHash, Cost, Hold, PayloadRef, RunId};
+    use tod_core::records::{ScopeId, Spend, TraceEntry, TraceId, TraceKind};
+    let report = judged(|stage| {
+        let (rig, whole) = (&stage.run, Cost::from_billionths(9));
+        let (at, task) = (rig.world.store_time(), stage.claim().1.task);
+        let (scope, run) = (ScopeId::mint(at, 1).unwrap(), RunId::mint(at, 1).unwrap());
+        let (home, id) = (CompartmentId::of(scope), TraceId::mint(at, 1).unwrap());
+        let blob = PayloadRef::Stored(ContentHash::of(b""));
+        let put = |put| rig.charged(|judge| judge.applied(&[put], |_| Some(whole), at));
+        let entry = |kind, cost| {
+            let (kind, cost) = (TraceKind::new(kind).unwrap(), Cost::from_billionths(cost));
+            TraceEntry::new(id, task, run, kind, blob.clone(), cost, scope, home, at)
+        };
+        let mut row = Spend::new(scope, home, at);
+        row.holds.push(Hold::new(correlation(), whole, at));
+        row.holds[0].call = Some((run, 0));
+        put(Record::Spend(row.clone()));
+        put(Record::TraceEntry(entry("request", 0)));
+        rig.sent(correlation(), Cost::from_billionths(5), true);
+        put(Record::TraceEntry(entry("fault", 9)));
+        stage.scans(4);
+        (row.settled, row.holds) = (whole, Vec::new());
+        put(Record::Spend(row));
+    });
+    ends(&report, &"a new hire", None, &[("hold.settle_lost", 1)]);
+}
+
 #[test]
 fn the_room_that_a_role_asks_for_joins_its_phase_s_credit_up_to_what_the_plan_can_make() {
     let plan = TaskPlan::new(&I6_CRASH_SHAPE, I6_WORKER, 0);
