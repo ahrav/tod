@@ -49,6 +49,9 @@ impl Kernel {
     /// read, so a lowered cap or a stale lease refuses the commit. The first over-cap denial for a scope
     /// version records the budget alert's note.
     ///
+    /// The caller gives each reservation a `correlation` of its own. Once a hold is settled, `reserve_spend` admits its
+    /// id again, and a later `settle_spend` under that id settles the later hold.
+    ///
     /// # Errors
     ///
     /// `reserve_spend` returns `TaskCancelled` ahead of the lease's errors, and `IllegalTransition` for a task
@@ -72,6 +75,9 @@ impl Kernel {
     /// `reserve_spend`, with each plan's first read of the task also checked against `quoted`, the scope and
     /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. It
     /// returns the scope whose spend row took the hold.
+    ///
+    /// `reserve_placed` returns `Contended` where `call` is `Some` and a hold in the spend row that a plan reads has the
+    /// same `call`, both its run and its position.
     pub(crate) fn reserve_placed(
         &self,
         lease: &Lease,
@@ -114,6 +120,9 @@ impl Kernel {
                 Some((row, version)) => (row, Expect::Version(version)),
                 None => (Spend::new(scope_id, scope.compartment, now), Expect::Absent),
             };
+            if call.is_some() && row.holds.iter().any(|held| held.call == call) {
+                return refuse(KernelError::Contended);
+            }
             let fenced = Transaction::new()
                 .fence(lease.task, lease.token)
                 .check(scope_key.clone(), Expect::Version(vs));
@@ -181,6 +190,7 @@ impl Kernel {
         Ok(task.scope)
     }
 
+    /// `settle_spend` finds the hold by `correlation` alone and compares neither its amount nor its `reserved_at`.
     /// If the spend row is missing, or `Spend::settle` finds no hold under `correlation`, `settle_spend` returns
     /// `Ok(())` and skips the commit.
     ///
@@ -311,7 +321,9 @@ impl Kernel {
         })
     }
 
-    /// `None` leaves the hold reserved. `Judged::Charged` holds the amount to settle.
+    /// `None` leaves the hold reserved. `Judged::Charged` holds the amount to settle. `dead_charge` reads a
+    /// `TraceLabel::Request` entry whose `created_at` is earlier than `hold.reserved_at` as another call's entry, and
+    /// returns `Judged::Charged` with a zero `Cost`.
     fn dead_charge(
         &self,
         scope: ScopeId,
@@ -341,7 +353,8 @@ impl Kernel {
             return Ok(None);
         }
         let entry = |label| self.run_entry(run_entry_id(run, label, position), &owner, run, label);
-        let Some(request) = entry(TraceLabel::Request)? else {
+        let request = entry(TraceLabel::Request)?;
+        let Some(request) = request.filter(|request| request.created_at >= hold.reserved_at) else {
             return Ok(Some(Judged::Charged(Cost::from_billionths(0))));
         };
         for label in ENDS {

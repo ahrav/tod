@@ -450,6 +450,48 @@ fn a_call_behind_a_request_whose_commit_lost_its_reply_passes_it_over() {
     relay.holds(&[0, 1, 2].map(body));
 }
 
+#[test]
+fn an_answered_call_reads_the_spend_row_three_times_and_a_failed_first_read_refuses_it() {
+    let mut relay = Relay::started((0..3).map(asks).collect());
+    let row = Key::Spend(relay.rig.scope);
+    let port_calls = |relay: &Relay| {
+        let store = &relay.store;
+        let commits = store.commit_attempts().len();
+        let (blobs, gets) = (locked(&relay.blobs.calls).len(), store.gets().len());
+        [store.reads(&row), gets, commits, store.clock_reads(), blobs]
+    };
+    for call in 0..2 {
+        let before = port_calls(&relay);
+        relay.answered(0);
+        let made = port_calls(&relay);
+        let made = [0, 1, 2, 3, 4].map(|at| made[at] - before[at]);
+        let rule = "the row's reads, all reads by key, the commits, the store's clock reads, the blob calls";
+        assert_eq!(made, [3, 15, 4, 4, 3], "call {call}: {rule}");
+    }
+    let (spent, sent, before) = (relay.spent(), relay.sent(), port_calls(&relay));
+    let store = relay.store.clone();
+    store.fail_get_of(row.clone(), PortErrorKind::Unavailable);
+    assert_eq!(relay.refused(), KernelError::Unavailable);
+    assert_eq!((relay.spent(), relay.sent()), (spent, sent));
+    let after = port_calls(&relay);
+    let made = [0, 2, 4].map(|at| after[at] - before[at]);
+    assert_eq!(made, [1, 0, 0], "the row, the commits, the blob calls");
+    relay.holds(&[0, 1].map(body));
+}
+
+/// A hold that names no call is of no run, so it leaves the run's first position free.
+#[test]
+fn a_hold_that_names_no_call_leaves_the_first_position_free() {
+    let mut relay = Relay::started(vec![asks(0)]);
+    let row = relay.rig.task(relay.task).0;
+    let lease = Lease::new(row.id, row.fencing_token, row.lease_expires_at.unwrap());
+    let (other, id) = (relay.rig.other_worker(), relay.rig.correlation());
+    let placed = other.reserve_spend(&lease, id, Cost::from_billionths(7));
+    assert_eq!(placed, Ok(()));
+    relay.answered(0);
+    relay.holds(&[body(0)]);
+}
+
 fn long_body() -> (Vec<u8>, Vec<ContentHash>) {
     let body: Vec<u8> = (0..=250).cycle().take(20_000).collect();
     let parts = body.chunks(8_192).map(ContentHash::of).collect();
