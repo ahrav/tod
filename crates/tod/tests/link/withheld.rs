@@ -1,5 +1,7 @@
 use super::*;
 
+const WITHHELD: &str = "422 Unprocessable Entity";
+
 const SOUND: &str =
     r#"{"type":"tool_use","id":"sound-id","name":"sound-name","input":{"a":"sound-canary"}}"#;
 
@@ -54,6 +56,11 @@ fn message(content: &str, stop: &str) -> String {
     format!(r#"{{"content":[{content}],"stop_reason":"{stop}","usage":{{"output_tokens":9}}}}"#)
 }
 
+fn error(reason: &str) -> String {
+    let message = format!("The answer is withheld: {reason}.");
+    format!(r#"{{"type":"error","error":{{"type":"api_error","message":"{message}"}}}}"#)
+}
+
 /// Each row is the reason's word, the stop reason and the members of the block behind a sound call.
 #[test]
 fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no_call() {
@@ -78,7 +85,9 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
             r#"incomplete tool_use "id":"","id":"bad-id","name":"bad-name","input":{}"#,
             r#"incomplete tool_use "id":"bad-id","id":"","name":"bad-name","input":{}"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name","name":"","input":{}"#,
+            r#"incomplete tool_use "id":"bad-id","name":"","name":"bad-name","input":{}"#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":{},"input":null"#,
+            r#"incomplete tool_use "id":"bad-id","name":"bad-name","input":null,"input":{}"#,
             r#"incomplete tool_use "\ud83d":1,"id":"bad-id","name":"bad-name""#,
             r#"incomplete tool_use "id":"bad-id","name":"bad-name"},{"type":"tool_use","id":"t","name":"n","input":{}"#,
             r#"incomplete tool_use "id":"t","name":"n","input":{}},{"typ\u0065":"tool_use","id":"bad-id","name":"bad-name""#,
@@ -112,35 +121,45 @@ fn an_answer_with_an_incomplete_a_repeated_or_a_cut_call_gives_its_reason_and_no
                 "incomplete" => "a tool call is incomplete",
                 _ => panic!("no reason: {reason}"),
             };
-            let error = format!("The answer is withheld: {reason}.");
-            let error = REFUSED.replace("The request is refused.", &error);
-            let error = error.replace("invalid_request_error", "api_error");
+            let error = error(reason);
             for part in ["sound-", "bad-", stop] {
                 assert!(answer.contains(part) && !error.contains(part), "{answer}");
             }
             for streamed in [true, false] {
                 let stream = answered(&mut listening, streamed, &answer);
-                assert_answer(&stream, "422 Unprocessable Entity", error.as_bytes());
+                assert_answer(&stream, WITHHELD, error.as_bytes());
             }
         }
-        let error = "The answer is withheld: a tool call is incomplete.";
-        let error = REFUSED.replace("The request is refused.", error);
-        let error = error.replace("invalid_request_error", "api_error");
-        for two_types in [r#""message","type":"error""#, r#""error","type":"message""#] {
-            let answer = format!(r#"{{"type":{two_types},"content":[{{"type":"tool_use"}}]}}"#);
+        for ahead in [
+            r#""type":"message","type":"error""#,
+            r#""type":"error","type":"message""#,
+            r#""\ud83d":1"#,
+        ] {
+            let answer = format!(r#"{{{ahead},"content":[{{"type":"tool_use"}}]}}"#);
             let stream = answered(&mut listening, false, &answer);
-            assert_answer(&stream, "422 Unprocessable Entity", error.as_bytes());
+            let error = error("a tool call is incomplete");
+            assert_answer(&stream, WITHHELD, error.as_bytes());
         }
     });
 }
 
-/// `pinned` writes the stream whose events hold these lines of data.
-fn pinned(data: &str) -> String {
-    let event = |data: &str| {
-        let name = data.split('"').nth(3).expect("the event's type");
-        format!("event: {name}\ndata: {data}\n\n")
-    };
-    data.lines().map(event).collect()
+#[test]
+fn the_scripted_client_takes_the_events_of_a_stream_in_their_order_alone() {
+    let whole = agent::pinned(CALLS);
+    let empty = r#"{"type":"tool_use","id":"t","name":"n","input":{}}"#;
+    let answer = message(&format!("{SOUND},{empty}"), "tool_use");
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect("the answer is JSON");
+    assert_eq!(agent::folded(&whole), answer);
+    let events: Vec<_> = whole.split_inclusive("\n\n").collect();
+    for at in 0..events.len() {
+        let (mut exchanged, mut doubled) = (events.clone(), events.clone());
+        exchanged.swap(at, (at + 1) % events.len());
+        doubled.insert(at, events[at]);
+        for stream in [exchanged.concat(), doubled.concat()] {
+            let folded = std::panic::catch_unwind(|| agent::folded(&stream));
+            assert!(folded.is_err(), "{stream}");
+        }
+    }
 }
 
 /// Each row is the answer's content, its stop reason and its stream's data, which is empty for an answer sent whole.
@@ -153,12 +172,16 @@ fn every_other_answer_goes_on_byte_for_byte() {
         let empty = r#"{ "type" : "tool_use", "id" : "t", "name" : "n", "input" : { } }"#;
         let text = r#"{"type":"text","text":"{\"type\":\"tool_use\",\"id\":\"\"}"}"#;
         let server = r#"{"type":"server_tool_use","id":"t","name":"n"}"#;
+        let types = r#""type":"error","type":"message","type":"error","a":[1]"#;
+        let mixed = CALL.replacen(r#""content":[]"#, &format!(r#""content":[],{types}"#), 1);
+        let typed = format!("{SOUND}],{}", types.trim_end_matches(']'));
         for (content, stop, data) in [
             (format!("{SOUND},{empty}"), "tool_use", CALLS),
             (format!("{SOUND},{text}"), "max_tokens", TEXT_LAST),
             (text.to_owned(), "model_context_window_exceeded", TEXT),
             (format!("{empty},{server}"), "max_tokens", SERVER),
             (SOUND.to_owned(), "end_turn", CALL),
+            (typed, "end_turn", &*mixed),
             (format!("7,{empty}"), "tool_use", ""),
             (format!("{SOUND},7"), "max_tokens", ""),
             (format!("{SOUND}],\"content\":[{SOUND}"), "tool_use", ""),
@@ -175,7 +198,7 @@ fn every_other_answer_goes_on_byte_for_byte() {
                 continue;
             }
             let read = io::read_to_string(stream).expect("the response");
-            let made = agent::framed("200 OK", "text/event-stream", &pinned(data));
+            let made = agent::framed("200 OK", "text/event-stream", &agent::pinned(data));
             assert_eq!(read, made);
         }
         let mut wholes = vec![r#"{1:2,"content":[{"type":"tool_use"}]}"#.to_owned()];
@@ -187,8 +210,12 @@ fn every_other_answer_goes_on_byte_for_byte() {
         ] {
             for ahead in ["", "7,"] {
                 let content = format!(r#"[{ahead}{{"type":"tool_use"}}]"#);
-                let error = r#""type":"error","error":{"type":"api_error"}"#;
-                wholes.push(format!(r#"{{{error},"content":{content}{usage}}}"#));
+                for error in [
+                    r#""type":"error","error":{"type":"api_error"}"#,
+                    r#""type":"error","typ\u0065":"err\u006fr""#,
+                ] {
+                    wholes.push(format!(r#"{{{error},"content":{content}{usage}}}"#));
+                }
             }
         }
         for whole in wholes {

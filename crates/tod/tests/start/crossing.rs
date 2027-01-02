@@ -9,7 +9,7 @@ use tod::link::stream::events;
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::ports::record_store::{Record, RecordKind, Versioned};
 use tod_core::records::{EventStatus, Key, PayloadRef, TaskState};
-use tod_core::trace::TraceLabel;
+use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_sim::bundle::Bundle;
 use tod_sim::report::FailureId;
 
@@ -26,6 +26,12 @@ const CALLS: u64 = 2;
 const TWO_CALLS: &str = r#"{"content":[{"type":"thinking","thinking":"so","signature":"x+/=="},{"type":"text","text":"both 😀"},{"type":"tool_use","id":"t-1","name":"read","input":{"path":"a \"b\"\\\n"}},{"type":"tool_use","id":"t-2","name":"read","input":{"path":"c"}}],"stop_reason":"tool_use","stop_sequence":"s","usage":{"input_tokens":11,"output_tokens":13}}"#;
 const CUT: &str = r#" {"type":"message","content":[{"type":"tool_use","id":"t-0","name":"list","input":{"path":"a"}},{"type":"tool_use","id":"t-1","name":"read","input":{}}],"stop_reason":"max_tokens","usage":{"input_tokens":11,"output_tokens":13}} "#;
 const WITHHELD: &str = r#"{"type":"error","error":{"type":"api_error","message":"The answer is withheld: it ended at its output limit, and its last block is a tool call."}}"#;
+const STREAM: &str = r#"{"type":"message_start","message":{"content":[],"stop_reason":null,"usage":{"input_tokens":2,"output_tokens":1}}}
+{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+{"type":"content_block_stop","index":0}
+{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}
+{"type":"message_stop"}"#;
 
 fn program(root: &Path) -> String {
     let post = Act::Post {
@@ -267,12 +273,13 @@ fn two_calls_of_one_tool_come_back_each_under_its_own_id_in_either_order() {
 #[test]
 #[cfg_attr(not(feature = "test-no-unit"), ignore = "needs feature test-no-unit")]
 fn a_withheld_answer_is_stored_whole_and_charged_once_ahead_of_a_second_call() {
-    let refused = Act::Refused(ASKED.to_owned(), WITHHELD.to_owned());
-    let post = Act::Post {
-        body: ASKED.replace("one", "two"),
-        answer: events(ANSWER.as_bytes()).expect("the answer's stream"),
-    };
-    let (case, clock, client) = ran("start-withheld", CUT, vec![refused, post]);
+    let refused = agent::framed("422 Unprocessable Entity", "application/json", WITHHELD);
+    let made = agent::framed("200 OK", "text/event-stream", &agent::pinned(STREAM));
+    let acts = vec![
+        Act::Wire(ASKED.to_owned(), refused),
+        Act::Wire(ASKED.replace("one", "two"), made),
+    ];
+    let (case, clock, client) = ran("start-withheld", CUT, acts);
     assert_eq!(client.read("calls").lines().count(), 2);
     let said = |said| json!([{"role": "user", "content": said}]);
     let bodies = bodies(&client);
@@ -289,14 +296,17 @@ fn a_withheld_answer_is_stored_whole_and_charged_once_ahead_of_a_second_call() {
                 panic!("an output that is not stored: {entry:?}");
             };
             let output = blobs.get_within(entry.compartment, &hash, CUT.len() as u64);
-            outputs.push((entry.cost.billionths(), output.expect("a read")));
+            let id = |turn: &u64| run_entry_id(entry.run, TraceLabel::Output, *turn);
+            let turn = (0..2).find(|turn| id(turn) == entry.id);
+            outputs.push((turn, entry.cost.billionths(), output.expect("a read")));
         }
     }
-    outputs.sort_by_key(|(cost, _)| *cost);
+    outputs.sort_by_key(|(turn, ..)| *turn);
     let sound = 2 * PRICE_IN + 5 * PRICE_OUT;
     let withheld = 11 * PRICE_IN + 13 * PRICE_OUT;
-    let [answer, cut] = [ANSWER, CUT].map(|whole| BoundedBlob::Within(whole.into()));
-    assert_eq!(outputs, [(sound, answer), (withheld, cut)]);
+    let [cut, answer] = [CUT, ANSWER].map(|whole| BoundedBlob::Within(whole.into()));
+    let turns = [(Some(0), withheld, cut), (Some(1), sound, answer)];
+    assert_eq!(outputs, turns);
     let scope = configured::registered(records, "triage").1.id;
     let spend = records.get(&Key::Spend(scope)).expect("a read");
     let Some(Record::Spend(spend)) = spend.map(Versioned::into_record) else {

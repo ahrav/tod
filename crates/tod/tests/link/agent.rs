@@ -61,7 +61,7 @@ unsafe extern "C" {
 pub enum Act {
     Post { body: String, answer: String },
     PostBytes { body: String, answer: Vec<u8> },
-    Refused(String, String),
+    Wire(String, String),
     Turn(String, String, bool),
     Ask(usize),
     Withhold,
@@ -181,9 +181,8 @@ pub fn play() {
         match act {
             Act::Post { body, answer } => assert_eq!(answered(asked_of(&body)), answer.as_bytes()),
             Act::PostBytes { body, answer } => assert_eq!(answered(asked_of(&body)), answer),
-            Act::Refused(body, document) => {
+            Act::Wire(body, whole) => {
                 let response = io::read_to_string(asked_of(&body)).expect("the answer");
-                let whole = framed("422 Unprocessable Entity", "application/json", &document);
                 assert_eq!(response, whole);
             }
             Act::Turn(body, answer, reversed) => turn(&body, &answer, reversed),
@@ -355,14 +354,32 @@ pub fn framed(status: &str, kind: &str, body: &str) -> String {
     )
 }
 
+/// `pinned` writes the stream whose events hold these lines of data.
+pub fn pinned(data: &str) -> String {
+    let event = |data: &str| {
+        let name = data.split('"').nth(3).expect("the event's type");
+        format!("event: {name}\ndata: {data}\n\n")
+    };
+    data.lines().map(event).collect()
+}
+
 /// A client of the provider's event stream: `take` folds its bytes as they come, in parts of any length.
 #[derive(Default)]
 struct Fold {
     rest: Vec<u8>,
     message: Value,
-    open: bool,
+    phase: Phase,
     input: Option<String>,
-    stopped: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Phase {
+    #[default]
+    Unstarted,
+    Between,
+    InBlock,
+    Ending,
+    Stopped,
 }
 
 fn merge(held: &mut Value, given: &Value) {
@@ -379,27 +396,35 @@ impl Fold {
             let (name, data) = event.split_once("\ndata: ").expect("a line of data");
             let data: Value = serde_json::from_str(data).expect("the data is JSON");
             assert_eq!(name, format!("event: {}", text(&data["type"])));
-            assert!(!self.stopped, "{name} behind the last event");
             self.event(&data);
         }
         self
     }
 
     fn ended(self) -> Value {
-        let whole = self.stopped && !self.open && self.rest.is_empty();
+        let whole = self.phase == Phase::Stopped && self.rest.is_empty();
         assert!(whole, "a stream cut short");
         self.message
     }
 
     fn event(&mut self, event: &Value) {
         let (kind, delta) = (text(&event["type"]), &event["delta"]);
+        self.phase = match (self.phase, &*kind) {
+            (Phase::Unstarted, "message_start") => Phase::Between,
+            (Phase::Between, "content_block_start") => Phase::InBlock,
+            (Phase::InBlock, "content_block_delta") => Phase::InBlock,
+            (Phase::InBlock, "content_block_stop") => Phase::Between,
+            (Phase::Between, "message_delta") => Phase::Ending,
+            (Phase::Ending, "message_stop") => Phase::Stopped,
+            (phase, _) => panic!("out of order, {phase:?}: {event}"),
+        };
         match &*kind {
             "message_start" => return self.message = event["message"].clone(),
             "message_delta" => {
                 merge(&mut self.message, delta);
                 return merge(&mut self.message["usage"], &event["usage"]);
             }
-            "message_stop" => return self.stopped = true,
+            "message_stop" => return,
             _ => {}
         }
         let content = self.message["content"].as_array_mut().expect("a list");
@@ -407,9 +432,7 @@ impl Fold {
             content.push(event["content_block"].clone());
         }
         let at = content.len() - 1;
-        let follows = self.open != (kind == "content_block_start");
-        assert!(follows && event["index"] == at, "out of order: {event}");
-        self.open = kind != "content_block_stop";
+        assert!(event["index"] == at, "another index: {event}");
         let block = &mut content[at];
         match (&*kind, delta["type"].as_str()) {
             ("content_block_start", None) => {}
@@ -431,6 +454,11 @@ impl Fold {
             _ => panic!("an unknown event: {event}"),
         }
     }
+}
+
+/// `folded` gives the message of a whole stream.
+pub fn folded(stream: &str) -> Value {
+    Fold::default().take(stream.as_bytes()).ended()
 }
 
 /// `turn` folds the answer, gives each of its calls the call's own `path` as the result and asks again.
