@@ -25,12 +25,12 @@ use tod_core::records::{
     Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
-use tod_core::trace::{Manifest, TraceContext, TraceError};
+use tod_core::trace::{Manifest, TraceContext, TraceError, TracePayload};
 use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
     Step, StepEnd, WakeContext,
 };
-use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError, RunLimits, Worker};
+use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError, PassKind, RunLimits, Worker};
 
 mod support;
 
@@ -7611,10 +7611,10 @@ fn a_wake_context_answers_contended_when_its_task_row_moves_before_the_scope_loa
     );
 }
 
-fn facts_of(rows: &InMemoryRecordStore, task: TaskId) -> (bool, bool) {
+fn held_by(rows: &InMemoryRecordStore, task: TaskId) -> ((bool, bool), TaskState) {
     let row = rows.get(&Key::Task(task)).unwrap();
     match row.map(Versioned::into_record) {
-        Some(Record::Task(task)) => (task.exposed, task.read_private),
+        Some(Record::Task(task)) => ((task.exposed, task.read_private), task.state),
         other => panic!("{other:?} under a task key"),
     }
 }
@@ -7641,7 +7641,7 @@ fn a_private_read_of_one_task_reaches_no_send_through_a_second_task() {
     assert!(rig.kernel.read(first.task, &secret).is_ok());
     let row = rig.kernel.request_effect(&first, comment(b"x")).unwrap();
     assert!(rig.kernel.read(second.task, &Key::Event(event)).is_ok());
-    assert_eq!(facts_of(rig.observer(), second.task), (true, false));
+    assert_eq!(held_by(rig.observer(), second.task).0, (true, false));
     assert!(rig.kernel.read(second.task, &Key::Operation(row)).is_ok());
     let send = rig.kernel.request_effect(&second, comment(b"y")).unwrap();
     let got = (rig.kernel.dispatch(&second, send), rig.destination.log());
@@ -7664,10 +7664,9 @@ fn a_row_of_another_task_gives_its_reader_that_task_s_facts_in_one_commit() {
         let keys = [key, operation, entry, task.clone(), nested];
         let reads = |reader, key, facts: (bool, bool), commits| {
             let before = store.records().commits();
-            let row = rig.row(key).into_record();
-            assert_eq!(rig.kernel.read(reader, key), Ok(row));
+            assert_eq!(rig.kernel.read(reader, key), Ok(rig.row(key).into_record()));
             let made = store.records().commits() - before;
-            let got = (facts_of(rig.observer(), reader), made);
+            let got = (held_by(rig.observer(), reader).0, made);
             assert_eq!(got, (facts, commits), "{theirs:?} {held:?} {key:?}");
         };
         let gets = store.reads(&task);
@@ -7682,25 +7681,64 @@ fn a_row_of_another_task_gives_its_reader_that_task_s_facts_in_one_commit() {
     }
 }
 
-/// A note gives its reader the facts of each task that a cited row names, a cancelled task's among them.
 #[test]
 fn a_note_gives_its_reader_the_facts_of_each_task_that_its_cited_rows_name() {
-    let rig = Rig::new();
-    let facts = [(true, false), (false, true), (false, false)];
-    let [writer, ended, reader] = facts.map(|facts| holding(&rig, facts));
+    let (rig, store) = Rig::over(Hooked::over);
+    let [writer, ended] = [(true, false), (false, true)].map(|facts| holding(&rig, facts));
     let effect = rig.kernel.request_effect(&writer, comment(b"x"));
-    let entry = Key::TraceEntry(rig.entry(ended.task, "bind", &[]).id);
+    let mut entry = rig.entry(ended.task, "bind", &[]);
     assert_eq!(rig.kernel.cancel_task(ended.task), Ok(()));
-    let note = rig.note(vec![Key::Operation(effect.unwrap()), entry]);
-    assert!(rig.kernel.read(reader.task, &note).is_ok());
-    assert_eq!(facts_of(rig.observer(), reader.task), (true, true));
+    let [one, other] = [Key::Operation(effect.unwrap()), Key::TraceEntry(entry.id)];
+    let orders = [[one.clone(), other.clone()], [other, one]];
+    let notes = orders.map(|cited| rig.note(cited.into()));
+    for note in &notes {
+        let reader = holding(&rig, (false, false)).task;
+        let before = store.records().commits();
+        assert!(rig.kernel.read(reader, note).is_ok());
+        let made = store.records().commits() - before;
+        assert_eq!((held_by(rig.observer(), reader).0, made), ((true, true), 1));
+    }
+    entry.task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    rig.put(Record::TraceEntry(entry));
+    let reader = holding(&rig, (false, false)).task;
+    let (read, calls) = (|| rig.kernel.read(reader, &notes[0]), store.records());
+    assert_refused(rig.observer(), calls, &rig.destination, DENIED, read);
+}
+
+/// A host's `record_trace` can name a task of another compartment than the entry's own.
+#[test]
+fn the_task_that_a_row_names_is_admitted_as_a_row_that_is_read() {
+    for (at_home, exposed) in [(true, false), (false, true)] {
+        let (rig, store) = Rig::over(Hooked::over);
+        let writer = holding(&rig, (exposed, false)).task;
+        let apart = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+        let mut task = rig.task(writer).0;
+        task.compartment = CompartmentId::of(apart);
+        rig.put(Record::Task(task));
+        let at = CompartmentId::of(if at_home { rig.scope } else { apart });
+        let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+        let context = TraceContext::new(writer, run, Cost::from_billionths(0), rig.scope, at);
+        let (kind, payload) = (TraceKind::new("receipt"), TracePayload::Bytes(vec![]));
+        let entry = rig.kernel.record_trace(&context, kind.unwrap(), payload);
+        let key = Key::TraceEntry(entry.unwrap());
+        let reader = holding(&rig, (false, false)).task;
+        let (read, calls) = (|| rig.kernel.read(reader, &key), store.records());
+        assert_refused(rig.observer(), calls, &rig.destination, DENIED, read);
+        let both = rig.scope_record(rig.scope, None, &[rig.scope, apart]);
+        rig.put(Record::Scope(both));
+        let (row, before) = (rig.row(&key).into_record(), calls.commits());
+        assert_eq!([read(), read()], [Ok(row.clone()), Ok(row)]);
+        let made = calls.commits() - before;
+        let got = (held_by(rig.observer(), reader).0, made);
+        assert_eq!(got, ((exposed, true), 1), "at home: {at_home}");
+    }
 }
 
 #[test]
 fn a_task_row_that_moves_behind_its_load_gives_the_reader_what_then_stands() {
-    for moves in [1, 2] {
+    for (moves, exposed) in [(1, false), (2, false), (1, true)] {
         let (rig, store) = Rig::over(Hooked::over);
-        let [writer, reader] = [(); 2].map(|()| holding(&rig, (false, false)));
+        let [writer, reader] = [exposed, false].map(|exposed| holding(&rig, (exposed, false)));
         let id = rig.kernel.request_effect(&writer, comment(b"x")).unwrap();
         let (mut row, (mut task, _)) = (rig.operation(id), rig.task(writer.task));
         (task.exposed, task.read_private) = (true, true);
@@ -7711,7 +7749,7 @@ fn a_task_row_that_moves_behind_its_load_gives_the_reader_what_then_stands() {
         store.after_get(keys[moves - 1].clone(), peer);
         let served = rig.kernel.read(reader.task, &keys[1]);
         assert_eq!(served, Ok(rig.row(&keys[1]).into_record()), "{moves}");
-        assert_eq!(facts_of(rig.observer(), reader.task), (true, true));
+        assert_eq!(held_by(rig.observer(), reader.task).0, (true, true));
     }
 }
 
@@ -7728,11 +7766,16 @@ fn a_row_whose_task_is_absent_or_does_not_load_is_not_served() {
     };
     refused(KernelError::Unavailable);
     entry.task = TaskId::mint(rig.at(), rig.draw()).unwrap();
-    rig.put(Record::TraceEntry(entry));
+    let (mut late, row) = (rig.task(writer.task).0, Record::TraceEntry(entry.clone()));
+    (late.id, late.read_private) = (entry.task, true);
+    rig.put(row.clone());
     refused(DENIED);
+    // The named task is stored behind the load that found it absent.
+    store.after_get(Key::Task(late.id), peer_put(&rig, Record::Task(late)));
+    assert_eq!(rig.kernel.read(reader.task, &key), Ok(row));
+    assert_eq!(held_by(rig.observer(), reader.task).0, (false, true));
 }
 
-/// A row of another task is served only after that task's facts are committed to the reader's row.
 #[test]
 fn a_failed_commit_of_another_task_s_facts_serves_nothing() {
     let (rig, store) = Rig::over(Hooked::over);
@@ -7752,29 +7795,31 @@ impl<F: FnMut(Option<&RunReply>) -> PeerMove + Send> ScriptedPeer for Peer<F> {
     }
 }
 
+type Row = (&'static str, OperationState);
+type Seen = (RunReply, ((bool, bool), TaskState));
+
 /// A run of one task beside a leased writer of its finding makes the request `ask` about the operation that both
 /// name, and then asks for a send of its own. `rows` gives whose that operation is and its state: as the run starts,
-/// behind the relay's first look and behind the look of `dispatch`. The writer reads private content ahead of its
-/// send, or ahead of the second row. The answer holds the operation's id, the first reply with the facts that the
-/// run's task held as it arrived, the sends of the run and its gets of the operation.
-fn told_over(
-    ask: RunRequest,
-    rows: &[(&str, OperationState)],
-) -> (OperationId, (RunReply, (bool, bool)), usize, usize) {
+/// and then behind each later look. A `revoked` row costs the run its home read behind the first look, a `contended`
+/// one makes each commit but the next conflict, and a `full` one has no version left for a takeover. The answer holds
+/// the operation's id, the first reply, whether the run's own send went out if it was answered, and the run's gets.
+fn told_over(ask: RunRequest, rows: &[Row]) -> (OperationId, Seen, Option<bool>, usize) {
     let rig = Rig::new();
-    let writer = holding(&rig, (false, rows.len() == 1));
-    let reader = rig.kernel.bind(rig.take_in(arrival("run")));
-    let reader = reader.unwrap().expect("a new task");
+    let late = rows.len() > 1 && matches!(ask, RunRequest::RequestEffect(_));
+    let apart = ScopeId::mint(rig.at(), rig.draw()).unwrap();
+    let both = Record::Scope(rig.scope_record(rig.scope, None, &[rig.scope, apart]));
+    rig.put(both.clone());
+    let writer = holding(&rig, (false, !late));
+    let reader = rig.kernel.bind(rig.take_in(arrival("r"))).unwrap().unwrap();
     let serves = Serves::Finding(SubjectId::mint(rig.at(), rig.draw()).unwrap());
     for task in [writer.task, reader] {
-        let (task, _) = rig.task(task);
+        let task = rig.task(task).0;
         rig.put(Record::Task(Task { serves, ..task }));
     }
     let id = rig.kernel.request_effect(&writer, comment(b"x")).unwrap();
-    let sent = Ok(OperationState::Confirmed);
-    assert_eq!(rig.kernel.dispatch(&writer, id), sent);
+    rig.kernel.dispatch(&writer, id).unwrap();
     let stored = rig.operation(id);
-    let moved = |&(whose, state): &(&str, OperationState)| {
+    let moved = |&(whose, state): &Row| {
         let mut row = stored.clone();
         row.state = state;
         row.receipt = row.receipt.filter(|_| state == OperationState::Confirmed);
@@ -7783,84 +7828,148 @@ fn told_over(
         } else if whose == "absent" {
             row.task = TaskId::mint(rig.at(), rig.draw()).unwrap();
         }
-        if whose.ends_with("apart") {
-            row.compartment = CompartmentId::of(ScopeId::mint(rig.at(), rig.draw()).unwrap());
-        }
+        let at = if whose.ends_with("apart") {
+            apart
+        } else {
+            rig.scope
+        };
+        row.compartment = CompartmentId::of(at);
         Record::Operation(row)
     };
     rig.put(moved(&rows[0]));
     let (store, key) = (Hooked::over(rig.worker_store()), Key::Operation(id));
-    let mut private = rig.task(writer.task).0;
-    private.read_private = true;
-    store.after_get(key.clone(), peer_put(&rig, Record::Task(private)));
-    for row in rows[1..].iter().map(moved) {
-        store.after_get(key.clone(), peer_put(&rig, row));
+    let behind = |record| store.after_get(key.clone(), peer_put(&rig, record));
+    if late {
+        let mut writer = rig.task(writer.task).0;
+        writer.read_private = true;
+        behind(Record::Task(writer));
     }
+    if rows[0].0 == "revoked" {
+        behind(Record::Scope(rig.scope_record(rig.scope, None, &[])));
+    }
+    if rows[0].0 == "contended" {
+        let bumps = [(); 8].map(|()| peer_put(&rig, both.clone()));
+        let hooked = store.clone();
+        store.after_get(key.clone(), move || {
+            bumps
+                .into_iter()
+                .for_each(|bump| hooked.before_commit(bump));
+            hooked.before_commit(|| {});
+        });
+    }
+    rows[1..].iter().map(moved).for_each(behind);
     let next = EffectRequest::new(EffectKind::new("label").unwrap(), tracker(), vec![]);
     let asks = vec![ask, RunRequest::RequestEffect(next)];
-    let (got, rows) = (Arc::new(Mutex::new(vec![])), rig.worker_store());
+    let (got, seen) = (Arc::new(Mutex::new(vec![])), rig.worker_store());
     let (runner, kept) = (Arc::new(InMemoryRunner::default()), got.clone());
     runner.on_submit(Box::new(move |_| {
-        let (mut asks, rows, kept) = (asks.clone().into_iter(), rows.worker(), kept.clone());
+        let (mut asks, seen, kept) = (asks.clone().into_iter(), seen.worker(), kept.clone());
         Box::new(Peer(move |reply: Option<&RunReply>| {
-            let told = reply.map(|reply| (reply.clone(), facts_of(&rows, reader)));
-            locked(&kept).extend(told);
+            locked(&kept).extend(reply.map(|reply| (reply.clone(), held_by(&seen, reader))));
             asks.next().map_or(PeerMove::Hang, PeerMove::Ask)
         }))
     }));
     let limits = RunLimits::new(200, 600_000, PageLimit::new(1).unwrap());
     let (mut ports, sources) = (rig.worker_ports().0, vec![rig.source.clone()]);
     ports.record_store = store.clone();
+    if rows[0].0.ends_with("full") {
+        (0..30).for_each(|_| rig.put(moved(&rows[0])));
+        ports.record_store = NoScan::capped(rig.worker_store(), rig.row(&key).version() + 3);
+    }
     let mut worker = Worker::new(ports, runner, sources, limits).unwrap();
-    (0..12).for_each(|_| drop(worker.pass()));
-    let (told, sends) = (locked(&got).remove(0), rig.destination.log().len() - 1);
-    (id, told, sends, store.reads(&key))
+    let passes: Vec<_> = (0..12).map(|_| worker.pass().did).collect();
+    let log = rig.destination.log().into_iter().skip(1);
+    let sent: Vec<_> = log.map(|call| (call.verb, call.operation)).collect();
+    let publish = Some(KernelError::Denied(DenialKind::Publish));
+    let held = |did: &PassKind| matches!(did, PassKind::Relayed(turn) if turn.refused == publish);
+    let mut told = locked(&got).clone().into_iter();
+    let first = told.next().expect("a first reply");
+    let next = told.next().map(|(reply, _)| {
+        if let RunReply::Effect(next, OperationState::Confirmed) = reply {
+            return sent == [("deliver", next)];
+        }
+        assert_eq!(reply, RunReply::Refused(RunRefusal::Denied));
+        assert!(passes.iter().any(held), "{passes:?}");
+        false
+    });
+    assert!(next == Some(true) || sent.is_empty(), "{sent:?}");
+    (id, first, next, store.reads(&key))
 }
 
 #[test]
 fn a_run_is_told_of_another_task_s_operation_behind_that_task_s_facts() {
     use OperationState::{Confirmed, Dispatched, Failed, Intended, Unknown};
-    use RunRefusal::{Denied, OutcomeUnknown, WrongTask};
-    let (own, theirs) = (("own", Intended), ("theirs", Intended));
-    let sent = ("theirs", Confirmed);
+    use RunRefusal::{Denied, Invalid, OutcomeUnknown, WrongTask};
+    let [sent, absent, revoked, apart] =
+        ["theirs", "absent", "revoked", "apart"].map(|whose| (whose, Confirmed));
+    let [own, theirs, full] = ["own", "theirs", "full"].map(|whose| (whose, Intended));
+    let [unknown, flying] = [Unknown, Dispatched].map(|state| ("theirs", state));
     for (rows, told, held) in [
         (vec![sent], Ok(Confirmed), true),
         (vec![("theirs", Failed)], Ok(Failed), true),
-        (vec![("theirs", Unknown)], Ok(Unknown), true),
-        (vec![("theirs", Dispatched)], Err(WrongTask), true),
-        (vec![("absent", Confirmed)], Err(Denied), false),
+        (vec![unknown], Ok(Unknown), true),
+        (vec![flying], Err(WrongTask), true),
+        (vec![absent], Err(Denied), false),
+        (vec![revoked], Err(Denied), false),
+        (vec![full], Err(Invalid), true),
         (vec![("own", Confirmed)], Ok(Confirmed), false),
-        (vec![("theirs", Unknown), sent], Ok(Confirmed), true),
+        (vec![unknown, sent], Ok(Confirmed), true),
+        (vec![unknown, flying], Err(WrongTask), true),
+        (vec![unknown, own], Err(OutcomeUnknown), false),
+        (vec![sent, apart], Err(WrongTask), false),
+        (vec![sent; 20], Err(OutcomeUnknown), false),
         (vec![own, theirs], Err(WrongTask), true),
         (vec![own, theirs, own], Err(OutcomeUnknown), false),
-        (vec![own, theirs, sent], Err(OutcomeUnknown), true),
+        (vec![own, theirs, sent], Ok(Confirmed), true),
+        (vec![own, theirs, apart], Err(WrongTask), false),
         (vec![own, ("own, apart", Intended)], Err(WrongTask), false),
     ] {
         let ask = RunRequest::RequestEffect(comment(b"x"));
-        let (id, got, sends, gets) = told_over(ask, &rows);
+        let (id, got, next, gets) = told_over(ask, &rows);
         let told = told.map_or_else(RunReply::Refused, |state| RunReply::Effect(id, state));
-        let want = ((told, (true, held)), usize::from(!held));
-        assert_eq!((got, sends), want, "{rows:?}");
+        let want = ((told, ((true, held), TaskState::Running)), Some(!held));
+        assert_eq!((got, next), want, "{rows:?}");
         assert!(rows != [("own", Confirmed)] || gets == 2, "{gets} gets");
     }
 }
 
 #[test]
-fn a_finish_serves_the_row_of_another_task_that_it_names_ahead_of_the_step() {
-    use OperationState::{Confirmed, Unknown};
+fn a_finish_serves_the_row_of_another_task_that_it_names_ahead_of_its_judgment() {
+    use OperationState::{Confirmed, Intended, Unknown};
+    use RunRefusal::{Busy, Denied, Invalid, OutcomeUnknown};
     use StepEnd::{Continue, Finish};
-    let [deny, unproven] = [RunRefusal::Denied, RunRefusal::Invalid].map(RunReply::Refused);
-    for (whose, state, then, told, held, sends) in [
-        ("theirs", Confirmed, Finish, RunReply::Stepped, true, 0),
-        ("theirs", Unknown, Finish, unproven.clone(), true, 0),
-        ("theirs, apart", Confirmed, Finish, unproven, false, 1),
-        ("absent", Confirmed, Finish, deny, false, 1),
-        ("own", Confirmed, Finish, RunReply::Stepped, false, 0),
-        ("theirs", Confirmed, Continue, RunReply::Stepped, false, 1),
+    let [sent, own, absent, revoked, apart, contended] =
+        ["theirs", "own", "absent", "revoked", "apart", "contended"].map(|who| (who, Confirmed));
+    let [open, full, own_full] = ["own", "full", "own, full"].map(|whose| (whose, Intended));
+    let step = |waits, named, then| {
+        let id = CorrelationId::mint(Timestamp::from_millis(START), 1 << 40).unwrap();
+        let waits = vec![wait_on(id, START + LEASE_TERM_MS); waits];
+        RunRequest::CommitStep(Step::new(vec![], waits, vec![comment(b"x"); named], then))
+    };
+    for (rows, waits, then, refused, held) in [
+        (vec![sent], 0, Finish, None, true),
+        (vec![("theirs", Unknown)], 0, Finish, Some(Invalid), true),
+        (vec![apart], 0, Finish, Some(Invalid), false),
+        (vec![absent], 0, Finish, Some(Denied), false),
+        (vec![revoked], 0, Finish, Some(Denied), false),
+        (vec![own], 0, Finish, None, false),
+        (vec![open, sent], 0, Finish, None, true),
+        (vec![sent, apart], 0, Finish, Some(Invalid), false),
+        (vec![sent; 20], 0, Finish, Some(Busy), false),
+        (vec![contended], 0, Finish, Some(OutcomeUnknown), true),
+        (vec![sent], 1, Finish, Some(Invalid), false),
+        (vec![absent], 1, Finish, Some(Invalid), false),
+        (vec![sent], 0, Continue, None, false),
+        (vec![full], 0, Continue, Some(Invalid), true),
+        (vec![own_full], 0, Continue, Some(Invalid), false),
     ] {
-        let step = Step::new(vec![], vec![], vec![comment(b"x")], then);
-        let got = told_over(RunRequest::CommitStep(step), &[(whose, state)]);
-        let want = ((told, (true, held)), sends);
-        assert_eq!((got.1, got.2), want, "{whose} {state:?} {then:?}");
+        let (_, got, next, _) = told_over(step(waits, 1, then), &rows);
+        let done = then == Finish && refused.is_none();
+        let told = refused.map_or(RunReply::Stepped, RunReply::Refused);
+        let state = [TaskState::Running, TaskState::Done][usize::from(done)];
+        let want = ((told, ((true, held), state)), (!done).then_some(!held));
+        assert_eq!((got, next), want, "{rows:?} {then:?}, {waits} open waits");
     }
+    let gets = |named| told_over(step(0, named, Finish), &[sent]).3;
+    assert_eq!(gets(3), gets(1), "an operation named three times");
 }

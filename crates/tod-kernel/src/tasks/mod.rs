@@ -139,7 +139,8 @@ impl Kernel {
     /// Each planning attempt returns `WrongTask` if the step names a wait registered to a task other than the
     /// leased task.
     /// With `refuse_foreign_waits` enabled, the planner returns `WrongTask` when a pending event's correlation ID
-    /// resolves through storage to another task's wait.
+    /// resolves through storage to another task's wait. `inherit` then serves the task each operation that a finish
+    /// names, or that refuses an intent for its version. A finish plans again where a named row moved meanwhile.
     pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         self.commit(lease, &step, true)
     }
@@ -330,7 +331,15 @@ impl Kernel {
         }
         let mut counted = Vec::new();
         if to == TaskState::Done {
-            let Some(mut guards) = self.judge_finish(&task, requests.keys())? else {
+            let mut seen = Vec::new();
+            for &id in requests.keys().filter(|_| refuse_foreign_waits) {
+                seen.push((Key::Operation(id), self.inherit(&task, id)?));
+            }
+            let judged = self.judge_finish(&task, requests.keys());
+            if !self.unchanged(&seen)? {
+                return Ok(Plan::Retry);
+            }
+            let Some(mut guards) = judged? else {
                 return Ok(Plan::Retry);
             };
             let fixed = |(key, _): &mut (Key, u64)| !matches!(key, Key::Link(_) | Key::Claim(_));
@@ -347,6 +356,9 @@ impl Kernel {
             let mut intents = Vec::new();
             let max = self.ports.record_store.max_version();
             for (request, current) in stored {
+                if refuse_foreign_waits && puts_intent(current.as_ref(), max).is_err() {
+                    self.inherit(&task, operation_id(&task, request))?;
+                }
                 if puts_intent(current.as_ref(), max)? {
                     intents.push((request, current));
                 }
