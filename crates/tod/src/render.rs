@@ -176,8 +176,8 @@ pub fn service(word: &LastWord, host: Option<Timestamp>) -> String {
 mod tests {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::records::{
-        Alert, FencingToken, IntakeFailure, Position, ScopeId, SourceId, TaskId, TaskState,
-        Timestamp,
+        Alert, EventId, FencingToken, IntakeFailure, Position, ScopeId, SourceId, TaskId,
+        TaskState, Timestamp,
     };
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_kernel::{SourceState, SourceStatus, StandingAlert};
@@ -321,6 +321,10 @@ mod tests {
             alert(&StandingAlert::new(restarts, false)),
             "alert kind=restarts subject=00000000000100000000000000000002 onset_ms=9 recorded=no"
         );
+        let (task, onset, event) = (id, at(9), EventId::mint(at(9), 5).unwrap());
+        let unnoted = StandingAlert::new(Alert::EventUnheld { task, onset, event }, false);
+        let named = format!(" onset_ms=9 recorded=no reason=payload_missing event={event} ");
+        assert!(alert(&unnoted).contains(&named), "{}", alert(&unnoted));
     }
 
     #[test]

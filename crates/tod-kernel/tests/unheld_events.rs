@@ -438,6 +438,35 @@ fn a_loss_beside_an_event_that_fails_to_read_has_its_note_in_either_order() {
     }
 }
 
+/// `also gone` is lost behind the look that noted `gone`, and a listing that cannot read it gives it no line.
+#[test]
+fn a_loss_beside_a_noted_one_has_its_line_at_once_and_its_note_at_the_next_grant() {
+    let mut stage = Stage::new();
+    let task = stage.task();
+    let bodies = [&b"also gone"[..], b"held", b"gone"];
+    let [late, _, first] = bodies.map(|body| stage.event(task, body, None));
+    stage.lose(&GONE[..1]);
+    assert_eq!(stage.passes(), not_started());
+    let [noted, later] = [first, late].map(|event| stage.standing(task, event));
+    let both = [noted, StandingAlert::new(later.alert.clone(), false)];
+    let lines = |stage: &Stage| stage.kernel.unheld_alerts().unwrap();
+    assert_eq!(lines(&stage), both[..1]);
+    stage.lose(&GONE[1..]);
+    assert_eq!(lines(&stage), both, "at once");
+    for (body, listed) in GONE.into_iter().zip([&both[..], &both[..1]]) {
+        let unread = (stage.home, ContentHash::of(body));
+        locked(&stage.blobs.unread).insert(unread);
+        assert_eq!(lines(&stage), listed, "{body:?} fails to read");
+        locked(&stage.blobs.unread).clear();
+    }
+    assert_eq!(stage.wake(), [PassKind::Idle]);
+    assert_eq!(lines(&stage), both, "no grant, no note");
+    stage.blobs.put(stage.home, b"gone").unwrap();
+    assert_eq!(lines(&stage), [], "no noted loss");
+    assert_eq!(stage.passes(), not_started());
+    assert_eq!(lines(&stage), [later]);
+}
+
 /// A start settles the hold of a call that was never sent at once, and one of a call with no end at `CALL_BOUND_MS`. It
 /// leaves the hold of a running task's call, and one whose checkpoint or request is not of the run that the hold names.
 #[test]

@@ -266,24 +266,35 @@ impl Kernel {
         Ok(standing)
     }
 
-    /// The alert of each pending event of `task` whose note stands and whose payload is missing. `unread` says whether a
-    /// payload stands where its read fails, and with `None` that failure ends the call.
+    /// The alert of each pending event of `task` whose note stands and whose payload is missing. `unread` says whether
+    /// a payload stands where its read fails, and with `None` that failure ends the call. Where `unread` is `Some` and one
+    /// such alert stands, each event with no note whose payload reads as missing adds its alert, with `recorded` false.
     pub(crate) fn unheld_events(
         &self,
         task: TaskId,
         unread: Option<bool>,
     ) -> Result<Vec<StandingAlert>, KernelError> {
-        self.select_indexed(&IndexEntry::PendingEventTask(task), |row| {
+        let mut unnoted = Vec::new();
+        let mut standing = self.select_indexed(&IndexEntry::PendingEventTask(task), |row| {
             let (event, _) = unpack::<Event>(row)?;
             let member = (event.status, event.task) == (EventStatus::Pending, Some(task));
             member.then_some(()).ok_or(KernelError::Unavailable)?;
             let alert = unheld_event_alert(&event, task);
             let Some(alert) = alert else { return Ok(None) };
             let note = alert.id().map(|id| self.load::<Note>(&Key::Note(id)));
-            let noted = note.transpose()?.flatten().is_some();
-            let lost = noted && !self.holds_payload(&event).or_else(|e| unread.ok_or(e))?;
-            Ok(lost.then(|| StandingAlert::new(alert, true)))
-        })
+            if note.transpose()?.flatten().is_none() {
+                unnoted.push((alert, event));
+                return Ok(None);
+            }
+            let stands = self.holds_payload(&event).or_else(|e| unread.ok_or(e))?;
+            Ok((!stands).then(|| StandingAlert::new(alert, true)))
+        })?;
+        if unread.is_some() && !standing.is_empty() {
+            unnoted.retain(|(_, event)| self.holds_payload(event) == Ok(false));
+            let lost = unnoted.into_iter();
+            standing.extend(lost.map(|(alert, _)| StandingAlert::new(alert, false)));
+        }
+        Ok(standing)
     }
 
     fn holds_payload(&self, event: &Event) -> Result<bool, KernelError> {
