@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use tod::serve::layout::{AGENT, Layout};
+use tod::serve::layout::{AGENT, Layout, SANDBOX};
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
+use tod_core::records::EventStatus;
 use tod_core::trace::TraceLabel;
 
 /// The build, the seed and the invariant of a bundle.
@@ -32,22 +33,37 @@ pub fn twelve(paths: [&'static str; 2]) -> Vec<(&'static str, String)> {
     (0..11).map(sent).chain([empty]).collect()
 }
 
+/// A delivery that no task takes.
+pub const HELD: &str = r#"{"v":1,"feed":"tracker","id":"item","body":{"item":7}}"#;
+
+/// The one event with no task is that of `HELD`, pending on `intake`.
+pub fn held(records: &dyn RecordStore) {
+    let held = super::events(records).into_iter();
+    let held = held.filter(|event| event.task.is_none());
+    let held = held.map(|event| (event.status, event.delivery_id.source().clone()));
+    assert!(held.eq([(EventStatus::Pending, super::source())]));
+}
+
 /// Each judgment of the sink by its delivery's key. `judgments` checks the delivery's event against `records` and leaves
-/// it empty, and it writes the cited delivery's key in the place of a cited operation of the sink.
+/// it empty, and it writes the cited delivery's key in the place of a cited operation, which has to be one of the sink.
 pub fn judgments(records: &dyn RecordStore, layout: &Layout) -> BTreeMap<String, String> {
-    let (events, lines) = (super::events(records), super::lines(layout));
-    let key = |line: &str| {
-        let line: Value = serde_json::from_str(line).expect("a judgment");
-        line["delivery"]["key"].as_str().expect("a key").to_owned()
-    };
+    let (mut events, lines) = (super::events(records), super::lines(layout));
+    events.retain(|event| event.task.is_some());
+    let value = |line: &str| serde_json::from_str::<Value>(line).expect("a judgment");
+    let key = |line: &Value| line["delivery"]["key"].as_str().expect("a key").to_owned();
     let read = |(_, line): &(String, String)| {
-        let (own, mut events) = (key(line), events.iter());
+        let (read, mut events) = (value(line), events.iter());
+        let own = key(&read);
         let event = events.find(|event| event.delivery_id.key().as_str() == own);
         let event = format!(r#""event":"{}""#, event.expect("an event").id);
         assert!(line.contains(&event), "{line}");
         let line = line.replace(&event, r#""event":"""#);
-        let cited = |text: String, (id, line): &(String, String)| text.replace(id, &key(line));
-        (own, lines.iter().fold(line, cited))
+        let Some(cited) = read["repeats"]["operation"].as_str() else {
+            return (own, line);
+        };
+        let first = lines.iter().find(|(id, _)| id == cited);
+        let (id, first) = first.expect("a cited operation of the sink");
+        (own, line.replace(id, &key(&value(first))))
     };
     let read: BTreeMap<_, _> = lines.iter().map(read).collect();
     assert_eq!([read.len(), lines.len()], [events.len(); 2], "{lines:?}");
@@ -68,9 +84,10 @@ pub fn stands(judged: &BTreeMap<String, String>) {
     }
 }
 
-/// No directory of the agent, no row of spend and no provider call.
+/// No directory of the agent or of its jobs, no row of spend and no provider call.
 pub fn unstarted(records: &dyn RecordStore, layout: &Layout) {
-    assert!(!layout.tod().join(AGENT).exists());
+    let own = [layout.tod().join(AGENT), layout.data().join(SANDBOX)];
+    assert!(!own.iter().any(|dir| dir.exists()), "{own:?}");
     assert_eq!(super::rows(records, RecordKind::Spend), []);
     let asks = |row: &Record| matches!(row, Record::TraceEntry(one) if one.kind == TraceLabel::Request.kind());
     let trace = super::rows(records, RecordKind::TraceEntry);

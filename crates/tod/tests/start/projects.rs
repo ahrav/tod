@@ -405,18 +405,6 @@ fn a_gain_refused_for_a_row_that_moved_is_tried_once_and_the_next_start_gains() 
 
 #[test]
 fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path() {
-    const KEYS: [&str; 10] = [
-        "TOD_AGENT",
-        "TOD_AGENT_ENV",
-        "TOD_UNIT_WRAP",
-        "TOD_MODEL",
-        "TOD_SPEND_CAP",
-        "TOD_MODEL_REGIONS",
-        "TOD_REGION_UNITS",
-        "TOD_PRICE_IN",
-        "TOD_PRICE_OUT",
-        "TOD_PROJECTS",
-    ];
     let nine: Vec<_> = (0..9).map(|at| format!("acme/p{at}:1")).collect();
     let mut alone = Names::default();
     alone[9] = Some(A.into());
@@ -450,12 +438,7 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
         for root in [case.root(), standing.root()] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
             command.arg("serve").args(LINE).current_dir(root);
-            for (key, value) in KEYS.into_iter().zip(names.clone()) {
-                match value {
-                    Some(value) => command.env(key, value),
-                    None => command.env_remove(key),
-                };
-            }
+            support::name(&mut command, &names);
             let ran = support::ran_with(command, "tod", "");
             let line = format!("tod serve: agent: {found}\n");
             assert_eq!(String::from_utf8_lossy(&ran.stderr), line);

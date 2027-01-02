@@ -106,8 +106,13 @@ impl Triage {
         }
     }
 
-    #[must_use]
-    pub fn by_rule(destination: DestinationId, inputs: Snapshot, rule: Rule) -> Self {
+    /// `by_rule` marks its report with `rule`, so its one caller, `serve::peer`, answers `Move::Session` with `NEW`.
+    ///
+    /// ```compile_fail
+    /// let _ = tod::triage::course::Triage::by_rule;
+    /// ```
+    #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+    pub(crate) fn by_rule(destination: DestinationId, inputs: Snapshot, rule: Rule) -> Self {
         Self {
             rule: Some(rule),
             ..Self::new(destination, inputs)

@@ -1,5 +1,5 @@
 #[path = "../service/kept_files.rs"]
-mod kept_files;
+pub mod kept_files;
 
 use std::ffi::OsString;
 use std::fs::DirBuilder;

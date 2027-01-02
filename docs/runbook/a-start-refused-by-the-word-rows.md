@@ -942,7 +942,9 @@ that its restart policy launched. If you cannot attribute a line that would chan
 the refusal is the newest that opens with `tod serve: ` and is neither a start line, `tod serve: started on <address>`,
 nor a line of a running service. Such a line opens with `tod serve: blobs: compartment ` (`turned`,
 `crates/tod/src/serve/run.rs`), or opens with `tod serve: task ` and holds `: no session is launched: ` (`wire`,
-`crates/tod/src/serve/wire.rs`), or is that of a sweep that failed, `tod serve: stores: <data>/sandbox: <error>`: behind
+`crates/tod/src/serve/wire.rs`) or ends with ` ended with no result: host` (`by_rule`, `crates/tod/src/serve/peer.rs`: a run
+under `TOD_TRIAGE=rule`, at a stop or beside a service that goes on), or is that of a sweep that failed,
+`tod serve: stores: <data>/sandbox: <error>`: behind
 it, read the next older one. The last form can end the process too: it is the refusal where the manager says of that
 process `code=exited, status=1` and no later line of it stands (read in the code). Behind step 5, read the refusal as
 step 5 says; a failed check then takes steps 1 and 6.

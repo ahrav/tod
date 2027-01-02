@@ -1,7 +1,7 @@
-use std::{collections::BTreeMap, fs, net::SocketAddr, process::Stdio, time::Instant};
-use std::{path::Path, process::Command};
+use std::{collections::BTreeMap, fs, io, net::SocketAddr, process::Stdio, time::Instant};
+use std::{path::Path, process::Command, time::Duration};
 
-use tod::serve::agent::{Names, ruled};
+use tod::serve::agent::Names;
 use tod::serve::layout::SINK;
 use tod_core::ports::{failure_bundles::finding, record_store::*};
 use tod_core::records::*;
@@ -12,14 +12,22 @@ use super::support::{twelve::*, *};
 /// `SHOWN` holds the seed's place twice, two words that stand in a bundle and a name that the agent's values may not hold.
 const SHOWN: &str = "env -u TOD_SESSION_TEST_NO_UNIT run {build} --seed {seed} {invariant} {seed}";
 
-/// The first report of the delivery `key` in the form of `judgments`, with `replay` behind the member `by`.
+/// The judgment of the delivery `key` with the bytes `body`, in the form of `judgments`, with `rest` behind its delivery.
+fn told(verdict: &str, key: &str, body: &str, rest: &str) -> String {
+    let payload = hex(ContentHash::of(body.as_bytes()).as_bytes());
+    format!(
+        r#"{{"verdict":"{verdict}","v":1,"delivery":{{"key":"{key}","event":"","payload":"{payload}"}},{rest}}}"#
+    )
+}
+
+/// The first report of the delivery `key`, with `replay` behind the member `by`.
 fn report(key: &str, of: Of, replay: &str) -> String {
-    let payload = hex(ContentHash::of(bundle(key, of).as_bytes()).as_bytes());
     let (build, seed, invariant) = of;
     let own = finding(build, seed, invariant).expect("a finding");
-    format!(
-        r#"{{"verdict":"new","v":1,"delivery":{{"key":"{key}","event":"","payload":"{payload}"}},"finding":"{own}","observed":{{"build":"{build}","seed":{seed},"invariant":"{invariant}"}},"reproduction":null,"suspected_cause":null,"by":"rule"{replay}}}"#
-    )
+    let rest = format!(
+        r#""finding":"{own}","observed":{{"build":"{build}","seed":{seed},"invariant":"{invariant}"}},"reproduction":null,"suspected_cause":null,"by":"rule"{replay}"#
+    );
+    told("new", key, &bundle(key, of), &rest)
 }
 
 /// `built` is `tod serve` of the built binary under `names`, in a mount namespace of its own where the stand-in lies at
@@ -53,32 +61,45 @@ impl Up {
         Some(Self(child, address, keys, stand_in))
     }
 
-    /// Posts `bodies` and returns once the sink holds `count` lines and no delivery is pending.
-    fn judges(&mut self, case: &Case, bodies: impl Iterator<Item = String>, count: usize) {
+    /// Posts `bodies` and returns once the sink holds `count` lines and no delivery is pending. The answer is the time
+    /// from the first post to the first read that finds the last line.
+    fn judges(&mut self, case: &Case, bodies: &[(&str, String)], count: usize) -> Duration {
         let (at, client) = (self.1, client(&self.2, true));
-        for body in bodies {
+        let (begun, mut last) = (Instant::now(), None);
+        for (_, body) in bodies {
             let answer = exchange(at, &client, &post("/v1/intake", body.as_bytes()));
             assert_eq!(parts(&answer).0, "HTTP/1.1 202 Accepted");
         }
         let sink = case.layout().data().join(SINK);
         self.0.until("the last task's end", || {
             let text = fs::read_to_string(&sink).expect("the sink");
+            if text.matches('\n').count() != count {
+                return false;
+            }
+            last.get_or_insert_with(|| begun.elapsed());
             let health = document(&exchange(at, &client, &admitted()));
-            let rests = health["sources"][0]["pending"] == 0 && health["leases_held"] == 0;
-            text.matches('\n').count() == count && rests
+            health["sources"][0]["pending"] == 0 && health["leases_held"] == 0
         });
+        last.expect("a read of the last line")
     }
 
-    /// The live children of the process, a space and the minor faults of the children that it waited for.
-    fn children(&self) -> String {
+    /// The live children of the process, a space and the minor faults of the children that it waited for. A thread can end
+    /// between the listing and the read of its children, and the census then begins again.
+    fn children(&mut self) -> String {
         let of = Path::new("/proc").join(self.0.id().to_string());
-        let threads = fs::read_dir(of.join("task")).expect("the threads");
-        let own = threads.map(|thread| fs::read_to_string(thread?.path().join("children")));
-        let live: String = own.collect::<Result<_, _>>().expect("the children");
+        let own = |one: io::Result<fs::DirEntry>| fs::read_to_string(one?.path().join("children"));
+        let mut live = None;
+        self.0.until("a whole census", || {
+            let threads = fs::read_dir(of.join("task")).expect("the threads");
+            let read: io::Result<String> = threads.map(own).collect();
+            let gone = matches!(&read, Err(error) if error.kind() == io::ErrorKind::NotFound);
+            live = (!gone).then(|| read.expect("the children"));
+            live.is_some()
+        });
         let stat = fs::read_to_string(of.join("stat")).expect("the process's stat");
         let (_, fields) = stat.rsplit_once(')').expect("the command's end");
         let waited = fields.split_whitespace().nth(8).expect("cminflt");
-        format!("{live} {waited}")
+        format!("{} {waited}", live.expect("a census"))
     }
 
     /// The service ends at status 0 behind a stop signal, and its client was started for the three references alone.
@@ -93,14 +114,15 @@ impl Up {
 
 #[test]
 fn the_built_binary_reports_each_key_once_and_starts_nothing() {
-    let (case, names) = (Case::new("rule-built"), by_rule(None, Some(SHOWN)));
+    let shown = format!("{SHOWN:x<512}");
+    let (case, names) = (Case::new("rule-built"), by_rule(None, Some(&shown)));
     let Some(mut up) = Up::start(&case, &names) else {
         return case.finish();
     };
     let (begun, sent) = (up.children(), twelve([""; 2]));
     assert!(begun.starts_with(' ') && begun != " 0", "{begun}");
     for (part, count) in [(&sent[..5], 5), (&sent[5..], 12)] {
-        up.judges(&case, part.iter().map(|(_, body)| body.clone()), count);
+        up.judges(&case, part, count);
     }
     assert_eq!(up.children(), begun, "no child behind the start");
     assert!(up.stop().stderr.is_empty());
@@ -109,11 +131,20 @@ fn the_built_binary_reports_each_key_once_and_starts_nothing() {
     ended(&records, 12);
     unstarted(&records, &layout);
     let judged = judgments(&records, &layout);
-    stands(&judged);
-    for (at, of) in KEYS.into_iter().enumerate() {
-        let line = SHOWN.replace("{seed}", &of.1.to_string());
-        let own = report(&at.to_string(), of, &format!(r#","replay":"{line}""#));
-        assert_eq!(judged[&at.to_string()], own);
+    for (at, (_, body)) in sent.iter().enumerate() {
+        let (key, of) = (at.to_string(), KEYS[at % 5]);
+        let own = finding(of.0, of.1, of.2).expect("a finding");
+        let line = shown.replace("{seed}", &of.1.to_string());
+        let cites = format!(
+            r#""ground":"same-key","finding":"{own}","repeats":{{"finding":"{own}","operation":"{}"}}"#,
+            at % 5
+        );
+        let (key, own) = match at {
+            0..5 => (&*key, report(&key, of, &format!(r#","replay":"{line}""#))),
+            5..11 => (&*key, told("repeat", &key, body, &cites)),
+            _ => ("empty", told("quiet", "empty", body, r#""ground":"empty""#)),
+        };
+        assert_eq!(judged[key], own);
     }
     drop(records);
     case.finish();
@@ -126,11 +157,13 @@ fn each_of_86_bundles_posted_with_no_wait_for_a_judgment_is_reported() {
         return case.finish();
     };
     let own = |seed: u64| (seed.to_string(), ("b", seed, "i"));
-    let (bodies, begun) = ((0..86).map(own), Instant::now());
-    up.judges(&case, bodies.map(|(key, of)| bundle(&key, of)), 86);
-    println!("{:?} from the first post to the last end", begun.elapsed());
+    let bodies = (0..86).map(own).map(|(key, of)| ("", bundle(&key, of)));
+    let bodies: Vec<_> = [("", HELD.to_owned())].into_iter().chain(bodies).collect();
+    let last = up.judges(&case, &bodies, 86);
+    println!("{last:?} from the first post to the last report");
     up.stop();
     let records = open_records(&case.layout(), &StoreClock::at(START));
+    held(&records);
     let told = |(key, of): (String, Of)| (key.clone(), report(&key, of, ""));
     let expected: BTreeMap<_, _> = (0..86).map(own).map(told).collect();
     assert_eq!(judgments(&records, &case.layout()), expected);
@@ -161,7 +194,6 @@ fn a_setting_that_the_rule_does_not_take_ends_the_start_with_one_line_ahead_of_a
     alone[11] = Some(SHOWN.into());
     refused_start(&alone, "TOD_REPLAY: without TOD_TRIAGE");
     refused_start(&with(4, None), "TOD_SPEND_CAP: absent");
-    assert!(ruled(&with(11, Some(&long[..512]))).is_ok());
 }
 
 /// The sink holds a part line and the record store's log holds frames at each refused start. A start over an open wait
@@ -191,8 +223,8 @@ fn a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_each_file_kept
     fs::write(layout.data().join(SINK), br#"{"key":"torn"#).expect("a part line");
     let mut other = by_rule(project, None);
     other[4] = Some("8".into());
-    let found = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
-    refused(&other, true, found);
+    let cap = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
+    refused(&other, true, cap);
     let found = "TOD_PROJECTS lacks acme/alpha:5, which the root holds";
     refused(&by_rule(None, None), true, found);
 
@@ -213,25 +245,38 @@ fn a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_each_file_kept
     let held = held.put(Record::Wait(wait.clone()), Expect::Absent);
     store.commit(held).expect("a task behind an open wait");
     close_keeping(&records, store);
-    fs::remove_dir_all(layout.client()).expect("the client's home goes");
+    fs::rename(layout.client(), case.root().join("aside")).expect("the client's home goes");
     let more = by_rule(Some("acme/alpha:5 acme/beta:1:second"), None);
     let (stood, kind) = (Laid::of(&case), RecordKind::Wait.code());
     let damage = format!("UPDATE record SET body = x'00' WHERE kind = {kind}");
     assert_eq!(run_keeping(&main, &damage), 1);
     refused(&more, false, "the open waits did not read");
     stood.lay();
+    let cursors = RecordKind::SourceCursor.code();
+    run_keeping(&main, &format!("DELETE FROM record WHERE kind = {cursors}"));
+    let alone = "the root holds intake alone, and a configured service needs a fresh root";
+    refused(&more, false, alone);
+    stood.lay();
     let found = format!(
         "task {task} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended"
     );
+    let put = |wait: &Wait, stood| {
+        let row = Transaction::new().put(Record::Wait(wait.clone()), Expect::Version(stood));
+        open_records(&layout, &clock).commit(row).expect("the wait");
+    };
     refused(&more, false, &found);
+    refused(&other, false, cap);
+    wait.deadline = Timestamp::from_millis(u64::MAX);
+    put(&wait, 1);
+    let lost = format!("UPDATE record SET open_wait_deadline = NULL WHERE kind = {kind}");
+    assert_eq!(run_keeping(&main, &lost), 1);
     step_back(&main);
     refused(&more, false, &found);
-    assert!(!layout.client().exists());
-
     wait.state = WaitState::Cancelled;
-    let ended = Transaction::new().put(Record::Wait(wait), Expect::Version(1));
-    let ended = open_records(&layout, &clock).commit(ended);
-    ended.expect("the wait's end");
+    put(&wait, 2);
+    step_back(&main);
+    refused(&other, false, cap);
+    assert!(!layout.client().exists());
     let mut up = Up::start(&case, &by_rule(project, None)).expect("a root that serves");
     let line = format!("tod serve: task {task} ended with no result: host");
     up.0.line(ERR, &line);

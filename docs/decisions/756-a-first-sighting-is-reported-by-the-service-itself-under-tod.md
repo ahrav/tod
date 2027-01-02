@@ -11,8 +11,9 @@ delivery is `quiet`. That is the landed course (`522-a-held-report-ends-its-find
 agent that always answers `new`.
 
 The choice rests on an observed tie. In two passes of the triage comparison over one set of planted defects the agent
-gave the same reports as this rule, passed over the same repeats and cost a reader the same minutes. A tie is no proof
-that the two are equal, and a failure that nobody planted has shown neither better.
+gave the same reports as this rule, passed over the same repeats and got the same score in review minutes, a figure of
+fixed weights and not of a reader's measured time. A tie is no proof that the two are equal, and a failure that nobody
+planted has shown neither better.
 
 ## The setting
 
@@ -28,7 +29,8 @@ Each of the other eight of the agent's nine names ends the start, set to an empt
 `tod serve: agent: TOD_TRIAGE: beside TOD_AGENT`. `TOD_REPLAY` with no `TOD_TRIAGE` ends it with
 `tod serve: agent: TOD_REPLAY: without TOD_TRIAGE`, whatever else is set. The other lines are the landed `absent` and
 `outside its form`, and `TOD_PROJECTS` keeps its own, such as `one name twice`. The name that no value of the agent may hold
-can stand in `TOD_REPLAY`, whose form is the table's alone. With both names unset the landed judgment follows.
+can stand in `TOD_REPLAY`, whose form is the table's alone. With both names unset the landed judgment follows. A library
+caller meets the same: `agent::judged` begins with `ruled`, and `wire` refuses an agent beside a rule, or a cap of 0.
 
 **No agent is no longer no triage.** Whether a service has the triage source is read from the configured cap
 (`Layout::triage_cap`) for the two compares with the stored rows and for the worker's list. `Stepper::for_projects` takes
@@ -54,7 +56,8 @@ A report of this mode gains `"by":"rule"` and, where `TOD_REPLAY` is set, `"repl
 `home` and `cited` too, by the rule for `v` 1 of `607-each-judgment-names-its-task-s-project-and-the-projects-whos.md`.
 A `repeat`, a `quiet` and each judgment of the agent's road keep their bytes.
 
-The line is for a person, to be run at the build that `observed` names. Each `{seed}` becomes the seed's decimal digits,
+The line is for a person, to be run at the build of the deployment's own record that the name in `observed` matches: a
+sender wrote that name, so it is no path, address or revision by itself. Each `{seed}` becomes the seed's decimal digits,
 and nothing else of a sender enters the line: a person pastes it into a shell, and no list of letters makes a sender's
 word safe at every place of it. The service never runs it.
 
@@ -65,11 +68,12 @@ was composed, and a `Dispatched` one is settled under its id (`523-a-killed-run-
 The agent's directories `var/tod/agent` and `data/sandbox` stay as they are.
 
 **An open wait is refused.** The rule has no store of jobs, and the worker would take a job at work for gone. So a start by
-the rule compares the stored cap and reads the first open wait on the held store as it stands. Both come ahead of a pending
-layout step, of the client's directory, of each reference and of the sink. At an open wait it ends at status 1 with no row
+the rule compares the stored cap and reads the body of each stored wait on the held store as it stands. Both come ahead of a
+pending layout step, of the client's directory, of each reference and of the sink's repair. The first checks of the stores,
+the spool and the sink come ahead of both, each with its own line. At an open wait the start ends at status 1 with no row
 changed: `task <id> holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait
 has ended`. Every task of a root with a triage source is a task of triage, so the read asks for no source. A failed read of the
-waits ends the start too. The read goes by the index of the deadlines, so a damaged row with no cell there is not seen.
+waits ends the start too. The read holds every wait in memory at once, one for each replay job that the root ever had.
 
 ## An earlier build
 

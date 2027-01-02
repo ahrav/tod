@@ -31,7 +31,7 @@ sends events to one. One file holds one procedure:
   one with none. Or a start ends with a line that holds
   `the root holds intake alone, and a configured service needs a fresh root` or
   `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `: read "The refusal lines"
-  there.
+  there. A line that holds `TOD_TRIAGE` or `TOD_REPLAY`, and each line of a unit with `TOD_TRIAGE=rule`, is read by its point 11.
   A line that holds `TOD_PROJECTS` on a root that served configured is read by `a-configured-root-gains-projects.md`.
 - `a-configured-root-gains-projects.md`: a root that serves configured is to hold its first project or one more. Or a
   start of it ends with a line that holds `TOD_PROJECTS`, also behind `tod serve: agent: `: read "The refusals" there.

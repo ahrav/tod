@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use tod::serve::layout::SINK;
+use tod::serve::layout::{AGENT, SANDBOX, SINK};
 use tod::serve::run::{Stepped, Woke};
 use tod_core::ports::destination::Destination;
 use tod_core::records::{Operation, OperationState};
@@ -9,9 +9,15 @@ use tod_destination_file::FileDestination;
 use tod_kernel::{PassKind, RequestKind};
 
 use super::*;
-use crate::support::twelve::{KEYS, judgments, stands, twelve, unstarted};
+use crate::refused_root::kept_files::files;
+use crate::support::twelve::{HELD, KEYS, held, judgments, stands, twelve, unstarted};
 
 const TORN: &[u8] = br#"{"key":"#;
+
+fn tear(sink: &Path) {
+    let mut torn = File::options().append(true).open(sink).expect("the sink");
+    torn.write_all(TORN).expect("a torn line");
+}
 
 impl Service {
     /// Four bundles: the first report ends, a pause at its judgment leaves the second `Intended`, and a torn line at the
@@ -40,10 +46,7 @@ impl Service {
                 (PassKind::Relayed(turn), 1) if turn.request == RequestKind::RequestEffect => {
                     paused(None);
                 }
-                (PassKind::Relayed(turn), 2) if turn.request == ahead => {
-                    let mut torn = File::options().append(true).open(&sink).expect("the sink");
-                    torn.write_all(TORN).expect("a torn line");
-                }
+                (PassKind::Relayed(turn), 2) if turn.request == ahead => tear(&sink),
                 _ => {}
             }
         });
@@ -96,18 +99,28 @@ fn a_root_changes_hands_with_a_finished_an_intended_and_two_dispatched_reports()
         let written = written.expect("the sink").deliver(third, text.as_bytes());
         written.expect("a send whose receipt no row holds");
         drop(ports);
+        tear(&sink);
+        let layout = service.case.layout();
+        let own = [layout.tod().join(AGENT), layout.data().join(SANDBOX)];
+        for dir in own.iter().filter(|_| !rule) {
+            std::fs::write(dir.join("own"), "own").expect("a file of the agent's");
+        }
+        let kept = || own.each_ref().map(|dir| files(dir));
+        let agents = (!rule).then(kept);
         assert_eq!(word_lines(&service, "check").0, Some(0));
         service.clock.advance(LEASE_TERM_MS + 1);
         let later = [("again", 2), ("fresh", 5)].map(|(id, seed)| (LANDED, bundle(id, seed)));
         let later = vec![posts(&later)];
         let host = |keys: &Keys| (configured::wait(keys, later), support::no_stops());
         service.road(!rule, None, |_, own| own, host);
+        assert_eq!((!rule).then(kept), agents);
         let lines: BTreeMap<_, _> = service.lines().into_iter().map(keyed).collect();
         assert_eq!([service.lines().len(), lines.len()], [6, 6]);
         for (key, (_, text)) in &stood {
             assert_eq!(lines[key], *text);
         }
         assert!(lines["again"].starts_with(r#"{"verdict":"repeat""#));
+        assert!(lines["again"].contains(&support::hex(stood["2"].0.id.as_bytes())));
         for (key, seed, rule) in [("2", 2, rule), ("4", 4, rule), ("fresh", 5, !rule)] {
             let own = format!(r#""suspected_cause":null,"by":"rule","replay":"run {seed}"}}"#);
             let landed = r#""suspected_cause":"a guess"}"#;
@@ -125,7 +138,8 @@ fn the_rule_judges_as_the_course_does_with_an_agent_that_answers_new() {
     let sent = twelve([FIRST, SECOND]);
     let [landed, ruled] = [false, true].map(|rule| {
         let service = Service::new("rule-twelve");
-        let phases = vec![posts(&sent[..5]), posts(&sent[5..])];
+        let ahead = posts(&[(FIRST, HELD.to_owned())]);
+        let phases = vec![ahead, posts(&sent[..5]), posts(&sent[5..])];
         let host = |keys: &Keys| (configured::wait(keys, phases), support::no_stops());
         let counts = service.road(rule, Some(BOTH), |_, own| own, host);
         assert_eq!(counts, if rule { [0; 3] } else { [12, 5, 5] });
@@ -133,6 +147,7 @@ fn the_rule_judges_as_the_course_does_with_an_agent_that_answers_new() {
         if rule {
             unstarted(&records, &layout);
         }
+        held(&records);
         let judged = judgments(&records, &layout);
         drop(records);
         service.finish();

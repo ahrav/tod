@@ -13,13 +13,13 @@ use tod_core::ports::entropy::Entropy;
 use tod_core::ports::intake::{COMMIT_BOUND, Intake};
 use tod_core::ports::model_access::InMemoryModelAccess;
 #[cfg(feature = "listener-https")]
-use tod_core::ports::record_store::{DueIndex, PageLimit, Record, Versioned};
+use tod_core::ports::record_store::{Record, RecordKind};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{Authority, DeliveryId, Position, SourceCursor, SourceId};
 #[cfg(feature = "listener-https")]
-use tod_core::records::{Key, Timestamp};
+use tod_core::records::{Cost, Key, WaitState};
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::RecordStore,
@@ -122,7 +122,8 @@ pub fn service_ports(
     }
 }
 
-/// `wire` attempts to write `tod serve: <refusal>` to stderr.
+/// `wire` attempts to write `tod serve: <refusal>` to stderr. It refuses an `args.agent` beside an `args.rule`, and a cap
+/// of 0, ahead of any path.
 #[cfg(feature = "listener-https")]
 pub fn wire(
     args: &Args,
@@ -132,6 +133,15 @@ pub fn wire(
     reads: Reads,
     fns: HostFns,
 ) -> Option<Wired> {
+    let agent = args.agent.as_ref().map(|(agent, _)| agent.cap);
+    let rule = args.rule.as_ref().map(|(cap, _)| *cap);
+    if agent.and(rule).is_some() {
+        return said("agent", "TOD_TRIAGE: beside TOD_AGENT");
+    }
+    let cap = agent.or(rule);
+    if cap == Some(Cost::from_billionths(0)) {
+        return said("agent", "TOD_SPEND_CAP: outside its form");
+    }
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -143,8 +153,7 @@ pub fn wire(
         Err(error) => return said(root.display(), error),
     };
     let clock = Arc::new(OsClock::system());
-    let cap = args.agent.as_ref().map(|(agent, _)| agent.cap);
-    layout.triage_cap = cap.or(args.rule.as_ref().map(|(cap, _)| *cap));
+    layout.triage_cap = cap;
     if let Err((dir, error)) = layout.made() {
         let (entry, found) = setup::unmade(dir, &error);
         return said(entry, found);
@@ -397,19 +406,20 @@ fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
     Err(at_records(data, found))
 }
 
+/// `waited` reads the body of each stored wait, whatever the index cells of its row hold.
 #[cfg(feature = "listener-https")]
 fn waited(records: &SqliteStore) -> Result<(), String> {
-    const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
-    let through = Timestamp::from_millis(u64::MAX);
-    let open = records.records_due(DueIndex::OpenWaitDeadline, through, None, ONE);
-    match open.map(|open| open.into_iter().next().map(Versioned::into_record)) {
-        Ok(None) => Ok(()),
-        Ok(Some(Record::Wait(wait))) => Err(format!(
-            "task {} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended",
-            wait.task
-        )),
-        _ => Err("the open waits did not read".to_owned()),
-    }
+    let rows = records.scan(RecordKind::Wait);
+    let rows = rows.map_err(|_| "the open waits did not read".to_owned())?;
+    let open = rows.iter().find_map(|row| match row.record() {
+        Record::Wait(wait) => (wait.state == WaitState::Open).then_some(wait.task),
+        _ => None,
+    });
+    open.map_or(Ok(()), |task| {
+        Err(format!(
+            "task {task} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended"
+        ))
+    })
 }
 
 pub(super) fn at_records(data: &Path, found: impl std::fmt::Display) -> super::health::Refusal {

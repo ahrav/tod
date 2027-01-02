@@ -8,7 +8,7 @@ use tod_core::records::{ContentHash, Cost, InstructionVersion, ModelVersion};
 use tod_core::verbs::{LEASE_TERM_MS, ProviderPolicy};
 
 use super::run::Wake;
-use crate::triage::judgment::{Rule, SEED};
+use crate::triage::judgment::Rule;
 #[cfg(feature = "agent")]
 pub use {tod_model_cli::Values, tod_runner_child::Launch, tod_sandbox_unit::UnitDirectory};
 
@@ -68,7 +68,11 @@ pub fn version(goal: &[u8], max_output: u32) -> InstructionVersion {
         .expect("a hash and a limit stand inside the bound")
 }
 
+/// # Errors
+///
+/// The refusals of `ruled` come first, so a name of `NINE` beside `triage` and a `replay` alone are refused here too.
 pub fn judged(names: Names) -> Result<Option<Agent>, String> {
+    ruled(&names)?;
     if names.iter().all(Option::is_none) {
         return Ok(None);
     }
@@ -78,7 +82,6 @@ pub fn judged(names: Names) -> Result<Option<Agent>, String> {
     Err("agent: the feature agent: absent from this build".to_owned())
 }
 
-const REPLAY_MAX: usize = 512;
 const CAP: &str = "TOD_SPEND_CAP";
 const NINE: [&str; 9] = [
     "TOD_AGENT",
@@ -95,7 +98,7 @@ const NINE: [&str; 9] = [
 /// `ruled` returns `Ok(None)` where `triage` and `replay` are both `None`. With `triage` set it takes `cap` and `replay`,
 /// and refuses each other name of `NINE`.
 pub fn ruled(names: &Names) -> Result<Option<Ruled>, String> {
-    let [.., triage, replay] = names;
+    let [_, _, _, _, cap, _, _, _, _, _, triage, replay] = names;
     if triage.is_none() {
         let alone = || "agent: TOD_REPLAY: without TOD_TRIAGE".to_owned();
         return replay.as_ref().map_or(Ok(None), |_| Err(alone()));
@@ -105,17 +108,11 @@ pub fn ruled(names: &Names) -> Result<Option<Ruled>, String> {
     if let Some((name, _)) = set.find(|(name, _)| **name != CAP) {
         return Err(format!("agent: TOD_TRIAGE: beside {name}"));
     }
-    let cap = needed(CAP, &names[4], count)?;
-    let line = |own: &OsString| own.to_str().and_then(template);
-    let line = |own| line(own).ok_or_else(|| unformed("TOD_REPLAY"));
-    let replay = replay.as_ref().map(line).transpose()?;
-    Ok(Some((Cost::from_billionths(cap.get()), Rule { replay })))
-}
-
-fn template(text: &str) -> Option<String> {
-    let printable = text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
-    let formed = printable && text.len() <= REPLAY_MAX && text.contains(SEED);
-    formed.then(|| text.to_owned())
+    let cap = needed(CAP, cap, count)?;
+    let rule = |own: &OsString| own.to_str().and_then(Rule::with_replay);
+    let rule = |own| rule(own).ok_or_else(|| unformed("TOD_REPLAY"));
+    let rule = replay.as_ref().map(rule).transpose()?.unwrap_or_default();
+    Ok(Some((Cost::from_billionths(cap.get()), rule)))
 }
 
 const NO_UNIT: &str = "TOD_SESSION_TEST_NO_UNIT";

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tod::serve::agent::{self, Agent, Names, OnLaunch};
 use tod::serve::wire::{self, Wired};
+use tod::triage::judgment::Rule;
 use tod_core::ports::record_store::Record;
 use tod_core::records::{CorrelationId, Cost, ModelVersion, Serves, Task, TaskId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
@@ -208,6 +209,33 @@ fn listening(case: &Case, names: Names, port: u16, key: bool) -> Option<Wired> {
     }
     let fns = support::fns();
     wire::wire(&args, case.root(), &clock.host(), &stops, reads, fns)
+}
+
+#[test]
+fn a_library_caller_meets_the_refusals_of_the_entry_ahead_of_any_path() {
+    let said = |at: usize, text: &str| {
+        let mut names = configured::names();
+        names[at] = Some(text.into());
+        agent::judged(names).expect_err("a refusal")
+    };
+    assert_eq!(said(10, "rule"), "agent: TOD_TRIAGE: beside TOD_AGENT");
+    assert_eq!(said(11, "{seed}"), "agent: TOD_REPLAY: without TOD_TRIAGE");
+    let (case, clock) = (Case::new("start-library"), StoreClock::at(START));
+    let of = Cost::from_billionths;
+    let rule = |cap| Some((of(cap), Rule::default()));
+    let own = |cap| {
+        let own = judged(configured::names()).expect("an agent");
+        Some((Agent { cap, ..own }, configured::child("fixed")))
+    };
+    for (agent, rule) in [(own(of(9)), rule(9)), (None, rule(0)), (own(of(0)), None)] {
+        let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
+        (args.agent, args.rule) = (agent, rule);
+        let stand_in = StandIn::serving(&support::keys());
+        let (reads, fns, at) = (support::reads(&stand_in), support::fns(), clock.host());
+        assert!(wire::wire(&args, case.root(), &at, &support::no_stops(), reads, fns).is_none());
+        assert_eq!(support::listing(case.root()), []);
+    }
+    case.finish();
 }
 
 #[test]

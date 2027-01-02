@@ -94,15 +94,25 @@ struct Placed<'a> {
     replay: Option<String>,
 }
 
-pub(crate) const SEED: &str = "{seed}";
+const SEED: &str = "{seed}";
+const REPLAY_MAX: usize = 512;
 
 /// `line` writes the decimal digits of `seed` at each `SEED` of `replay`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rule {
-    pub replay: Option<String>,
+    replay: Option<String>,
 }
 
 impl Rule {
+    /// `with_replay` takes at most `REPLAY_MAX` bytes of printable ASCII that hold `SEED`.
+    #[must_use]
+    pub fn with_replay(text: &str) -> Option<Self> {
+        let printable = text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+        let formed = printable && text.len() <= REPLAY_MAX && text.contains(SEED);
+        let replay = Some(text.to_owned());
+        formed.then_some(Self { replay })
+    }
+
     fn line(&self, seed: u64) -> Option<String> {
         let line = self.replay.as_ref()?;
         Some(line.replace(SEED, &seed.to_string()))
@@ -184,7 +194,7 @@ mod tests {
         Serves, Statement, SubjectId, TaskId, Timestamp,
     };
 
-    use super::{Delivery, FORM, Ground, Judgment, Observed, Repeats, report, verdict};
+    use super::{Delivery, FORM, Ground, Judgment, Observed, Repeats, Rule, report, verdict};
 
     use super::Replay;
     use tod_core::records::CorrelationId;
@@ -406,5 +416,9 @@ mod tests {
             let length = u64::try_from(written.len()).unwrap();
             assert!(length <= JUDGMENT_BYTES_MAX, "{length}");
         }
+        let most = Rule::with_replay(&"{seed}".repeat(85)).expect("510 bytes");
+        let length = report.payload_of(Some(&first), Some(&second), Some(&most));
+        assert!(length.len() as u64 <= JUDGMENT_BYTES_MAX);
+        assert_eq!(Rule::with_replay(&"{seed}".repeat(86)), None);
     }
 }

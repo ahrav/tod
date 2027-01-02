@@ -3,7 +3,7 @@ use support::twelve::{KEYS, bundle};
 use tod::serve::peer;
 use tod::triage::{judgment::Rule, route::route};
 use tod_core::{ports::wiring::InMemoryPorts, records::*};
-use tod_core::{records::Cost, verbs::LEASE_TERM_MS};
+use tod_core::{records::Cost, verbs::LEASE_TERM_MS, verbs::ProviderPolicy};
 use tod_kernel::RequestKind;
 
 /// At `grant` the peer reads the task and its scope alone. At `report` the second run reads as many rows as the first.
@@ -35,10 +35,14 @@ fn a_store_that_fails_under_the_rule_leaves_the_task_s_line_and_the_next_grant_e
         let (inner, calls) = (ports.blob_store.clone(), peers.clone());
         let stores = (records as _, Arc::new(Counted { inner, calls }) as _);
         let tell = Arc::new(move |line| lines.lock().unwrap().push(line));
-        let runner = Arc::new(peer::by_rule(stores, Rule { replay: None }, tell));
+        let runner = Arc::new(peer::by_rule(stores, Rule::default(), tell));
         let (inner, calls) = (ports.record_store, own.clone());
         ports.record_store = Arc::new(Counted { inner, calls });
-        let stepper = Stepper::for_projects(ports, runner, None, Some(vec![]));
+        let (model, rules) = (ModelVersion::new("m"), InstructionVersion::new("i"));
+        let policy = ProviderPolicy::new(model.unwrap(), rules.unwrap(), 1);
+        let policy = (point == "report").then_some(policy);
+        let projects = policy.is_none().then(Vec::new);
+        let stepper = Stepper::for_projects(ports, runner, policy, projects);
         let mut stepper = stepper.expect("a worker");
         let held = || {
             let mut events = support::events(family.record_store());
@@ -50,16 +54,17 @@ fn a_store_that_fails_under_the_rule_leaves_the_task_s_line_and_the_next_grant_e
             family.intake().push(&triage, sent.arrival);
         };
         let mut run = |point| {
-            let before = peers.count();
+            let (before, mut asked) = (peers.count(), 0);
             for _ in 0..16 {
                 let Stepped::Passed(pass) = stepper.step() else {
                     panic!("the store's scope reads");
                 };
                 let turn = match pass.did {
-                    PassKind::Ended(cause) => return (cause, peers.count() - before),
+                    PassKind::Ended(cause) => return (cause, peers.count() - before, asked),
                     PassKind::Relayed(turn) => turn.request,
                     _ => continue,
                 };
+                asked += 1;
                 let report = || support::rows(family.record_store(), RecordKind::Operation);
                 match (point, turn) {
                     ("report", RequestKind::WakeContext) => own.fail_get(report()[0].key()),
@@ -72,9 +77,12 @@ fn a_store_that_fails_under_the_rule_leaves_the_task_s_line_and_the_next_grant_e
         };
         let stood = || {
             let writes = family.destination().writes(&sink);
+            let first = support::hex(writes[0].operation_id().as_bytes());
+            let cites = format!(r#""operation":"{first}"}}}}"#);
             let repeats = writes
                 .iter()
-                .filter(|write| write.payload()[12..].starts_with(b"repeat"));
+                .filter(|write| write.payload()[12..].starts_with(b"repeat"))
+                .filter(|write| write.payload().ends_with(cites.as_bytes()));
             (writes.len(), repeats.count(), told.lock().unwrap().len())
         };
         send("first");
@@ -82,18 +90,25 @@ fn a_store_that_fails_under_the_rule_leaves_the_task_s_line_and_the_next_grant_e
         peers.blob.store(point == "snapshot", Ordering::SeqCst);
         *peers.key.lock().unwrap() = (point == "grant").then_some(Key::Scope(scope));
         send("again");
-        let (ended, reads) = run(point);
+        let (ended, reads, asked) = run(point);
+        assert_eq!(asked == 0, matches!(point, "grant" | "snapshot"), "{point}");
         assert_ne!(ended, EndCause::Finished, "{point}");
         let named = format!("task {}{cause}", held());
         assert!(told.lock().unwrap()[0].starts_with(&named), "{told:?}");
         assert_eq!(stood(), (behind, behind - 1, 1), "{point}");
         (*own.key.lock().unwrap(), *peers.key.lock().unwrap()) = (None, None);
         family.record_store().advance(LEASE_TERM_MS + 1);
-        let (ended, again) = run("");
+        if point == "finish" {
+            peers.blob.store(true, Ordering::SeqCst);
+            let (ended, _, asked) = run("");
+            assert!(ended != EndCause::Finished && asked == 0);
+            family.record_store().advance(LEASE_TERM_MS + 1);
+        }
+        let (lines, (ended, again, _)) = (told.lock().unwrap().len(), run(""));
         assert_eq!(ended, EndCause::Finished);
         assert!(point != "grant" || reads == 2, "{reads} reads");
         assert!(point != "report" || reads == again, "{reads}, {again}");
-        assert_eq!(stood(), (2, 1, 1), "{point}");
+        assert_eq!(stood(), (2, 1, lines), "{point}");
         support::ended(family.record_store(), 2);
     }
 }
