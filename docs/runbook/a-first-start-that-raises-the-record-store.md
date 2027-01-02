@@ -33,7 +33,7 @@ No command of `tod` makes that call (`Line`, `crates/tod/src/cli.rs`), so these 
 `triage` the status word of the new build prints the sum of a row's holds as `reserved_billionths=` on a `spend` line, at
 point 4. On a root of `intake` alone, and by the earlier build, no such line stands, which says nothing of a hold.
 
-- **A store that only the service of `tod serve` wrote** holds no hold, by the last sentence, which holds at both builds
+- **A store that only the service ahead of the raise wrote,** by `tod serve`, holds no hold, by the last sentence
   (`FixedPeer`, `crates/tod/src/serve/peer.rs`). Go on with point 2.
 - **Any other store:** no landed line gives a command. Read the deployment's record of what wrote the store. Stop where
   a provider was wired, or where the record does not say. Otherwise go on with point 2.

@@ -46,6 +46,13 @@ pub fn on_stop(wake: impl FnOnce() + Send + 'static) -> io::Result<fn() -> bool>
     Ok(|| STOPPED.load(Ordering::SeqCst))
 }
 
+/// `ignore_file_size` lets a write past the process's limit of a file's size fail with `EFBIG`, where the default action
+/// of SIGXFSZ ends the process.
+pub fn ignore_file_size() {
+    // SAFETY: `signal` takes the system's own ignoring action and runs no code of this process.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+}
+
 /// `errno` returns the address of the calling thread's `errno`, valid for the thread's life. It returns `None` on a
 /// target other than Linux, Apple-vendor targets, FreeBSD, Android, NetBSD, or OpenBSD. On those targets, a pipe write
 /// by `stop` can change the interrupted thread's `errno`.
