@@ -473,9 +473,9 @@ pub(crate) type TestForce = Box<dyn Fn(SlotId, &Call) -> Option<Grant> + Send + 
 #[cfg(test)]
 pub(crate) type TestGrant = Box<dyn Fn(SlotId, &Call, Grant) + Send + Sync>;
 
-/// A unit test's view of each page that `records_due` returns to a slot: the slot, its `through` and the page.
+/// A unit test's view of each `Reading` that a slot's wrapper hands `Run::reading`.
 #[cfg(test)]
-pub(crate) type TestDue = Box<dyn Fn(SlotId, Timestamp, &[Versioned]) + Send + Sync>;
+pub(crate) type TestReading = Box<dyn Fn(&Run, SlotId, &Reading) + Send + Sync>;
 
 /// A unit test's view of the stored instants that a call of the fault phase hands the fault plan.
 #[cfg(test)]
@@ -522,7 +522,7 @@ pub(crate) struct Hooks {
     #[cfg(test)]
     pub(crate) grant: Option<TestGrant>,
     #[cfg(test)]
-    pub(crate) due: Option<TestDue>,
+    pub(crate) reading: Option<TestReading>,
     #[cfg(test)]
     pub(crate) instants: Option<TestTimestamps>,
     /// The answer of episode 2's claim, in place of the kernel's.
@@ -539,6 +539,9 @@ pub(crate) struct Hooks {
     /// Tests can upgrade the `Weak<Run>` before the run's first step.
     #[cfg(test)]
     pub(crate) run: Option<Arc<Mutex<Weak<Run>>>>,
+    /// `drive` releases the run behind `fault_phase`, with no liveness phase.
+    #[cfg(test)]
+    pub(crate) fault_phase_only: bool,
 }
 
 /// The engine of one run: the one value behind every wrapper of the run's slots.
@@ -971,6 +974,10 @@ impl Run {
             self.judge(None, Rules::default());
         }
         self.fault_phase();
+        #[cfg(test)]
+        if self.hooks.fault_phase_only {
+            return self.release();
+        }
         crate::liveness::run(self);
         self.release();
     }
@@ -1540,8 +1547,12 @@ impl Run {
                     *held = minted(before, &after).or(*held);
                 }
             }
-            let answered = |wait| self.world.answered(wait);
-            tally = tally.join(timeouts(rules.pass.is_some(), before, &after, answered));
+            let pass = rules.pass.as_ref();
+            let scans = pass.and_then(|(slot, _)| self.core().passes.get(slot)?.scans.clone());
+            let source = scans.as_ref().map(|(source, _)| source);
+            let answered = |wait| self.world.answered(wait, source);
+            let waits = Snapshot::new(after.at(), rules.waits, [], []);
+            tally = tally.join(timeouts(pass.is_some(), &waits, &after, answered));
         }
         if let Some(mark) = &rules.finished {
             tally = tally.join(finished(mark, window));
@@ -1703,7 +1714,7 @@ impl Run {
 /// `finished` records the finishing step's mark when `done` is true and `self.world.judged()` returns `Some`.
 /// `pass` records the slot and fence guards for an applied commit between the slot's pass marks when the slot has no
 /// `Flight`. `pass_fence` checks those guards against the slot's held lease.
-/// `timeouts` judges a change when `pass` is `Some`.
+/// `timeouts` judges a change when `pass` is `Some`, by the rows in `waits` as they stood just before the commit.
 /// `opened` records the store's time at the start mark of an applied commit's `Claim` or pass.
 #[derive(Default)]
 struct Rules {
@@ -1712,6 +1723,7 @@ struct Rules {
     admitted: Option<Mark>,
     finished: Option<Mark>,
     pass: Option<(SlotId, Vec<Leased>)>,
+    waits: Vec<Versioned>,
     opened: Option<Timestamp>,
 }
 
@@ -1807,6 +1819,10 @@ impl Engine for Run {
     }
 
     fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
+        #[cfg(test)]
+        if let Some(seen) = &self.hooks.reading {
+            seen(self, slot, &read());
+        }
         let core = &mut *self.core();
         let Some(flight) = core.flights.get_mut(&slot) else {
             return;
@@ -1850,13 +1866,6 @@ impl Engine for Run {
         let passes = core.passes.entry(slot).or_default();
         passes.scans = Some((source.clone(), page));
         passes.worker = WorkerHistory::default();
-    }
-
-    #[cfg(test)]
-    fn due(&self, slot: SlotId, through: Timestamp, page: &[Versioned]) {
-        if let Some(seen) = &self.hooks.due {
-            seen(slot, through, page);
-        }
     }
 
     fn pass(&self, slot: SlotId, mark: PassMark<'_>) {
@@ -2132,6 +2141,7 @@ impl Engine for Run {
             (0, false)
         };
         let put = ahead.lone_put().filter(|_| passing && applied);
+        let waits = ahead.waits.clone();
         let claimed = put.and_then(|(id, token)| {
             let task = self.world.task(id)?;
             let hired = task
@@ -2278,6 +2288,7 @@ impl Engine for Run {
                 let rules = Rules {
                     opened: pass.as_ref().and(opened),
                     pass,
+                    waits,
                     ..Rules::default()
                 };
                 self.judged(changed, fence, rules);

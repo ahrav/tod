@@ -370,10 +370,6 @@ pub trait Engine: Send + Sync {
 
     /// Call `scans` once per new worker. A second call resets the live worker's `WorkerHistory`.
     fn scans(&self, _slot: SlotId, _source: &SourceId, _page: PageLimit) {}
-
-    /// `records_due` hands `due` the `through` that the slot asked with and the page that it returns.
-    #[cfg(test)]
-    fn due(&self, _slot: SlotId, _through: Timestamp, _page: &[Versioned]) {}
 }
 
 pub type Leased = (TaskId, FencingToken);
@@ -432,6 +428,7 @@ pub enum Asked {
     Page(IndexEntry, Option<Key>),
     Pending(CorrelationId, Option<EventId>),
     Open(TaskId, Option<CorrelationId>),
+    Due(DueIndex, Timestamp, Option<(Timestamp, Key)>),
 }
 
 /// A key lookup records the requested key even on a miss, with `None` as its version. A page read records each
@@ -681,12 +678,9 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        let call = Call::plain(Method::RecordsDue);
         let read = |_| self.inner.records_due(index, through, after, limit);
-        let page = self.gate.pass(&call, read)?;
-        #[cfg(test)]
-        self.gate.engine.due(self.gate.slot, through, &page);
-        Ok(page)
+        let asked = || Asked::Due(index, through, after.cloned());
+        self.gate.paged(Method::RecordsDue, asked, read)
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {

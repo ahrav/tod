@@ -257,6 +257,8 @@ pub(crate) struct Ahead {
     free: Vec<DestinationId>,
     positions: Vec<(SourceId, u64)>,
     lone_put: Option<Leased>,
+    /// The stored row of each wait that a commit puts, as `read` found it.
+    pub(crate) waits: Vec<Versioned>,
 }
 
 impl Ahead {
@@ -290,6 +292,8 @@ impl Ahead {
             let held = world.task(put.id);
             ahead.lone_put = held.map(|held| (held.id, held.fencing_token));
         }
+        let stored = |put: &WaitPut| world.stored(&Key::Wait(put.id));
+        ahead.waits = call.waits.iter().filter_map(stored).collect();
         let Some(mark) = mark else {
             return ahead;
         };

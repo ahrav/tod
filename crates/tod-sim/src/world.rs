@@ -114,11 +114,6 @@ impl Engine for Watch {
     fn reading(&self, slot: SlotId, read: &dyn Fn() -> Reading) {
         self.engine.reading(slot, read);
     }
-
-    #[cfg(test)]
-    fn due(&self, slot: SlotId, through: Timestamp, page: &[Versioned]) {
-        self.engine.due(slot, through, page);
-    }
 }
 
 const NAMES: &str = "the world's names";
@@ -132,7 +127,7 @@ pub struct World {
     ladders: Vec<Vec<ScopeId>>,
     judged: Option<Judged>,
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
-    answers: Mutex<BTreeMap<CorrelationId, Timestamp>>,
+    answers: Mutex<BTreeMap<CorrelationId, BTreeMap<SourceId, Timestamp>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
     names: Arc<Mutex<Names>>,
     pub(crate) no_cause: bool,
@@ -401,15 +396,21 @@ impl World {
         drop(pushes);
         if let Some(wait) = arrival.correlation_id() {
             let mut answers = hold(&self.answers, "the world's answers");
-            answers.entry(wait).or_insert_with(|| self.store_time());
+            let times = answers.entry(wait).or_default();
+            times
+                .entry(source.clone())
+                .or_insert_with(|| self.store_time());
         }
         self.host.intake().push(source, arrival)
     }
 
-    /// `answered` returns the store's time at the first `push` of an arrival whose `correlation_id` is `wait`.
-    pub(crate) fn answered(&self, wait: CorrelationId) -> Option<Timestamp> {
+    /// `answered` returns the store's time at the first `push` to `by` of an arrival whose `correlation_id` is `wait`.
+    /// With `None` in `by`, a push to any source counts.
+    pub(crate) fn answered(&self, wait: CorrelationId, by: Option<&SourceId>) -> Option<Timestamp> {
         let answers = hold(&self.answers, "the world's answers");
-        answers.get(&wait).copied()
+        let times = answers.get(&wait)?;
+        by.map_or_else(|| times.values().min(), |by| times.get(by))
+            .copied()
     }
 
     pub fn pushed(&self) -> usize {
