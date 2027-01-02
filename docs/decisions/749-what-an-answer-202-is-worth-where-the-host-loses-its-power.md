@@ -32,7 +32,7 @@ stand outside the repository, with the deployment's own files.
 
 **Road A** is that loss, by two acts. The kernel restarts at once by its `sysrq` word `b`, which writes back nothing and unmounts
 nothing. Or the host is stopped from outside by `stop-instances` with `--skip-os-shutdown`, which asks its system for no shutdown, and
-the volume comes to a new start.
+the volume comes to a new start. In both acts the volume itself keeps its power.
 
 **Road B** loses what no flush covered. The root stood on the device-mapper target `log-writes` over a loop device, which reports
 `write back`. The posts went one at a time with a mark behind each answer, and the record of the writes was played back to each mark
