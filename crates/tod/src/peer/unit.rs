@@ -98,7 +98,7 @@ impl Hosting for SessionUnit {
         piped(client.env("XDG_RUNTIME_DIR", runtime))
     }
 
-    fn end(client: Child) -> io::Result<()> {
+    fn end(client: Child) -> io::Result<bool> {
         LinkProcess::end(client)
     }
 }
