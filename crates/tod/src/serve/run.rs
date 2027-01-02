@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tod_blob_fs::FsBlobStore;
 use tod_core::port_error::PortError;
@@ -23,7 +24,6 @@ use super::layout::{SANDBOX, SPOOL};
 use super::projects;
 use super::setup::{Opened, root_of, scope_of};
 use super::stop::Stop;
-use crate::operator;
 use crate::stores::{BLOBS, RECORDS};
 use crate::triage::route::Source;
 
@@ -59,7 +59,8 @@ impl Stepped {
 
 pub struct Stepper {
     worker: Worker,
-    reader: Kernel,
+    /// The worker's own kernel, so a task that either meets undecoded enters one set.
+    reader: Arc<Kernel>,
     store: Arc<dyn RecordStore>,
     sources: Vec<Source>,
     /// The id of `sources[0]`, followed by the ids of `projects` in ascending order.
@@ -118,8 +119,8 @@ impl Stepper {
             worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
         }
         Ok(Self {
+            reader: worker.kernel(),
             worker,
-            reader: operator::kernel(&ports),
             store: ports.record_store,
             sources,
             worker_sources,
@@ -301,6 +302,9 @@ pub struct GateCounts {
 
 pub type Refused = Box<dyn Fn() -> GateCounts + Send>;
 
+/// The compartments that the last document covered, and the tasks whose last line said that they began.
+pub type Told = (Vec<CompartmentId>, BTreeSet<TaskId>);
+
 /// `Board` holds what the loop builds the health document from after each pass, and the slot it shows it in.
 pub struct Board {
     pub shown: Shown,
@@ -343,6 +347,40 @@ impl Board {
         let (document, covered) = health.listing(&listed, &projects, &stepper.pass_held);
         self.shown.show(document);
         covered
+    }
+
+    /// In a pass that ends a period of the alerts, `tell` reads the undecoded tasks again. It shows the document ahead of
+    /// the first line, and hands `say` one deadline for every line of the call. A task whose line `say` answers with
+    /// `false` is told at the next period, and a compartment's line is said once.
+    pub fn tell(
+        &self,
+        stepper: &Stepper,
+        health: &mut HealthFile,
+        (passes, tasks): &mut Told,
+        period: bool,
+        say: &mut dyn FnMut(String, Instant) -> bool,
+    ) {
+        if period {
+            health.undecoded = stepper.reader.undecoded();
+        }
+        let held = self.post(stepper, health);
+        let until = Instant::now() + IDLE;
+        for line in turned(passes, held) {
+            say(line, until);
+        }
+        *passes = held.to_vec();
+        let changed = period.then(|| &*tasks ^ &health.undecoded);
+        for task in changed.iter().flatten() {
+            let text = match health.undecoded.contains(task) {
+                true => {
+                    " does not decode and is passed by: its event waits until the task is cancelled"
+                }
+                false => ": the service no longer reports it as undecoded",
+            };
+            if say(format!("{RECORDS}: task {task}{text}"), until) && !tasks.remove(task) {
+                tasks.insert(*task);
+            }
+        }
     }
 
     fn failing(&self, source: &SourceId, figures: &mut Figures) {
@@ -486,7 +524,7 @@ pub fn run(
     #[cfg(feature = "agent")]
     let streak = &mut (health.layout.data().join(SANDBOX), false);
     let mut seen = vec![None; stepper.worker_sources.len()];
-    let mut told = Vec::new();
+    let mut told = Told::default();
     loop {
         if stop_asked() {
             return 0;
@@ -509,21 +547,22 @@ pub fn run(
             faults.blobs.arrivals();
         }
         faults.counted(&stepped);
-        if let Ok(now) = store.now()
-            && due(called, now)
-        {
+        let period = store.now().ok().filter(|now| due(called, *now));
+        if let Some(now) = period {
             for source in &stepper.worker_sources {
                 let _ = stepper.reader.raise_alerts(source);
             }
             if let Ok(standing) = stepper.reader.unheld_alerts() {
                 health.unheld = !standing.is_empty();
             }
-            let undecoded = stepper.worker.undecoded();
-            tell(&mut health.undecoded, &undecoded, passed_by);
             called = Some(now);
         }
         stepper.pass_held = faults.blobs.pass_held();
-        tell(&mut told, board.post(&stepper, health), held_pass);
+        #[cfg(all(feature = "host-os", feature = "listener-https"))]
+        let mut say = super::said_by;
+        #[cfg(not(all(feature = "host-os", feature = "listener-https")))]
+        let mut say = |_, _| true;
+        board.tell(&stepper, health, &mut told, period.is_some(), &mut say);
         stops(Stop::Stepped(&stepped));
         if faults.any() {
             return ended(&stepper, health, board);
@@ -553,42 +592,14 @@ pub fn run(
     }
 }
 
-/// `told` stores a copy of the previous `now` so `turned` can identify the items that entered or left `now`. `turned`
-/// passes `true` to `line` for an item that entered and `false` for one that left.
-fn tell<T: Clone + PartialEq>(told: &mut Vec<T>, now: &[T], line: fn(&T, bool) -> String) {
-    #[cfg(all(feature = "host-os", feature = "listener-https"))]
-    for line in turned(told, now, line) {
-        super::said(line);
-    }
-    #[cfg(not(all(feature = "host-os", feature = "listener-https")))]
-    let _ = line;
-    *told = now.to_vec();
-}
-
-#[cfg(any(test, all(feature = "host-os", feature = "listener-https")))]
-fn turned<T: PartialEq>(told: &[T], now: &[T], line: fn(&T, bool) -> String) -> Vec<String> {
+fn turned(told: &[CompartmentId], now: &[CompartmentId]) -> Vec<String> {
+    let begun = "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands";
+    let ended = "the service no longer reports a held pass";
+    let line = |at: &CompartmentId, text| format!("{BLOBS}: compartment {}: {text}", at.scope());
     let begins = now.iter().filter(|at| !told.contains(at));
     let ends = told.iter().filter(|at| !now.contains(at));
-    let begins = begins.map(|at| line(at, true));
-    begins.chain(ends.map(|at| line(at, false))).collect()
-}
-
-fn held_pass(at: &CompartmentId, begun: bool) -> String {
-    let text = if begun {
-        "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands"
-    } else {
-        "the service no longer reports a held pass"
-    };
-    format!("{BLOBS}: compartment {}: {text}", at.scope())
-}
-
-fn passed_by(task: &TaskId, begun: bool) -> String {
-    let text = if begun {
-        " does not decode and is passed by: its event waits until the task is cancelled"
-    } else {
-        ": the service no longer reports it as undecoded"
-    };
-    format!("{RECORDS}: task {task}{text}")
+    let begins = begins.map(|at| line(at, begun));
+    begins.chain(ends.map(|at| line(at, ended))).collect()
 }
 
 #[cfg(feature = "agent")]
@@ -678,7 +689,7 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, held_pass, moved, turned, wait_on, waking};
+    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, moved, turned, wait_on, waking};
     use std::sync::mpsc;
     use std::time::Duration;
     use tod_core::records::{CompartmentId, Position, ScopeId, Timestamp};
@@ -771,7 +782,7 @@ mod tests {
         };
         let mut told = Vec::new();
         let mut pass = |now: &[CompartmentId]| {
-            let lines = turned(&told, now, held_pass);
+            let lines = turned(&told, now);
             told = now.to_vec();
             lines
         };

@@ -1,18 +1,19 @@
 mod scratch;
+#[path = "support/task_cells.rs"]
+mod task_cells;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::{Connection, params};
+use task_cells::{FORMS, lay};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
     DueIndex, Expect, PageLimit, Record, RecordKind, RecordStore, TaskRow, Transaction,
 };
 use tod_core::records::{CompartmentId, Key, ScopeId, Serves, Task, TaskId, Timestamp};
-use tod_store_sqlite::{ErrorClass, FILE_NAME, Phase, SqliteStore};
+use tod_store_sqlite::{ErrorClass, Phase, SqliteStore};
 
 const AT: u64 = 1_700_000_000_000;
-const INDEX: DueIndex = DueIndex::ClaimableFrom;
 
 fn at(millis: u64) -> Timestamp {
     Timestamp::from_millis(millis)
@@ -23,10 +24,6 @@ fn task(n: u64) -> Task {
     let id = TaskId::mint(at(AT + n), u128::from(n)).expect("a task id");
     let own = CompartmentId::of(scope);
     Task::new(id, Serves::Goal, scope, own, at(AT + n))
-}
-
-fn open(dir: &Path) -> SqliteStore {
-    SqliteStore::open(dir, Arc::new(|| at(AT + 1_000))).expect("a handle")
 }
 
 fn put(store: &SqliteStore, n: u64) {
@@ -44,67 +41,36 @@ impl Root {
         let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
         let mut scratch = scratch::Scratch::new(parent, name);
         let dir = scratch.store("store");
-        let store = SqliteStore::create(&dir, Arc::new(|| at(AT + 1_000))).expect("a store");
+        let store = SqliteStore::create(&dir, Arc::new(|| at(AT))).expect("a store");
         (1..=3).for_each(|n| put(&store, n));
         Self { scratch, dir }
     }
 
-    fn lay(&self, set: &str) {
-        let engine = Connection::open(self.dir.join(FILE_NAME)).expect("a connection");
-        let unchecked = engine.execute_batch("PRAGMA ignore_check_constraints = ON");
-        unchecked.expect("the cells are laid unchecked");
-        let sql = format!("UPDATE record SET {set} WHERE kind = ?1 AND key = ?2");
-        let bound = params![RecordKind::Task.code(), task(2).id.to_bytes()];
-        assert_eq!(engine.execute(&sql, bound), Ok(1), "{set}");
+    fn open(&self) -> SqliteStore {
+        SqliteStore::open(&self.dir, Arc::new(|| at(AT))).expect("a handle")
     }
 }
 
-type Page = Result<Vec<(Timestamp, TaskRow)>, PortError>;
-
-fn page(store: &SqliteStore) -> Page {
-    store.due_tasks(INDEX, at(u64::MAX), None, PageLimit::MAX)
-}
-
-fn level() -> u64 {
-    RecordKind::Task.level().get()
+fn page(store: &SqliteStore, index: DueIndex) -> Result<Vec<(Timestamp, TaskRow)>, PortError> {
+    store.due_tasks(index, at(u64::MAX), None, PageLimit::MAX)
 }
 
 #[test]
 fn each_body_that_decode_refuses_is_an_undecoded_row_and_leaves_the_handle_usable() {
-    let newer = format!(
-        "body = CAST(X'{:02x}' || substr(body, 2) AS BLOB)",
-        level() + 1
-    );
-    for (row, set) in [
-        newer.as_str(),
-        "body = substr(body, 1, length(body) - 1)",
-        "body = CAST(body || X'00' AS BLOB)",
-        "body = X''",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (row, form) in FORMS.into_iter().chain(["body = X''"]).enumerate() {
         let root = Root::new(&format!("task-rows-body-{row}"));
-        root.lay("version = 7");
-        root.lay(set);
-        let store = open(&root.dir);
+        let (id, version) = (task(2).id, 7);
+        lay(&root.dir, id, &format!("version = {version}, {form}"));
+        let store = root.open();
+        let row = TaskRow::Undecoded { id, version };
+        assert_eq!(store.task_row(id), Ok(Some(row.clone())), "{form}");
         let sound = |n: u64| {
             let row = store.get(&Key::Task(task(n).id)).expect("a read");
-            TaskRow::Sound(row.expect("a row"))
+            (at(AT + n), TaskRow::Sound(row.expect("a row")))
         };
-        let undecoded = TaskRow::Undecoded {
-            id: task(2).id,
-            version: 7,
-        };
-        assert_eq!(
-            store.task_row(task(2).id),
-            Ok(Some(undecoded.clone())),
-            "{set}"
-        );
-        let rows = [(1, sound(1)), (2, undecoded), (3, sound(3))];
-        let rows = rows.map(|(n, row)| (at(AT + n), row));
-        assert_eq!(page(&store), Ok(rows.to_vec()), "{set}");
-        assert!(store.fault().is_none(), "{set}");
+        let rows = vec![sound(1), (at(AT + 2), row), sound(3)];
+        assert_eq!(page(&store, DueIndex::ClaimableFrom), Ok(rows), "{form}");
+        assert!(store.fault().is_none(), "{form}");
         put(&store, 9);
         drop(store);
         root.scratch.remove();
@@ -113,57 +79,49 @@ fn each_body_that_decode_refuses_is_an_undecoded_row_and_leaves_the_handle_usabl
 
 #[test]
 fn a_bad_cell_is_damage_on_both_reads_also_beside_a_body_that_does_not_decode() {
-    let newer = format!(
-        "body = CAST(X'{:02x}' || substr(body, 2) AS BLOB)",
-        level() + 1
-    );
-    let of_another = "body = (SELECT body FROM record WHERE kind = ?1 ORDER BY key LIMIT 1)";
-    let (body, both, paged) = ("body = X'00'", [true, true], [false, true]);
-    for (row, (sets, damaged)) in [
-        (vec![body, "version = 0"], both),
-        (vec![newer.as_str(), "version = 0"], both),
-        (vec![of_another], both),
-        (vec![body, "claimable_from = X'00'"], paged),
-        (vec![newer.as_str(), "claimable_from = X'00'"], paged),
-        (vec!["claimable_from = zeroblob(8)"], paged),
+    let another = "body = (SELECT body FROM record WHERE kind = ?1 ORDER BY key LIMIT 1)";
+    let newer = format!("{}, version = 0", FORMS[0]);
+    for (row, (cells, on_the_row)) in [
+        ("body = X'00', version = 0", true),
+        (&newer, true),
+        (another, true),
+        ("body = X'00', claimable_from = X'00'", false),
+        ("claimable_from = zeroblob(8)", false),
+        ("body = X'00', key = X'01'", false),
     ]
     .into_iter()
     .enumerate()
     {
         let root = Root::new(&format!("task-rows-cell-{row}"));
-        sets.iter().for_each(|set| root.lay(set));
-        for (paged, damaged) in [false, true].into_iter().zip(damaged) {
-            let store = open(&root.dir);
-            let failed = match paged {
-                false => store.task_row(task(2).id).is_err(),
-                true => page(&store).is_err(),
+        lay(&root.dir, task(2).id, cells);
+        for (paged, damaged) in [(false, on_the_row), (true, true)] {
+            let store = root.open();
+            let read = match paged {
+                true => page(&store, DueIndex::ClaimableFrom).map(drop),
+                false => store.task_row(task(2).id).map(drop),
             };
+            let failed = read.err().map(|error| error.kind());
             let fault = store.fault().map(|fault| (fault.phase(), fault.class()));
+            let kind = damaged.then_some(PortErrorKind::Unavailable);
             let damage = damaged.then_some((Phase::Read, ErrorClass::Corrupt));
-            assert_eq!(
-                (failed, fault),
-                (damaged, damage),
-                "{sets:?}, paged {paged}"
-            );
+            assert_eq!((failed, fault), (kind, damage), "{cells}, paged {paged}");
         }
         root.scratch.remove();
     }
 }
 
 #[test]
-fn an_index_of_waits_is_refused_on_an_empty_store_and_leaves_the_handle_usable() {
-    let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let mut scratch = scratch::Scratch::new(parent, "task-rows-waits");
-    let dir = scratch.store("store");
-    let store = SqliteStore::create(&dir, Arc::new(|| at(AT))).expect("a store");
-    let read = store.due_tasks(DueIndex::OpenWaitDeadline, at(0), None, PageLimit::MAX);
-    assert_eq!(
-        read.map_err(|error| error.kind()),
-        Err(PortErrorKind::Refused)
-    );
+fn an_index_of_waits_is_refused_ahead_of_the_read_and_leaves_the_handle_usable() {
+    let root = Root::new("task-rows-waits");
+    // A read of this wait would quarantine the handle.
+    let wait = RecordKind::Wait.code();
+    let cells = format!("kind = {wait}, open_wait_deadline = zeroblob(8)");
+    lay(&root.dir, task(2).id, &cells);
+    let store = root.open();
+    let refused = page(&store, DueIndex::OpenWaitDeadline).map_err(|error| error.kind());
+    assert_eq!(refused, Err(PortErrorKind::Refused));
     assert!(store.fault().is_none());
-    assert_eq!(page(&store), Ok(Vec::new()));
-    put(&store, 1);
+    put(&store, 9);
     drop(store);
-    scratch.remove();
+    root.scratch.remove();
 }

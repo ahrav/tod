@@ -68,7 +68,7 @@ mod worker;
 
 pub use connectors::{Connectors, Consulted, HostRefusal, Kept, Need, Reading, Reuse};
 pub use spend::CALL_BOUND_MS;
-pub use undecoded::CancelOutcome;
+pub use tasks::CancelOutcome;
 pub use worker::{
     EndCause, PassKind, RequestKind, RunLimits, TAKE_IN_MS, TakeIn, Turn, Worker, WorkerPass,
 };
@@ -89,7 +89,7 @@ const ATTEMPTS: usize = 8;
 pub struct Kernel {
     ports: Ports,
     worker: WorkerId,
-    /// Each task whose body `note_undecoded` met undecoded, with `true` once `held_undecoded` found work that waits on it.
+    /// Each task whose body `note_undecoded` met undecoded, with `true` once `undecoded` found work that waits on it.
     undecoded: Mutex<BTreeMap<TaskId, bool>>,
 }
 
@@ -330,8 +330,7 @@ impl Kernel {
         let Key::Task(task) = key else {
             return self.ports.record_store.get(key).map_err(unavailable);
         };
-        let row = self.task_row(*task)?;
-        row.map(TaskRow::sound).transpose().map_err(unavailable)
+        TaskRow::sound(self.task_row(*task)?).map_err(unavailable)
     }
 
     /// The record at `key` with its store version, or `None` when `key` is absent. `key` is of `T::KIND`.

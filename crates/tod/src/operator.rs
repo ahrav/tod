@@ -12,7 +12,7 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::InMemoryIntake;
 use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::record_store::{
-    CommitError, Expect, Record, RecordStore, Transaction, Versioned,
+    CommitError, Expect, Record, RecordStore, TaskRow, Transaction, Versioned,
 };
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
@@ -380,10 +380,10 @@ fn cancel(ports: &Ports, task: TaskId) -> Result<String, Failure> {
     if outcome == CancelOutcome::SetAside {
         return Ok(render::set_aside(task));
     }
-    let row = ports
-        .record_store
-        .get(&Key::Task(task))
-        .map_err(|_| refused(UNAVAILABLE))?;
+    let row = ports.record_store.task_row(task);
+    let row = TaskRow::sound(row.map_err(|_| refused(UNAVAILABLE))?);
+    let broken = "the task is cancelled, and its stored body no longer decodes";
+    let row = row.map_err(|_| refused(broken))?;
     let Some(Record::Task(held)) = row.map(Versioned::into_record) else {
         return Err(refused(absent));
     };

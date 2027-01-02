@@ -56,6 +56,7 @@ use tod_core::port_error::PortError;
 use tod_core::records::Timestamp;
 
 pub use error::{ErrorClass, Fault, OpenError, Phase};
+pub use trees::VERSION_COLUMN;
 pub use trees::{AT_RESTART_BOUND_COLUMN, BODY_COLUMN, CLAIMABLE_FROM_COLUMN, DELIVERY_COLUMN};
 pub use trees::{FirstFault, KEY_COLUMN, NotJudged, TreeFault, TreeKind, Trees, Value};
 pub use trees::{KIND_COLUMN, OPERATION_TASK_COLUMN, read_cells, read_first_values, read_trees};

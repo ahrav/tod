@@ -17,6 +17,7 @@ use tod_core::records::{
 };
 use tod_store_sqlite::TreeKind::{self, Index, Rowid, WithoutRowid};
 use tod_store_sqlite::Value::{self, Blob, Integer, Null};
+use tod_store_sqlite::{AT_RESTART_BOUND_COLUMN, CLAIMABLE_FROM_COLUMN, VERSION_COLUMN};
 use tod_store_sqlite::{BODY_COLUMN, KEY_COLUMN, KIND_COLUMN, NotJudged, read_cells};
 
 use super::layout::{SINK, SPOOL};
@@ -78,11 +79,17 @@ pub(super) fn record_of(kind: Kind, values: &[Value<'_>]) -> Result<Record, Form
     tod_core::records::decode(kind, body)
 }
 
+/// `task_of` returns the key of a task's row whose version is 1 or more, whose body is a blob and whose two time cells
+/// are each null or 8 bytes long.
 fn task_of(values: &[Value<'_>]) -> Option<TaskId> {
-    let Some(Blob(key)) = values.get(KEY_COLUMN) else {
-        return None;
+    let cell = |column: usize| values.get(column).copied().unwrap_or(Null);
+    let timed = |column| matches!(cell(column), Null | Blob([_, _, _, _, _, _, _, _]));
+    let times = timed(CLAIMABLE_FROM_COLUMN) && timed(AT_RESTART_BOUND_COLUMN);
+    let key = match [KEY_COLUMN, VERSION_COLUMN, BODY_COLUMN].map(cell) {
+        [Blob(key), Integer(1..), Blob(_)] if times => Key::from_bytes(Kind::Task, key),
+        _ => return None,
     };
-    match Key::from_bytes(Kind::Task, key) {
+    match key {
         Ok(Key::Task(task)) => Some(task),
         _ => None,
     }
@@ -169,8 +176,11 @@ pub struct Found {
     shared: Vec<TaskId>,
     first_apart: String,
     others: Option<(u64, u64)>,
-    /// Each task whose body does not decode, with `true` where a pending event is bound to it.
-    undecoded: Vec<(TaskId, bool)>,
+    /// One line for each task whose body does not decode.
+    pub rows: String,
+    undecoded: usize,
+    /// The tasks among them that a pending event is bound to.
+    waiting: Vec<TaskId>,
 }
 
 impl fmt::Display for Found {
@@ -184,35 +194,17 @@ impl fmt::Display for Found {
             "events={events} unheld={unheld} pending_unheld={pending} serves={serves} cursors={cursors} apart={apart} \
              lines={lines} part={part} receipt={receipt} lineless={lineless} shared={shared}"
         )?;
-        self.others.map_or(Ok(()), |(operations, traces)| {
-            let (tasks, pending) = (self.undecoded.len(), self.waiting().count());
-            write!(
-                f,
-                " operations_unheld={operations} traces_unheld={traces} tasks_undecoded={tasks} \
-                 pending_undecoded={pending}"
-            )
-        })
+        if let Some((operations, traces)) = self.others {
+            write!(f, " operations_unheld={operations} traces_unheld={traces}")?;
+        }
+        let (tasks, pending) = (self.undecoded, self.waiting.len());
+        write!(f, " tasks_undecoded={tasks} pending_undecoded={pending}")
     }
 }
 
 impl Found {
-    fn waiting(&self) -> impl Iterator<Item = TaskId> {
-        let waiting = self.undecoded.iter().filter(|(_, pending)| *pending);
-        waiting.map(|(task, _)| *task)
-    }
-
-    #[must_use]
-    pub fn rows(&self) -> String {
-        let row = |(task, pending): &(TaskId, bool)| {
-            let pending = if *pending { "yes" } else { "no" };
-            format!("check task={task} undecoded pending={pending}\n")
-        };
-        self.undecoded.iter().map(row).collect()
-    }
-
     #[must_use]
     pub fn refusal(&self) -> Option<String> {
-        let waiting: Vec<_> = self.waiting().take(2).collect();
         let (class, tasks): (_, &[TaskId]) = match self {
             Self { unheld: 1.., .. } => ("payload", &[]),
             Self { apart: 1.., .. } => ("position", &[]),
@@ -221,7 +213,7 @@ impl Found {
             _ => match self.others? {
                 (1.., _) => ("operation", &[]),
                 (_, 1..) => ("trace", &[]),
-                _ if !waiting.is_empty() => ("task", &waiting),
+                _ if !self.waiting.is_empty() => ("task", &self.waiting),
                 _ => return None,
             },
         };
@@ -253,8 +245,13 @@ pub fn read(data: &Path, all: &[PathBuf], stored: Stored, open: Open<'_>) -> Res
     first.try_for_each(known)?;
     let mut found = Found::default();
     (found.serves, found.cursors) = (serves, stored.cursors.len());
-    let pends = |task| (task, stored.pending_tasks.contains(&task));
-    found.undecoded = stored.undecoded_tasks.into_iter().map(pends).collect();
+    found.undecoded = stored.undecoded_tasks.len();
+    for task in stored.undecoded_tasks {
+        let waits = stored.pending_tasks.contains(&task);
+        let pending = if waits { "yes" } else { "no" };
+        found.rows += &format!("check task={task} undecoded pending={pending}\n");
+        found.waiting.extend(waits.then_some(task));
+    }
     let sources = stored.cursors.iter().map(|(source, _)| source);
     let further = sources.filter(|source| !landed().contains(source));
     found.projects = further.cloned().collect();
@@ -402,6 +399,21 @@ mod tests {
 
     use super::*;
     use crate::stores::Scratch;
+
+    #[test]
+    fn a_task_whose_body_cell_is_no_blob_is_a_damaged_row_and_no_undecoded_task() {
+        let id = TaskId::mint(Timestamp::from_millis(1), 1).expect("an id");
+        for (body, listed) in [(Blob(&[0]), 1), (Integer(0), 0), (Null, 0)] {
+            let (key, mut values) = (id.to_bytes(), vec![Null; 19]);
+            values[KIND_COLUMN] = Integer(Kind::Task.code().into());
+            (values[KEY_COLUMN], values[VERSION_COLUMN]) = (Blob(&key), Integer(1));
+            values[BODY_COLUMN] = body;
+            let mut stored = Stored::default();
+            stored.row(&values);
+            let read = (stored.undecoded_tasks.len(), stored.undecoded);
+            assert_eq!(read, (listed, listed == 0), "{body:?}");
+        }
+    }
 
     fn scratch(name: &str) -> Scratch {
         let binary = std::env::current_exe().expect("the test binary");

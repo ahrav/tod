@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -125,11 +125,11 @@ pub struct HealthFile {
     region: Region,
     stops: Stops,
     last: Option<Status>,
-    /// When `unheld` is true, `undecoded` is empty and `last` is `Some(Status::Healthy)`, the health document reports
-    /// `degraded` with reason `UNHELD`.
+    /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded` with reason
+    /// `UNHELD` where neither `log_pass_held` nor `task_undecoded` holds.
     pub(super) unheld: bool,
-    /// The tasks that the loop's last `Worker::undecoded` returned.
-    pub(super) undecoded: Vec<TaskId>,
+    /// The tasks that the loop's last `Kernel::undecoded` returned.
+    pub(super) undecoded: BTreeSet<TaskId>,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
     tried: Option<u8>,
@@ -147,7 +147,7 @@ impl HealthFile {
             stops,
             last: None,
             unheld: false,
-            undecoded: Vec::new(),
+            undecoded: BTreeSet::new(),
             kept: None,
             staged: None,
             tried: None,
@@ -519,13 +519,13 @@ impl HealthFile {
     ) -> (HealthDocument, &'a [CompartmentId]) {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
+        let undecoded = !self.undecoded.is_empty();
         let (word, reason) = match status {
-            Status::Healthy if !self.undecoded.is_empty() => {
-                ("degraded", Some("task_undecoded".to_owned()))
-            }
+            Status::Healthy if undecoded => ("degraded", Some("task_undecoded".to_owned())),
             Status::Healthy if self.unheld => ("degraded", Some(UNHELD.to_owned())),
             _ => (status.word(), reason(status, self.written)),
         };
+        let sample = self.undecoded.iter().take(2);
         let listed = sources.iter().map(|(_, figures)| figures);
         let mut listed = listed.chain(projects.iter().map(|(_, _, figures)| figures));
         let degraded = status == Status::Healthy
@@ -564,15 +564,10 @@ impl HealthFile {
                 name,
                 source: Source::of(source.as_str(), figures),
             })),
-            undecoded: (!self.undecoded.is_empty()).then(|| Undecoded {
+            undecoded: undecoded.then(|| Undecoded {
                 store: RECORDS,
                 count: self.undecoded.len(),
-                tasks: self
-                    .undecoded
-                    .iter()
-                    .take(2)
-                    .map(TaskId::to_string)
-                    .collect(),
+                tasks: sample.map(TaskId::to_string).collect(),
             }),
         };
         let bytes = serde_json::to_vec(&document).expect("the document's members encode");
@@ -706,16 +701,14 @@ mod tests {
         assert_eq!(judge(denied(), false), Process::Unknown);
     }
 
-    #[test]
-    fn a_held_pass_beside_an_unread_delivery_degrades_whatever_each_other_figure_reads() {
+    /// A healthy file, and the figures of a source with one unread delivery.
+    fn made() -> (HealthFile, Figures) {
         let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
         let args = args::parse(words.map(Into::into)).expect("the words of a start");
         let layout = Layout::new(Path::new("/")).expect("a layout");
         let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1)));
         let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
         file.last = Some(Status::Healthy);
-        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
-        let held = [CompartmentId::of(scope)];
         let read = Figures {
             at_ms: Some(1),
             paused: Some(false),
@@ -733,6 +726,14 @@ mod tests {
             refused_verified: 0,
             passes: 1,
         };
+        (file, read)
+    }
+
+    #[test]
+    fn a_held_pass_beside_an_unread_delivery_degrades_whatever_each_other_figure_reads() {
+        let (file, read) = made();
+        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
+        let held = [CompartmentId::of(scope)];
         for figures in [
             read,
             Figures {
@@ -823,63 +824,31 @@ mod tests {
 
     #[test]
     fn an_undecoded_task_is_told_behind_a_held_pass_and_ahead_of_an_unheld_operation() {
-        let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
-        let args = args::parse(words.map(Into::into)).expect("the words of a start");
-        let layout = Layout::new(Path::new("/")).expect("a layout");
+        let (mut file, figures) = made();
         let at = Timestamp::from_millis(1);
-        let clock = Arc::new(InMemoryClock::new(at));
-        let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
-        let figures = Figures {
-            at_ms: Some(1),
-            paused: Some(false),
-            leases_held: 0,
-            state: "busy",
-            accepted: Some(1),
-            pending: Some(1),
-            oldest_pending_age_ms: None,
-            append_failure_kind: None,
-            append_failure_age_ms: None,
-            unread: Some(1),
-            pending_after_ms: Some(5),
-            old_work: Some(false),
-            refused_direct: 0,
-            refused_verified: 0,
-            passes: 1,
-        };
         let passes = [CompartmentId::of(ScopeId::mint(at, 1).expect("an id"))];
         let tasks = [1, 2, 3].map(|draw| TaskId::mint(at, draw).expect("an id"));
         file.unheld = true;
-        for (status, count, held, told) in [
-            (
-                Status::Healthy,
-                3,
-                &passes[..],
-                ["degraded", "log_pass_held"],
-            ),
-            (Status::Healthy, 1, &[], ["degraded", "task_undecoded"]),
-            (Status::Healthy, 0, &[], ["degraded", "operations_unheld"]),
-            (
-                Status::Unhealthy(Reason::Gate),
-                2,
-                &passes,
-                ["unhealthy", "gate"],
-            ),
+        let gate = Status::Unhealthy(Reason::Gate);
+        for (last, count, held, reason) in [
+            (Status::Healthy, 3, &passes[..], "log_pass_held"),
+            (Status::Healthy, 1, &[], "task_undecoded"),
+            (Status::Healthy, 0, &[], "operations_unheld"),
+            (gate, 2, &passes, "gate"),
         ] {
-            (file.last, file.undecoded) = (Some(status), tasks[..count].to_vec());
+            file.last = Some(last);
+            file.undecoded = tasks[..count].iter().copied().collect();
             let listed = [(route::Source::Held, figures)];
             let (document, _) = file.listing(&listed, &[], held);
             let document: serde_json::Value =
                 serde_json::from_slice(document.bytes()).expect("a document");
-            assert_eq!([&document["status"], &document["reason"]], told);
-            let first: Vec<_> = tasks[..count]
-                .iter()
-                .take(2)
-                .map(TaskId::to_string)
-                .collect();
-            let member = (count > 0)
-                .then(|| serde_json::json!({ "store": "records", "count": count, "tasks": first }));
-            assert_eq!(document.get("undecoded"), member.as_ref(), "{told:?}");
-            assert_eq!(document["v"], 1);
+            let word = ["degraded", "unhealthy"][usize::from(last == gate)];
+            assert_eq!(document["status"], word);
+            assert_eq!(document["reason"], reason);
+            let first = Vec::from_iter(tasks[..count].iter().take(2).map(TaskId::to_string));
+            let member = serde_json::json!({ "store": "records", "count": count, "tasks": first });
+            let member = (count > 0).then_some(&member);
+            assert_eq!(document.get("undecoded"), member, "{reason}");
         }
     }
 

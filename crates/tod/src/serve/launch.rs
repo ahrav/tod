@@ -111,8 +111,7 @@ impl Launcher {
 
     fn granted(&self, task: TaskId) -> Result<(), Unlaunched> {
         let row = |key| self.records.get(&key).map_err(Unlaunched::Read);
-        let held = self.records.task_row(task).map_err(Unlaunched::Read)?;
-        let held = held.map(TaskRow::sound).transpose();
+        let held = self.records.task_row(task).and_then(TaskRow::sound);
         let task = held.map_err(Unlaunched::Read)?.map(Versioned::into_record);
         let Some(Record::Task(task)) = task else {
             return Err(Unlaunched::Publish);

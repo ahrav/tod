@@ -15053,7 +15053,9 @@ mod the_status_judges_a_root_as_a_start_does {
                 }
 
                 fn refused(&self, members: &str, class: &str) {
-                    let line = refusal(&format!("{members} class={class}"));
+                    let line = refusal(&format!(
+                        "{members} tasks_undecoded=0 pending_undecoded=0 class={class}"
+                    ));
                     assert_eq!(said(&self.case, &self.data), line);
                     self.counts(members);
                 }
@@ -16182,6 +16184,8 @@ mod the_status_judges_a_root_as_a_start_does {
                     for (line, bring) in ends {
                         root.lay("", &sound);
                         bring();
+                        let counts = " tasks_undecoded=0 pending_undecoded=0 class=";
+                        let line = line.replace(" class=", counts);
                         let (landed, brought) = (refusal(&line), bytes_under(&root.data));
                         assert_eq!(said(&root.case, &root.data), landed, "alone");
                         for (what, disturb) in beside {
@@ -16255,17 +16259,6 @@ mod the_status_judges_a_root_as_a_start_does {
                     root.commit(Record::Event(event));
                 };
                 let states = [(1, "yes"), (2, "no"), (3, "yes"), (4, "yes")];
-                let mut rows = String::new();
-                for (draw, pending) in states {
-                    let held = task(draw);
-                    root.commit(Record::Task(Task::new(held, Serves::Goal, scope, own, at)));
-                    let status = match pending {
-                        "yes" => EventStatus::Pending,
-                        _ => EventStatus::Handled,
-                    };
-                    event(draw, held, status, b"report");
-                    rows += &format!("check task={held} undecoded pending={pending}\n");
-                }
                 let of = |draw| {
                     format!(
                         "kind = {} AND key = X'{}'",
@@ -16273,39 +16266,48 @@ mod the_status_judges_a_root_as_a_start_does {
                         task(draw)
                     )
                 };
-                for (draw, _) in states {
+                let set = |draw, cell: &str| {
+                    let sql = format!("UPDATE record SET {cell} WHERE {}", of(draw));
                     change(
                         &root.main,
-                        &format!("UPDATE record SET body = X'00' WHERE {}", of(draw)),
+                        &format!("PRAGMA ignore_check_constraints = ON; {sql}"),
                     );
+                };
+                let mut rows = String::new();
+                for (draw, pending) in states {
+                    let (held, waits) = (task(draw), pending == "yes");
+                    root.commit(Record::Task(Task::new(held, Serves::Goal, scope, own, at)));
+                    let status = [EventStatus::Handled, EventStatus::Pending][usize::from(waits)];
+                    event(draw, held, status, b"report");
+                    rows += &format!("check task={held} undecoded pending={pending}\n");
+                    set(draw, "body = X'00'");
                 }
                 let told = |line: &str| (Some(1), rows.clone(), format!("tod check: {line}\n"));
                 let read = || said(&root.case, &root.data);
-                let members = format!("events=7 {HELD} cursors=1 apart=0 {UNSENT}");
                 let counts = "tasks_undecoded=4 pending_undecoded=3";
+                let rest = format!("events=7 {HELD} cursors=1 apart=0 {UNSENT}");
                 let first = format!("class=task task={} task={}", task(1), task(3));
-                let others = "operations_unheld=0 traces_unheld=0";
-                assert_eq!(
-                    read(),
-                    told(&format!("{members} {others} {counts} {first}"))
-                );
+                let line = format!("{rest} operations_unheld=0 traces_unheld=0 {counts} {first}");
+                assert_eq!(read(), told(&line));
+                let sound = bytes_under(&root.data);
+                for cell in [
+                    "version = 0",
+                    "claimable_from = X'00'",
+                    "at_restart_bound = X'00'",
+                    "key = X'01'",
+                ] {
+                    set(4, cell);
+                    assert_eq!(read(), refusal("not judged: a stored body"), "{cell}");
+                    root.lay("", &sound);
+                }
                 root.commit(Record::Operation(root.naming(5, own, b"absent")));
-                let others = "operations_unheld=1 traces_unheld=0";
-                let line = format!("{members} {others} {counts} class=operation");
+                let line =
+                    format!("{rest} operations_unheld=1 traces_unheld=0 {counts} class=operation");
                 assert_eq!(read(), told(&line));
                 event(6, task(6), EventStatus::Handled, b"absent");
                 let rest = "pending_unheld=0 serves=1 cursors=1 apart=0";
-                let line = format!("events=8 unheld=1 {rest} {UNSENT} class=payload");
-                assert_eq!(read(), told(&line), "no member of the fourth read");
-                change(
-                    &root.main,
-                    &format!("UPDATE record SET key = X'01' WHERE {}", of(4)),
-                );
-                assert_eq!(
-                    read(),
-                    refusal("not judged: a stored body"),
-                    "a key of no task"
-                );
+                let line = format!("events=8 unheld=1 {rest} {UNSENT} {counts} class=payload");
+                assert_eq!(read(), told(&line), "ahead of the fourth read");
                 root.case.finish();
             }
 

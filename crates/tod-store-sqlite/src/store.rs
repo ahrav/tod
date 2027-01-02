@@ -696,7 +696,7 @@ impl Inner {
 /// The entry a read selected its rows by.
 #[derive(Clone, Copy)]
 enum Wanted<'a> {
-    /// `get`, `scan`, `task_row` and a fence select by key alone.
+    /// `get`, `scan` and a fence select by key alone.
     Any,
     /// An equality read selects by one entry.
     Entry(&'a IndexEntry),
@@ -708,12 +708,7 @@ enum Wanted<'a> {
 /// body above its kind's level and reports the stored level and the kind's level. A decoded record
 /// must match the key and the selected entry, and its row version must be positive.
 fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versioned, Bad> {
-    let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
-    let (Ok(ValueRef::Blob(key)), Ok(ValueRef::Integer(version)), Ok(ValueRef::Blob(body))) = cells
-    else {
-        return Err(Bad::Damaged);
-    };
-    let key = Key::from_bytes(kind, key).map_err(|_| Bad::Damaged)?;
+    let (key, version, body) = cells(kind, row)?;
     let record = match decode(kind, body) {
         Ok(record) => record,
         Err(FormError::NewerThanReader { stored, reader, .. }) => {
@@ -743,28 +738,31 @@ fn checked(kind: RecordKind, row: &Row<'_>, wanted: Wanted<'_>) -> Result<Versio
     }
 }
 
-/// `task_of` returns `TaskRow::Undecoded` for a row that `checked` refuses while its key and its version stand and
-/// `decode` refuses its body. For every other row that `checked` refuses, `task_of` returns `Bad::Damaged`.
-fn task_of(row: &Row<'_>, wanted: Wanted<'_>) -> Result<TaskRow, Bad> {
-    checked(RecordKind::Task, row, wanted)
-        .map(TaskRow::Sound)
-        .or_else(|_| undecoded(row))
-}
-
-fn undecoded(row: &Row<'_>) -> Result<TaskRow, Bad> {
+fn cells<'a>(kind: RecordKind, row: &'a Row<'_>) -> Result<(Key, i64, &'a [u8]), Bad> {
     let cells = (row.get_ref(0), row.get_ref(1), row.get_ref(2));
     let (Ok(ValueRef::Blob(key)), Ok(ValueRef::Integer(version)), Ok(ValueRef::Blob(body))) = cells
     else {
         return Err(Bad::Damaged);
     };
-    let kind = RecordKind::Task;
-    match (
-        Key::from_bytes(kind, key),
-        positive(version),
-        decode(kind, body),
-    ) {
-        (Ok(Key::Task(id)), Some(version), Err(_)) => Ok(TaskRow::Undecoded { id, version }),
-        _ => Err(Bad::Damaged),
+    let key = Key::from_bytes(kind, key).map_err(|_| Bad::Damaged)?;
+    Ok((key, version, body))
+}
+
+/// `task_of` judges the key and the version ahead of the body, which it decodes once. `due` is the index of a due read
+/// with the time of the row's fourth cell.
+fn task_of(row: &Row<'_>, due: Option<(DueIndex, Timestamp)>) -> Result<TaskRow, Bad> {
+    let (key, version, body) = cells(RecordKind::Task, row)?;
+    let (Key::Task(id), Some(version)) = (key, positive(version)) else {
+        return Err(Bad::Damaged);
+    };
+    let Ok(record) = decode(RecordKind::Task, body) else {
+        return Ok(TaskRow::Undecoded { id, version });
+    };
+    let held = due.is_none_or(|(index, at)| index.time_of(&record) == Some(at));
+    if record.key() == Key::Task(id) && held {
+        Ok(TaskRow::Sound(Versioned::new(record, version)))
+    } else {
+        Err(Bad::Damaged)
     }
 }
 
@@ -1151,9 +1149,7 @@ impl RecordStore for SqliteStore {
 
     fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {
         let bound = params![RecordKind::Task.code(), Key::Task(task).to_bytes()];
-        let rows = self
-            .settled()
-            .read(ROW, bound, |row| task_of(row, Wanted::Any))?;
+        let rows = self.settled().read(ROW, bound, |row| task_of(row, None))?;
         Ok(rows.into_iter().next())
     }
 
@@ -1167,7 +1163,7 @@ impl RecordStore for SqliteStore {
         index.holds_tasks()?;
         self.due(index, through, after, page, |row| {
             let at = due_time(row.get_ref(3)).ok_or(Bad::Damaged)?;
-            Ok((at, task_of(row, Wanted::Due(index))?))
+            Ok((at, task_of(row, Some((index, at)))?))
         })
     }
 

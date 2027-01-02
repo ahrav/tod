@@ -28,7 +28,7 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
-    RecordStore, Transaction, Versioned,
+    RecordStore, TaskRow, Transaction, Versioned,
 };
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, EventId, EventKind,
@@ -106,6 +106,7 @@ struct Calls {
     key: Arc<Mutex<Option<Key>>>,
     entered: Hook,
     scanned: Hook,
+    listed: Hook,
 }
 
 type Hook = Arc<Mutex<Option<CommitStop>>>;
@@ -237,7 +238,13 @@ impl RecordStore for Counted<dyn RecordStore> {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         self.calls.one();
+        run(&self.calls.listed);
         self.inner.records_with(entry, after, limit)
+    }
+
+    fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {
+        self.calls.one();
+        self.inner.task_row(task)
     }
 
     fn records_due(
@@ -607,12 +614,21 @@ struct Up {
 }
 
 fn spawned(root: &Path, role: &str, stand_in: &support::StandIn) -> support::Child {
+    spawned_over(root, role, stand_in, Stdio::piped())
+}
+
+fn spawned_over(
+    root: &Path,
+    role: &str,
+    stand_in: &support::StandIn,
+    err: Stdio,
+) -> support::Child {
     let mut command = support::rerun(CHILD, role, root, &LINE);
     support::give(&mut command, stand_in, &support::references());
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(err);
     support::Child::start(command, role)
 }
 
@@ -627,7 +643,10 @@ fn line_of(child: &mut support::Child, token: &str) -> String {
 
 impl Up {
     fn start(root: &Path, role: &str, stand_in: &support::StandIn) -> Self {
-        let mut child = spawned(root, role, stand_in);
+        Self::of(spawned(root, role, stand_in))
+    }
+
+    fn of(mut child: support::Child) -> Self {
         let line = line_of(&mut child, tod::serve::STARTED);
         let address = support::started(&line).expect("the start line names the address");
         Self { child, address }

@@ -451,8 +451,8 @@ fn rows_due(
 }
 
 impl Kernel {
-    /// `due_tasks` judges every row of the page by `in_contract` ahead of the first note, and returns `Unavailable` for a
-    /// page that fails it.
+    /// `due_tasks` judges the whole page ahead of the first note, by `in_contract` and by the time that `index` gives each
+    /// decoded row. It returns `Unavailable` for a page that fails either.
     pub(crate) fn due_tasks(
         &self,
         index: DueIndex,
@@ -463,7 +463,13 @@ impl Kernel {
         let store = &self.ports.record_store;
         let rows = store.due_tasks(index, through, after, page);
         let rows = rows.map_err(crate::unavailable)?;
-        let due = |(at, row): &(Timestamp, TaskRow)| (*at <= through).then(|| (*at, row.key()));
+        let due = |(at, row): &(Timestamp, TaskRow)| {
+            let listed = match row {
+                TaskRow::Sound(row) => index.time_of(row.record()) == Some(*at),
+                TaskRow::Undecoded { .. } => true,
+            };
+            (listed && *at <= through).then(|| (*at, row.key()))
+        };
         if !in_contract(&rows, after, page, due) {
             return Err(Unavailable);
         }

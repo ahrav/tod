@@ -5,11 +5,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{DueIndex, PageLimit};
+use tod_core::ports::record_store::{DueIndex, PageLimit, TaskRow};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, Task, TaskId, TaskState,
+    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, TaskId, TaskState,
     Timestamp, Wait, WorkerId,
 };
 use tod_core::run::RunRequest;
@@ -162,9 +162,6 @@ pub struct TakeIn {
     pub lost: Vec<Key>,
 }
 
-/// The decoded tasks of one claimable page, and the cursor of the page behind a full one.
-type Listed = (Vec<Task>, Option<(Timestamp, Key)>);
-
 enum Phase {
     Seeking,
     /// After the first submission with an unknown outcome, `retry` stores the submit's id and the run's rule, and
@@ -182,7 +179,7 @@ enum Phase {
 }
 
 pub struct Worker {
-    kernel: Kernel,
+    kernel: Arc<Kernel>,
     runner: Arc<dyn Runner>,
     sources: Vec<(SourceId, Option<(Key, usize)>)>,
     /// Maps each source to the position its last take reached. `keep_reached` removes a source whose take returned
@@ -250,7 +247,7 @@ impl Worker {
             .into_iter()
             .filter(|source| seen.insert(source.clone()));
         Ok(Self {
-            kernel: Kernel::new(ports, worker),
+            kernel: Arc::new(Kernel::new(ports, worker)),
             runner,
             sources: sources.map(|source| (source, None)).collect(),
             reached: BTreeMap::new(),
@@ -425,6 +422,7 @@ impl Worker {
     }
 
     fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
+        let page = self.limits.page;
         // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
         let mut after = self.claim_after.take();
         if let Some(ended) = self.claim_kept(now) {
@@ -438,15 +436,21 @@ impl Worker {
         }
         let (mut called_pages, mut passed_pages) = (0, 0);
         while called_pages < SEEK_PAGES && passed_pages < READ_ON_PAGES {
-            let Ok((listed, next)) = self.claimable_page(after.as_ref()) else {
+            let Ok(listed) = self.claimable_page(after.as_ref()) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
+            // The next page begins behind the last row listed, whether that row decodes or not.
+            let last = listed.last().filter(|_| listed.len() == page.get());
+            after = last.map(|(at, row)| (*at, row.key()));
             let (mut all_bound, mut called) = (true, false);
-            for row in &listed {
+            for (_, row) in listed {
+                let Ok(Some((row, _))) = decoded(row) else {
+                    continue;
+                };
                 let (task, token) = (row.id, row.fencing_token);
                 if let Some((refused, walk)) = self.resting_set.get_mut(&task)
                     && *refused == token
-                    && resting(row, now)
+                    && resting(&row, now)
                 {
                     *walk = self.claim_walk;
                     continue;
@@ -455,6 +459,9 @@ impl Worker {
                 match self.kernel.claim(task) {
                     Ok(lease) => {
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
+                    }
+                    // The body broke behind the page, and the read again shows it.
+                    Err(KernelError::Unavailable) if self.kernel.load_decoded(task) == Ok(None) => {
                     }
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
@@ -467,7 +474,6 @@ impl Worker {
             }
             called_pages += usize::from(called);
             passed_pages += usize::from(!called);
-            after = next;
             if after.is_none() || !all_bound {
                 break;
             }
@@ -493,6 +499,9 @@ impl Worker {
                         self.kept.remove(at);
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
                     }
+                    Err(KernelError::Unavailable) if self.kernel.load_decoded(task) == Ok(None) => {
+                        self.kept.remove(at);
+                    }
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
                     }
@@ -507,25 +516,19 @@ impl Worker {
     }
 
     /// When `claim` keeps a cursor, it uses the listed `ClaimableFrom` time even if the last task's lease has since been renewed.
-    /// `claimable_page` leaves out each task whose body does not decode, and takes the next cursor from the last row listed,
-    /// whether that row decodes or not.
-    fn claimable_page(&self, after: Option<&(Timestamp, Key)>) -> Result<Listed, KernelError> {
-        let (kernel, page) = (&self.kernel, self.limits.page);
-        let rows = kernel.due_tasks(DueIndex::ClaimableFrom, kernel.now()?, after, page)?;
-        let last = rows.last().filter(|_| rows.len() == page.get());
-        let next = last.map(|(at, row)| (*at, row.key()));
-        let mut listed = Vec::with_capacity(rows.len());
-        for (_, row) in rows {
-            listed.extend(decoded(row)?.map(|(task, _)| task));
-        }
-        Ok((listed, next))
+    fn claimable_page(
+        &self,
+        after: Option<&(Timestamp, Key)>,
+    ) -> Result<Vec<(Timestamp, TaskRow)>, KernelError> {
+        let (index, page) = (DueIndex::ClaimableFrom, self.limits.page);
+        self.kernel
+            .due_tasks(index, self.kernel.now()?, after, page)
     }
 
-    /// `undecoded` looks again at each task whose stored body this worker's kernel met undecoded, and returns those that
-    /// an open wait or a pending event names.
+    /// The kernel of this worker's passes. Every holder shares the set that `Kernel::undecoded` looks at again.
     #[must_use]
-    pub fn undecoded(&self) -> Vec<TaskId> {
-        self.kernel.held_undecoded()
+    pub fn kernel(&self) -> Arc<Kernel> {
+        Arc::clone(&self.kernel)
     }
 
     fn wake(

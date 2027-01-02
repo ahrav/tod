@@ -161,7 +161,7 @@ pub(super) fn snapshot(
     blobs: &dyn BlobStore,
     task: TaskId,
 ) -> Result<Snapshot, PortError> {
-    let task = records.task_row(task)?.map(TaskRow::sound).transpose()?;
+    let task = records.task_row(task).and_then(TaskRow::sound)?;
     let task = task.map(Versioned::into_record);
     let Some(Record::Task(task)) = task else {
         return Ok(None.into());
