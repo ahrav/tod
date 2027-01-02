@@ -30,7 +30,7 @@ use tod_core::verbs::{
     IntakeHealth, LEASE_TERM_MS, Lease, REST_CEILING_TERMS, RESTART_BOUND, StepEnd, rest_ms,
 };
 
-use crate::facts::{Paths, fact_paths, run_paths};
+use crate::facts::{Paths, effect_entries, fact_paths, run_paths};
 use crate::faults::{
     Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
 };
@@ -2741,8 +2741,8 @@ pub enum Point<'a> {
         /// The `register_wait` or `commit_step` mark whose applied commit created a wait the mark names in this
         /// change, with the run's last snapshot at the mark.
         registration: Option<(&'a Mark, &'a Snapshot)>,
-        /// When `paths` is `Some(paths)`, the oracle evaluates `fact_paths(after, paths)` and
-        /// `run_paths(after, paths)`, even if `paths` is empty.
+        /// When `paths` is `Some(paths)`, the oracle evaluates `fact_paths(after, paths)`, `run_paths(after, paths)`
+        /// and `effect_entries(after, paths)`, even if `paths` is empty.
         paths: Option<&'a Paths>,
     },
     Probe {
@@ -2758,8 +2758,8 @@ pub enum Point<'a> {
 
 /// The oracle's one evaluation entry. A change runs the four state functions on `after`; where a stored record
 /// or its version differs from `before`, the four step functions and, where `fence` is `Some`, `i6_c`; then the
-/// call rules it carries and, with its `paths`, `fact_paths` and `run_paths`. A probe runs `i5_e`, and the end the
-/// four end conditions. `evaluate` adds the counts to `report` and keeps the first violation across evaluations as the
+/// call rules it carries and, with its `paths`, `fact_paths`, `run_paths` and `effect_entries`. A probe runs `i5_e`,
+/// and the end the four end conditions. `evaluate` adds the counts to `report` and keeps the first violation across evaluations as the
 /// report's failure. The failure detail lists each violation at that point alongside the corresponding snapshot
 /// state. Returns whether the point held a violation.
 pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
@@ -2795,6 +2795,7 @@ fn point_tally<'a>(point: &Point<'a>) -> (&'a Snapshot, Tally) {
             if let Some(paths) = paths {
                 tally = tally.join(fact_paths(after, paths));
                 tally = tally.join(run_paths(after, paths));
+                tally = tally.join(effect_entries(after, paths));
             }
             (*after, tally)
         }

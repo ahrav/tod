@@ -1,19 +1,23 @@
 //! `fact_paths` checks invariant 11 for one snapshot. It derives receipt and error facts from the snapshot's
 //! operations and `Paths::open`, finds the trace entries that stand for each fact, and walks each such entry's
 //! causal path once with the core's `causal_root`. `run_paths` judges the cause and the causal path of each entry of
-//! a run.
+//! a run. `effect_entries` asks that an `effect` entry of its task names each stored operation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::predicates::{Concern, Root, Snapshot, Tally, Violation, causal_root};
 use tod_core::records::{
-    Cause, EventId, Key, OperationId, OperationState, Outcome, TaskId, TraceEntry, TraceId,
+    Cause, EventId, Key, Operation, OperationId, OperationState, Outcome, TaskId, TraceEntry,
+    TraceId,
 };
 
 pub const NAME: &str = "fact_paths";
 
 /// `run_paths` counts each entry that it judges under `RUN`.
 pub const RUN: &str = "run_paths";
+
+/// `effect_entries` counts each operation that it judges under `EFFECT`.
+pub const EFFECT: &str = "effect_entries";
 
 /// `Paths` holds the expected causal roots and the attempts left open. `fact_paths` takes both as given.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -113,6 +117,32 @@ pub fn run_paths(after: &Snapshot, paths: &Paths) -> Tally {
     Tally::new(violations, BTreeMap::from([(RUN, judged)]), BTreeMap::new())
 }
 
+/// `effect_entries` judges each operation whose task `paths.starts` holds, in every state. An operation fails
+/// `I11.W8` at its key unless an entry of its task with the kind label `effect` holds that key in `inputs`.
+pub fn effect_entries(after: &Snapshot, paths: &Paths) -> Tally {
+    let effects = after
+        .trace_entries()
+        .filter(|entry| entry.kind.as_str() == "effect");
+    let named: BTreeSet<(TaskId, &Key)> = effects
+        .flat_map(|entry| entry.inputs.iter().map(|key| (entry.task, key)))
+        .collect();
+    let mut violations = Vec::new();
+    let mut judged = 0;
+    let begun = |held: &&Operation| paths.starts.contains_key(&held.task);
+    for operation in after.operations().filter(begun) {
+        judged += 1;
+        let key = Key::Operation(operation.id);
+        if !named.contains(&(operation.task, &key)) {
+            violations.push(Violation::new(EFFECT, "I11.W8", Concern::Key(key)));
+        }
+    }
+    Tally::new(
+        violations,
+        BTreeMap::from([(EFFECT, judged)]),
+        BTreeMap::new(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -126,7 +156,7 @@ mod tests {
         TaskId, Timestamp, TraceEntry, TraceId, TraceKind,
     };
 
-    use super::{NAME, Paths, RUN, fact_paths, run_paths};
+    use super::{EFFECT, NAME, Paths, RUN, effect_entries, fact_paths, run_paths};
 
     const AT: Timestamp = Timestamp::from_millis(1_000_000);
 
@@ -636,6 +666,64 @@ mod tests {
         }
         fixture.paths.starts.remove(&task(1));
         assert_eq!(fixture.run_judged(), (1, Vec::new()));
+    }
+
+    /// Each row leaves the effect entry of operation 2 whole. The first row rejects nothing.
+    #[test]
+    fn an_operation_passes_by_an_effect_entry_of_its_task_that_names_it_in_every_state() {
+        use OperationState::{Confirmed, Dispatched, Failed, Intended, Unknown};
+        let edits: [(&str, Edit, bool); 7] = [
+            (
+                "an effect entry between two keys",
+                |f| {
+                    f.traced(41, |e| {
+                        e.inputs = [ops(2), ops(1), vec![by_key(11)]].concat()
+                    })
+                },
+                false,
+            ),
+            ("no entry", |f| f.unwrite(41), true),
+            ("no input", |f| f.traced(41, |e| e.inputs.clear()), true),
+            (
+                "another operation",
+                |f| f.traced(41, |e| e.inputs = ops(2)),
+                true,
+            ),
+            ("another task", |f| f.traced(41, |e| e.task = task(2)), true),
+            (
+                "another label",
+                |f| f.traced(41, |e| e.kind = TraceKind::new("send").expect("a label")),
+                true,
+            ),
+            (
+                "an entry that names the operation for the task it left",
+                |f| f.operation(1, |held| held.task = task(2)),
+                true,
+            ),
+        ];
+        for (name, edit, rejected) in edits {
+            for state in [Intended, Dispatched, Unknown, Confirmed, Failed] {
+                let mut fixture = Fixture::new();
+                fixture.entry(41, 1, "effect", by(11), ops(1), None);
+                fixture.entry(42, 2, "effect", by(12), ops(2), None);
+                fixture.operation(1, |held| held.state = state);
+                edit(&mut fixture);
+                let tally = effect_entries(&fixture.snapshot(), &fixture.paths);
+                let held = tally.violations.iter();
+                let held = held.map(|held| (held.function, held.clause, held.concern.clone()));
+                let at = Concern::Key(ops(1).remove(0));
+                let want = rejected.then_some((EFFECT, "I11.W8", at));
+                assert!(held.eq(want), "{name}, {state:?}: {:?}", tally.violations);
+                assert_eq!(tally.premise_count(EFFECT), 2, "{name}, {state:?}");
+            }
+        }
+        let mut fixture = Fixture::new();
+        fixture.paths.starts.clear();
+        let tally = effect_entries(&fixture.snapshot(), &fixture.paths);
+        assert_eq!(
+            (tally.violations.len(), tally.premise_count(EFFECT)),
+            (0, 0)
+        );
     }
 
     /// Operation 1 has separate receipt and error obligations; failed entry 23 stands for its error.
