@@ -82,7 +82,10 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   process whose current directory is that path, such as your own shell: leave the directory, and read again. A row with
   `kernel` under `PID` and `mount` under `ACCESS` names a mount point and no process. A line that a name ending in `-wal`
   does not exist is no fault where a listing shows no entry of that name: that log is absent. `fuser` follows a link and
-  prints the same line for a link with no target.
+  prints the same line for a link with no target. A read that prints another fault, such as `Cannot stat` with `Permission denied`, names
+  nobody at that path, and it is no good end at status 1 or at status 0. The read also prints no row for a process whose first thread has
+  ended while another one still runs, with root's rights as without them: `ps` prints it as `<defunct>`, with a count of threads above 1
+  (played; no program of this repository was seen in that state).
 - *End* a process that a read names at or below a data directory, or at `<root>/var/tod` alone, where the lock of a start stands.
   The unit's main process ends by the stop of step 1 of `a-start-refused-by-the-word-rows.md` alone. Each other one, but a service that
   a hand started, ends by `kill -KILL <pid>` alone: at every file, on a stopped root and beside a running service. Root's rights change

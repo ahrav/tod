@@ -209,8 +209,9 @@ service that has died `tod status` reads the root itself and can end at status 0
 2. Run `tod resume "${data:?}"`. Good end: status 0 with `paused=no`. At any other end run `tod status "${data:?}"`: at
    `paused=yes` with the same `paused_at_ms` say the resume once more, and at `paused=yes` again stop. Once a line reads
    `paused=no`, strike this page's `paused_at_ms` out of the record, since a later pause can carry the same figure.
-3. The cut session's next call begins at once, since this resume comes a minute or more behind the sign; right at it, within 30
-   s. A minute on run `tod status "${data:?}"`, and again 10 minutes on, the most one session takes (`LIMITS`,
+3. The cut session's bundle can be claimed again at once, since this resume comes a minute or more behind the sign; right at it, within 30
+   s. Under a backlog it can come last, and a task at rest waits longer (point 7). A minute on run
+   `tod status "${data:?}"`, and again 10 minutes on, the most one session takes (`LIMITS`,
    `crates/tod/src/serve/run.rs`). At `alert kind=pause` someone paused anew: stop. Judge each source line with `pending` above
    0 at first, but for `source=intake` beside a `source=triage`. Good end: on one a lower `pending`, or an
    `oldest_pending_age_ms` that rose by less than `at_ms` did, with no `tod cancel` said between. With no such line no session
@@ -229,7 +230,7 @@ purpose hold no start back: let the restart policy start it, or take step 7. A l
 Its sign is a `spend` line of `tod status` with `reserved_billionths` above 0 while the document reads `"leases_held":0`. What a
 start does goes by the time since that call *began*, which no line tells (each row played twice, by two hands, equal ends):
 
-| The start comes | The bundle runs anew | The reservation |
+| The start comes | The bundle can be claimed again | The reservation |
 |---|---|---|
 | under 30 s behind the call's begin | once the lease is over, 30 s behind the begin at the latest | stays on the `spend` line |
 | from 30 s to under 60 s | at once | stays on the `spend` line |
@@ -239,7 +240,10 @@ A reservation that stays is charged by the first run that begins 60 s or more be
 or of its project once that bundle is done or cancelled. With no further bundle there it stays on its line for good: no fault.
 Once charged it stands inside `settled_billionths`, and no line warns of it until a call finds no room: `alert kind=budget`,
 whose `onset_ms` is the scope's creation and not that call. The room stays spent until `tod spend cap` raises it, by
-`a-scope-at-its-cap.md`. The table is of a kill; a session cut by the unit's stop runs anew within 30 s of the call's begin.
+`a-scope-at-its-cap.md`. The table is of a kill; the lease of a session cut by the unit's stop is over within 30 s of the call's begin.
+These are the times from which a bundle can be claimed: under a backlog it can come last, and a task with eight grants or more and no
+step committed since rests first (`Worker::claim`, `crates/tod-kernel/src/worker/mod.rs`; `resting`,
+`crates/tod-kernel/src/leases/mod.rs`; read in the code).
 
 ## 8. What a reader of the reports does
 
