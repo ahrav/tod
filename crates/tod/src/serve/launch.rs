@@ -13,7 +13,7 @@ use tod_core::records::{Authority, DestinationId, Key, TaskId};
 use tod_sandbox_unit::unit::Unit;
 
 use super::agent::{Agent, Launch, MAX_OUTPUT};
-use super::layout::{AGENT, DATA, ERRORS, INPUTS, Layout, SESSIONS, WORK};
+use super::layout::{AGENT, ERRORS, INPUTS, Layout, ROOT, SESSIONS, WORK};
 use super::setup::sink;
 use crate::session::{PROMPT_MAX, Settings, launch_into_absent};
 use crate::triage::inputs::Snapshot;
@@ -33,6 +33,8 @@ pub enum Unlaunched {
     ReadGrant,
     Session(session::Unlaunched),
     Files(ErrorKind),
+    /// The program's path leads to an entry that is no regular file.
+    Program,
 }
 
 impl From<Unlaunched> for PortError {
@@ -53,41 +55,65 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// An error of the kind `InvalidData` refuses `TOD_AGENT_SHOW` or `TOD_UNIT_WRAP`, and its text holds no value.
     pub fn new(
         agent: &Agent,
         layout: &Layout,
         records: Arc<dyn RecordStore>,
         blobs: Arc<dyn BlobStore>,
     ) -> io::Result<Self> {
-        let tod = fs::canonicalize(layout.tod())?;
-        let (cover, hide) = (tod.join(AGENT), tod.join(DATA));
-        let program = agent.program.first().ok_or(ErrorKind::InvalidInput)?;
-        let program = PathBuf::from(program);
-        let show = fs::canonicalize(&program).unwrap_or(program);
-        if !hosted(&agent.wrap, &show) {
+        let cover = fs::canonicalize(layout.tod())?;
+        let own = cover.join(AGENT);
+        let (first, rest) = agent.program.split_first().ok_or(ErrorKind::InvalidInput)?;
+        let program = fs::canonicalize(first).unwrap_or_else(|_| first.into());
+        let mut seen = vec![&*program];
+        seen.extend(agent.show.iter().map(Path::new));
+        let refused = |kind, found: String| Err(io::Error::new(kind, found));
+        // `Unit::words` binds a path below `builds` of the cover. No path of the configuration gets that exception.
+        let shown = |path: &Path| {
+            !path.starts_with(&cover) && hosted(&["/usr/bin/env".to_owned()], &[path], &cover)
+        };
+        if !shown(&program) || no_file(&program) {
             let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
-            return Err(io::Error::new(ErrorKind::InvalidInput, found));
+            return refused(ErrorKind::InvalidInput, found.to_owned());
+        }
+        let resolved = |path: &Path| fs::canonicalize(path).is_ok_and(|at| at.as_os_str() == path);
+        let listed = |path: &Path| shown(path) && resolved(path) && !broad(path, path.is_file());
+        if let Some(at) = agent.show.iter().position(|path| !listed(path.as_ref())) {
+            let at = at + 1;
+            let found = format!("TOD_AGENT_SHOW: path {at} is none that a session's unit shows");
+            return refused(ErrorKind::InvalidData, found);
+        }
+        // The unit starts the wrapper by its configured path, so a link there leads on below the unit's own root.
+        let held = |at: PathBuf| {
+            seen.contains(&&*at) || hosted(&[at.display().to_string()], &seen, &cover)
+        };
+        let led = || fs::canonicalize(&agent.wrap[0]).map_or(true, held);
+        if !hosted(&agent.wrap, &seen, &cover) || !led() {
+            let found = "TOD_UNIT_WRAP: no session's unit shows its first word";
+            return refused(ErrorKind::InvalidData, found.to_owned());
         }
         let mut options: Vec<OsString> = Vec::new();
         for word in &agent.wrap {
             options.extend(["--wrap".into(), word.into()]);
         }
-        options.extend(["--hide".into(), hide.into()]);
         options.extend(["--cover".into(), cover.clone().into()]);
-        options.extend(["--show".into(), show.into()]);
+        for path in &seen {
+            options.extend(["--show".into(), path.into()]);
+        }
         // `cli::peer` stops at the first word outside its own options, so `--output-limit` stands behind them.
         options.extend(["--output-limit".into(), MAX_OUTPUT.to_string().into()]);
         Ok(Self {
             records,
             blobs,
             settings: Settings {
-                sessions: cover.join(SESSIONS),
-                working: cover.join(WORK),
+                sessions: own.join(SESSIONS),
+                working: own.join(WORK),
                 pairs: agent.pairs.clone(),
-                program: agent.program.clone(),
+                program: [&[program.display().to_string()], rest].concat(),
             },
-            inputs: cover.join(INPUTS),
-            errors: cover.join(ERRORS),
+            inputs: own.join(INPUTS),
+            errors: own.join(ERRORS),
             options,
             runtime: format!("/run/user/{}", layout.user()),
         })
@@ -95,6 +121,9 @@ impl Launcher {
 
     pub fn launch(&self, task: TaskId) -> Result<Launch, Unlaunched> {
         self.granted(task)?;
+        if no_file(self.settings.program[0].as_ref()) {
+            return Err(Unlaunched::Program);
+        }
         let failed = |error: io::Error| Unlaunched::Files(error.kind());
         let name = task.to_string();
         let session = self.settings.sessions.join(&name);
@@ -139,19 +168,29 @@ fn publishes_alone(authority: &Authority, to: &DestinationId) -> bool {
     authority.publish_set().eq([to]) && !is_owner_bound(to)
 }
 
-pub(super) fn hosted(wrap: &[String], program: &Path) -> bool {
-    // `/dev/null` is a character device, so host path resolution fails for its descendants.
-    let [hidden, cover, image] = [DATA, AGENT, "tod"].map(|name| Path::new("/dev/null").join(name));
-    let [session, place] = [SESSIONS, WORK].map(|name| cover.join(name));
+/// An absent path passes, since a program can be installed behind the start.
+fn no_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|found| !found.is_file())
+}
+
+/// An entry directly below `/` can show a whole tree of the host, and a directory directly below `/home` a user's home.
+fn broad(path: &Path, file: bool) -> bool {
+    let directly = |at: &str| path.parent() == Some(at.as_ref());
+    directly("/") || (directly("/home") && !file)
+}
+
+pub(super) fn hosted(wrap: &[String], seen: &[&Path], cover: &Path) -> bool {
+    let own = cover.join(AGENT);
+    let [root, session, place, image] = [ROOT, SESSIONS, WORK, "tod"].map(|name| own.join(name));
     let wrap: Vec<OsString> = wrap.iter().map(OsString::from).collect();
     let unit = Unit {
         name: "",
         run_max_ms: 0,
-        hidden: &hidden,
-        cover: &cover,
+        root: &root,
+        cover,
         session: &session,
         image: &image,
-        seen: &[program],
+        seen,
         place: &place,
         wrap: &wrap,
         command: &[(&image).into()],
@@ -221,5 +260,20 @@ mod tests {
         let alone = |to: &DestinationId| Authority::empty().with_publish(to.clone());
         assert!(!publishes_alone(&alone(&owner), &owner));
         assert!(publishes_alone(&alone(&sink()), &sink()));
+    }
+
+    /// A file directly below `/home` is no user's home.
+    #[test]
+    fn an_entry_directly_below_the_root_and_a_directory_directly_below_home_are_broad() {
+        for (path, file, broad) in [
+            ("/srv", false, true),
+            ("/held", true, true),
+            ("/home/svc", false, true),
+            ("/home/held", true, false),
+            ("/home/svc/conf", false, false),
+            ("/srv/home/svc", false, false),
+        ] {
+            assert_eq!(super::broad(path.as_ref(), file), broad, "{path} {file}");
+        }
     }
 }

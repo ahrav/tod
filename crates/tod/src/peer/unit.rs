@@ -9,6 +9,7 @@ use tod_sandbox_unit::unit;
 use super::{Hosting, LinkProcess, piped};
 use crate::cli;
 use crate::link::names;
+use crate::serve::layout::{AGENT, ROOT};
 use crate::serve::run::LIMITS;
 use crate::stores;
 
@@ -38,22 +39,22 @@ impl SessionUnit {
         }
     }
 
+    fn root(&self) -> PathBuf {
+        self.settings.cover.join(AGENT).join(ROOT)
+    }
+
     fn client_words(&self) -> io::Result<Vec<OsString>> {
         let [session, place, rest @ ..] = &self.words[..] else {
             return Err(ErrorKind::InvalidInput.into());
         };
         let image = self.image.canonicalize()?;
         let (session, place) = (Path::new(session), Path::new(place));
-        let cli::UnitSettings {
-            wrap,
-            hide,
-            cover,
-            show,
-        } = &self.settings;
+        let cli::UnitSettings { wrap, cover, show } = &self.settings;
+        let root = self.root();
         let seen: Vec<&Path> = show.iter().map(PathBuf::as_path).collect();
         // `Unit::words` checks containment by path text, so `client_words` requires each path to match its resolved
         // spelling.
-        for path in [session, place, hide, cover].iter().chain(&seen) {
+        for path in [session, place, &root, cover].iter().chain(&seen) {
             if (self.resolve)(path)?.as_os_str() != path.as_os_str() {
                 return Err(ErrorKind::InvalidInput.into());
             }
@@ -68,7 +69,7 @@ impl SessionUnit {
         let unit = unit::Unit {
             name: &format!("tod-session-{task}"),
             run_max_ms: LIMITS.deadline_ms,
-            hidden: hide,
+            root: &root,
             cover,
             session,
             image: &image,
@@ -87,7 +88,7 @@ impl Hosting for SessionUnit {
     type Child = Child;
 
     fn own_names(&self) -> Option<io::Result<Vec<u8>>> {
-        Some(names::own())
+        Some(names::expected(&self.root()))
     }
 
     fn start(self) -> io::Result<(ChildStdin, ChildStdout, Child)> {

@@ -15,7 +15,7 @@ mod wire {
     use crate::cli::{Inputs, UnitSettings};
     use crate::peer::unit::SessionUnit;
     use crate::peer::{Cause, Course, Ended, HostSide, LinkProcess, Plain, run_course};
-    use crate::serve::layout::ERRORS;
+    use crate::serve::layout::{AGENT, ERRORS};
     use crate::serve::setup::sink;
     use crate::triage::course::Triage;
     use crate::triage::inputs::Snapshot;
@@ -43,13 +43,13 @@ mod wire {
 
     /// The file stands in the directory of `inputs.errors` under the name of `inputs.task`. Its path starts at the returned
     /// handle of the directory, so a rename or a link above the directory moves no write.
-    /// `None` answers a directory other than the `errors` of `cover`, and a file that is the one of the run's inputs.
-    pub(super) fn errors_of(inputs: &Inputs, cover: Option<&Path>) -> Option<(File, PathBuf)> {
+    /// `None` answers a directory other than the `errors` of `agent`, and a file that is the one of the run's inputs.
+    pub(super) fn errors_of(inputs: &Inputs, agent: Option<&Path>) -> Option<(File, PathBuf)> {
         // Behind `.` a name that is no directory fails the open, a FIFO too.
         let dir = File::open(inputs.errors.as_ref()?.parent()?.join(".")).ok()?;
         let held = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         let (at, name) = (fs::read_link(&held).ok()?, inputs.task.to_string());
-        let hidden = cover.is_none_or(|cover| at == cover.join(ERRORS));
+        let hidden = agent.is_none_or(|agent| at == agent.join(ERRORS));
         let apart = fs::canonicalize(&inputs.file).ok()? != at.join(&name);
         (hidden && apart).then(|| (dir, held.join(name)))
     }
@@ -75,8 +75,8 @@ mod wire {
             },
         };
         // The run needs its inputs, so their read comes ahead of a handle that the words alone need.
-        let cover = unit.as_ref().map(|unit| &*unit.cover);
-        let errors = inputs.and_then(|inputs| errors_of(&inputs, cover));
+        let agent = unit.as_ref().map(|unit| unit.cover.join(AGENT));
+        let errors = inputs.and_then(|inputs| errors_of(&inputs, agent.as_deref()));
         let host = over(io::stdin().lock(), io::stdout().lock());
         let (ended, words) = match unit {
             Some(unit) => {

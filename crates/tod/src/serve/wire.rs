@@ -177,7 +177,16 @@ pub fn wire(
                 let tod = layout.tod().display();
                 let (records, blobs) = (opened.records.clone(), opened.blobs.clone());
                 let launcher = Launcher::new(agent, &layout, records, blobs);
-                let launcher = launcher.map_err(refused(Reason::Stores, tod))?;
+                let launcher = launcher.map_err(|error| {
+                    // A name can hold `tod` itself, and the line on a name prints no value.
+                    let named = error.kind() == std::io::ErrorKind::InvalidData;
+                    let entry = if named {
+                        "agent".to_owned()
+                    } else {
+                        tod.to_string()
+                    };
+                    refused(Reason::Stores, entry)(error)
+                })?;
                 let on_launch = on_launch.clone();
                 let launch = move |task| {
                     let launched = launcher.launch(task).inspect_err(|found| {

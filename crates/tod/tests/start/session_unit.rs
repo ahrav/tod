@@ -27,15 +27,13 @@ printf '%s\n' "$@" >"$0.words"
 cat /proc/$$/environ >"$0.environment"
 readlink /proc/$$/fd/2 >"$0.errors"
 "#;
-const SETTINGS: [&str; 12] = [
+const SETTINGS: [&str; 10] = [
     "--wrap",
     "/usr/bin/unshare",
     "--wrap",
     "--pid",
-    "--hide",
-    "/srv/tod/data",
     "--cover",
-    "/srv/tod/agent",
+    "/srv/tod",
     "--show",
     "/opt/program",
     "--show",
@@ -129,24 +127,38 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
     let properties = [
         "NoNewPrivileges=yes",
         "ProtectControlGroups=yes",
-        "ReadOnlyPaths=/sys/fs/cgroup",
+        "ReadOnlyPaths=+/sys/fs/cgroup",
         "PrivateUsers=yes",
         "PrivateNetwork=yes",
         "PrivateIPC=yes",
         "KeyringMode=private",
+        "SystemCallFilter=~@keyring",
+        "SystemCallErrorNumber=ENOSYS",
+        "PrivateDevices=yes",
         "ProtectSystem=strict",
         "ProtectHome=tmpfs",
-        "InaccessiblePaths=/srv/tod/data",
-        "TemporaryFileSystem=/srv/tod/agent:ro",
+        "RootDirectory=/srv/tod/agent/root",
+        "MountAPIVFS=yes",
+        "TemporaryFileSystem=/srv/tod:ro",
+        "BindReadOnlyPaths=/usr",
+        "BindReadOnlyPaths=/bin",
+        "BindReadOnlyPaths=/sbin",
+        "BindReadOnlyPaths=-/lib",
+        "BindReadOnlyPaths=-/lib64",
+        "BindReadOnlyPaths=-/etc/ld.so.cache",
         &format!("BindReadOnlyPaths={session}"),
         &format!("BindReadOnlyPaths={image}"),
         "BindReadOnlyPaths=/opt/program",
         "BindReadOnlyPaths=/etc/program",
+        "BindReadOnlyPaths=/srv/tod/agent/root/sys:/sys",
+        "BindReadOnlyPaths=/sys/fs/cgroup",
         "TemporaryFileSystem=/run:ro",
         "TemporaryFileSystem=/tmp:ro",
         "TemporaryFileSystem=/var/tmp:ro",
         "TemporaryFileSystem=/dev/shm:ro",
         "TemporaryFileSystem=/dev/mqueue:ro",
+        "TemporaryFileSystem=/dev/pts:ro",
+        "TemporaryFileSystem=/dev/hugepages:ro",
         "TemporaryFileSystem=/srv/tod/agent/work/0123:size=1073741824",
         "WorkingDirectory=/srv/tod/agent/work/0123",
         "RuntimeMaxSec=600000ms",
@@ -183,8 +195,8 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
     let spelled = Unit {
         name: &name,
         run_max_ms: 600_000,
-        hidden: Path::new("/srv/tod/data"),
-        cover: Path::new("/srv/tod/agent"),
+        root: Path::new("/srv/tod/agent/root"),
+        cover: Path::new("/srv/tod"),
         session: Path::new(&session),
         image: Path::new(image),
         seen: &seen,
@@ -221,7 +233,7 @@ fn a_sessions_client_is_started_with_its_units_words_the_null_device_and_one_var
 
 /// The case supplies dollar-free words behind `--`, so `MANAGER` hands them to `exec` verbatim.
 const MANAGER: &str = r#"#!/bin/sh
-while [ "$1" != -- ]; do shift; done
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
 shift
 exec "$@" 2>"$0.errors"
 "#;
@@ -236,8 +248,8 @@ fn a_wrapper_that_sets_the_test_variable_and_runs_its_words_starts_a_live_link()
         let path = scripted.scratch.path().join(path).into_os_string();
         path.into_string().expect("a UTF-8 path")
     };
-    let session = at(&format!("agent/sessions/{NAME}"));
-    let place = at("agent/work/0123");
+    let session = at(&format!("tod/agent/sessions/{NAME}"));
+    let place = at("tod/agent/work/0123");
     for dir in [&session, &place] {
         fs::create_dir_all(dir).expect("a directory");
     }
@@ -262,10 +274,8 @@ fn a_wrapper_that_sets_the_test_variable_and_runs_its_words_starts_a_live_link()
         "/bin/sh",
         "--wrap",
         &wrapper,
-        "--hide",
-        "/srv/tod/data",
         "--cover",
-        &at("agent"),
+        &at("tod"),
         "--",
         "/usr/bin/touch",
         "started",
@@ -309,9 +319,8 @@ fn a_unit_out_of_its_form_starts_no_client() {
     let session = format!("/srv/tod/agent/sessions/{NAME}");
     let relative = [&["--wrap", "unshare"], &SETTINGS[4..]].concat();
     let around = [&["--wrap", "/usr/../tmp/unshare"], &SETTINGS[4..]].concat();
-    let narrow = |cover| [&SETTINGS[..7], &[cover], &SETTINGS[8..]].concat();
+    let narrow = |cover| [&SETTINGS[..5], &[cover], &SETTINGS[6..]].concat();
     let opened = |path| [&SETTINGS[..], &["--show", path]].concat();
-    let hidden = |path| [&SETTINGS[..5], &[path], &SETTINGS[6..]].concat();
     let place = "/srv/tod/agent/work/0123";
     let refused = [
         unit("/srv/tod/agent/sessions/other", &SETTINGS),
@@ -324,8 +333,6 @@ fn a_unit_out_of_its_form_starts_no_client() {
             &format!("/srv/tod/agent/../agent/sessions/{NAME}"),
             &SETTINGS,
         ),
-        unit(&session, &hidden("/srv/tod/agent/data")),
-        unit(&session, &hidden("/home")),
         unit(&session, &opened("/srv/tod/agent/sessions")),
         unit(&session, &opened("/srv/tod/data/records")),
         unit(&session, &opened("/srv/tod")),
@@ -361,19 +368,24 @@ fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
         let path = root.join(path).into_os_string();
         path.into_string().expect("a UTF-8 path")
     };
-    for dir in ["agent/sessions", "agent/work", "other"] {
+    for dir in [
+        "tod/agent/root",
+        "tod/agent/sessions",
+        "tod/agent/work",
+        "other",
+    ] {
         fs::create_dir_all(at(&format!("{dir}/{NAME}"))).expect("a directory");
     }
     for (link, target) in [
-        ("agent/linked", "other"),
-        ("alias", "agent"),
-        ("shown", "agent/sessions"),
+        ("tod/agent/linked", "other"),
+        ("alias", "tod"),
+        ("shown", "tod/agent/sessions"),
     ] {
         symlink(at(target), at(link)).expect("a link");
     }
     let unit = |session: &str, place: &str, cover: &str, show: &str| {
         let [session, place] = [session, place].map(|dir| at(&format!("{dir}/{NAME}")));
-        let settings = ["--wrap", "/usr/bin/unshare", "--hide", "/etc", "--cover"];
+        let settings = ["--wrap", "/usr/bin/unshare", "--cover"];
         let words = words(&[&["peer", &session, &place][..], &settings, &[&at(cover)]].concat());
         let show = ["--show", show, "--", "/opt/program"].map(OsString::from);
         let line = cli::line(words.into_iter().chain(show));
@@ -382,47 +394,48 @@ fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
         };
         SessionUnit::new("/bin/cp".into(), words, unit)
     };
-    let (sessions, work, linked) = ("agent/sessions", "agent/work", "agent/linked");
+    let (sessions, work) = ("tod/agent/sessions", "tod/agent/work");
+    let linked = "tod/agent/linked";
     let covered = SessionUnit {
         resolve: |path| {
-            let cover = path.ends_with("agent");
+            let cover = path.ends_with("tod");
             Ok(if cover { "/data".into() } else { path.into() })
         },
-        ..unit(sessions, work, "agent", "/usr")
+        ..unit(sessions, work, "tod", "/usr")
     };
-    let hidden = SessionUnit {
+    let rooted = SessionUnit {
         resolve: |path| {
-            let hidden = path == Path::new("/etc");
-            Ok(if hidden { "/data".into() } else { path.into() })
+            let rooted = path.ends_with("tod/agent/root");
+            Ok(if rooted { "/data".into() } else { path.into() })
         },
-        ..unit(sessions, work, "agent", "/usr")
+        ..unit(sessions, work, "tod", "/usr")
     };
     let shown = SessionUnit {
         resolve: |path| {
             let shown = path == Path::new("/usr");
             Ok(if shown { "/data".into() } else { path.into() })
         },
-        ..unit(sessions, work, "agent", "/usr")
+        ..unit(sessions, work, "tod", "/usr")
     };
     for (refused, kind) in [
-        (unit(linked, work, "agent", "/usr"), ErrorKind::InvalidInput),
+        (unit(linked, work, "tod", "/usr"), ErrorKind::InvalidInput),
         (
-            unit(sessions, linked, "agent", "/usr"),
+            unit(sessions, linked, "tod", "/usr"),
             ErrorKind::InvalidInput,
         ),
         (
-            unit("alias/sessions", "alias/work", "alias", "/usr"),
+            unit("alias/agent/sessions", "alias/agent/work", "alias", "/usr"),
             ErrorKind::InvalidInput,
         ),
         (
-            unit(sessions, work, "agent", &at("shown")),
+            unit(sessions, work, "tod", &at("shown")),
             ErrorKind::InvalidInput,
         ),
         (covered, ErrorKind::InvalidInput),
-        (hidden, ErrorKind::InvalidInput),
+        (rooted, ErrorKind::InvalidInput),
         (shown, ErrorKind::InvalidInput),
         (
-            unit(sessions, work, "agent", &at("absent")),
+            unit(sessions, work, "tod", &at("absent")),
             ErrorKind::NotFound,
         ),
     ] {
@@ -431,7 +444,7 @@ fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
         assert_eq!(found.map_err(|error| error.kind()), Err(kind), "{words}");
     }
     assert_eq!(scripted.wrote("words"), None, "no client ran");
-    let plain = unit(sessions, work, "agent", "/usr");
+    let plain = unit(sessions, work, "tod", "/usr");
     let ran = scripted.start_resolved(plain);
     ran.expect("the client of the same paths with no link");
     assert!(scripted.wrote("words").is_some(), "the control");
@@ -441,19 +454,34 @@ fn a_path_that_stands_behind_a_link_or_does_not_resolve_starts_no_client() {
 #[test]
 fn a_sessions_unit_reads_its_two_host_facts_from_the_process() {
     let scripted = Scripted::new("unit-facts");
-    let unit = unit("/srv/session", &SETTINGS);
+    let mut unit = unit("/srv/session", &SETTINGS);
     let made = fs::metadata(&scripted.client).expect("a file of this process");
     assert_eq!((unit.user)().expect("the user's id"), made.uid());
+    unit.settings.cover = scripted.scratch.path().into();
+    let absent = unit.own_names().expect("a live launch");
+    assert!(absent.is_err(), "a root that does not stand");
+    let root = scripted.scratch.path().join("agent/root");
+    fs::create_dir_all(&root).expect("the sessions' root");
     let names = ["user", "mnt", "net", "pid"].map(|kind| {
         let name = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");
         format!("{}\n", name.display())
     });
+    let made = fs::metadata(&root).expect("the sessions' root");
+    let root = format!(
+        "root:[{}:{}]\nkeys:absent\nrun:bare\n",
+        made.dev(),
+        made.ino()
+    );
     let own = unit.own_names().expect("a live launch").expect("the names");
-    assert_eq!(String::from_utf8(own), Ok(names.concat()));
+    assert_eq!(String::from_utf8(own), Ok(names.concat() + &root));
+    fs::remove_dir(scripted.scratch.path().join("agent/root")).expect("the root leaves");
+    symlink("/", scripted.scratch.path().join("agent/root")).expect("a link to `/`");
+    let same = unit.own_names().expect("a live launch");
+    assert!(same.is_err(), "the peer's own `/` as the root");
     scripted.finish();
 }
 
-const UNSTARTED: [&str; 6] = ["--wrap", "unshare", "--hide", "data", "--cover", "agent"];
+const UNSTARTED: [&str; 4] = ["--wrap", "unshare", "--cover", "agent"];
 const REFUSED: &str = "tod peer: no session with unit settings runs inside a test\n";
 
 /// `built` writes a wake context and the reply to a step into the peer's input and closes it. It returns the peer's
@@ -663,7 +691,7 @@ fn the_built_peer_reads_a_value_with_a_byte_beside_the_1_as_outside_a_test() {
 fn a_wrapper_word_that_holds_the_test_variables_name_is_refused_in_each_place_and_form() {
     let session = format!("/srv/tod/agent/sessions/{NAME}");
     let places = ["peer", &session, "/srv/tod/agent/work/0123"];
-    let behind = ["--hide", "/srv/tod/data", "--cover", "/srv/tod/agent"];
+    let behind = ["--cover", "/srv/tod"];
     let program = ["A=1", "--", "/opt/program"];
     let line = |wrap: [&str; 3]| {
         let wrap = wrap.map(|word| ["--wrap", word]).concat();
@@ -695,17 +723,14 @@ fn a_sessions_client_words_hold_no_byte_of_a_file_in_the_session_directory() {
     let root = scripted.scratch.path().to_str().expect("a UTF-8 path");
     let session = format!("{root}/agent/sessions/{NAME}");
     let place = format!("{root}/agent/work/0123");
-    let (hide, cover) = ("/srv/tod/data", format!("{root}/agent"));
     let line = [
         "peer",
         &session,
         &place,
         "--wrap",
         "/usr/bin/unshare",
-        "--hide",
-        hide,
         "--cover",
-        &cover,
+        root,
         "A=1",
         "--",
         "/opt/program",

@@ -1,8 +1,9 @@
 use std::ffi::OsString;
 use std::net::TcpListener;
+use std::os::unix::fs::MetadataExt;
 use std::panic::{self, AssertUnwindSafe};
 
-use tod::link::read_names;
+use tod::link::{names, read_names};
 
 use super::*;
 
@@ -69,7 +70,7 @@ impl Live {
             let name = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");
             format!("{}\n", name.display())
         });
-        assert_eq!(String::from_utf8(names), Ok(own.concat()));
+        assert_eq!(String::from_utf8(names), Ok(own.concat() + &root()));
         let program = runs_in(&place(&self.case));
         assert!(!program, "no program runs ahead of the answer");
     }
@@ -78,6 +79,15 @@ impl Live {
         write_answer(&mut self.answers, b"").expect("the peer's answer");
         read_link(&mut self.frames)
     }
+}
+
+/// The lines behind the four names, read by this process.
+fn root() -> String {
+    let made = fs::metadata("/").expect("this process's `/`");
+    let keys = ["open", "absent"][usize::from(tod_host_os::keys::absent())];
+    let run = ["held", "bare"][usize::from(names::bare("/run".as_ref()))];
+    let (device, inode) = (made.dev(), made.ino());
+    format!("root:[{device}:{inode}]\nkeys:{keys}\nrun:{run}\n")
 }
 
 pub fn unadmitted(case: Case, link: Command) {
@@ -323,6 +333,34 @@ fn a_live_link_takes_no_empty_frame_of_another_kind_as_its_answer() {
 const NAMESPACES: [&str; 3] = ["--pid", "--fork", "--kill-child"];
 
 #[test]
+fn a_run_directory_is_bare_where_it_lists_and_holds_user_alone() {
+    let case = Case::new("live-run");
+    let run = case.root();
+    let made = |name: &str| fs::create_dir(run.join(name)).map(|()| names::bare(run));
+    assert!(made("user").is_ok_and(|bare| bare), "the covers' own name");
+    assert!(made("systemd").is_ok_and(|bare| !bare), "another name");
+    assert!(!names::bare(&run.join("none")), "one that does not list");
+    case.finish();
+}
+
+#[test]
+fn a_live_link_says_that_keys_are_absent_where_no_such_call_exists_and_not_behind_a_refusal() {
+    within(|| {
+        for (errno, word) in [(libc::ENOSYS, "absent"), (libc::EPERM, "open")] {
+            let case = Case::new("live-keys");
+            let mut link = placed(&case);
+            link.args(agent::pairs()).arg("--").args(refusal_probe());
+            refuse(&mut link, libc::SYS_keyctl as u32, errno as u32);
+            let mut live = Live::of(case, link);
+            let names = read_names(&mut live.frames).expect("the link's first frame");
+            let names = String::from_utf8_lossy(&names);
+            assert!(names.contains(&format!("\nkeys:{word}\n")), "{names:?}");
+            live.refused(UNADMITTED);
+        }
+    });
+}
+
+#[test]
 fn a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone() {
     let wrapper = |user: &'static str, own: &[&'static str]| {
         [&["--user", user], &NAMESPACES[..], own].concat()
@@ -354,9 +392,10 @@ fn a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_pr
         rooted.refused("tod link: the link holds a capability");
         let mut live = behind("live-own-procfs", &mounted);
         let names = read_names(&mut live.frames).expect("the link's first frame");
-        let names = String::from_utf8(names).expect("four names");
+        let names = String::from_utf8(names).expect("seven lines");
         let lines: Vec<&str> = names.lines().collect();
-        assert_eq!(lines.len(), 4, "{names:?}");
+        assert_eq!(lines.len(), 7, "{names:?}");
+        assert_eq!(lines[4..].join("\n") + "\n", root(), "the other three");
         let kinds = [("user", true), ("mnt", true), ("net", false), ("pid", true)];
         for ((kind, made), line) in kinds.into_iter().zip(lines) {
             let own = fs::read_link(format!("/proc/self/ns/{kind}")).expect("a namespace");

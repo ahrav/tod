@@ -2,7 +2,7 @@
 //! device and panics with [`SHORT_READ`] where the device cannot fill a draw. On Linux, [`exchange::names`]
 //! exchanges two directory entries, [`cache`] leases files and drops their cached pages, and [`nowait`] sends
 //! without waiting. On Unix, [`sigchld`] restores the default action of `SIGCHLD` and looks for a child's end.
-//! [`signals`] registers a stop by SIGTERM or SIGINT and ignores `SIGXFSZ`.
+//! [`signals`] registers a stop by SIGTERM or SIGINT and ignores `SIGXFSZ`. [`keys`] looks whether calls on keys exist.
 //! On Unix, [`nowait::wait_writable`] and [`nowait::wait_readable`] wait indefinitely for readiness or a terminal event,
 //! and [`nowait::readable_within`] bounds that wait.
 //! [`nowait::pipe`] makes a pipe whose read end waits for no byte, and [`nowait::held`] counts what a pipe holds.
@@ -18,6 +18,8 @@ pub mod cache;
 pub mod dumps;
 #[allow(unsafe_code)]
 pub mod exchange;
+#[allow(unsafe_code)]
+pub mod keys;
 #[allow(unsafe_code)]
 pub mod nowait;
 #[allow(unsafe_code)]

@@ -405,7 +405,7 @@ fn a_gain_refused_for_a_row_that_moved_is_tried_once_and_the_next_start_gains() 
 
 #[test]
 fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path() {
-    const KEYS: [&str; 10] = [
+    const KEYS: [&str; 11] = [
         "TOD_AGENT",
         "TOD_AGENT_ENV",
         "TOD_UNIT_WRAP",
@@ -416,6 +416,7 @@ fn a_refused_text_of_the_name_ends_the_start_with_one_line_and_touches_no_path()
         "TOD_PRICE_IN",
         "TOD_PRICE_OUT",
         "TOD_PROJECTS",
+        "TOD_AGENT_SHOW",
     ];
     let nine: Vec<_> = (0..9).map(|at| format!("acme/p{at}:1")).collect();
     let mut alone = Names::default();

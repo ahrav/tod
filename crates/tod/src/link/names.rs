@@ -1,25 +1,61 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::num::NonZeroU32;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 const KINDS: [&str; 4] = ["user", "mnt", "net", "pid"];
 
-/// The calling process's own four namespace names, one a line, in the form of `/proc/self/ns`.
+/// The calling process's own four namespace names in the form of `/proc/self/ns`, one a line. Behind them stand
+/// `root:[<device>:<inode>]` of its own `/`, `keys:absent` where no call on keys exists, and `run:bare` where its
+/// `/run` is `bare`.
+#[cfg(feature = "host-os")]
 pub fn own() -> io::Result<Vec<u8>> {
+    let (keys, run) = (tod_host_os::keys::absent(), bare("/run".as_ref()));
+    over(figures("/".as_ref())?, keys, run)
+}
+
+/// `bare` returns `true` where `run` lists and holds no name but `user`, which `ProtectHome=tmpfs` makes below `/run`.
+#[must_use]
+pub fn bare(run: &Path) -> bool {
+    let user = |held: io::Result<fs::DirEntry>| held.is_ok_and(|held| held.file_name() == "user");
+    fs::read_dir(run).is_ok_and(|mut held| held.all(user))
+}
+
+/// The lines that `own` gives in a unit on `root` whose filter and covers hold. `expected` fails where `root` is the
+/// caller's own `/`.
+pub fn expected(root: &Path) -> io::Result<Vec<u8>> {
+    let found = figures(root)?;
+    if found == figures("/".as_ref())? {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    over(found, true, true)
+}
+
+fn figures(dir: &Path) -> io::Result<[u64; 2]> {
+    fs::metadata(dir).map(|found| [found.dev(), found.ino()])
+}
+
+fn over([device, inode]: [u64; 2], absent: bool, bare: bool) -> io::Result<Vec<u8>> {
     let mut names = Vec::new();
     for kind in KINDS {
         let name = fs::read_link(format!("/proc/self/ns/{kind}"))?;
         writeln!(names, "{}", name.display())?;
     }
+    writeln!(names, "root:[{device}:{inode}]")?;
+    writeln!(names, "keys:{}", if absent { "absent" } else { "open" })?;
+    writeln!(names, "run:{}", if bare { "bare" } else { "held" })?;
     Ok(names)
 }
 
-/// `all_differ` returns `true` where both texts hold the four names in their form and the two names of each kind
-/// differ.
+/// `admits` returns `true` where both texts hold the four names in their form, the two names of each kind differ and the
+/// lines behind them are one text.
 #[must_use]
-pub fn all_differ(own: &[u8], other: &[u8]) -> bool {
-    let pairs = numbers(own).zip(numbers(other));
-    pairs.is_some_and(|(own, other)| own.iter().zip(other).all(|(own, other)| *own != other))
+pub fn admits(expected: &[u8], link: &[u8]) -> bool {
+    let pairs = read(expected).zip(read(link));
+    pairs.is_some_and(|((own, wanted), (link, found))| {
+        wanted == found && own.iter().zip(link).all(|(own, link)| *own != link)
+    })
 }
 
 /// In `/proc/self/status` the `NStgid` line holds the reader's process id in each process namespace from that of the
@@ -44,18 +80,19 @@ pub fn no_capability(status: &str) -> bool {
     })
 }
 
-fn numbers(names: &[u8]) -> Option<[u64; 4]> {
-    let mut lines = std::str::from_utf8(names).ok()?.split_inclusive('\n');
+fn read(names: &[u8]) -> Option<([u64; 4], &str)> {
+    let mut rest = std::str::from_utf8(names).ok()?;
     let mut numbers = [0; 4];
     for (kind, number) in KINDS.iter().zip(&mut numbers) {
-        let line = lines.next()?;
+        let (line, behind) = rest.split_once('\n')?;
+        rest = behind;
         let digits = line.strip_prefix(kind)?.strip_prefix(":[")?;
-        let digits = digits.strip_suffix("]\n")?;
+        let digits = digits.strip_suffix(']')?;
         *number = digits.parse().ok()?;
         // `parse` also reads `+1` and `01` as 1.
         if digits != number.to_string() {
             return None;
         }
     }
-    lines.next().is_none().then_some(numbers)
+    Some((numbers, rest))
 }

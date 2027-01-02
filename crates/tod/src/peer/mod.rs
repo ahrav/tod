@@ -29,8 +29,8 @@ pub trait Hosting {
     type Output: Read;
     type Child;
 
-    /// Returns the read of the peer's namespace names when the link opens with a `names` frame. `None` selects direct
-    /// entry into `State::Serving`.
+    /// Returns the read of `names::expected` when the link opens with a `names` frame. `None` selects direct entry into
+    /// `State::Serving`.
     fn own_names(&self) -> Option<io::Result<Vec<u8>>> {
         None
     }
@@ -253,10 +253,10 @@ struct Session<H: Hosting> {
 
 impl<H: Hosting> Session<H> {
     fn admit(mut self, own: io::Result<Vec<u8>>) -> State<H> {
-        let differ = own.is_ok_and(|own| {
-            read_names(&mut self.output).is_ok_and(|link| names::all_differ(&own, &link))
+        let admitted = own.is_ok_and(|own| {
+            read_names(&mut self.output).is_ok_and(|link| names::admits(&own, &link))
         });
-        if differ && write_answer(&mut self.input, &[]).is_ok() {
+        if admitted && write_answer(&mut self.input, &[]).is_ok() {
             State::Serving(self)
         } else {
             self.close(Cause::Unit)

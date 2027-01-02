@@ -958,6 +958,10 @@ const KILL: Option<u32> = if cfg!(any(target_arch = "aarch64", target_arch = "ri
 };
 
 fn refuse_kill(link: &mut Command, kill: u32) {
+    refuse(link, kill, libc::EPERM as u32);
+}
+
+fn refuse(link: &mut Command, call: u32, errno: u32) {
     #[repr(C)]
     struct Step(u16, u8, u8, u32);
     #[repr(C)]
@@ -968,13 +972,12 @@ fn refuse_kill(link: &mut Command, kill: u32) {
     const NO_NEW_PRIVS: i32 = 38;
     const SECCOMP: i32 = 22;
     const BY_FILTER: usize = 2;
-    const EPERM: u32 = 1;
     const STEPS: u16 = 4;
     let install = move || {
         let steps: [Step; STEPS as usize] = [
             Step(0x20, 0, 0, 0),
-            Step(0x15, 0, 1, kill),
-            Step(0x06, 0, 0, 0x0005_0000 | EPERM),
+            Step(0x15, 0, 1, call),
+            Step(0x06, 0, 0, 0x0005_0000 | errno),
             Step(0x06, 0, 0, 0x7fff_0000),
         ];
         let filter = Filter(STEPS, steps.as_ptr());
@@ -1221,7 +1224,7 @@ fn a_build_without_the_test_switch_answers_the_variable_at_1_as_it_answers_none(
     }
     let absent = case.root().join(TASK);
     let inputs = [Path::new("--inputs"), &absent];
-    let unit = ["--wrap", "/w", "--hide", "/h", "--cover", "/c"].map(Path::new);
+    let unit = ["--wrap", "/w", "--cover", "/c"].map(Path::new);
     let both = [&inputs[..], &unit].concat();
     let lines: [(&str, &[&Path], &[u8]); 4] = [
         ("link", &[], &[]),
@@ -1259,14 +1262,7 @@ fn a_build_without_the_test_switch_answers_each_value_as_none_beside_unit_settin
     use std::os::unix::ffi::OsStrExt;
 
     let inputs = ["--inputs", "/absent/0123456789abcdef0123456789abcdef"];
-    let unit = [
-        "--wrap",
-        "/absent/w",
-        "--hide",
-        "/absent/h",
-        "--cover",
-        "/absent/c",
-    ];
+    let unit = ["--wrap", "/absent/w", "--cover", "/absent/c"];
     let lines = [("link", &[][..]), ("peer", &inputs), ("peer", &unit)];
     let answered = |value: Option<&[u8]>| {
         lines.map(|(word, options)| {

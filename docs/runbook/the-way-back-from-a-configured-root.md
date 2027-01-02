@@ -3,9 +3,11 @@
 ## The state
 
 The deployment serves from a configured root and is to serve again from the root that it kept aside. *The entry* is
-`docs/decisions/550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`. A service is *configured* where
-one of the entry's nine names is set in its environment. The table "The nine names" of
-`docs/decisions/550-the-agent-s-names-the-construction-site-and-its-working-figu.md` lists them. *The new unit* serves
+`docs/decisions/550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`. A service is *unconfigured* where
+none of the agent's eleven names is set in its environment, and *configured* where the entry's nine are, as far as they
+are needed. The table "The nine names" of
+`docs/decisions/550-the-agent-s-names-the-construction-site-and-its-working-figu.md` lists those. The other two are
+`TOD_PROJECTS` and `TOD_AGENT_SHOW`. *The new unit* serves
 `<new>`, configured. *The standing unit* is the unit of the root kept aside, `<root>`, and it is stopped.
 
 Or a start ended at status 1 with this line (`capped`, `crates/tod/src/serve/wire.rs`), where `<cap>` is the stored cap
@@ -43,13 +45,23 @@ Then read the following in the deployment's record, ahead of act 1 of point 2, w
 where one is not so or the record does not say: nothing is changed yet. But for the compare and the send of chosen bodies
 no landed line gives a command for any of them.
 
-- *The names.* The standing unit has none of the nine names set and no `TOD_PROJECTS`, since a start with that name and
-  none of the nine is refused (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
+- *The names.* The standing unit has none of the nine names set and neither `TOD_PROJECTS` nor `TOD_AGENT_SHOW`, since a
+  start with one of the two and none of the nine is refused
+  (`docs/decisions/605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`).
   The new unit has its names, with `TOD_SPEND_CAP` as the cap that the root stores: `cap_billionths=` on the line
   `spend source=triage` of `tod status`.
 - *The pause.* The configured root is not paused. A paused service claims no task, so point 2 would not end. Whoever set
   the pause decides on its end.
-- *What a session can read,* in these lines *the reach read.* Point 2 starts sessions. A session's unit hides
+- *What a session can read,* in these lines *the reach read.* Point 2 starts sessions. Read first which build the new unit
+  starts: the deployment's record names the commit of its `tod` beside that file's sum. At a commit with issue 822's
+  change a session reads of the host what the list of
+  `docs/decisions/822-a-session-s-unit-begins-from-an-empty-root-and-shows-a-close.md` shows, and of every root the files
+  of its own session alone. Compare the resolved path of `<root>`, and of each copy, with the resolved path of each
+  source of that list: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/etc/ld.so.cache`, the program, the `tod` itself and
+  each path of `TOD_AGENT_SHOW`. The record shows that neither `<root>` nor a copy is one of them, stands below one or is
+  mounted a second time below one. That is the whole read.
+
+  At a commit ahead of it a session's unit hides
   `<new>/var/tod/data` and no copy beside it (`Launcher::new`, `crates/tod/src/serve/launch.rs`), and a session can read
   "every other file that the service's user can read"
   (`docs/decisions/551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`). The homes that the unit hides
@@ -396,8 +408,9 @@ Behind the compare, and not before:
      decides on its end. Else take points 2 and 3 again from act 2 of point 2, behind the reach read.
 2. At the good end of act 1 alone: where the standing unit's user lacks a part of `<root>` that "The state" names, hand
    it back as the record says. No landed line gives a command for it (not played). From here a session of the new unit
-   can read a root so handed back. At each later stop, hand over that it goes out of a session's reach again ahead of
-   any start of the new unit with no pause.
+   can read a root so handed back, but for a build with issue 822's change where the reach read holds for `<root>`. At
+   each later stop, hand over that it goes out of a session's reach again ahead of any start of the new unit with no
+   pause.
 3. "Set the names" for `<root>`: the command above with `<root>` in the place of `<new>`. Write both values down. From
    here `data` names the root that serves, so say no `tod pause` with it.
 4. `env -u TOD_FRONT_FOR tod status "$data"`, by the `tod` of the standing unit. Good end: status 0 with `paused=no`,

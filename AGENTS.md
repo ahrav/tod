@@ -39,7 +39,7 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   `crates/tod/tests/measures/stopped.rs` two cases start a measure case under `PTRACE_TRACEME` and step the thread that the
   test harness starts for it; in
   `crates/tod/tests/endpoints.rs` the case of a failed sync of the record of `tod carry` installs such a filter on
-  threads of its own. The
+  threads of its own, and in `crates/tod/tests/link/live.rs` the case on keys starts the link under one. The
   queued-request cases read `/proc/self/net/tcp` to observe the listener's accept queue and the first connection's
   shutdown. The case `a_live_link_in_a_process_namespace_reports_its_names_under_that_namespaces_procfs_alone` fails
   where `unshare` gives no user and process namespace with a procfs of its own, unless `TOD_SERVE_WAIVED_ARMS` lists
@@ -68,9 +68,9 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   unit and those of the launch of a triage session. This run is a part of the check of `start` and no evidence for the
   cases that it shows as ignored, so the check needs both this line and the line under `agent,test-no-unit` below.
   The cases pass where the path of Cargo's target directory holds ASCII letters, digits and `/._-+@` alone and
-  stands below none of `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`. The cases of the session's unit show or
-  hide `/usr`, `/etc` and `/srv/tod/data` as their fixtures, so the resolved path of that directory stands below none of
-  the three, and the launch's cases name `/opt/agent`, which is no link on the host
+  stands below none of `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`. The cases of the session's unit show
+  `/usr` as a fixture, so the resolved path of that directory stands outside `/usr`. The launch's cases name
+  `/opt/agent`, which is no link and no directory on the host, and show `/usr/bin` and `/usr/lib`, which are no links
 - `cargo nextest run -p tod --features test-no-unit --test link --test session`, the cases that set the test variable
   `TOD_SESSION_TEST_NO_UNIT`, under the switch that the feature `test-no-unit` compiles in. A build without the feature
   shows those of `link` as ignored, and no build without debug assertions holds it. The line passes where the host lets a

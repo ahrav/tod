@@ -11,8 +11,8 @@ fn unit(wrap: &[OsString]) -> Unit<'_> {
     Unit {
         name: "tod-session-0123",
         run_max_ms: 600_000,
-        hidden: Path::new("/srv/tod/data"),
-        cover: Path::new("/srv/tod/agent"),
+        root: Path::new("/srv/tod/agent/root"),
+        cover: Path::new("/srv/tod"),
         session: Path::new("/srv/tod/agent/sessions/0123"),
         image: Path::new("/opt/tod/bin/tod"),
         seen: &[],
@@ -28,7 +28,12 @@ fn words(words: &[&str]) -> Vec<OsString> {
 
 #[test]
 fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
-    let seen = [Path::new("/opt/program")];
+    let seen = [
+        "/opt/program",
+        "/srv/tod/builds/0123/source",
+        "/srv/tod/builds/0123/tod-sim",
+    ]
+    .map(Path::new);
     let wrap = words(&["/usr/bin/unshare", "--pid", "--kill-child", "--wd=$HOME"]);
     let command = words(&["/opt/tod/bin/tod", "link", "A=$HOME", "a b", "100%"]);
     let spelled = Unit {
@@ -51,7 +56,7 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "--property",
         "ProtectControlGroups=yes",
         "--property",
-        "ReadOnlyPaths=/sys/fs/cgroup",
+        "ReadOnlyPaths=+/sys/fs/cgroup",
         "--property",
         "PrivateUsers=yes",
         "--property",
@@ -61,19 +66,47 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "--property",
         "KeyringMode=private",
         "--property",
+        "SystemCallFilter=~@keyring",
+        "--property",
+        "SystemCallErrorNumber=ENOSYS",
+        "--property",
+        "PrivateDevices=yes",
+        "--property",
         "ProtectSystem=strict",
         "--property",
         "ProtectHome=tmpfs",
         "--property",
-        "InaccessiblePaths=/srv/tod/data",
+        "RootDirectory=/srv/tod/agent/root",
         "--property",
-        "TemporaryFileSystem=/srv/tod/agent:ro",
+        "MountAPIVFS=yes",
+        "--property",
+        "TemporaryFileSystem=/srv/tod:ro",
+        "--property",
+        "BindReadOnlyPaths=/usr",
+        "--property",
+        "BindReadOnlyPaths=/bin",
+        "--property",
+        "BindReadOnlyPaths=/sbin",
+        "--property",
+        "BindReadOnlyPaths=-/lib",
+        "--property",
+        "BindReadOnlyPaths=-/lib64",
+        "--property",
+        "BindReadOnlyPaths=-/etc/ld.so.cache",
         "--property",
         "BindReadOnlyPaths=/srv/tod/agent/sessions/0123",
         "--property",
         "BindReadOnlyPaths=/opt/tod/bin/tod",
         "--property",
         "BindReadOnlyPaths=/opt/program",
+        "--property",
+        "BindReadOnlyPaths=/srv/tod/builds/0123/source",
+        "--property",
+        "BindReadOnlyPaths=/srv/tod/builds/0123/tod-sim",
+        "--property",
+        "BindReadOnlyPaths=/srv/tod/agent/root/sys:/sys",
+        "--property",
+        "BindReadOnlyPaths=/sys/fs/cgroup",
         "--property",
         "TemporaryFileSystem=/run:ro",
         "--property",
@@ -84,6 +117,10 @@ fn a_sessions_unit_is_spelled_with_every_control_ahead_of_its_command() {
         "TemporaryFileSystem=/dev/shm:ro",
         "--property",
         "TemporaryFileSystem=/dev/mqueue:ro",
+        "--property",
+        "TemporaryFileSystem=/dev/pts:ro",
+        "--property",
+        "TemporaryFileSystem=/dev/hugepages:ro",
         "--property",
         "TemporaryFileSystem=/srv/tod/agent/work/0123:size=1073741824",
         "--property",
@@ -140,7 +177,7 @@ fn a_wrapper_or_a_path_that_would_read_as_another_word_is_refused() {
     ];
     for path in paths.map(Path::new) {
         let (seen, mut units) = ([path], [(); 6].map(|()| unit(&wrap)));
-        units[0].hidden = path;
+        units[0].root = path;
         units[1].cover = path;
         units[2].seen = &seen;
         units[3].place = path;
@@ -170,7 +207,7 @@ fn a_session_and_a_cover_out_of_their_form_are_refused_each_in_its_place() {
         let admitted = byte.is_ascii_alphanumeric() || b"/._-+@".contains(&byte);
         assert_eq!(spelled(session, good.cover), admitted, "byte {byte}");
     }
-    for cover in ["/srv/tod/agent/", "/srv/tod//agent", "/srv/./tod/agent"] {
+    for cover in ["/srv/tod/", "/srv//tod", "/srv/./tod"] {
         let cover = Path::new(cover);
         assert!(good.place.starts_with(cover) && good.session.starts_with(cover));
         assert!(!spelled(good.session, cover), "{cover:?}");
@@ -197,8 +234,17 @@ fn a_command_whose_first_word_env_would_read_as_a_pair_or_an_option_is_refused()
     assert_eq!(empty.words(), None, "a command of no word");
 }
 
-const FIXED: [&str; 5] = ["/run", "/tmp", "/var/tmp", "/dev/shm", "/dev/mqueue"];
-const HOMES: [&str; 3] = ["/home", "/root", "/run/user"];
+const FIXED: [&str; 7] = [
+    "/run",
+    "/tmp",
+    "/var/tmp",
+    "/dev/shm",
+    "/dev/mqueue",
+    "/dev/pts",
+    "/dev/hugepages",
+];
+/// A path may stand below each of these and at none.
+const HOMES: [&str; 4] = ["/home", "/root", "/run/user", "/sys"];
 
 fn at_and_below(paths: &[&str]) -> Vec<String> {
     let both = |path: &&str| [(*path).to_owned(), format!("{path}/1000")];
@@ -206,36 +252,30 @@ fn at_and_below(paths: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn a_path_to_be_seen_stands_clear_of_each_cover_and_of_the_hidden_directory() {
+fn a_path_to_be_seen_stands_clear_of_each_cover() {
     let wrap = words(&["/usr/bin/unshare"]);
-    let within = |hidden: &str, path: &str| {
+    let spelled = |path: &str| {
         let seen = [Path::new(path)];
         let spelled = Unit {
-            hidden: Path::new(hidden),
             seen: &seen,
             ..unit(&wrap)
         };
         spelled.words()
     };
-    let spelled = |path: &str| within("/srv/tod/data", path);
-    let apart = |path: &str| within("/data/tod", path);
-    for path in ["/data", "/srv", "/srv/tod"] {
-        assert_eq!(apart(path), None, "above one of the two alone: {path:?}");
-    }
-    assert!(apart("/opt/program").is_some(), "the control");
     let mut refused = at_and_below(&FIXED);
-    refused.extend(at_and_below(&["/srv/tod/agent", "/srv/tod/data"]));
+    refused.extend(at_and_below(&[
+        "/srv/tod",
+        "/srv/tod/agent",
+        "/srv/tod/data",
+        "/srv/tod/builds2",
+    ]));
+    refused.push("/srv/tod/builds".to_owned());
     refused.extend(HOMES.map(str::to_owned));
-    refused.extend(["/srv", "/srv/tod", "/var", "/dev"].map(str::to_owned));
+    refused.extend(["/", "/srv", "/var", "/dev"].map(str::to_owned));
     for path in refused {
         assert_eq!(spelled(&path), None, "{path:?}");
     }
-    for path in [
-        "/opt/program",
-        "/home/svc/program",
-        "/run2/a",
-        "/srv/tod/agent2",
-    ] {
+    for path in ["/opt/program", "/home/svc/program", "/run2/a", "/srv/tod2"] {
         let bind = OsString::from(format!("BindReadOnlyPaths={path}"));
         let words = spelled(path).unwrap_or_default();
         assert!(words.contains(&bind), "{path:?}");
@@ -243,36 +283,15 @@ fn a_path_to_be_seen_stands_clear_of_each_cover_and_of_the_hidden_directory() {
 }
 
 #[test]
-fn a_hidden_directory_under_a_cover_and_a_cover_under_the_hidden_directory_are_refused() {
-    let wrap = words(&["/usr/bin/unshare"]);
-    let spelled = |hidden: &str| {
-        let spelled = Unit {
-            hidden: Path::new(hidden),
-            ..unit(&wrap)
-        };
-        spelled.words()
-    };
-    let mut refused = at_and_below(&FIXED);
-    refused.extend(at_and_below(&HOMES));
-    refused.extend(at_and_below(&["/srv/tod/agent"]));
-    refused.push("/srv/tod".to_owned());
-    for path in refused {
-        assert_eq!(spelled(&path), None, "{path:?}");
-    }
-    let mandatory = OsString::from("InaccessiblePaths=/home2/data");
-    let words = spelled("/home2/data").unwrap_or_default();
-    assert!(words.contains(&mandatory), "the control");
-}
-
-#[test]
-fn a_place_and_a_session_stand_below_the_cover_and_an_image_outside_the_hidden_directory() {
+fn a_root_a_place_and_a_session_stand_below_the_cover_and_an_image_stands_at_no_cover() {
     let wrap = words(&["/usr/bin/unshare"]);
     let good = unit(&wrap);
-    for path in ["/srv/tod/agent", "/srv/tod/agent2/a", "/srv/other", "/srv"] {
+    for path in ["/srv/tod", "/srv/tod2/a", "/srv/other", "/srv"] {
         let path = Path::new(path);
-        let mut units = [(); 2].map(|()| unit(&wrap));
+        let mut units = [(); 3].map(|()| unit(&wrap));
         units[0].place = path;
         units[1].session = path;
+        units[2].root = path;
         for unit in units {
             assert_eq!(unit.words(), None, "{unit:?}");
         }
@@ -280,35 +299,38 @@ fn a_place_and_a_session_stand_below_the_cover_and_an_image_outside_the_hidden_d
     let mut same = unit(&wrap);
     same.session = good.place;
     assert_eq!(same.words(), None, "the session's directory at the place");
-    let own = [good.hidden, good.cover, good.place];
-    let below = Path::new("/srv/tod/data/tod");
+    let own = [good.cover, good.place];
     let fixed = FIXED.into_iter().chain(HOMES).map(Path::new);
-    for path in own.into_iter().chain([below]).chain(fixed) {
+    for path in own.into_iter().chain(fixed) {
         let mut unit = unit(&wrap);
         unit.image = path;
         assert_eq!(unit.words(), None, "{unit:?}");
     }
-    for path in ["/home/svc/bin/tod", "/tmp/target/tod"] {
+    for path in ["/home/svc/bin/tod", "/tmp/target/tod", "/srv/tod/bin/tod"] {
         let mut unit = unit(&wrap);
         unit.image = Path::new(path);
         assert!(unit.words().is_some(), "{path:?}");
     }
-    for (cover, place, session) in [
-        ("/tmp", "/tmp/0123", "/tmp/sessions/0123"),
-        ("/var", "/var/tmp", "/var/sessions/0123"),
+    for (cover, place, spells) in [
+        ("/tmp", "/tmp/0123", false),
+        ("/var", "/var/tmp", false),
+        ("/tmp/tod", "/tmp/tod/0123", true),
+        ("/home/svc/tod", "/home/svc/tod/0123", true),
     ] {
+        let cover = Path::new(cover);
         let spelled = Unit {
-            cover: Path::new(cover),
+            cover,
             place: Path::new(place),
-            session: Path::new(session),
+            root: &cover.join("root"),
+            session: &cover.join("session"),
             ..unit(&wrap)
         };
-        assert_eq!(spelled.words(), None, "{spelled:?}");
+        assert_eq!(spelled.words().is_some(), spells, "{spelled:?}");
     }
 }
 
 #[test]
-fn a_wrapper_program_that_the_units_own_covers_hide_is_refused() {
+fn a_wrapper_program_stands_below_a_path_that_the_unit_shows_and_below_no_cover() {
     let spelled = |wrapper: &str| {
         let wrap = words(&[wrapper]);
         let seen = [Path::new("/home/svc/program")];
@@ -320,14 +342,33 @@ fn a_wrapper_program_that_the_units_own_covers_hide_is_refused() {
     };
     let mut covers = FIXED.to_vec();
     covers.extend(HOMES);
-    covers.extend(["/srv/tod/agent", "/srv/tod/data", "/home/svc"]);
+    covers.extend([
+        "/srv/tod",
+        "/srv/tod/agent",
+        "/home/svc",
+        "/home2",
+        "/opt",
+        "/etc",
+        "",
+    ]);
     for at in covers {
         assert!(!spelled(&format!("{at}/wrap")), "{at:?}");
         let around = format!("/usr/..{at}/wrap");
         assert!(!spelled(&around), "{around:?}");
     }
-    for wrapper in ["/usr/bin/wrap", "/home2/wrap", "/home/svc/program/wrap"] {
-        assert!(spelled(wrapper), "{wrapper:?}");
+    for at in [
+        "/usr",
+        "/usr/bin",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/home/svc/program",
+    ] {
+        assert!(spelled(&format!("{at}/wrap")), "{at:?}");
+    }
+    for itself in ["/usr", "/home/svc/program"] {
+        assert!(!spelled(itself), "{itself:?}");
     }
     let later = words(&["/usr/bin/wrap", "--pid", "A=1", "../a b"]);
     assert!(unit(&later).words().is_some(), "later wrapper words");
@@ -362,16 +403,20 @@ fn a_path_admits_ascii_letters_digits_and_six_marks_alone_and_no_word_out_of_utf
 
     let wrap = words(&["/usr/bin/unshare"]);
     let spelled = |path: &Path, field: usize| {
-        let (seen, below, mut unit) = ([path], path.join("work"), unit(&wrap));
-        let session = path.join("session");
+        let rest = path
+            .strip_prefix("/srv/tod")
+            .expect("a path below the cover");
+        let apart = Path::new("/opt").join(rest);
+        let (seen, below, mut unit) = ([&*apart], path.join("work"), unit(&wrap));
+        let (session, root) = (path.join("session"), path.join("root"));
         match field {
-            0 => unit.hidden = path,
-            1 => (unit.cover, unit.place, unit.session) = (path, &below, &session),
-            2 => unit.seen = &seen,
-            _ => {
-                (unit.hidden, unit.cover) = (Path::new("/srv/data"), Path::new("/srv/tod"));
-                unit.place = path;
+            0 => unit.root = path,
+            1 => {
+                (unit.cover, unit.place) = (path, &below);
+                (unit.session, unit.root) = (&session, &root);
             }
+            2 => unit.seen = &seen,
+            _ => unit.place = path,
         }
         unit.words().is_some()
     };
