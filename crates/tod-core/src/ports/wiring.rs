@@ -323,6 +323,16 @@ mod tests {
             family.worker().ports().entropy.next_u128(),
             0xe220_a839_7b1d_cdaf_6e78_9e6a_a1b9_65f4
         );
+        let family = InMemoryPorts::new(7);
+        drop(family.worker());
+        for n in [2, 3] {
+            let expected = InMemoryEntropy::new(7_u64.wrapping_add(stride.wrapping_mul(n)));
+            assert_eq!(
+                family.worker().ports().entropy.next_u128(),
+                expected.next_u128(),
+                "worker {n} behind dropped ones: worker 1 drew nothing, worker 2 drew once"
+            );
+        }
     }
 
     #[test]
@@ -336,10 +346,10 @@ mod tests {
         assert_eq!(first.next_u128(), ahead.next_u128());
     }
 
-    #[test]
-    #[should_panic(expected = "a worker of the in-memory ports takes at most 2^31 draws")]
-    fn a_draw_past_the_streams_bound_panics() {
-        let seed = 7;
+    /// The bits of a draw that reach an id.
+    const ID_BITS: u128 = (1 << 80) - 1;
+
+    fn with_one_draw_left(seed: u64) -> InMemoryPorts {
         let mut first = InMemoryPorts::new(seed);
         // The first worker's stream and its count stand one draw below the bound: a draw takes two steps.
         let drawn = MAX_WORKER_DRAWS - 1;
@@ -349,6 +359,13 @@ mod tests {
             ),
             draws: AtomicU64::new(drawn),
         });
+        first
+    }
+
+    #[test]
+    fn the_last_draw_inside_the_streams_bound_is_given() {
+        let seed = 7;
+        let first = with_one_draw_left(seed);
         let next_first_draw = first.worker().ports().entropy.next_u128();
         let refused = InMemoryEntropy::new(
             seed.wrapping_add(
@@ -365,7 +382,44 @@ mod tests {
         let entropy = first.ports().entropy;
         let last = entropy.next_u128();
         assert_ne!(last, next_first_draw, "the last draw inside the bound");
-        let _past = entropy.next_u128();
+        assert_ne!(
+            last & ID_BITS,
+            next_first_draw & ID_BITS,
+            "the last draw inside the bound, in an id"
+        );
+        assert_eq!(
+            first.entropy.draws.load(Ordering::Relaxed),
+            MAX_WORKER_DRAWS,
+            "the last draw uses the draws up"
+        );
+    }
+
+    #[test]
+    fn a_draw_past_the_streams_bound_panics() {
+        let (first, alone) = (with_one_draw_left(7), with_one_draw_left(7));
+        // `alone` makes no worker, so its family is without a sibling when its draws end.
+        let sibling = first.worker();
+        let _next_first_draw = sibling.ports().entropy.next_u128();
+        let held = first.ports().entropy;
+        let _last = (held.next_u128(), alone.ports().entropy.next_u128());
+        for (entropy, handle) in [
+            (held, "held since the last draw, beside a sibling"),
+            (alone.ports().entropy, "made behind the last draw"),
+        ] {
+            let past =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entropy.next_u128()))
+                    .expect_err(handle);
+            let text = past
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| past.downcast_ref::<String>().map(String::as_str))
+                .expect("a panic message");
+            assert!(
+                text.contains("a worker of the in-memory ports takes at most 2^31 draws"),
+                "{handle}: the panic names the worker's bound: {text}"
+            );
+        }
+        drop(sibling);
     }
 
     #[test]
@@ -386,6 +440,11 @@ mod tests {
         );
         assert_eq!(last, seeded.next_u128(), "the last worker's seed");
         assert_ne!(last, root_first_draw, "the last worker inside the bound");
+        assert_ne!(
+            last & ID_BITS,
+            root_first_draw & ID_BITS,
+            "the last worker inside the bound, in an id"
+        );
         let refused = InMemoryEntropy::new(
             seed.wrapping_add((1_u64 << 32).wrapping_mul(super::WORKER_STREAM_STRIDE)),
         );
@@ -589,6 +648,15 @@ mod tests {
         );
         assert_eq!(first_ports.clock.now(), Timestamp::from_millis(0));
         assert_eq!(worker_ports.clock.now(), Timestamp::from_millis(40));
+        first.clock().set(Timestamp::from_millis(30));
+        for (maker, name) in [(&first, "the ports"), (&worker, "a worker")] {
+            let fresh = maker.worker().ports();
+            assert_eq!(
+                (fresh.clock.now(), fresh.record_store.now()),
+                (Timestamp::from_millis(0), Ok(Timestamp::from_millis(500))),
+                "a new worker of {name}"
+            );
+        }
     }
 
     #[test]
