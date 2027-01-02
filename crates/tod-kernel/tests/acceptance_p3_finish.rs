@@ -699,8 +699,8 @@ mod acceptance {
         /// The seed orders the owner links among agent links, an owner link of another kind, an account and a
         /// result on another copy. The visible link holds an event and one blob. A dispute on that blob fails
         /// `ProtectedCheck` on either side of a verified result in key order. Once the visible results pass,
-        /// INT-10 requires a passing result on the unseen owner link too. It fails `UnseenRun` first with no
-        /// result, then with a dispute. Verifying its result lets the finish commit.
+        /// the unseen link fails `UnseenRun` with no result, with a dispute alone, and with a dispute beside
+        /// a verified result. The finish commits once both results are verified.
         fn what_counts(stream: &mut Stream, n: u64) {
             let fx = Fx::new(n);
             let finding = fx.subject("finding");
@@ -757,9 +757,13 @@ mod acceptance {
             let unproven = KernelError::Unproven(CheckStage::UnseenRun);
             fx.refused(unproven.clone(), commit);
             let mut held = fx.result(finding, verifier, ClaimState::Disputed, &[&unseen]);
-            fx.refused(unproven, commit);
+            fx.refused(unproven.clone(), commit);
             held.state = ClaimState::Verified;
             fx.rig.put(Record::Claim(held));
+            let mut second = fx.result(finding, verifier, ClaimState::Disputed, &[&unseen]);
+            fx.refused(unproven, commit);
+            second.state = ClaimState::Verified;
+            fx.rig.put(Record::Claim(second));
             assert_eq!(commit(), Ok(()));
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
         }
@@ -2143,9 +2147,9 @@ mod acceptance {
             assert_eq!(fx.rig.task(lease.task).0.state, TaskState::Done);
         }
 
-        /// A finish passes the wait check and the stages `Evidence` and `ProtectedCheck` in that order, names
-        /// the first that fails and commits nothing then, and guards its scopes and each counted row its commit
-        /// holds, reading the rest by key.
+        /// A finish checks its waits, then `Evidence`, `ProtectedCheck` and `UnseenRun` in order. It names the
+        /// first failing stage and commits nothing on refusal. Its commit guards the scopes and the counted
+        /// rows that fit; the finish reads the remaining counted rows by key.
         #[test]
         fn finish_names_first_failing_stage() {
             let (n, mut stream) = seeded(STAGES);

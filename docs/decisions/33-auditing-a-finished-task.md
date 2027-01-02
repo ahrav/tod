@@ -4,6 +4,8 @@ Area: Kernel verbs
 This extends `32-judges-results-accounts-and-the-finish.md`. The host query `Kernel::audit` reads the
 finding in the finished task's `serves`, the owner's `audits` link to that finding, and the results on
 its copy. It leaves every record and store version unchanged. The caller chooses which tasks to audit.
+The answer describes one committed state during the call, which can change before return: to judge a copy,
+the audit reads its results between matching walks of the links and rechecks the task version.
 
 - A missing task returns `NotFound` with its key. A task in any state before `Done`, or a cancelled task, returns `IllegalTransition`.
 - A task that serves the goal, or a finding with no owner `audits` link, returns `Due`.
@@ -19,10 +21,11 @@ This replaces the sentence in that decision's “A staged finish”, `ProtectedC
 “An owner link outside the read set does not block; it belongs to the stage `UnseenRun`, which waits.”
 The three stages in `32-propose-change-a-run-s-one-path-to-a-change-of-a-scope-or-a.md` now run.
 After `Evidence` and `ProtectedCheck`, finish requires a passing result for each unseen owner `judges`
-link. A missing result or a dispute keeps the task running. The guarded finish counts the unseen links
-and their results as it counts the visible ones. The over-bound fixture keeps the unseen link's verified
-claim at its version. The peer grants access and inserts a new dispute in one commit, so the scope is
-the only guarded row whose version changes. Its size check still has to detect that change.
+link. A missing result or a dispute found by the walk refuses the finish. As in decisions 172 and 425,
+the commit checks the counted rows that fit and the plan rereads the rest by key. A new disputed claim on a
+visible or unseen copy after the last result walk is ordered after the finish, so `Done` can stand beside it.
+In the over-bound fixture the peer grants access and inserts a new dispute in one commit. The unseen link's
+verified claim keeps its version, so the size check detects the change through the scope alone.
 
 This extends the refusal window in `425-a-finish-s-refused-protected-check-is-a-refusal-only-beside.md`
 and the `admitted.finish` rule in `465-a-settlement-wakes-its-wait-s-task-a-finish-stands-on-a-stat.md`.
