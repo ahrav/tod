@@ -24,8 +24,28 @@ impl Budget {
         }
     }
 
+    pub(crate) fn room(&self, values: &Values, units: u64) -> Result<(), ModelError> {
+        let starts = &mut self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        self.look(starts, values, units).map(drop)
+    }
+
     pub(crate) fn admit<'a>(&self, values: &'a Values, units: u64) -> Result<&'a str, ModelError> {
         let mut starts = self.starts.lock().unwrap_or_else(PoisonError::into_inner);
+        let (region, at) = self.look(&mut starts, values, units)?;
+        starts.push(Start {
+            region: region.to_owned(),
+            at,
+            units,
+        });
+        Ok(region)
+    }
+
+    fn look<'a>(
+        &self,
+        starts: &mut Vec<Start>,
+        values: &'a Values,
+        units: u64,
+    ) -> Result<(&'a str, u64), ModelError> {
         let now = self.clock.now().as_millis();
         starts.retain(|start| now.saturating_sub(start.at) < values.window_ms.get());
         let held = |region: &str| -> u64 {
@@ -44,12 +64,7 @@ impl Budget {
             let detail = "no region has room for the call";
             return Err(ModelError::new(ModelFault::Overloaded, detail));
         }
-        starts.push(Start {
-            region: region.clone(),
-            at: now,
-            units,
-        });
-        Ok(region)
+        Ok((region, now))
     }
 }
 

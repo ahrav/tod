@@ -29,37 +29,47 @@ pub fn send(_: BorrowedFd<'_>, _: &[u8]) -> io::Result<usize> {
 /// Waits for write readiness or a terminal event. The caller's write reports the outcome.
 #[cfg(unix)]
 pub fn wait_writable(fd: BorrowedFd<'_>) -> io::Result<()> {
-    poll(fd, libc::POLLOUT, None).map(drop)
+    poll([fd], libc::POLLOUT, None).map(drop)
 }
 
 /// Waits for read readiness or a terminal event. The caller's read reports the outcome.
 #[cfg(unix)]
 pub fn wait_readable(fd: BorrowedFd<'_>) -> io::Result<()> {
-    poll(fd, libc::POLLIN, None).map(drop)
+    poll([fd], libc::POLLIN, None).map(drop)
 }
 
 /// Waits as `wait_readable` does, for `most` at most, and returns whether the caller's read has an outcome. A signal that
 /// interrupts the wait leaves its deadline where it was.
 #[cfg(unix)]
 pub fn readable_within(fd: BorrowedFd<'_>, most: Duration) -> io::Result<bool> {
-    poll(fd, libc::POLLIN, Instant::now().checked_add(most))
+    poll([fd], libc::POLLIN, Instant::now().checked_add(most)).map(|[ready]| ready)
+}
+
+/// Waits until one of two descriptors has read readiness or a terminal event, and returns which of them have.
+#[cfg(unix)]
+pub fn wait_either_readable(fds: [BorrowedFd<'_>; 2]) -> io::Result<[bool; 2]> {
+    poll(fds, libc::POLLIN, None)
 }
 
 #[cfg(unix)]
-fn poll(fd: BorrowedFd<'_>, events: libc::c_short, until: Option<Instant>) -> io::Result<bool> {
-    let mut event = libc::pollfd {
+fn poll<const N: usize>(
+    fds: [BorrowedFd<'_>; N],
+    events: libc::c_short,
+    until: Option<Instant>,
+) -> io::Result<[bool; N]> {
+    let mut polled = fds.map(|fd| libc::pollfd {
         fd: fd.as_raw_fd(),
         events,
         revents: 0,
-    };
+    });
     loop {
         let left = until.map(|until| until.saturating_duration_since(Instant::now()));
         let millis = left.map(|left| left.as_nanos().div_ceil(1_000_000).try_into());
         let millis = millis.map_or(-1, |millis| millis.unwrap_or(libc::c_int::MAX));
-        // SAFETY: `event` is one writable pollfd and `fd` keeps its descriptor open throughout the call.
-        let ready = unsafe { libc::poll(&mut event, 1, millis) };
+        // SAFETY: `polled` is `N` writable pollfds and `fds` keeps their descriptors open throughout the call.
+        let ready = unsafe { libc::poll(polled.as_mut_ptr(), N as libc::nfds_t, millis) };
         if ready >= 0 {
-            return Ok(ready > 0);
+            return Ok(polled.map(|one| one.revents != 0));
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {

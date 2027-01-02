@@ -11,8 +11,8 @@ use tod_core::verbs::{EffectRequest, Step, StepEnd, ToolRequest, WakeContext};
 
 use super::inputs::{Bundle, Delivered, JUDGMENT_BYTES_MAX, Outcome, Snapshot};
 use super::judgment::{
-    Delivery, FORM, Ground, Judgment, Observed, Repeats, Replay, operation_id, own_ids, report,
-    verdict,
+    Delivery, FORM, Ground, Judgment, Observed, Repeats, Replay, Rule, operation_id, own_ids,
+    report, verdict,
 };
 use super::projects::Projects;
 use super::replay::command;
@@ -27,6 +27,7 @@ pub const SESSION_CALLS_MAX: u32 = 32;
 pub struct Triage {
     destination: DestinationId,
     projects: Projects,
+    rule: Option<Rule>,
     state: State,
 }
 
@@ -100,7 +101,21 @@ impl Triage {
         Self {
             destination,
             projects: mem::take(&mut inputs.projects),
+            rule: None,
             state: State::Waking(inputs),
+        }
+    }
+
+    /// `by_rule` marks its report with `rule`, so its one caller, `serve::peer`, answers `Move::Session` with `NEW`.
+    ///
+    /// ```compile_fail
+    /// let _ = tod::triage::course::Triage::by_rule;
+    /// ```
+    #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+    pub(crate) fn by_rule(destination: DestinationId, inputs: Snapshot, rule: Rule) -> Self {
+        Self {
+            rule: Some(rule),
+            ..Self::new(destination, inputs)
         }
     }
 
@@ -259,13 +274,9 @@ impl Triage {
         let judgment = judgment(delivery);
         let kind = judgment.kind(task.id);
         let id = operation_id(&task, &kind, &self.destination);
-        let payload = match self.project(task.scope) {
-            Some(home) => {
-                let repeated = repeated.and_then(|scope| self.project(scope));
-                judgment.payload_of(home, repeated)
-            }
-            None => judgment.payload(),
-        };
+        let home = self.project(task.scope);
+        let repeated = repeated.and_then(|scope| self.project(scope));
+        let payload = judgment.payload_of(home, repeated, self.rule.as_ref());
         self.request(id, kind, payload, pending)
     }
 

@@ -159,11 +159,11 @@ fn made(case: &Case, client: std::path::PathBuf, clock: &Arc<Stepping>) -> agent
     configured::close_inherited();
     let agent = agent::judged(configured::names()).expect("the names stand");
     let agent = agent.expect("a configured service");
-    let made = agent.made(|_| unreachable!(), client, case.root(), clock.clone());
+    let made = agent.made(|_| unreachable!(), None, client, case.root(), clock.clone());
     made.expect("the site makes its three values")
 }
 
-fn forwarded(made: &agent::Made, call: u128) -> Result<(), ModelFault> {
+pub fn forwarded(made: &agent::Made, call: u128) -> Result<(), ModelFault> {
     let model = ModelVersion::new(MODEL).expect("a model");
     let id = CorrelationId::mint(Timestamp::from_millis(1), call).expect("an id");
     let request = ProviderRequest {

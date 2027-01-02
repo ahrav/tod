@@ -33,7 +33,7 @@ sends events to one. One file holds one procedure:
   one with none. Or a start ends with a line that holds
   `the root holds intake alone, and a configured service needs a fresh root` or
   `an entry that no start makes, beside an absent data`, or that opens with `tod serve: agent: `: read "The refusal lines"
-  there.
+  there. A line that holds `TOD_TRIAGE` or `TOD_REPLAY`, and each line of a unit with `TOD_TRIAGE=rule`, is read by its point 11.
   A line that holds `TOD_PROJECTS` on a root that served configured is read by `a-configured-root-gains-projects.md`.
 - `a-configured-root-gains-projects.md`: a root that serves configured is to hold its first project or one more. Or a
   start of it ends with a line that holds `TOD_PROJECTS`, also behind `tod serve: agent: `: read "The refusals" there.
@@ -45,6 +45,21 @@ sends events to one. One file holds one procedure:
   further `tod status` beside the service, since each can end it again. Stop, and hand over that line with the unit's last.
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or
   the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
+  Where the line reads `reason=payload_missing` and `recorded=yes`, the payload of the event behind `event=` was found gone
+  earlier, and this read found it gone still or could not verify it. With `recorded=no` this read found it gone beside such a
+  line of the same task. No session of that task starts, and point 10 does not hold the state. First let
+  the sender post that delivery again with the same bytes, by a path that still leads to the same source: other bytes under its
+  key, or another source, mend nothing. `event=` is the kernel's own id and stands in no request, and no command names the
+  delivery behind it. Find it in the sender's records, and post nothing on a guess. The line leaves at the take-in, and the
+  task goes on once each payload that it lost is back: have the delivery of each line posted. A line with `recorded=no` also
+  leaves with the last `recorded=yes` line of its task, its payload still gone, and comes back as `recorded=yes` at the task's
+  next grant. The repeat puts the payload back only where it is absent, in the event's own
+  compartment. Say `tod status` once more over a line that stays: where it stays again, the payload can be there and fail each
+  read, and no repeat mends that. Where the sender cannot post, `tod cancel` ends the task and the line. Where that word answers
+  `the task is done`, the line stays until the payload is back, and nothing waits for it.
+- `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the running service holds `does not decode and is
+  passed by`, the health document, not `health.json`, holds the member `undecoded`, or `tod check` prints a line
+  `check task=<id> undecoded` or one that holds `class=task`. Read it ahead of any `tod cancel`.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line

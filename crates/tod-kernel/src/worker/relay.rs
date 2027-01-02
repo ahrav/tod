@@ -21,7 +21,7 @@ use tod_core::verbs::{
 
 use super::{EndCause, RequestKind, Turn};
 use crate::model::{KeptRun, MAX_ANSWER_LEN};
-use crate::{Kernel, KernelError};
+use crate::{Kernel, KernelError, Look};
 
 pub(super) struct Answer {
     pub reply: RunReply,
@@ -34,6 +34,8 @@ enum Refused {
     ByVerb(KernelError),
     /// The run ends with no answer.
     Ends(EndCause),
+    /// The provider call stays pending until its policy's `Look` has room or the call's wait ends.
+    Waits,
 }
 
 pub(super) enum Policy {
@@ -44,14 +46,25 @@ pub(super) enum Policy {
     Provider {
         policy: ProviderPolicy,
         wait_budget: Cost,
+        room: Option<Look>,
     },
+}
+
+impl Policy {
+    pub(super) const fn room(&self) -> Option<&Look> {
+        match self {
+            Self::Provider { room, .. } => room.as_ref(),
+            Self::Model { .. } => None,
+        }
+    }
 }
 
 /// The wait rule's state for one run, in the worker's memory. `waits` holds each wait this run stored.
 /// `charged` is what this run's model calls charged under an open wait of the set, and never falls. `budgeted`
 /// is true from the first such call that the limit did not refuse until a reload finds no wait of the set
-/// `Open`.
+/// `Open`. `called` is true once `Worker::run` has read the length of the run's first provider call.
 pub(super) struct Rule {
+    pub called: bool,
     policy: Option<Arc<Policy>>,
     waits: Vec<Joined>,
     index: BTreeMap<CorrelationId, usize>,
@@ -78,6 +91,7 @@ const fn rest(a: Cost, b: Cost) -> Cost {
 impl Rule {
     pub(super) const fn new(run_id: RunId, policy: Option<Arc<Policy>>) -> Self {
         Self {
+            called: false,
             policy,
             waits: Vec::new(),
             index: BTreeMap::new(),
@@ -176,12 +190,13 @@ impl Rule {
     }
 }
 
+/// `Ok(None)` leaves the request pending, with nothing stored for it.
 pub(super) fn relay(
     kernel: &Kernel,
     lease: &Lease,
     request: RunRequest,
     rule: &mut Rule,
-) -> Result<Answer, EndCause> {
+) -> Result<Option<Answer>, EndCause> {
     let task = lease.task;
     let mut turn = Turn {
         request: kind_of(&request),
@@ -212,7 +227,8 @@ pub(super) fn relay(
         },
     };
     let refusal = match answered {
-        Ok(reply) => return Ok(Answer { reply, turn, then }),
+        Ok(reply) => return Ok(Some(Answer { reply, turn, then })),
+        Err(Refused::Waits) => return Ok(None),
         Err(Refused::Ends(cause)) => return Err(cause),
         Err(Refused::ByRelay(refusal)) => refusal,
         Err(Refused::ByVerb(error)) => {
@@ -221,11 +237,11 @@ pub(super) fn relay(
             refusal
         }
     };
-    Ok(Answer {
+    Ok(Some(Answer {
         reply: RunReply::Refused(refusal),
         turn,
         then: None,
-    })
+    }))
 }
 
 fn verb<T>(result: Result<T, KernelError>) -> Result<T, Refused> {
@@ -252,7 +268,11 @@ fn commit(
 ) -> Result<RunReply, Refused> {
     let waits = step.waits.iter().map(|wait| wait.correlation_id);
     owned(kernel, lease.task, waits, RunRefusal::Busy, rule, true).map_err(Refused::ByRelay)?;
-    verb(kernel.commit_own_step(lease, step)).map(|()| RunReply::Stepped)
+    let stepped = kernel.commit_own_step(lease, &step);
+    if stepped == Err(KernelError::PayloadMissing) {
+        let _ = kernel.payloads_stand(lease, &step.handled);
+    }
+    verb(stepped).map(|()| RunReply::Stepped)
 }
 
 const fn stepped_end(then: StepEnd) -> Option<EndCause> {
@@ -359,13 +379,15 @@ fn provider(
     let Some(Policy::Provider {
         policy,
         wait_budget,
+        room,
     }) = policy.as_deref()
     else {
         return Err(Refused::ByRelay(RunRefusal::Invalid));
     };
     let mut class = None;
     let outcome = rule.call(kernel, lease.task, *wait_budget, |kept, limit| {
-        let (classed, charge) = kernel.charged_provider_call(lease, policy, body, limit, kept);
+        let asked = (policy, room.as_ref());
+        let (classed, charge) = kernel.charged_provider_call(lease, asked, body, limit, kept);
         let outcome = classed.map(|(outcome, fault)| {
             class = fault;
             outcome
@@ -376,6 +398,7 @@ fn provider(
         return handed(outcome, then);
     };
     match class {
+        ModelFault::Overloaded if outcome == ModelOutcome::OverLimit => Err(Refused::Waits),
         ModelFault::Invalid => Err(Refused::ByRelay(RunRefusal::Invalid)),
         ModelFault::Throttled
         | ModelFault::Overloaded
@@ -531,6 +554,8 @@ const fn map(
         | KernelError::NotDue
         | KernelError::IllegalTransition
         | KernelError::NotCorrelated
+        | KernelError::WaitUnsettled
+        | KernelError::FormLevel
         | KernelError::PayloadMissing
         | KernelError::TooLarge
         | KernelError::OutOfRange

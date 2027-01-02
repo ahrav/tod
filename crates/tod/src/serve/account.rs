@@ -183,7 +183,7 @@ fn blob<'a>(values: &[Value<'a>], column: usize) -> Option<&'a [u8]> {
     }
 }
 
-fn agrees(values: &[Value<'_>], record: &Record) -> bool {
+pub(super) fn agrees(values: &[Value<'_>], record: &Record) -> bool {
     let stated = |column| blob(values, column);
     let indexed = match record {
         Record::Event(event) => stated(DELIVERY_COLUMN) == Some(&event.delivery_id.to_bytes()),

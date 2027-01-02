@@ -4,12 +4,13 @@ pub use wire::{over, run};
 #[cfg(feature = "runner-child")]
 mod wire {
     use std::fs::{self, File, OpenOptions};
-    use std::io::{self, ErrorKind, Read, Write};
-    use std::os::fd::AsRawFd;
+    use std::io::{self, ErrorKind, Write};
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
     use tod_core::run::{RunReply, RunRequest};
+    use tod_host_os::nowait;
     use tod_runner_child::wire::{read_reply, request_frame};
 
     use crate::cli::{Inputs, UnitSettings};
@@ -20,12 +21,12 @@ mod wire {
     use crate::triage::course::Triage;
     use crate::triage::inputs::Snapshot;
 
-    struct Wire<I, O> {
-        input: I,
+    struct Wire<O> {
+        input: File,
         output: O,
     }
 
-    impl<I: Read, O: Write> HostSide for Wire<I, O> {
+    impl<O: Write> HostSide for Wire<O> {
         fn send(&mut self, request: &RunRequest) -> io::Result<()> {
             let frame = request_frame(request).map_err(|_| ErrorKind::InvalidData)?;
             self.output.write_all(&frame)?;
@@ -35,9 +36,16 @@ mod wire {
         fn reply(&mut self) -> io::Result<Option<RunReply>> {
             read_reply(&mut self.input).map_err(|_| ErrorKind::InvalidData.into())
         }
+
+        /// Where the system refuses the wait, the answer is read.
+        fn link_alone(&self, link: BorrowedFd<'_>) -> bool {
+            let ready = nowait::wait_either_readable([self.input.as_fd(), link]);
+            ready.is_ok_and(|[answer, _]| !answer)
+        }
     }
 
-    pub fn over(input: impl Read, output: impl Write) -> impl HostSide {
+    /// A `File` reads with no buffer, so each answer that is not read yet stands where the peer's wait sees it.
+    pub fn over(input: File, output: impl Write) -> impl HostSide {
         Wire { input, output }
     }
 
@@ -74,10 +82,13 @@ mod wire {
                 Err(_) => return Ended::NoResult(*task, Cause::Host),
             },
         };
+        let Ok(input) = io::stdin().as_fd().try_clone_to_owned() else {
+            return task.map_or(Ended::NoStep, |task| Ended::NoResult(task, Cause::Host));
+        };
         // The run needs its inputs, so their read comes ahead of a handle that the words alone need.
         let cover = unit.as_ref().map(|unit| &*unit.cover);
         let errors = inputs.and_then(|inputs| errors_of(&inputs, cover));
-        let host = over(io::stdin().lock(), io::stdout().lock());
+        let host = over(input.into(), io::stdout().lock());
         let (ended, words) = match unit {
             Some(unit) => {
                 let hosting = SessionUnit::new(link.image, link.words, unit);

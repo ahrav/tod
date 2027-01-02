@@ -4,7 +4,8 @@
 //! without waiting. On Unix, [`sigchld`] restores the default action of `SIGCHLD` and looks for a child's end.
 //! [`signals`] registers a stop by SIGTERM or SIGINT and ignores `SIGXFSZ`.
 //! On Unix, [`nowait::wait_writable`] and [`nowait::wait_readable`] wait indefinitely for readiness or a terminal event,
-//! and [`nowait::readable_within`] bounds that wait.
+//! [`nowait::wait_either_readable`] waits so for the first of two descriptors, and [`nowait::readable_within`] bounds the
+//! wait for one.
 //! [`nowait::pipe`] makes a pipe whose read end waits for no byte, and [`nowait::held`] counts what a pipe holds.
 //!
 //! [`cache::lock_index`] requests a nonblocking exclusive record lock on byte 128 of the index file.

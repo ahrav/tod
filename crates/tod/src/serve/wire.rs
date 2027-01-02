@@ -12,12 +12,14 @@ use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::intake::{COMMIT_BOUND, Intake};
 use tod_core::ports::model_access::InMemoryModelAccess;
+#[cfg(feature = "listener-https")]
+use tod_core::ports::record_store::{Record, RecordKind};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-#[cfg(feature = "listener-https")]
-use tod_core::records::Key;
 use tod_core::records::{Authority, DeliveryId, Position, SourceCursor, SourceId};
+#[cfg(feature = "listener-https")]
+use tod_core::records::{Cost, Key, WaitState};
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::RecordStore,
@@ -51,7 +53,7 @@ use super::{
     setup,
 };
 #[cfg(all(feature = "listener-https", feature = "agent"))]
-use super::{agent::UnitDirectory, launch::Launcher, layout::SANDBOX};
+use super::{agent::Pick, agent::UnitDirectory, launch::Launcher, layout::SANDBOX};
 #[cfg(feature = "listener-https")]
 use crate::connections::{INTAKE, TRACKER, store_admitted};
 #[cfg(feature = "listener-https")]
@@ -85,10 +87,11 @@ pub struct Wired {
     /// `producer` reference while `Opened::lease` holds the data directory.
     pub producer: Arc<IntakeSpool>,
     /// `Made::runner` holds clones of `Opened::records` and `Opened::blobs`, so `agent` precedes `opened` to release them
-    /// while `Opened::lease` holds the data directory.
+    /// while `Opened::lease` holds the data directory. `fixed` precedes `opened` too, since the runner of `peer::by_rule`
+    /// holds the same clones.
     pub agent: Option<Made>,
-    pub opened: Opened,
     pub fixed: Fixed,
+    pub opened: Opened,
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
     pub reader: Reader,
@@ -119,7 +122,8 @@ pub fn service_ports(
     }
 }
 
-/// `wire` attempts to write `tod serve: <refusal>` to stderr.
+/// `wire` attempts to write `tod serve: <refusal>` to stderr. It refuses an `args.agent` beside an `args.rule` of another cap,
+/// and a cap of 0, ahead of any path.
 #[cfg(feature = "listener-https")]
 pub fn wire(
     args: &Args,
@@ -129,6 +133,16 @@ pub fn wire(
     reads: Reads,
     fns: HostFns,
 ) -> Option<Wired> {
+    let agent = args.agent.as_ref().map(|(agent, _)| agent.cap);
+    let rule = args.rule.as_ref().map(|(cap, _)| *cap);
+    let cap = agent.or(rule);
+    let zero = cap == Some(Cost::from_billionths(0));
+    let apart = agent.zip(rule).filter(|(agent, rule)| agent != rule);
+    let apart = apart.map(|_| "TOD_SPEND_CAP: differs between agent and rule");
+    if let Some(found) = apart.or(zero.then_some("TOD_SPEND_CAP: outside its form")) {
+        super::said(format!("agent: {found}"));
+        return None;
+    }
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -140,7 +154,7 @@ pub fn wire(
         Err(error) => return said(root.display(), error),
     };
     let clock = Arc::new(OsClock::system());
-    layout.triage_cap = args.agent.as_ref().map(|(agent, _)| agent.cap);
+    layout.triage_cap = cap;
     if let Err((dir, error)) = layout.made() {
         let (entry, found) = setup::unmade(dir, &error);
         return said(entry, found);
@@ -162,14 +176,30 @@ pub fn wire(
     #[cfg(feature = "agent")]
     let program = reads.client.clone();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
-    let started = open(args, &layout, store_clock, &clock, stops, fns, &mut health).and_then(
+    let door = || {
+        let client = layout.client().display();
+        layout
+            .make_client()
+            .map_err(refused(Reason::Listener, client))?;
+        let listener = bound(args, &reader, &reads.references)?;
+        Ok(listener)
+    };
+    let mut listener = None;
+    let ahead = || {
+        if args.rule.is_some() && listener.is_none() {
+            listener = Some(door()?);
+            #[cfg(feature = "agent")]
+            if let Some((agent, _)) = &args.agent {
+                agent.preflight(&layout)?;
+            }
+        }
+        Ok(())
+    };
+    let host = (stops, fns);
+    let started = open(args, &layout, store_clock, &clock, host, &mut health, ahead).and_then(
         // When both bindings remain in scope, Rust drops `producer` before `opened`.
         |(opened, entropy, producer, differs)| {
-            let client = layout.client().display();
-            layout
-                .make_client()
-                .map_err(refused(Reason::Listener, client))?;
-            let listener = bound(args, &reader, &reads.references)?;
+            let listener = listener.map_or_else(door, Ok)?;
             #[cfg(not(feature = "agent"))]
             let made: Option<Result<Made, Refusal>> = None;
             #[cfg(feature = "agent")]
@@ -179,14 +209,22 @@ pub fn wire(
                 let launcher = Launcher::new(agent, &layout, records, blobs);
                 let launcher = launcher.map_err(refused(Reason::Stores, tod))?;
                 let on_launch = on_launch.clone();
+                let told = |task: tod_core::records::TaskId, found: &dyn std::fmt::Debug| {
+                    super::said(format!("task {task}: no session is launched: {found:?}"));
+                };
                 let launch = move |task| {
-                    let launched = launcher.launch(task).inspect_err(|found| {
-                        super::said(format!("task {task}: no session is launched: {found:?}"));
-                    });
+                    let launched = launcher.launch(task).inspect_err(|found| told(task, found));
                     Ok(on_launch(launched?))
                 };
+                let rule = rule_runner(args, &opened).map(|rule| {
+                    let records = opened.records.clone();
+                    let pick = move |task| {
+                        peer::investigates(&*records, task).inspect_err(|found| told(task, found))
+                    };
+                    (rule, Box::new(pick) as Pick)
+                });
                 agent
-                    .made(launch, program, layout.client(), Arc::new(steady()))
+                    .made(launch, rule, program, layout.client(), Arc::new(steady()))
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
@@ -213,8 +251,8 @@ pub fn wire(
             layout,
             health,
             producer: Arc::new(producer),
+            fixed: fixed(args, &opened),
             opened,
-            fixed: Fixed::default(),
             agent,
             clock,
             entropy,
@@ -229,6 +267,24 @@ pub fn wire(
             None
         }
     }
+}
+
+#[cfg(feature = "listener-https")]
+fn rule_runner(args: &Args, opened: &Opened) -> Option<InMemoryRunner> {
+    let (_, rule) = args.rule.as_ref()?;
+    let stores = (opened.records.clone() as _, opened.blobs.clone() as _);
+    let tell = Arc::new(|line| _ = super::said(line));
+    Some(peer::by_rule(stores, rule.clone(), tell))
+}
+
+#[cfg(feature = "listener-https")]
+fn fixed(args: &Args, opened: &Opened) -> Fixed {
+    let mut fixed = Fixed::default();
+    let alone = args.agent.is_none().then(|| rule_runner(args, opened));
+    if let Some(rule) = alone.flatten() {
+        fixed.runner = Arc::new(rule);
+    }
+    fixed
 }
 
 #[cfg(all(feature = "listener-https", feature = "agent"))]
@@ -324,29 +380,45 @@ const KEY: &str = "the key reference";
 #[cfg(feature = "listener-https")]
 const CHAIN: &str = "the chain reference";
 
+/// Under `args.rule`, `open` calls `ahead` in front of a fresh root's build. On a standing root it compares the rows with
+/// `args` and then calls `ahead`, both in front of the layout step, the sink's repair and the connection rows.
 #[cfg(feature = "listener-https")]
 fn open(
     args: &Args,
     layout: &Layout,
     store_clock: &HostClock,
     clock: &Arc<OsClock>,
-    stops: &Stops,
-    fns: HostFns,
+    (stops, fns): (&Stops, HostFns),
     health: &mut HealthFile,
+    mut ahead: impl FnMut() -> Result<(), Refusal>,
 ) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool, Option<String>), Refusal> {
     let device = tod_host_os::RANDOM_DEVICE;
     let entropy = Arc::new(OsEntropy::system().map_err(refused(Reason::Stores, device))?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
-    let steps = setup::set_up_held(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
+    let none = BTreeSet::new();
+    let steps = setup::set_up_held(layout, store_clock, &none, ids, stops, fns, &mut ahead)?;
     let (data, records) = (layout.data(), &steps.stores.records);
+    if args.rule.is_some() {
+        capped(layout, records)?;
+        if args.agent.is_none() {
+            waited(records).map_err(|found| at_records(data, found))?;
+        }
+    }
     let spool = data.join(SPOOL);
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
-    if records.layout_pending() {
+    if args.rule.is_none() && records.layout_pending() {
         steps.fold(data)?;
     }
     let scope = registered_in(data, steps.handles(), &BTreeSet::new(), Some(health))?.scope();
     capped(layout, records)?;
+    if args.rule.is_some() {
+        projects::compared(records, &args.projects).map_err(|found| at_records(data, found))?;
+        ahead()?;
+        if records.layout_pending() {
+            steps.fold(data)?;
+        }
+    }
     let compared = |_| projects::compared(records, &args.projects).err();
     let differs = args.agent.as_ref().and_then(compared);
     if differs.is_some() {
@@ -369,14 +441,34 @@ fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
     if stored == layout.triage_cap && (row.is_none() || stored.is_some()) {
         return Ok(());
     }
-    let found = if row.is_none() {
-        "the root holds intake alone, and a configured service needs a fresh root".to_owned()
-    } else {
+    let found = if row.is_some() {
         let cap = stored.map_or("unread".to_owned(), |cap| cap.billionths().to_string());
         format!("TOD_SPEND_CAP is unset or differs from the stored triage cap, {cap}")
+    } else if projects::listed(records).unwrap_or_default().others == [Source::Held.id()] {
+        "the root holds intake alone, and a configured service needs a fresh root".to_owned()
+    } else {
+        COUNT.to_owned()
     };
     Err(at_records(data, found))
 }
+
+/// `waited` reads the body of each stored wait, whatever the index cells of its row hold.
+#[cfg(feature = "listener-https")]
+fn waited(records: &SqliteStore) -> Result<(), String> {
+    let rows = records.scan(RecordKind::Wait);
+    let rows = rows.map_err(|_| "the open waits did not read".to_owned())?;
+    let open = rows.iter().find_map(|row| match row.record() {
+        Record::Wait(wait) => (wait.state == WaitState::Open).then_some(wait.task),
+        _ => None,
+    });
+    open.map_or(Ok(()), |task| {
+        Err(format!(
+            "task {task} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended"
+        ))
+    })
+}
+
+const COUNT: &str = "the store holds another count of source cursors than one";
 
 pub(super) fn at_records(data: &Path, found: impl std::fmt::Display) -> super::health::Refusal {
     let records = data.join(crate::stores::RECORDS);
@@ -442,7 +534,7 @@ fn registered_in(
             spooled(data, opened, cursor, health.as_deref_mut())?;
         }
     } else if listed.others.len() != 1 || !listed.stored.is_empty() {
-        return refused("the store holds another count of source cursors than one");
+        return refused(COUNT);
     }
     placed(data, opened, &Source::Held.id(), publish, paired, health)
 }

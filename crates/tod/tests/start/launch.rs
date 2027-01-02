@@ -11,12 +11,13 @@ use tod::link::shape::shaped;
 use tod::serve::agent;
 use tod::serve::launch::{Launcher, Unlaunched};
 use tod::serve::layout::Layout;
+use tod::serve::peer::investigates;
 use tod::serve::run::Woke;
 use tod::session;
 use tod::stores::{self, Unlocked};
 use tod::triage;
 use tod::triage::inputs::{Bundle, Delivered, Outcome, Snapshot};
-use tod::triage::judgment::{Delivery, Observed, Replay};
+use tod::triage::judgment::{Delivery, Observed, Replay, investigation_wait};
 use tod_core::message::OWNER;
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore};
@@ -29,8 +30,8 @@ use tod_core::ports::record_store::{
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
     DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, Key,
-    ModelVersion, Operation, OperationId, Scope, ScopeId, Serves, SourceId, Task, TaskId,
-    Timestamp, Trigger, Wait, WaitState,
+    ModelVersion, Operation, OperationId, OperationState, Scope, ScopeId, Serves, SourceId, Task,
+    TaskId, Timestamp, Trigger, Wait, WaitState,
 };
 use tod_runner_child::Launch;
 
@@ -330,6 +331,123 @@ fn a_task_whose_row_or_scope_is_absent_or_unread_is_not_launched_and_leaves_no_f
         let ports: Ports = (Arc::new(Unread(records, key)), Arc::new(blobs));
         refused(ports, Unlaunched::Read(away()));
     }
+    service.finish();
+}
+
+#[test]
+fn a_grant_is_the_agent_s_behind_its_task_s_completed_investigation_and_at_most_twice() {
+    use WaitState::{Cancelled, Completed, Open, TimedOut};
+    let (scope, home) = (scope(), CompartmentId::of(scope()));
+    let row = Task::new(task(), serves(STORED), scope, home, AT);
+    let own = investigation_wait(&row).expect("an id");
+    let replay = CorrelationId::mint(AT, 1).expect("an id");
+    let wait = |id, of, state| {
+        let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+        let wait = Wait::new(id, of, on, AT, rule, scope, home, AT);
+        Some(Record::Wait(Wait { state, ..wait }))
+    };
+    let report = |state| {
+        let (kind, to) = (EffectKind::new("report").expect("a kind"), id("private"));
+        let own = OperationId::derive(home, task(), row.serves, &kind, &to);
+        let report = Operation::new(own, task(), ContentHash::of(b""), to, scope, home, AT);
+        Some(Record::Operation(Operation { state, ..report }))
+    };
+    let picks = |grants, beside: Option<Record>, away| {
+        let (records, mut row) = (InMemoryRecordStore::new(), row.clone());
+        row.grants_since_step = grants;
+        let rows = [Some(Record::Task(row)), beside].into_iter().flatten();
+        rows.for_each(|row| put(&records, row));
+        investigates(&Unread(records, away), task()).map_err(|error| error.kind())
+    };
+    for (grants, beside, agent) in [
+        (1, wait(own, task(), Completed), true),
+        (2, wait(own, task(), Completed), true),
+        (3, wait(own, task(), Completed), false),
+        (1, None, false),
+        (1, wait(own, other(), Completed), false),
+        (1, wait(own, task(), Open), false),
+        (1, wait(own, task(), TimedOut), false),
+        (1, wait(own, task(), Cancelled), false),
+        (1, wait(replay, task(), Completed), false),
+        (1, report(OperationState::Intended), false),
+        (1, report(OperationState::Dispatched), false),
+        (1, report(OperationState::Confirmed), false),
+    ] {
+        let found = format!("{grants} {beside:?}");
+        let picked = picks(grants, beside, Key::Scope(scope));
+        assert_eq!(picked, Ok(agent), "{found}");
+    }
+    let unavailable = Err(PortErrorKind::Unavailable);
+    for away in [Key::Task(task()), Key::Wait(own)] {
+        assert_eq!(picks(1, wait(own, task(), Completed), away), unavailable);
+    }
+    let absent = investigates(&InMemoryRecordStore::new(), task());
+    assert_eq!(absent.map_err(|error| error.kind()), unavailable);
+}
+
+/// The pick of a wired root reads the rows of a task anew at each submit for it.
+#[test]
+fn a_wired_root_picks_the_runner_anew_at_each_submit_of_a_task() {
+    configured::close_inherited();
+    let (case, home) = (Case::new("launch-anew"), CompartmentId::of(scope()));
+    let wired = configured::wired(&case, configured::both(), configured::child("fixed"));
+    let wired = wired.expect("a root with both");
+    let made = wired.agent.as_ref().expect("an agent");
+    let row = Task::new(task(), serves(STORED), scope(), home, AT);
+    let (own, next) = (investigation_wait(&row), CorrelationId::mint(AT, 1));
+    let (on, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let mut wait = Wait::new(own.expect("an id"), task(), on, AT, rule, scope(), home, AT);
+    wait.state = WaitState::Completed;
+    put(&*wired.opened.records, Record::Task(row));
+    assert!(made.runner.submit(wait.correlation_id, task()).is_ok());
+    put(&*wired.opened.records, Record::Wait(wait));
+    assert!(made.runner.submit(next.expect("an id"), task()).is_err());
+    case.finish();
+}
+
+#[path = "../../../tod-store-sqlite/tests/support/task_cells.rs"]
+mod task_cells;
+
+#[test]
+fn a_task_whose_body_stopped_decoding_is_not_launched_and_the_store_s_handle_stands() {
+    use tod_store_sqlite::SqliteStore;
+    let service = Service::new("start-launch-undecoded");
+    let layout = service.0.layout();
+    let (made, blobs) = stored(&["private"], STORED);
+    let dir = service.0.root().join("store");
+    let records = SqliteStore::create(&dir, Arc::new(|| AT)).expect("a store");
+    for kind in [RecordKind::Scope, RecordKind::Event, RecordKind::Task] {
+        for row in made.scan(kind).expect("the made rows") {
+            put(&records, row.into_record());
+        }
+    }
+    let (records, blobs) = (Arc::new(records), Arc::new(blobs));
+    let ports: Ports = (records.clone(), blobs.clone());
+    let launcher = launcher_on(configured::names(), &layout, ports).expect("the root resolves");
+    assert!(launcher.launch(task()).is_ok(), "the sound body");
+    task_cells::lay(&dir, task(), task_cells::FORMS[1]);
+    let Err(Unlaunched::Read(granted)) = launcher.launch(task()) else {
+        panic!("the launch is refused at its first read of the task");
+    };
+    assert_eq!(granted.kind(), PortErrorKind::Refused);
+    let settings = session::Settings {
+        sessions: service.agent(),
+        working: service.agent(),
+        pairs: Vec::new(),
+        program: Vec::new(),
+    };
+    let none = |_: &session::Settings, _: TaskId, _: &[u8]| -> session::Launched {
+        panic!("a session is launched")
+    };
+    let stores = (&*records as &dyn RecordStore, &*blobs as &dyn BlobStore);
+    let behind = triage::session::launch_with(none, &settings, stores, task());
+    let refused = triage::session::Unlaunched::Read(granted);
+    assert_eq!(
+        behind.map(|(words, _)| words),
+        Err(refused),
+        "the read behind the grant"
+    );
+    assert!(records.fault().is_none());
     service.finish();
 }
 
@@ -788,7 +906,8 @@ fn a_body_that_the_link_shapes_passes_the_adapter_s_check_and_is_refused_unshape
     let agent = agent.expect("a configured service");
     let clock = Arc::new(tod_host_os::OsClock::system());
     configured::close_inherited();
-    let made = agent.made(|_| unreachable!(), client.program(), case.root(), clock);
+    let (program, home) = (client.program(), case.root());
+    let made = agent.made(|_| unreachable!(), None, program, home, clock);
     let model_access = made.expect("the site makes its values").model_access;
     let model = ModelVersion::new(MODEL).expect("a model");
     let forward = |draw, body: &[u8]| {

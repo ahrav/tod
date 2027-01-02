@@ -224,10 +224,11 @@ pub fn set_up_named(
     stops: &Stops,
     fns: HostFns,
 ) -> Result<Opened, Refusal> {
-    set_up_held(layout, store_clock, publish, ids, stops, fns)?
+    set_up_held(layout, store_clock, publish, ids, stops, fns, || Ok(()))?
         .written(layout.data(), FileDestination::repair)
 }
 
+/// `set_up_held` calls `ahead` once on a root with no data directory, behind the checks of `layout` and ahead of `build`.
 pub(super) fn set_up_held(
     layout: &Layout,
     store_clock: &HostClock,
@@ -235,6 +236,7 @@ pub(super) fn set_up_held(
     ids: (&dyn Clock, &dyn Entropy),
     stops: &Stops,
     fns: HostFns,
+    ahead: impl FnOnce() -> Result<(), Refusal>,
 ) -> Result<Held, Refusal> {
     let mask = (fns.umask)();
     if mask.is_none_or(|mask| mask & 0o700 != 0) {
@@ -285,6 +287,7 @@ pub(super) fn set_up_held(
             if let Some(text) = crowded.map_err(refused(Reason::Stores, tod.display()))? {
                 return Err(Refusal::new(Reason::Stores, tod.display(), text));
             }
+            ahead()?;
             build(layout, store_clock, publish, ids, stops, fns)?
         }
         found => return Err(Refusal::new(Reason::Stores, data.display(), stated(found))),

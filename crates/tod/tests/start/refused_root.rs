@@ -1,8 +1,9 @@
 #[path = "../service/kept_files.rs"]
-mod kept_files;
+pub mod kept_files;
 
 use std::ffi::OsString;
 use std::fs::DirBuilder;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -346,6 +347,49 @@ fn a_start_with_no_key_reference_has_stored_the_connection_rows_and_raised_the_l
     );
     drop(store);
     assert_eq!(connections(&case), 2);
+    case.finish();
+}
+
+#[test]
+fn a_start_by_both_that_a_read_of_the_agent_refuses_keeps_each_file() {
+    let case = without_connections("refused-agent-read");
+    let main = part(&case, RECORDS).join(tod_store_sqlite::FILE_NAME);
+    let lowered = run_keeping(&main, "UPDATE meta SET form_level = 2");
+    assert_eq!(lowered, 1, "the meta row");
+    std::fs::write(part(&case, SINK), br#"{"key":"torn"#).expect("a part line");
+    let laid = laid(&case);
+    configured::close_inherited();
+    let refused = |line: &str, names: Names| {
+        laid.refuses_in_process(&case, line, || {
+            let wired = configured::wired(&case, names, configured::child("fixed"));
+            u8::from(wired.is_none())
+        });
+    };
+    let mut unseen = configured::both();
+    unseen[0] = Some("/run/none/agent".into());
+    let tod = case.layout().tod().display().to_string();
+    let found = "TOD_AGENT: no unit under TOD_UNIT_WRAP shows its program";
+    refused(&format!("stores: {tod}: {found}"), unseen);
+    let null = std::fs::File::open("/dev/null").expect("the null device");
+    configured::across_exec(null.as_raw_fd(), true);
+    let found = format!(
+        "stores: the process's descriptors: descriptor {} is open with close-on-exec clear, and a child would hold it",
+        null.as_raw_fd()
+    );
+    refused(&found, configured::both());
+    drop(null);
+    assert!(started(&case, configured::both()));
+    assert_eq!(connections(&case), 2);
+    case.finish();
+}
+
+/// A start by both that a read of the agent refuses leaves a pending layout step of the records unrun.
+#[test]
+fn a_start_by_both_that_a_read_of_the_agent_refuses_runs_no_layout_step() {
+    let (case, mut unseen) = (killed("refused-agent-layout"), configured::both());
+    kept_files::step_back(&part(&case, RECORDS).join(tod_store_sqlite::FILE_NAME));
+    unseen[0] = Some("/run/none/agent".into());
+    laid(&case).around("a start", || assert!(!started(&case, unseen)));
     case.finish();
 }
 

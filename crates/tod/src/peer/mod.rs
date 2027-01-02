@@ -6,6 +6,7 @@ pub mod unit;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::mem;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -22,6 +23,11 @@ pub trait HostSide {
     fn send(&mut self, request: &RunRequest) -> io::Result<()>;
     /// `Ok(None)` signals EOF before a reply; `Err` signals a wire error.
     fn reply(&mut self) -> io::Result<Option<RunReply>>;
+    /// Waits for the host's answer or for anything on `link`, a byte or its end, and returns whether `link` alone is
+    /// ready. A host side with no wait returns `false`, and the peer then reads the answer.
+    fn link_alone(&self, _link: BorrowedFd<'_>) -> bool {
+        false
+    }
 }
 
 pub trait Hosting {
@@ -36,6 +42,10 @@ pub trait Hosting {
     }
 
     fn start(self) -> io::Result<(Self::Input, Self::Output, Self::Child)>;
+    /// The descriptor that `output` reads with no buffer between. With `None` the peer reads the host's answer alone.
+    fn watched(_output: &Self::Output) -> Option<BorrowedFd<'_>> {
+        None
+    }
     /// `end` waits for the child's exit and returns whether the child ended with success. The caller drops `Input` and
     /// `Output` first.
     fn end(child: Self::Child) -> io::Result<bool>;
@@ -167,6 +177,8 @@ enum State<H: Hosting> {
 struct Asked {
     request: RunRequest,
     repeated: bool,
+    /// The document of a whole turn that ended ahead of the answer.
+    document: Option<Vec<u8>>,
 }
 
 impl Asked {
@@ -174,6 +186,7 @@ impl Asked {
         Self {
             request,
             repeated: false,
+            document: None,
         }
     }
 
@@ -202,6 +215,7 @@ pub fn run_course<H: Hosting>(
         hosting,
         task: None,
         words: None,
+        unanswered: false,
     };
     let mut state = Shell::open(&mut host);
     loop {
@@ -209,11 +223,16 @@ pub fn run_course<H: Hosting>(
             State::AwaitContext => shell.take_context(&mut host),
             State::AwaitNames(session, own) => session.admit(own),
             State::Serving(session) => session.serve(&mut host),
-            State::InCall(session, call) => {
-                session.answer(&mut host, call).unwrap_or_else(|refusal| {
-                    let exit = State::NoResult(Cause::Call(refusal));
-                    shell.hand(&mut host, Event::Refused(refusal), exit)
-                })
+            State::InCall(mut session, mut call) => {
+                if let Some(frame) = session.last_frame(&host, &mut call) {
+                    shell.unanswered = true;
+                    session.ended(frame)
+                } else {
+                    session.answer(&mut host, call).unwrap_or_else(|refusal| {
+                        let exit = State::NoResult(Cause::Call(refusal));
+                        shell.hand(&mut host, Event::Refused(refusal), exit)
+                    })
+                }
             }
             State::EndTaken(session, end, document) => match session.end_behind_frame() {
                 Ok(_) => {
@@ -268,12 +287,40 @@ impl<H: Hosting> Session<H> {
             Ok(LinkFrame::Call(body)) => {
                 self.call(host, Asked::first(RunRequest::ProviderCall(body)))
             }
+            frame => self.ended(frame),
+        }
+    }
+
+    /// Ends the session by the link's last frame. A call in its place is a fault, since a link makes one call at a time.
+    fn ended(self, frame: Result<LinkFrame, FrameFault>) -> State<H> {
+        match frame {
             Ok(LinkFrame::End(end, document)) => State::EndTaken(self, end, document),
             Ok(LinkFrame::Failed { ended, words }) => State::FailedTaken(self, ended, words),
             Err(FrameFault::Cut) => self.close(Cause::Link),
-            Err(FrameFault::Kind | FrameFault::Bound | FrameFault::End | FrameFault::FailedCut) => {
+            Ok(LinkFrame::Call(_))
+            | Err(FrameFault::Kind | FrameFault::Bound | FrameFault::End | FrameFault::FailedCut) => {
                 self.close(Cause::Frame)
             }
+        }
+    }
+
+    /// Returns what the link wrote ahead of the answer to `call`, where it ends the run. The document of a whole turn stays
+    /// with `call`, since that turn can bring a report, and the answer is read next.
+    fn last_frame(
+        &mut self,
+        host: &impl HostSide,
+        call: &mut Asked,
+    ) -> Option<Result<LinkFrame, FrameFault>> {
+        let link = H::watched(&self.output)?;
+        if call.document.is_some() || !host.link_alone(link) {
+            return None;
+        }
+        match read_link(&mut self.output) {
+            Ok(LinkFrame::End(TurnEnd::EndTurn, document)) => {
+                call.document = Some(document);
+                None
+            }
+            frame => Some(frame),
         }
     }
 
@@ -292,10 +339,13 @@ impl<H: Hosting> Session<H> {
     fn answer(mut self, host: &mut impl HostSide, call: Asked) -> Result<State<H>, RunRefusal> {
         match host.reply() {
             Ok(Some(RunReply::Model(answer))) => {
-                drop(call);
+                drop(call.request);
                 // The link can exit before `write_answer`, causing a broken pipe.
                 let _ = write_answer(&mut self.input, &answer);
-                Ok(State::Serving(self))
+                Ok(match call.document {
+                    Some(document) => State::EndTaken(self, TurnEnd::EndTurn, document),
+                    None => State::Serving(self),
+                })
             }
             Ok(Some(RunReply::Refused(RunRefusal::Busy))) if !call.repeated => {
                 Ok(self.call(host, call.again()))
@@ -374,6 +424,8 @@ struct Shell<'a, H> {
     hosting: Slot<H>,
     task: Option<TaskId>,
     words: Option<Vec<u8>>,
+    /// The run ends with a request that the host has not answered, and the host takes one request at a time.
+    unanswered: bool,
 }
 
 impl<H: Hosting> Shell<'_, H> {
@@ -399,7 +451,11 @@ impl<H: Hosting> Shell<'_, H> {
         self.hand(host, Event::Context(context), State::Exit(Ended::NoStep))
     }
 
+    /// With `unanswered` the course hears nothing more, and the host gets no further request.
     fn hand(&mut self, host: &mut impl HostSide, event: Event, exit: State<H>) -> State<H> {
+        if self.unanswered {
+            return exit;
+        }
         match self.course.next(event) {
             Move::Ask(request) => Self::ask(host, request),
             Move::Session => self.start(),
@@ -462,6 +518,10 @@ impl Hosting for LinkProcess {
         #[cfg(feature = "test-no-unit")]
         link.env("TOD_SESSION_TEST_NO_UNIT", "1");
         piped(&mut link)
+    }
+
+    fn watched(output: &ChildStdout) -> Option<BorrowedFd<'_>> {
+        Some(output.as_fd())
     }
 
     fn end(mut link: Child) -> io::Result<bool> {

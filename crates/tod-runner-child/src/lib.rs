@@ -39,7 +39,9 @@ use std::thread;
 use std::time::Instant;
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::runner::{ENDED_RUNS_KEPT, RunEnd, RunPoll, Runner, Submitted};
+use tod_core::ports::runner::{
+    ENDED_RUNS_KEPT, InMemoryRunner, RunEnd, RunPoll, Runner, Submitted,
+};
 use tod_core::records::{CorrelationId, TaskId};
 use tod_core::run::RunReply;
 
@@ -76,7 +78,10 @@ use tests::ObservedRun as Run;
 pub struct ChildRunner {
     starts: Mutex<Starts>,
     runs: Mutex<BTreeMap<CorrelationId, (TaskId, Arc<Run>)>>,
+    second: Option<(InMemoryRunner, Picks)>,
 }
+
+type Picks = Box<dyn Fn(TaskId) -> Result<bool, PortError> + Send + Sync>;
 
 type Launches = Box<dyn Fn(TaskId) -> Result<Launch, PortError> + Send>;
 
@@ -104,7 +109,27 @@ impl ChildRunner {
                 ended: VecDeque::new(),
             }),
             runs: Mutex::new(BTreeMap::new()),
+            second: None,
         }
+    }
+
+    /// `submit` asks `child` once for each correlation id that neither runner holds. `Ok(true)` starts a child, as without
+    /// this option. `Ok(false)` hands the run to `runner`, and `submit` then calls the function of `on_ready` once on its own
+    /// thread, with each lock of this value released. An error of `child` returns `Unavailable` with its detail, and the id
+    /// stays free in both runners. `launch` and the reaper serve the runs of children alone.
+    ///
+    /// An id that either runner holds is answered by that runner. Each runner keeps its own last `ENDED_RUNS_KEPT` ended runs.
+    /// Where another thread's `answer` or `stop` frees an ended id of `runner` between the look of `submit` and that answer, the
+    /// id is new in `runner`, and `child` is not asked.
+    /// A peer of `runner` makes its later moves inside `answer`, whose return is their one sign.
+    #[must_use]
+    pub fn with_second(
+        mut self,
+        runner: InMemoryRunner,
+        child: impl Fn(TaskId) -> Result<bool, PortError> + Send + Sync + 'static,
+    ) -> Self {
+        self.second = Some((runner, Box::new(child)));
+        self
     }
 
     /// Later starts use `launch`; a live run keeps its child.
@@ -142,6 +167,11 @@ impl ChildRunner {
         }
     }
 
+    fn second(&self, run: CorrelationId) -> Option<&InMemoryRunner> {
+        let (second, _) = self.second.as_ref()?;
+        (!lock(&self.runs).contains_key(&run)).then_some(second)
+    }
+
     fn run(&self, correlation: CorrelationId, task: TaskId) -> Result<Arc<Run>, PortError> {
         lock(&self.runs)
             .get(&correlation)
@@ -169,6 +199,19 @@ impl Runner for ChildRunner {
         if lock(&self.runs).contains_key(&correlation) {
             return self.run(correlation, task).map(|_| Submitted::Duplicate);
         }
+        if let Some((second, child)) = &self.second {
+            if second.runs().contains(&correlation) {
+                return second.submit(correlation, task);
+            }
+            let unpicked = |e: PortError| PortError::new(PortErrorKind::Unavailable, e.detail());
+            if !child(task).map_err(unpicked)? {
+                let submitted = second.submit(correlation, task)?;
+                let ready = Arc::clone(&starts.ready);
+                drop(starts);
+                ready();
+                return Ok(submitted);
+            }
+        }
         let reaper = match &starts.reaper {
             Some(reaper) => reaper.clone(),
             None => starts.reaper.insert(reaper::start()?).clone(),
@@ -183,6 +226,9 @@ impl Runner for ChildRunner {
     }
 
     fn poll(&self, run: CorrelationId, task: TaskId) -> Result<RunPoll, PortError> {
+        if let Some(second) = self.second(run) {
+            return second.poll(run, task);
+        }
         self.run(run, task)?.poll()
     }
 
@@ -193,10 +239,16 @@ impl Runner for ChildRunner {
         seq: u64,
         reply: RunReply,
     ) -> Result<(), PortError> {
+        if let Some(second) = self.second(run) {
+            return second.answer(run, task, seq, reply);
+        }
         self.run(run, task)?.answer(seq, &reply)
     }
 
     fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
+        if let Some(second) = self.second(run) {
+            return second.stop(run, task);
+        }
         self.run(run, task)?.end(RunEnd::Stopped)
     }
 }
@@ -239,14 +291,16 @@ mod tests {
     use std::ops::Range;
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Weak, mpsc};
+    use std::sync::{Arc, Mutex, Weak, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use tod_core::port_error::{PortError, PortErrorKind};
-    use tod_core::ports::runner::{ENDED_RUNS_KEPT, RunEnd, RunPoll, Runner, Submitted};
+    use tod_core::ports::runner::{
+        ENDED_RUNS_KEPT, InMemoryRunner, PeerMove, RunEnd, RunPoll, Runner, ScriptedPeer, Submitted,
+    };
     use tod_core::records::{CorrelationId, TaskId, Timestamp};
-    use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply};
+    use tod_core::run::{MAX_FRAME_BODY_LEN, RunReply, RunRequest};
 
     use super::Run;
     use super::pump::{Run as Pump, Traced};
@@ -1634,5 +1688,102 @@ mod tests {
         assert_eq!(drops.try_iter().collect::<Vec<_>>(), [true]);
         runner.set_launch(Launch::new("/nonexistent/program"));
         assert_eq!(drops.try_iter().collect::<Vec<_>>(), [true]);
+    }
+
+    struct Moves(PeerMove);
+
+    impl ScriptedPeer for Moves {
+        fn next(&mut self, _: Option<&RunReply>) -> PeerMove {
+            self.0.clone()
+        }
+    }
+
+    /// The pick counts its calls and fails while `answer` holds no runner. Each peer of the second runner makes `step`.
+    struct Picking {
+        runner: Arc<ChildRunner>,
+        answer: Arc<Mutex<Option<bool>>>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    impl Picking {
+        fn new(step: PeerMove) -> Self {
+            let second = InMemoryRunner::dropping_ended_logs();
+            second.on_submit(Box::new(move |_| Box::new(Moves(step.clone()))));
+            let (answer, asked) = (Arc::new(Mutex::new(None)), Arc::default());
+            let (given, count) = (Arc::clone(&answer), Arc::clone(&asked));
+            let pick = move |_| {
+                AtomicUsize::fetch_add(&count, 1, Ordering::SeqCst);
+                let unread = || PortError::new(PortErrorKind::OutcomeUnknown, "away");
+                super::lock(&given).ok_or_else(unread)
+            };
+            let child = ChildRunner::new(roles::lingering(Duration::ZERO));
+            let runner = Arc::new(child.with_second(second, pick));
+            Self {
+                runner,
+                answer,
+                asked,
+            }
+        }
+
+        fn submit(&self, answer: Option<bool>) -> Result<Submitted, PortError> {
+            *super::lock(&self.answer) = answer;
+            self.runner.submit(run_id(1), task())
+        }
+    }
+
+    #[test]
+    fn a_failed_pick_starts_no_run_and_each_runner_answers_for_the_id_that_it_holds() {
+        for child in [false, true] {
+            let picking = Picking::new(PeerMove::Hang);
+            let (runner, id, before) = (&picking.runner, run_id(1), starts());
+            let away = PortError::new(PortErrorKind::Unavailable, "away");
+            assert_eq!(picking.submit(None), Err(away));
+            let free = runner.poll(id, task()).map_err(|error| error.kind());
+            assert_eq!(free, Err(PortErrorKind::Refused));
+            assert!(super::lock(&runner.starts).reaper.is_none() && starts() == before);
+            assert_eq!(picking.submit(Some(child)), Ok(Submitted::New));
+            assert_eq!(starts() - before, u32::from(child), "the id's one child");
+            for stood in [RunPoll::Idle, RunPoll::Ended(RunEnd::Stopped)] {
+                assert_eq!(picking.submit(None), Ok(Submitted::Duplicate));
+                for other in others() {
+                    let refused = runner.submit(id, other).map_err(|error| error.kind());
+                    assert_eq!(refused, Err(PortErrorKind::Refused));
+                }
+                assert_eq!(runner.poll(id, task()), Ok(stood));
+                assert_eq!(runner.stop(id, task()), Ok(()));
+            }
+            let asked = picking.asked.load(Ordering::SeqCst);
+            assert_eq!((asked, starts() - before), (2, u32::from(child)));
+        }
+    }
+
+    #[test]
+    fn a_reaper_that_cannot_start_refuses_the_submit_of_a_child_alone() {
+        let picking = Picking::new(PeerMove::Hang);
+        let refused = refusing(|| picking.submit(Some(true)));
+        assert!(reaper_refused(&refused), "{refused:?}");
+        assert_eq!(refusing(|| picking.submit(Some(false))), Ok(Submitted::New));
+    }
+
+    #[test]
+    fn a_peer_of_the_second_runner_is_ready_ahead_of_the_return_of_its_submit() {
+        let (seq, request) = (1, RunRequest::WakeContext);
+        let asks = PeerMove::Ask(request.clone());
+        let exited = RunPoll::Ended(RunEnd::Exited);
+        for (step, found) in [
+            (asks, RunPoll::Asked { seq, request }),
+            (PeerMove::Exit, exited),
+        ] {
+            let picking = Picking::new(step);
+            let (own, (ready, words)) = (Arc::downgrade(&picking.runner), mpsc::channel());
+            picking.runner.on_ready(move || {
+                let runner = own.upgrade().expect("the case holds the runner");
+                let word = (starts_are_free(&own), runner.poll(run_id(1), task()));
+                let _ = ready.send((thread::current().id(), word));
+            });
+            assert_eq!(picking.submit(Some(false)), Ok(Submitted::New));
+            let word = (thread::current().id(), (true, Ok(found)));
+            assert_eq!(words.try_iter().collect::<Vec<_>>(), [word]);
+        }
     }
 }

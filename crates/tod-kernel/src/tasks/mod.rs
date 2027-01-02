@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tod_core::machines;
 use tod_core::ports::record_store::{
-    Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
+    Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, TaskRow, Transaction,
 };
 use tod_core::records::{
     ContentHash, CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task,
@@ -24,8 +24,23 @@ pub(crate) enum Reach<'a> {
     ToEnd,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    SetAside,
+}
+
+/// `InPart` asks for the next plan of the same node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum End {
+    Done,
+    Cancelled,
+    SetAside,
+    InPart,
+}
+
 /// One row of a read that asks for the first match alone.
-const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
+pub(crate) const ONE: PageLimit = PageLimit::new(1).expect("1 lies inside the page bound");
 
 /// `plan_effect` requires four version increments within `max_version`: one for the payload put and three for
 /// the send.
@@ -77,6 +92,8 @@ fn is_refusal(error: &KernelError) -> bool {
         | KernelError::Unavailable
         | KernelError::NotDue
         | KernelError::NotCorrelated
+        | KernelError::WaitUnsettled
+        | KernelError::FormLevel
         | KernelError::PayloadMissing
         | KernelError::TooLarge
         | KernelError::Contended
@@ -140,8 +157,8 @@ impl Kernel {
     /// leased task.
     /// With `refuse_foreign_waits` enabled, the planner returns `WrongTask` when a pending event's correlation ID
     /// resolves through storage to another task's wait.
-    pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
-        self.commit(lease, &step, true)
+    pub(crate) fn commit_own_step(&self, lease: &Lease, step: &Step) -> Result<(), KernelError> {
+        self.commit(lease, step, true)
     }
 
     fn commit(
@@ -734,7 +751,7 @@ impl Kernel {
 
     /// `plan_leased`, `new_wait` and `settle_under` call this ahead of each move of a `Pending` event to `Handled`,
     /// so a lost payload leaves its event `Pending`.
-    fn payload_stands(&self, event: &Event) -> Result<(), KernelError> {
+    pub(crate) fn payload_stands(&self, event: &Event) -> Result<(), KernelError> {
         let blobs = &self.ports.blob_store;
         match blobs.get(event.compartment, &event.payload_hash) {
             Ok(Some(bytes)) if ContentHash::of(&bytes) == event.payload_hash => Ok(()),
@@ -743,18 +760,36 @@ impl Kernel {
         }
     }
 
+    /// `cancel` with its outcome left out: it returns `Ok(())` also for a task that `cancel` sets aside.
+    pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
+        self.cancel(task).map(drop)
+    }
+
     /// Cancellation visits `task` and its descendants in parent-first order through `IndexEntry::ChildOf`, and
     /// reads a node's children after processing that node. A task met again is skipped and the walk goes on
     /// with the other tasks it holds, so a parent cycle that stored rows hold cannot keep it running.
-    pub fn cancel_task(&self, task: TaskId) -> Result<(), KernelError> {
+    ///
+    /// For a `task` whose stored body does not decode, `cancel` cancels its open waits and then marks its bound pending
+    /// events `Handled`, in groups. It returns `SetAside`, and writes neither the row nor a descendant. An event whose
+    /// `correlation_id` names no settled wait stays pending, and the answer is then `WaitUnsettled`. Where the store takes no
+    /// put of an event and one is pending for `task`, the answer is `FormLevel` and no row is written.
+    pub fn cancel(&self, task: TaskId) -> Result<CancelOutcome, KernelError> {
         let mut nodes = vec![(task, true)];
         let mut visited = BTreeSet::new();
         while let Some((node, root)) = nodes.pop() {
             if !visited.insert(node) {
                 continue;
             }
-            if self.attempt(|| self.cancel_node(node, root))? {
-                while self.attempt(|| self.cancel_open_waits(node))? {}
+            let (mut ended, mut part) = (End::InPart, false);
+            while ended == End::InPart {
+                ended = self.attempt(|| self.cancel_node(node, root, part))?;
+                part = true;
+            }
+            if ended == End::SetAside {
+                return Ok(CancelOutcome::SetAside);
+            }
+            if ended == End::Cancelled {
+                while self.attempt(|| self.cancel_open_waits(Transaction::new(), node))? {}
             }
             let children = self
                 .holding_as(&IndexEntry::ChildOf(node), |(child, _): (Task, u64)| {
@@ -762,16 +797,23 @@ impl Kernel {
                 })?;
             nodes.extend(children.into_iter().map(|child| (child, false)));
         }
-        Ok(())
+        Ok(CancelOutcome::Cancelled)
     }
 
-    /// When a node transitions to `Cancelled`, the same commit advances its `fencing_token`. The plan's value is
-    /// `true` where the node ends `Cancelled` and `false` where it stands `Done` below the root.
-    fn cancel_node(&self, node: TaskId, root: bool) -> Result<Plan<bool>, KernelError> {
-        let (mut held, version) = self.fetch::<Task>(Key::Task(node))?;
+    /// When a node transitions to `Cancelled`, the same commit advances its `fencing_token`. A node below the root whose
+    /// body does not decode is `Unavailable`. With `part`, behind a committed group, a `Done` root is `Contended`.
+    fn cancel_node(&self, node: TaskId, root: bool, part: bool) -> Result<Plan<End>, KernelError> {
+        let row = self.task_row(node)?;
+        let row = row.ok_or(KernelError::NotFound(Key::Task(node)))?;
+        let (mut held, version) = match row {
+            TaskRow::Sound(row) => unpack::<Task>(row)?,
+            TaskRow::Undecoded { version, .. } if root => return self.aside(node, version),
+            TaskRow::Undecoded { .. } => return Err(KernelError::Unavailable),
+        };
         match held.state {
-            TaskState::Cancelled => return Ok(Plan::Done(true)),
-            TaskState::Done if !root => return Ok(Plan::Done(false)),
+            TaskState::Cancelled => return Ok(Plan::Done(End::Cancelled)),
+            TaskState::Done if !root => return Ok(Plan::Done(End::Done)),
+            TaskState::Done if part => return Err(KernelError::Contended),
             _ => {}
         }
         held.state = machines::task(held.state, TaskState::Cancelled, false)?;
@@ -780,23 +822,28 @@ impl Kernel {
             .successor()
             .ok_or(KernelError::OutOfRange)?;
         let put = Transaction::new().put(Record::Task(held), Expect::Version(version));
-        Ok(Plan::Commit(put, true))
+        Ok(Plan::Commit(put, End::Cancelled))
     }
 
-    /// Plans the cancel of up to `TRANSACTION_BOUND` open waits of `task`, with `true` while one is planned.
-    fn cancel_open_waits(&self, task: TaskId) -> Result<Plan<bool>, KernelError> {
+    /// Adds to `transaction` the cancel of as many open waits of `task` as fit in `TRANSACTION_BOUND`, with `true`
+    /// while one is planned.
+    pub(crate) fn cancel_open_waits(
+        &self,
+        mut transaction: Transaction,
+        task: TaskId,
+    ) -> Result<Plan<bool>, KernelError> {
+        let room = PageLimit::new(TRANSACTION_BOUND - transaction.len());
         let open = self
             .ports
             .record_store
-            .open_waits_of_task(task, None, PageLimit::MAX)
+            .open_waits_of_task(task, None, room.ok_or(KernelError::TooLarge)?)
             .map_err(unavailable)?;
-        let mut transaction = Transaction::new();
         for row in open {
             let (mut wait, version) = unpack::<Wait>(row)?;
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
             transaction = transaction.put(Record::Wait(wait), Expect::Version(version));
         }
-        if transaction.is_empty() {
+        if transaction.puts().is_empty() {
             return Ok(Plan::Done(false));
         }
         Ok(Plan::Commit(transaction, true))

@@ -11,12 +11,12 @@ mod conformance {
 
         use tod_core::port_error::PortError;
         use tod_core::ports::runner::{
-            PeerMove, RunPoll, Runner, ScriptedPeer, Submitted, SuiteScript, conformance,
-            conformance_polls,
+            InMemoryRunner, PeerMove, RunPoll, Runner, ScriptedPeer, Submitted, SuiteScript,
+            conformance, conformance_polls,
         };
         use tod_core::records::{ContentHash, CorrelationId, TaskId, Timestamp};
         use tod_core::run::{RunReply, RunRequest};
-        use tod_runner_child::{ChildRunner, wire};
+        use tod_runner_child::{ChildRunner, Launch, wire};
 
         use crate::peer::{self, GRACE, PACE, Part};
 
@@ -291,6 +291,41 @@ mod conformance {
                 Vec::new(),
                 "the dropped values leave no child of the case in /proc"
             );
+        }
+
+        #[test]
+        fn a_pick_that_gives_each_task_to_one_runner_keeps_the_suites() {
+            let _alone = peer::alone();
+            let tasks = [1, 2].map(peer::task_of);
+            let polled = [tasks[1], tasks[0]];
+            let child = ChildRunner::new(peer::launch(CASE, "hang", 0, GRACE));
+            let child = Arc::new(child.with_second(InMemoryRunner::default(), |_| Ok(true)));
+            let counted = Counting::new(&child);
+            conformance(&counted, tasks, 1);
+            let (arm, pace) = (|script| counted.arm(script), || thread::sleep(PACE));
+            conformance_polls(&counted, &arm, &pace, 10_000, polled, POLL_RUN);
+            assert_eq!(counted.count(), 10, "one child for each id");
+            drop(counted);
+            peer::guarded("the drop of the children", move || drop(child));
+
+            let armed = Arc::new(Mutex::new(None));
+            let (script, second) = (Arc::clone(&armed), InMemoryRunner::default());
+            second.on_submit(Box::new(move |_| {
+                match script.lock().expect("the script").take() {
+                    Some(SuiteScript::Echo { asks }) => Box::new(Echo {
+                        asks,
+                        replies: 0,
+                        first: None,
+                    }),
+                    script => Box::new(Asks(script.is_some())),
+                }
+            }));
+            let child = ChildRunner::new(Launch::new("/nonexistent/program"));
+            let runner = child.with_second(second, |_| Ok(false));
+            conformance(&runner, tasks, 1);
+            let arm = |script| *armed.lock().expect("the script") = Some(script);
+            conformance_polls(&runner, &arm, &|| {}, 1, polled, POLL_RUN);
+            assert_eq!(peer::children(), Vec::new());
         }
     }
 }

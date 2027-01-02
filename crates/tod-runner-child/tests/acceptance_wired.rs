@@ -19,7 +19,7 @@ mod acceptance {
         use tod_core::ports::compute::Instance;
         use tod_core::ports::model_access::{ModelError, ModelFault, ModelRecovery};
         use tod_core::ports::record_store::{Record, RecordKind};
-        use tod_core::ports::runner::{PeerMove, ScriptedPeer};
+        use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
         use tod_core::ports::sandbox::{
             JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submitted,
         };
@@ -31,9 +31,8 @@ mod acceptance {
         use tod_core::run::{MAX_ROW_KEYS, RunRefusal, RunReply, RunRequest};
         use tod_core::trace::TraceLabel;
         use tod_core::verbs::{EffectRequest, Step, StepEnd, ToolRequest};
-        use tod_kernel::{EndCause, KernelError, PassKind, RequestKind};
-        use tod_runner_child::Launch;
-        use tod_runner_child::wire;
+        use tod_kernel::{EndCause, KernelError, PassKind, RequestKind, Worker};
+        use tod_runner_child::{ChildRunner, Launch, wire};
 
         use crate::peer::{self, Draws, GRACE, Hook, Part, Peer};
         use crate::world::{self, Bare, TASK_ROLE, Wired, World};
@@ -396,6 +395,27 @@ mod acceptance {
                 "a fresh peer finishes the task with the effect's one write"
             );
             (end, wired.starts)
+        }
+
+        #[test]
+        fn a_grant_whose_pick_fails_ends_as_not_started_and_the_next_one_starts() {
+            let world = World::new(0, &["pick".to_owned()]);
+            let failing = Arc::new(AtomicBool::new(true));
+            let fails = Arc::clone(&failing);
+            let pick = move |_| match fails.load(Ordering::SeqCst) {
+                true => Err(PortError::new(PortErrorKind::Unavailable, "away")),
+                false => Ok(false),
+            };
+            let runner = ChildRunner::new(Launch::new("/nonexistent/program"));
+            let runner = runner.with_second(InMemoryRunner::default(), pick);
+            let (ports, sources) = (world.host_ports(), vec![world.source.clone()]);
+            let worker = Worker::new(ports, Arc::new(runner), sources, world::limits());
+            let mut worker = worker.expect("a worker");
+            let mut until = |last| assert!((0..16).any(|_| worker.pass().did == last), "{last:?}");
+            until(PassKind::Ended(EndCause::NotStarted));
+            failing.store(false, Ordering::SeqCst);
+            world.expire(world.tasks[0].1);
+            until(PassKind::Started);
         }
 
         #[test]

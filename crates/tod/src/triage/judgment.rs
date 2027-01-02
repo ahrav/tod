@@ -78,13 +78,46 @@ pub(super) enum Judgment {
     },
 }
 
-/// `serde_json::to_vec` writes the members of `judgment` first, then `home`, then `cited`.
+/// `serde_json::to_vec` writes the members of `judgment` first, then `home`, `cited`, `by` and `replay`, each where it is
+/// set.
 #[derive(Serialize)]
 struct Placed<'a> {
     #[serde(flatten)]
     judgment: &'a Judgment,
-    home: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     cited: BTreeSet<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay: Option<String>,
+}
+
+const SEED: &str = "{seed}";
+const REPLAY_MAX: usize = 512;
+
+/// `line` writes the decimal digits of `seed` at each `SEED` of `replay`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rule {
+    replay: Option<String>,
+}
+
+impl Rule {
+    /// `with_replay` takes at most `REPLAY_MAX` bytes of printable ASCII that hold `SEED`.
+    #[must_use]
+    pub fn with_replay(text: &str) -> Option<Self> {
+        let printable = || text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+        let formed = text.len() <= REPLAY_MAX && printable() && text.contains(SEED);
+        formed.then(|| Self {
+            replay: Some(text.to_owned()),
+        })
+    }
+
+    fn line(&self, seed: u64) -> Option<String> {
+        let line = self.replay.as_ref()?;
+        Some(line.replace(SEED, &seed.to_string()))
+    }
 }
 
 impl Judgment {
@@ -95,15 +128,28 @@ impl Judgment {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn payload(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("each member of a judgment has a JSON form")
     }
 
-    pub(super) fn payload_of(&self, home: &str, repeated: Option<&str>) -> Vec<u8> {
+    pub(super) fn payload_of(
+        &self,
+        home: Option<&str>,
+        repeated: Option<&str>,
+        rule: Option<&Rule>,
+    ) -> Vec<u8> {
+        let (by, replay) = match (self, rule) {
+            (Self::New { observed, .. }, Some(rule)) => (Some("rule"), rule.line(observed.seed)),
+            _ => (None, None),
+        };
+        let cited = home.map(|home| [home].into_iter().chain(repeated).collect());
         let placed = Placed {
             judgment: self,
             home,
-            cited: [home].into_iter().chain(repeated).collect(),
+            cited: cited.unwrap_or_default(),
+            by,
+            replay,
         };
         serde_json::to_vec(&placed).expect("each member of a judgment has a JSON form")
     }
@@ -119,6 +165,21 @@ pub(super) fn verdict(task: TaskId) -> EffectKind {
 
 pub(super) fn own_ids(task: &Task, to: &DestinationId) -> [OperationId; 2] {
     [report(), verdict(task.id)].map(|kind| operation_id(task, &kind, to))
+}
+
+/// The id of the wait of `task`'s investigation: `CorrelationId::mint(task.created_at, draw)`, `None` where `created_at` passes
+/// 2^48 - 1 ms. The draw is the first 16 bytes, as a big-endian number, of the BLAKE3 digest of the version byte 1 and then two
+/// fields, each as its length in 8 little-endian bytes and its bytes: the label `investigation`, and the task's id.
+#[must_use]
+pub fn investigation_wait(task: &Task) -> Option<CorrelationId> {
+    let mut framed = vec![1];
+    for field in [&b"investigation"[..], &task.id.to_bytes()] {
+        framed.extend((field.len() as u64).to_le_bytes());
+        framed.extend(field);
+    }
+    let mut head = [0; 16];
+    head.copy_from_slice(&ContentHash::of(&framed).as_bytes()[..16]);
+    CorrelationId::mint(task.created_at, u128::from_be_bytes(head))
 }
 
 pub(super) fn operation_id(task: &Task, kind: &EffectKind, to: &DestinationId) -> OperationId {
@@ -146,10 +207,13 @@ fn digits<S: Serializer>(bytes: &[u8; 32], to: S) -> Result<S::Ok, S::Error> {
 mod tests {
     use tod_core::records::{
         CompartmentId, ContentHash, DeliveryKey, DestinationId, EventId, OperationId, ScopeId,
-        Serves, Statement, SubjectId, TaskId, Timestamp,
+        Serves, Statement, SubjectId, Task, TaskId, Timestamp,
     };
 
-    use super::{Delivery, FORM, Ground, Judgment, Observed, Repeats, report, verdict};
+    use super::{
+        Delivery, FORM, Ground, Judgment, Observed, Repeats, Rule, investigation_wait, report,
+        verdict,
+    };
 
     use super::Replay;
     use tod_core::records::CorrelationId;
@@ -265,6 +329,19 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_of_an_investigation_has_the_known_answer() {
+        let (scope, home) = (ScopeId::STORE, CompartmentId::of(ScopeId::STORE));
+        let wait = |at| {
+            let at = Timestamp::from_millis(at);
+            let wait = investigation_wait(&Task::new(task(), Serves::Goal, scope, home, at));
+            wait.map(|id| id.to_string())
+        };
+        let known = "0000000000092bd39d0f3a9db4a66a7f";
+        assert_eq!(wait(9).as_deref(), Some(known));
+        assert_eq!(wait(1 << 48), None);
+    }
+
+    #[test]
     fn a_report_is_one_a_finding_and_a_suppression_one_a_task() {
         assert_eq!(report().as_str(), "report");
         let own = "verdict.0000000000060000000000000000007a";
@@ -362,7 +439,8 @@ mod tests {
         });
         let [first, second] = ["B", "a"].map(|name| name.repeat(NAME_MAX));
         for (home, other) in [(&first, &second), (&second, &first)] {
-            let written = String::from_utf8(report.payload_of(home, Some(other))).unwrap();
+            let written =
+                String::from_utf8(report.payload_of(Some(home), Some(other), None)).unwrap();
             let landed = String::from_utf8(report.payload()).unwrap();
             let landed = landed.strip_suffix('}').unwrap();
             let members = format!(r#","home":"{home}","cited":["{first}","{second}"]}}"#);
@@ -370,5 +448,9 @@ mod tests {
             let length = u64::try_from(written.len()).unwrap();
             assert!(length <= JUDGMENT_BYTES_MAX, "{length}");
         }
+        let most = Rule::with_replay(&"{seed}".repeat(85)).expect("510 bytes");
+        let length = report.payload_of(Some(&first), Some(&second), Some(&most));
+        assert!(length.len() as u64 <= JUDGMENT_BYTES_MAX);
+        assert_eq!(Rule::with_replay(&"{seed}".repeat(86)), None);
     }
 }

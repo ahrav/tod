@@ -1,2 +1,2 @@
-mod kept_files;
+pub mod kept_files;
 mod refused_root;

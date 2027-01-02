@@ -28,7 +28,7 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
-    RecordStore, Transaction, Versioned,
+    RecordStore, TaskRow, Transaction, Versioned,
 };
 use tod_core::records::{
     CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, EventId, EventKind,
@@ -46,6 +46,10 @@ mod facts;
 mod pages;
 #[path = "endpoints/repair.rs"]
 mod repair;
+#[path = "endpoints/rule.rs"]
+mod rule;
+#[path = "endpoints/undecoded.rs"]
+mod undecoded;
 
 const CHILD: &str = "child";
 
@@ -102,8 +106,10 @@ struct Calls {
     summary: Arc<AtomicBool>,
     refuse_commit: Arc<Mutex<Option<CommitStop>>>,
     key: Arc<Mutex<Option<Key>>>,
+    blob: Arc<AtomicBool>,
     entered: Hook,
     scanned: Hook,
+    listed: Hook,
 }
 
 type Hook = Arc<Mutex<Option<CommitStop>>>;
@@ -140,6 +146,12 @@ impl Calls {
         *self.key.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
     }
 
+    fn stands(&self, key: &Key) -> Result<(), PortError> {
+        let failed = self.key.lock().unwrap_or_else(PoisonError::into_inner);
+        let failed = failed.as_ref() == Some(key);
+        if failed { Err(Self::planted()) } else { Ok(()) }
+    }
+
     fn planted() -> PortError {
         PortError::new(
             tod_core::port_error::PortErrorKind::Unavailable,
@@ -171,15 +183,7 @@ impl RecordStore for Counted<dyn RecordStore> {
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
         self.calls.one();
-        let failed = self
-            .calls
-            .key
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if failed.as_ref() == Some(key) {
-            return Err(Calls::planted());
-        }
-        drop(failed);
+        self.calls.stands(key)?;
         self.inner.get(key)
     }
 
@@ -235,7 +239,14 @@ impl RecordStore for Counted<dyn RecordStore> {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         self.calls.one();
+        run(&self.calls.listed);
         self.inner.records_with(entry, after, limit)
+    }
+
+    fn task_row(&self, task: TaskId) -> Result<Option<TaskRow>, PortError> {
+        self.calls.one();
+        self.calls.stands(&Key::Task(task))?;
+        self.inner.task_row(task)
     }
 
     fn records_due(
@@ -271,6 +282,9 @@ impl BlobStore for Counted<dyn BlobStore> {
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
         self.calls.one();
+        if self.calls.blob.swap(false, Ordering::SeqCst) {
+            return Err(Calls::planted());
+        }
         self.inner.get(compartment, hash)
     }
 }
@@ -605,12 +619,21 @@ struct Up {
 }
 
 fn spawned(root: &Path, role: &str, stand_in: &support::StandIn) -> support::Child {
+    spawned_over(root, role, stand_in, Stdio::piped())
+}
+
+fn spawned_over(
+    root: &Path,
+    role: &str,
+    stand_in: &support::StandIn,
+    err: Stdio,
+) -> support::Child {
     let mut command = support::rerun(CHILD, role, root, &LINE);
     support::give(&mut command, stand_in, &support::references());
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(err);
     support::Child::start(command, role)
 }
 
@@ -625,7 +648,10 @@ fn line_of(child: &mut support::Child, token: &str) -> String {
 
 impl Up {
     fn start(root: &Path, role: &str, stand_in: &support::StandIn) -> Self {
-        let mut child = spawned(root, role, stand_in);
+        Self::of(spawned(root, role, stand_in))
+    }
+
+    fn of(mut child: support::Child) -> Self {
         let line = line_of(&mut child, tod::serve::STARTED);
         let address = support::started(&line).expect("the start line names the address");
         Self { child, address }

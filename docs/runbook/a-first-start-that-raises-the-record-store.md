@@ -124,6 +124,11 @@ killed behind the raise's commit. A line does not always tell the two
 apart: a later log step prints its store's own words. The record store's own later step can fail ahead of the raise's
 commit or behind it, and its line opens as the line of its open does.
 
+A start with `TOD_TRIAGE=rule` looks at more ahead of its first write (`open`, `crates/tod/src/serve/wire.rs`). One that the
+stored cap, an open wait, the registration, the projects, the client's directory, the listener or the gate refuses leaves the
+level, also where a layout step was pending. A project that it gains is added behind the raise. Behind these looks a refusal
+of it counts as above, and a pending layout step raises the store ahead of the sink's repair.
+
 In the play a start refused at the listener left `store form_level=3`. The stored cap's two lines are
 `the root holds intake alone, and a configured service needs a fresh root`, on a root of the earlier build, and
 `TOD_SPEND_CAP is unset or differs from the stored triage cap` (`capped`, `crates/tod/src/serve/wire.rs`). At both the level

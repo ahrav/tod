@@ -46,6 +46,8 @@ mod projects;
 mod refused_root;
 #[path = "start/replay.rs"]
 mod replay;
+#[path = "start/room.rs"]
+mod room;
 #[path = "start/root.rs"]
 mod root;
 #[path = "start/session_unit.rs"]

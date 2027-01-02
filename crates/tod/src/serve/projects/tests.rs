@@ -578,7 +578,7 @@ fn a_stepper_takes_triage_and_then_each_project_in_by_label_in_a_default_build()
     let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
     let own = projects(&[A, B]).iter().map(Project::source).collect();
     let runner = Arc::new(crate::serve::peer::runner());
-    let stepper = Stepper::for_projects(ports, runner, None, own);
+    let stepper = Stepper::for_projects(ports, runner, None, Some(own));
     let mut stepper = stepper.expect("a stepper");
     let labels = ["triage", &label(B.0), &label(A.0)];
     let order = labels.map(|name| SourceId::new(name).expect("a source"));
@@ -883,6 +883,7 @@ fn a_post_reads_the_rows_of_each_listed_project_and_no_page_of_an_index() {
         let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
         let runner = Arc::new(crate::serve::peer::runner());
         let own = projects(&entries).iter().map(Project::source).collect();
+        let own = (count > 0).then_some(own);
         let mut stepper = Stepper::for_projects(ports, runner, None, own).expect("a stepper");
         assert_eq!(stepper.list_projects(), Ok(()));
         let refused = Box::new(GateCounts::default);
@@ -918,7 +919,7 @@ fn a_post_reads_the_rows_of_each_listed_project_and_no_page_of_an_index() {
         let rig = counting(&root, (Method::Now, at, grant));
         let (ports, _) = slot_ports(SlotId(1), Arc::clone(&root.family), rig.clone());
         let runner = Arc::new(crate::serve::peer::runner());
-        let stepper = Stepper::for_projects(ports, runner, None, vec![own.clone()]);
+        let stepper = Stepper::for_projects(ports, runner, None, Some(vec![own.clone()]));
         let mut stepper = stepper.expect("a stepper");
         assert_eq!(stepper.list_projects(), Ok(()));
         let counts = Box::new(GateCounts::default);
