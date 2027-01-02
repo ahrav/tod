@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -2804,10 +2804,14 @@ mod figures_of_a_pass {
     }
 
     fn still_healthy(document: &serde_json::Value) -> &serde_json::Value {
-        let unread = null(document, "at_ms").then_some("store_clock_unreadable");
-        let word = unread.map_or("healthy", |_| "degraded");
-        assert_eq!(document["status"], word, "over a healthy last write");
-        assert_eq!(document.get("reason"), Some(&unread.into()));
+        assert_eq!(document["status"], "healthy", "the word of the last write");
+        assert!(null(document, "reason"), "the reason of the last write");
+        intake(document)
+    }
+
+    fn clock_unread(document: &serde_json::Value) -> &serde_json::Value {
+        let word = [&document["status"], &document["reason"]];
+        assert_eq!(word, ["degraded", "store_clock_unreadable"]);
         intake(document)
     }
 
@@ -2817,8 +2821,9 @@ mod figures_of_a_pass {
         let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
         let (region, stops) = (args.region().clone(), support::no_stops());
         let file = Arc::new(tod_host_os::OsClock::new(move || read()));
+        let sampled = file.clone();
         wired.health = HealthFile::new(&wired.layout, region, file, stops);
-        wired.health.host = clock.host();
+        wired.health.host = Arc::new(move || sampled.sample());
         wired.health.write(Status::Starting).expect("a write");
         wired.health.write(Status::Healthy).expect("a write");
         wired
@@ -2838,10 +2843,11 @@ mod figures_of_a_pass {
         drop(settled(&case, &StoreClock::at(START)));
         let (healthy, stores) = ((Some("healthy"), None), (Some("unhealthy"), Some("stores")));
         let ahead = (Some("degraded"), Some("store_clock_ahead"));
-        for (lead, word, behind, lines) in [
-            (10_001, ahead, healthy, 1),
-            (10_001, stores, stores, 1),
-            (10_000, healthy, healthy, 0),
+        for (lead, word, behind, written, lines) in [
+            (10_001, ahead, healthy, true, [1, 0, 0]),
+            (10_001, stores, stores, true, [1, 0, 0]),
+            (10_000, healthy, healthy, true, [0; 3]),
+            (10_002, ahead, ahead, false, [1, 0, 1]),
         ] {
             let clock = StoreClock::at(START - lead);
             let mut wired = settled_over(&case, &clock);
@@ -2849,18 +2855,20 @@ mod figures_of_a_pass {
             let mut stepper = stepper(&wired, &Calls::default());
             let board = support::board(&stepper, &wired.health, &wired.opened.spool);
             let (mut told, (said, lines_said)) = (Default::default(), mpsc::channel());
-            let mut say = |line, _| said.send(line).is_ok();
-            for ((status, reason), lead) in [(word, lead), (word, lead), (behind, lead - 1)] {
+            let mut say = |line, _| said.send(line).is_ok() && written;
+            let passes = [(word, lead), (word, lead), (behind, lead - 1)];
+            for (pass, ((status, reason), lead)) in passes.into_iter().enumerate() {
                 clock.advance(START - lead - clock.now());
-                let _ = stepper.step();
-                board.tell(&stepper, &mut wired.health, &mut told, false, &mut say);
+                let (_, period) = (stepper.step(), pass == 2);
+                board.tell(&stepper, &mut wired.health, &mut told, period, &mut say);
                 let read = serde_json::json!([status, reason, START, START - lead, lead]);
                 assert_eq!(shown(&board).0, read);
+                let line = format!(
+                    "the store's time stands {lead} ms ahead of the host's clock: until the host's clock has passed it no source turns stale and no work grows old"
+                );
+                let read = Vec::from_iter(lines_said.try_iter());
+                assert_eq!(read, vec![line; lines[pass]], "behind pass {pass}");
             }
-            let line = format!(
-                "the store's time stands {lead} ms ahead of the host's clock: until the host's clock has passed it no source turns stale and no work grows old"
-            );
-            assert_eq!(Vec::from_iter(lines_said.try_iter()), vec![line; lines]);
         }
         case.finish();
     }
@@ -2899,7 +2907,9 @@ mod figures_of_a_pass {
         let level = serde_json::json!(["healthy", null, at, at, 0]);
         let ahead = serde_json::json!(["degraded", "store_clock_ahead", at, back, STEP]);
         let unread = serde_json::json!(["degraded", "store_clock_unreadable", null, at, null]);
-        for (host, read) in [(at, &level), (back, &ahead), (at, &unread), (at, &level)] {
+        let rows = [(at, &level, 0), (back, &ahead, 0), (at, &unread, 1)];
+        for (host, read, backlog) in rows.into_iter().chain([(at, &level, 2)]) {
+            support::append(&wired.layout, &["b", "c"][backlog.max(1) - 1..backlog]);
             clock.advance(host.wrapping_sub(clock.now()));
             calls.now.store(read == &unread, Ordering::SeqCst);
             board.post(&stepper, &wired.health);
@@ -2907,7 +2917,7 @@ mod figures_of_a_pass {
             assert_eq!(word, *read);
             let figures = ["accepted", "pending", "unread", "oldest_pending_age_ms"];
             let age = (read != &unread).then_some(7);
-            let read = [Some(1), Some(1), Some(0), age].map(|figure| Some(figure.into()));
+            let read = [Some(1 + backlog), Some(1), Some(backlog), age].map(|it| Some(it.into()));
             assert_eq!(figures.map(|name| source.get(name).cloned()), read);
         }
         clock.advance(STEP.wrapping_neg());
@@ -2920,13 +2930,32 @@ mod figures_of_a_pass {
     }
 
     #[test]
-    fn the_wired_document_reads_the_system_past_the_clock_of_the_ports() {
-        let case = Case::new("figures-wired-clock");
-        let wired = support::wired(&case, &StoreClock::at(START));
-        let (greatest, begun) = (format!("{:?}", wired.clock), tod_host_os::system_millis());
-        while (wired.health.host)() == begun {}
-        assert_eq!(format!("{:?}", wired.clock), greatest, "no reading of it");
-        drop(wired);
+    fn a_post_of_the_wired_service_takes_one_raw_reading_and_the_ports_keep_the_greatest() {
+        // The reading of the next call, which then falls by 7 ms, and the count of the calls.
+        static RAW: [AtomicU64; 2] = [const { AtomicU64::new(START) }; 2];
+        let (case, clock) = (Case::new("figures-wired-clock"), StoreClock::at(START));
+        let mut fns = support::fns();
+        fns.system_millis = || {
+            RAW[1].fetch_add(1, Ordering::SeqCst);
+            Timestamp::from_millis(RAW[0].fetch_sub(7, Ordering::SeqCst))
+        };
+        let mut wired = support::wired_by(case.root(), &clock, &support::keys(), fns);
+        wired.health.write(Status::Healthy).expect("a write");
+        let stepper = stepper(&wired, &Calls::default());
+        let board = support::board(&stepper, &wired.health, &wired.opened.spool);
+        let (high, low) = (START + 90_000, START - 3_600_000);
+        let level = serde_json::json!(["healthy", null, START, high, 0]);
+        let ahead = serde_json::json!(["degraded", "store_clock_ahead", START, low, 3_600_000]);
+        for (host, read) in [(high, level), (low, ahead)] {
+            RAW[0].store(host, Ordering::SeqCst);
+            RAW[1].store(0, Ordering::SeqCst);
+            board.post(&stepper, &wired.health);
+            let calls = RAW[1].load(Ordering::SeqCst);
+            assert_eq!((shown(&board).0, calls), (read, 1), "of one raw reading");
+        }
+        let greatest = tod_core::ports::clock::Clock::now(&*wired.clock);
+        assert_eq!(greatest.as_millis(), high);
+        drop((board, stepper, wired));
         case.finish();
     }
 
@@ -3233,11 +3262,12 @@ mod figures_of_a_pass {
             assert_eq!(source["pending_after_ms"], BOUND);
             assert_eq!(source["old_work"], false, "the stored onset: {onset:?}");
         }
-        let read = || {
+        let of = |word: fn(&serde_json::Value) -> &serde_json::Value| {
             let read = stepper.figures(&wired.opened.spool, GateCounts::default());
-            still_healthy(&published(&wired, &read));
+            word(&published(&wired, &read));
             (read.state, read.old_work)
         };
+        let read = || of(still_healthy);
         assert_eq!(read(), ("quiet", Some(false)));
         let paused = |at| rescoped(&wired, |scope| scope.paused_at = at);
         paused(Some(Timestamp::from_millis(START)));
@@ -3251,7 +3281,7 @@ mod figures_of_a_pass {
         assert_eq!(read(), ("stale", Some(false)), "an empty, stale source");
         let failed = ("unreadable", None);
         calls.fail_now();
-        assert_eq!(read(), failed, "an empty source behind the store's clock");
+        assert_eq!(of(clock_unread), failed, "behind the store's clock");
         calls.fail_get(Key::Scope(support::registered(&*wired.opened.records)));
         assert_eq!(read(), failed, "an empty source behind the cursor's scope");
         drop(stepper);
@@ -3342,9 +3372,9 @@ mod figures_of_a_pass {
         clock.advance(BOUND + 1);
         let calls = Calls::default();
         let stepper = stepper(&wired, &calls);
-        let read = || {
+        let of = |word: fn(&serde_json::Value) -> &serde_json::Value| {
             let read = stepper.figures(&wired.opened.spool, GateCounts::default());
-            let source = still_healthy(&published(&wired, &read)).clone();
+            let source = word(&published(&wired, &read)).clone();
             let names = [
                 "state",
                 "oldest_pending_age_ms",
@@ -3353,6 +3383,7 @@ mod figures_of_a_pass {
             ];
             names.map(|name| source.get(name).cloned())
         };
+        let read = || of(still_healthy);
         let members = |state: &str, age: Option<u64>, bound: Option<u64>, old: Option<bool>| {
             [state.into(), age.into(), bound.into(), old.into()].map(Some::<serde_json::Value>)
         };
@@ -3371,7 +3402,8 @@ mod figures_of_a_pass {
         });
         let failed = |age, bound, old| members("unreadable", age, bound, old);
         calls.fail_now();
-        assert_eq!(read(), failed(None, bound, None), "the store's clock");
+        let unread = of(clock_unread);
+        assert_eq!(unread, failed(None, bound, None), "the store's clock");
         calls.fail_summary();
         assert_eq!(read(), failed(None, bound, None), "the pending summary");
         calls.fail_get(Key::Scope(ScopeId::STORE));

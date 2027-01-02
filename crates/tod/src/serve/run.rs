@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -305,8 +305,50 @@ pub struct GateCounts {
 
 pub type Refused = Box<dyn Fn() -> GateCounts + Send>;
 
-/// The compartments and the tasks whose last written line said that they began.
-pub type Told = (Vec<CompartmentId>, BTreeSet<TaskId>);
+/// What `Board::tell` keeps from one call to the next.
+#[derive(Default)]
+pub struct Told {
+    /// The compartments and the tasks whose last written line said that they began.
+    held: Vec<CompartmentId>,
+    tasks: BTreeSet<TaskId>,
+    /// The lines that `say` answered with `false`, each with the moment of that try. The store's time has the key `LEAD`.
+    unsaid: BTreeMap<String, Instant>,
+    /// The line of the store's time has been due since the first pass, and `say` has not written it.
+    owed: bool,
+}
+
+const LEAD: &str = "the store's time";
+
+impl Told {
+    /// Says the lines of the compartments, and behind them, from the `first` pass until it is written, the line of a
+    /// store's time that stands `ahead`. A line that `say` answers with `false` is tried again in a call that ends a
+    /// `period`, or `ALERTS_MS` behind that try by `now`: under a lead the store's time stands still, and no period ends.
+    fn states(
+        &mut self,
+        held: &[CompartmentId],
+        (ahead, first): (Option<u64>, bool),
+        (now, period): (Instant, bool),
+        say: &mut dyn FnMut(String) -> bool,
+    ) {
+        let waits = |at| now.saturating_duration_since(at) < Duration::from_millis(ALERTS_MS);
+        self.unsaid.retain(|_, at| !period && waits(*at));
+        let mut once = |key: String, line| {
+            let written = !self.unsaid.contains_key(&key) && say(line);
+            if !written {
+                self.unsaid.entry(key).or_insert(now);
+            }
+            written
+        };
+        turned(&mut self.held, held, &mut |line| once(line.clone(), line));
+        if let Some(ahead) = ahead.filter(|_| first || self.owed) {
+            let line = format!(
+                "{LEAD} stands {ahead} ms ahead of the host's clock: until the host's clock has passed it no source turns stale and no work grows old"
+            );
+            self.owed = !once(LEAD.to_owned(), line);
+        }
+    }
+}
+
 pub type Posted<'a> = (&'a [CompartmentId], Option<u64>);
 
 /// `Board` holds what the loop builds the health document from after each pass, and the slot it shows it in.
@@ -355,14 +397,14 @@ impl Board {
     }
 
     /// In a pass that ends a period of the alerts, `tell` looks at the undecoded tasks again for `LOOKS`. It shows the document
-    /// ahead of the first line, and hands `say` one deadline for every line of the call. Where `say` answers a line with
-    /// `false`, a compartment is told at the next call that finds it changed, and a task at the next such period. At the
-    /// first pass of `stepper` the line of a store's time past `AHEAD_MS` is said ahead of the others, once.
+    /// ahead of the first line, and hands `say` one deadline for every line of the call. `Told::states` gives the lines of
+    /// the compartments and of the store's time. A task whose line `say` answers with `false` is told at the next call with
+    /// `period` that finds it changed.
     pub fn tell(
         &self,
         stepper: &Stepper,
         health: &mut HealthFile,
-        (passes, tasks): &mut Told,
+        told: &mut Told,
         period: bool,
         say: &mut dyn FnMut(String, Instant) -> bool,
     ) {
@@ -372,13 +414,9 @@ impl Board {
         }
         let (held, ahead) = self.post(stepper, health);
         let until = Instant::now() + IDLE;
-        if let Some(ahead) = ahead.filter(|_| stepper.passes == 1) {
-            let line = format!(
-                "the store's time stands {ahead} ms ahead of the host's clock: until the host's clock has passed it no source turns stale and no work grows old"
-            );
-            say(line, until);
-        }
-        turned(passes, held, &mut |line| say(line, until));
+        let (lead, now) = ((ahead, stepper.passes == 1), (self.shown.clock)());
+        told.states(held, lead, (now, period), &mut |line| say(line, until));
+        let tasks = &mut told.tasks;
         let changed = period.then(|| &*tasks ^ &health.undecoded);
         for task in changed.iter().flatten() {
             let ended = ": the service no longer reports it as undecoded";
@@ -707,9 +745,9 @@ pub fn unhealthy(health: &mut HealthFile) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALERTS_MS, POSITIONS, Wait, Woke, due, moved, turned, wait_on, waking};
+    use super::{ALERTS_MS, POSITIONS, Told, Wait, Woke, due, moved, turned, wait_on, waking};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use tod_core::records::{CompartmentId, Position, ScopeId, Timestamp};
 
     fn at(millis: u64) -> Timestamp {
@@ -836,6 +874,24 @@ mod tests {
                 lines.len() <= written
             });
             assert_eq!(lines, said, "{written} written");
+        }
+        // Of a pass: moment, period's end, compartments, lines written, and the last letter of each line's second part.
+        let (mut told, made) = (Told::default(), Instant::now());
+        for (moment, period, held, written, said) in [
+            (0, true, &[a][..], 0, "ad"),
+            (1, false, &[a, b], 1, "b"),
+            (29_999, false, &[a, b], 9, ""),
+            (30_000, false, &[a, b], 1, "ad"),
+            (59_999, true, &[a, b], 0, "d"),
+            (89_999, false, &[], 9, "bad"),
+        ] {
+            let (mut read, now) = (String::new(), made + Duration::from_millis(moment));
+            let lead = (Some(12_000), moment == 0);
+            told.states(held, lead, (now, period), &mut |line| {
+                read.extend(line.split(": ").nth(1).and_then(|part| part.chars().last()));
+                read.len() <= written
+            });
+            assert_eq!(read, said, "at {moment} ms");
         }
     }
 }

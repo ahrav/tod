@@ -139,7 +139,7 @@ pub fn wire(
         Err(error) if super::layout::unread(&error) => return said("the run's user", error),
         Err(error) => return said(root.display(), error),
     };
-    let clock = Arc::new(OsClock::system());
+    let clock = Arc::new(OsClock::new(fns.system_millis));
     layout.triage_cap = args.agent.as_ref().map(|(agent, _)| agent.cap);
     if let Err((dir, error)) = layout.made() {
         let (entry, found) = setup::unmade(dir, &error);
@@ -154,7 +154,8 @@ pub fn wire(
         Err(Unlocked::Failed(kind)) => return said(layout.tod().display(), kind),
     };
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
-    health.host = Arc::new(tod_host_os::system_millis);
+    let sampled = clock.clone();
+    health.host = Arc::new(move || sampled.sample());
     if let Err(error) = health.write(Status::Starting) {
         return said(layout.health().display(), error);
     }

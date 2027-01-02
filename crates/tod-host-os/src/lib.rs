@@ -61,6 +61,16 @@ impl OsClock {
     pub fn system() -> Self {
         Self::new(system_millis)
     }
+
+    /// Calls the source once, records the greatest reading as `now` does, and returns the reading itself. Its readings can
+    /// fall where the source steps back.
+    #[must_use]
+    pub fn sample(&self) -> Timestamp {
+        let read = (self.source)();
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        *last = (*last).max(read);
+        read
+    }
 }
 
 impl fmt::Debug for OsClock {

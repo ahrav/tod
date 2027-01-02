@@ -164,6 +164,8 @@ fn fns() -> HostFns {
         read_range: |_, _, _| Ok(0),
         leased: |_| Ok(false),
         read_pair: |_| None,
+        #[cfg(feature = "host-os")]
+        system_millis: tod_host_os::system_millis,
     }
 }
 

@@ -25,6 +25,9 @@ pub struct HostFns {
     pub read_range: fn(&File, u64, u64) -> io::Result<u64>,
     pub leased: fn(&File) -> io::Result<bool>,
     pub read_pair: fn(&Path) -> Option<&'static str>,
+    /// `wire::wire` builds the service's one `OsClock` over `system_millis`.
+    #[cfg(feature = "host-os")]
+    pub system_millis: fn() -> tod_core::records::Timestamp,
 }
 
 impl HostFns {
@@ -52,6 +55,8 @@ impl HostFns {
             leased: |_| Ok(false),
             read_range,
             read_pair: tod_store_sqlite::read_pair,
+            #[cfg(feature = "host-os")]
+            system_millis: tod_host_os::system_millis,
         }
     }
 

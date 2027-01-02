@@ -120,6 +120,7 @@ pub fn fns() -> HostFns {
         read_range: |_, _, _| Ok(0),
         leased: |_| Ok(false),
         read_pair: |_| None,
+        system_millis: tod_host_os::system_millis,
     }
 }
 
@@ -135,11 +136,16 @@ pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
 
 #[cfg(feature = "listener-https")]
 pub fn wired_with(root: &Path, clock: &StoreClock, keys: &Keys) -> Wired {
+    wired_by(root, clock, keys, fns())
+}
+
+#[cfg(feature = "listener-https")]
+pub fn wired_by(root: &Path, clock: &StoreClock, keys: &Keys, fns: HostFns) -> Wired {
     let args = tod::serve::args::parse(LINE.map(Into::into)).expect("the deployment's line");
     let stand_in = StandIn::serving(keys);
     let stops: Stops = Arc::new(|_: Stop<'_>| {});
     let reads = reads(&stand_in);
-    let wired = wire::wire(&args, root, &clock.host(), &stops, reads, fns());
+    let wired = wire::wire(&args, root, &clock.host(), &stops, reads, fns);
     wired.expect("the root wires")
 }
 
