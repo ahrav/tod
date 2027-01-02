@@ -187,9 +187,9 @@ impl Hosting for KilledAheadOfItsStep {
         Ok((io::sink(), Cursor::new(frames), ()))
     }
 
-    fn end((): ()) -> io::Result<()> {
+    fn end((): ()) -> io::Result<bool> {
         peer::kill9_self();
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -278,8 +278,7 @@ fn assert_shell_table(working: &Path, held: &[u32]) {
         let number: u32 = number.parse().expect("a descriptor's number");
         let own = std::fs::read_link(format!("/proc/self/fd/{number}"));
         let expected = match number {
-            0 | 1 => target.starts_with("pipe:"),
-            2 => target == "/dev/null",
+            0..=2 => target.starts_with("pipe:"),
             _ => held.contains(&number) && own.is_ok_and(|own| own == Path::new(target)),
         };
         assert!(expected, "descriptor {number} of the shell is {target}");

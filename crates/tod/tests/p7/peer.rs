@@ -114,8 +114,8 @@ impl Hosting for Script {
         Ok((io::sink(), Cursor::new(self.frames()), ()))
     }
 
-    fn end((): ()) -> io::Result<()> {
-        Ok(())
+    fn end((): ()) -> io::Result<bool> {
+        Ok(true)
     }
 }
 
@@ -184,7 +184,7 @@ impl Looped {
         let (running, over) = channel();
         let thread = thread::spawn(move || {
             let _running: Sender<()> = running;
-            run_course(host, script, &mut course)
+            run_course(host, script, &mut course).0
         });
         Self {
             task,
