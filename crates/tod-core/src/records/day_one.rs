@@ -98,9 +98,9 @@ pub struct Event {
 /// task received untrusted content or committed a tool call that may return untrusted content: `bind` created
 /// the task from an event, `gather` of `Retriever` accepted a provider's content, `run_tool` committed its call, or
 /// the closure of a `read` held an event or a claim with `untrusted_origin` set. The closure is the row that `read`
-/// serves, each row that a served note's citations reach, and the row of the task that a wait, an operation or a trace
-/// entry of it names. `read_private` is true once a closure held a row whose compartment differs from the task's own.
-/// `read` also sets each of the two facts that a task row of the closure holds.
+/// serves, each row that a served note's citations reach, and the row of another task that a wait, an operation or a
+/// trace entry of it names. `read_private` is true once a closure held a row whose compartment differs from the task's
+/// own. `read` also sets each of the two facts that a task row of the closure holds.
 /// Both start false, and no kernel commit lowers either. `woken` is true while a wait of the task
 /// settled as the task ran and no park has answered it: `settle_wait` sets it on a `Running` task, and so does a
 /// continuing step that stores a new wait `Completed` beside a completion it does not list. The next park that
