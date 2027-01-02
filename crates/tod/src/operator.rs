@@ -78,6 +78,8 @@ pub struct Beside {
     /// `triage`, `status` raises and prints the stale-intake and old-work alerts of that source and of the sources in
     /// the `projects` argument of [`run_over`] alone.
     pub spooled: Option<Spooled>,
+    /// The lines of `Shown::lost`, which `status` prints behind the alerts of the fleet.
+    pub lost: Arc<[String]>,
 }
 
 /// `status` passes `Spooled` to `render::spool` and its `form_level` and `records_layout` to `render::store`.
@@ -252,10 +254,12 @@ fn status(
         Alert::Pause { .. }
         | Alert::Budget { .. }
         | Alert::RestartBound { .. }
-        | Alert::OperationUnheld { .. } => true,
+        | Alert::OperationUnheld { .. }
+        | Alert::EventUnheld { .. } => true,
     });
     let host = beside.host.as_ref().map(|host| host());
     let mut lines = render::fleet(&fleet, host);
+    lines.extend(beside.lost.iter().cloned());
     if let Some(spooled) = &beside.spooled {
         let line = |spooled: &Spooled| {
             let mut sources = fleet.sources.iter();

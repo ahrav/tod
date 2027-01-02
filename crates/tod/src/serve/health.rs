@@ -43,6 +43,13 @@ impl Reason {
     }
 }
 
+pub(super) fn one_line(text: String) -> String {
+    if text.contains(['\r', '\n']) {
+        return text.replace('\r', "\\r").replace('\n', "\\n");
+    }
+    text
+}
+
 /// `Refusal` displays `<word>: <entry>: <found>` on one line, escaping carriage returns and line feeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
@@ -53,12 +60,7 @@ pub struct Refusal {
 impl Refusal {
     #[must_use]
     pub fn new(reason: Reason, entry: impl fmt::Display, found: impl fmt::Display) -> Self {
-        let text = format!("{}: {entry}: {found}", reason.word());
-        let text = if text.contains(['\r', '\n']) {
-            text.replace('\r', "\\r").replace('\n', "\\n")
-        } else {
-            text
-        };
+        let text = one_line(format!("{}: {entry}: {found}", reason.word()));
         Self { reason, text }
     }
 
@@ -124,9 +126,11 @@ pub struct HealthFile {
     region: Region,
     stops: Stops,
     last: Option<Status>,
-    /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded` with reason
-    /// `UNHELD` when neither `source_refuses_posts` nor `log_pass_held` holds.
+    /// When `unheld` is true or `lost` has a line, and `last` is `Some(Status::Healthy)`, the health document reports
+    /// `degraded` with reason `UNHELD` when neither `source_refuses_posts` nor `log_pass_held` holds.
     pub(super) unheld: bool,
+    /// The lines of `tod status` for the lost keys that hold work back.
+    pub(super) lost: Arc<[String]>,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
     tried: Option<u8>,
@@ -144,6 +148,7 @@ impl HealthFile {
             stops,
             last: None,
             unheld: false,
+            lost: Arc::default(),
             kept: None,
             staged: None,
             tried: None,
@@ -475,7 +480,7 @@ struct Gate {
 }
 
 /// `HealthFile::document` produces the serialized JSON that `Shown` accepts.
-pub struct HealthDocument(Vec<u8>);
+pub struct HealthDocument(Vec<u8>, Arc<[String]>);
 
 impl HealthDocument {
     #[must_use]
@@ -485,7 +490,8 @@ impl HealthDocument {
 }
 
 impl HealthFile {
-    /// `document` derives `status` and `reason` from `last`, `unheld`, `written` and `figures.append_failure_kind`.
+    /// `document` derives `status` and `reason` from `last`, `unheld`, `lost`, `written` and
+    /// `figures.append_failure_kind`.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         self.listing(&[(route::Source::Held, *figures)], &[], &[]).0
@@ -493,9 +499,9 @@ impl HealthFile {
 
     /// When `last` is `Status::Healthy`, the document reads `degraded` with the first reason that holds:
     /// `source_refuses_posts` when a listed source or project has an `append_failure_kind`, `log_pass_held` when
-    /// `pass_held` has an entry and a listed source or project has `unread` above 0, `UNHELD` when `unheld` is true. In
-    /// every other case it reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
-    /// `written`. `listing` also returns `pass_held` when `last` is `Status::Healthy` and the condition of
+    /// `pass_held` has an entry and a listed source or project has `unread` above 0, `UNHELD` when `unheld` is true or `lost`
+    /// has a line. In every other case it reports `last.unwrap_or(Status::Starting)` with the reason computed from that status
+    /// and `written`. `listing` also returns `pass_held` when `last` is `Status::Healthy` and the condition of
     /// `log_pass_held` holds, whichever reason the document shows, and an empty slice otherwise.
     pub(super) fn listing<'a>(
         &self,
@@ -505,7 +511,8 @@ impl HealthFile {
     ) -> (HealthDocument, &'a [CompartmentId]) {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
-        let (word, reason) = if self.unheld && status == Status::Healthy {
+        let unheld = self.unheld || !self.lost.is_empty();
+        let (word, reason) = if unheld && status == Status::Healthy {
             ("degraded", Some(UNHELD.to_owned()))
         } else {
             (status.word(), reason(status, self.written))
@@ -554,13 +561,15 @@ impl HealthFile {
             })),
         };
         let bytes = serde_json::to_vec(&document).expect("the document's members encode");
-        (HealthDocument(bytes), covered)
+        (HealthDocument(bytes, Arc::clone(&self.lost)), covered)
     }
 }
 
+type Slot = (Arc<[u8]>, Arc<[String]>);
+
 #[derive(Clone)]
 pub struct Shown {
-    slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
+    slot: Arc<std::sync::Mutex<Slot>>,
     route: Arc<std::sync::Mutex<BTreeMap<SourceId, Route>>>,
     pub(super) routed: bool,
     appending: Arc<std::sync::Mutex<()>>,
@@ -579,7 +588,7 @@ impl Shown {
     #[must_use]
     pub fn new(first: HealthDocument) -> Self {
         Self {
-            slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
+            slot: Arc::new(std::sync::Mutex::new((first.0.into(), first.1))),
             route: Arc::default(),
             routed: false,
             appending: Arc::default(),
@@ -621,15 +630,21 @@ impl Shown {
     }
 
     pub fn show(&self, document: HealthDocument) {
-        *self.slot() = Arc::from(document.0);
+        *self.slot() = (document.0.into(), document.1);
+    }
+
+    /// The lines of `HealthFile::lost` that the loop showed with the document of `bytes`.
+    #[must_use]
+    pub fn lost(&self) -> Arc<[String]> {
+        Arc::clone(&self.slot().1)
     }
 
     #[must_use]
     pub fn bytes(&self) -> Arc<[u8]> {
-        Arc::clone(&self.slot())
+        Arc::clone(&self.slot().0)
     }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
         held(&self.slot)
     }
 }
@@ -867,5 +882,47 @@ mod tests {
         }
         let line = file.line(Status::Healthy, None, 1);
         assert!(line.contains(healthy), "the file's word: {line}");
+    }
+
+    /// A standing loss gives each document the bytes that an unheld operation gives it.
+    #[test]
+    fn a_standing_loss_gives_each_document_the_bytes_of_an_unheld_operation() {
+        let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
+        let args = args::parse(words.map(Into::into)).expect("the words of a start");
+        let layout = Layout::new(Path::new("/")).expect("a layout");
+        let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1)));
+        let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
+        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
+        let held = [CompartmentId::of(scope)];
+        let unhealthy = Status::Unhealthy(Reason::Stores);
+        for last in [Status::Starting, Status::Healthy, unhealthy] {
+            for (append_failure_kind, unread) in [(None, 0), (None, 1), (Some("full"), 1)] {
+                let figures = Figures {
+                    at_ms: Some(1),
+                    paused: Some(false),
+                    leases_held: 0,
+                    state: "busy",
+                    accepted: Some(1),
+                    pending: Some(0),
+                    oldest_pending_age_ms: None,
+                    append_failure_kind,
+                    append_failure_age_ms: None,
+                    unread: Some(unread),
+                    pending_after_ms: Some(5),
+                    old_work: Some(false),
+                    refused_direct: 0,
+                    refused_verified: 0,
+                    passes: 1,
+                };
+                let sources = [(route::Source::Held, figures)];
+                let [lost, unheld] = [true, false].map(|lost| {
+                    (file.last, file.unheld) = (Some(last), !lost);
+                    file.lost = lost.then(|| "a line".to_owned()).into_iter().collect();
+                    let document = file.listing(&sources, &[], &held).0;
+                    String::from_utf8(document.0).expect("a text")
+                });
+                assert_eq!(lost, unheld, "{last:?}");
+            }
+        }
     }
 }

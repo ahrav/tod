@@ -278,6 +278,7 @@ fn main() -> ExitCode {
                         _ => None,
                     },
                     spooled: None,
+                    ..Default::default()
                 };
                 operator::run_with(&command, &ports, &beside, &mut out, &mut err)
             }
@@ -291,6 +292,7 @@ fn main() -> ExitCode {
                     host: Some(Box::new(|| OsClock::system().now())),
                     service: health::beside(command.root()),
                     spooled: Some(spooled),
+                    ..Default::default()
                 };
                 operator::run_over(&command, &ports, &beside, &projects, &mut out, &mut err)
             }

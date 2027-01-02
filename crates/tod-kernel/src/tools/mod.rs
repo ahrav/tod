@@ -5,8 +5,8 @@ use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
 use tod_core::records::{
-    CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, ScopeId, Task,
-    TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, Event, EventStatus, Key, Note, NoteId,
+    ScopeId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState,
 };
 use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::verbs::{
@@ -20,6 +20,19 @@ use crate::tasks::Reach;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable, unpack};
 
 type Rows = Vec<(Key, Option<u64>)>;
+
+/// The answer of `Kernel::held_by_loss` for one key of `TakeIn::lost`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loss {
+    /// The task of the `Open` wait that the loss holds, and the `created_at` of the row at the key.
+    Holds(TaskId, Timestamp),
+    /// A read failed. Each part is `Some` where a row read ahead of the failure gave it.
+    Unread(Option<TaskId>, Option<Timestamp>),
+    /// The key holds no wait at this read.
+    Mended,
+    /// The wait has left `Open`, and `machines::wait` refuses each move out of such a state.
+    Ended,
+}
 
 fn is_parked(task: &Task) -> bool {
     task.state == TaskState::Waiting && task.is_well_formed()
@@ -406,6 +419,15 @@ impl Kernel {
 
     fn job_report(&self, wait: &Wait) -> Result<Option<JobReport>, KernelError> {
         let job = wait.correlation_id;
+        let Some(command) = self.command_of(wait)? else {
+            return Ok(None);
+        };
+        let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
+        Ok(Some(JobReport::new(job, command, presence)))
+    }
+
+    fn command_of(&self, wait: &Wait) -> Result<Option<ContentHash>, KernelError> {
+        let job = wait.correlation_id;
         let Some(id) = call_note_id(CallKind::Tool, job, wait.created_at) else {
             return Ok(None);
         };
@@ -413,11 +435,58 @@ impl Kernel {
         let serves = |(note, _): &(Note, u64)| {
             note.compartment == wait.compartment && note.sources == [Key::Wait(job)]
         };
-        let Some((note, _)) = note.filter(serves) else {
-            return Ok(None);
+        Ok(note.filter(serves).map(|(note, _)| note.body))
+    }
+
+    /// A `Key::Wait` of `TakeIn::lost` holds its `Open` wait while the blob store reads the call's command as absent. A
+    /// `Key::Event` holds the `Open` wait of its `correlation_id` while the event is `Pending` and `payload_stands` returns
+    /// `PayloadMissing`. `held_by_loss` reads rows and blobs alone.
+    #[must_use]
+    pub fn held_by_loss(&self, key: &Key) -> Loss {
+        let mut known = (None, None);
+        let read = self.read_loss(key, &mut known);
+        read.unwrap_or(Loss::Unread(known.0, known.1))
+    }
+
+    /// `known` takes the task and the time of each row as it is read, so an `Err` leaves there what the rows gave.
+    fn read_loss(
+        &self,
+        key: &Key,
+        known: &mut (Option<TaskId>, Option<Timestamp>),
+    ) -> Result<Loss, KernelError> {
+        let event = match key {
+            Key::Event(_) => self.load::<Event>(key)?.map(|(event, _)| event),
+            _ => None,
         };
-        let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
-        Ok(Some(JobReport::new(job, note.body, presence)))
+        if let Some(event) = &event {
+            *known = (event.task, Some(event.created_at));
+        }
+        let job = match (key, &event) {
+            (Key::Wait(job), _) => Some(*job),
+            (_, Some(event)) if event.status == EventStatus::Pending => event.correlation_id,
+            _ => None,
+        };
+        let wait = job.map(|job| self.load::<Wait>(&Key::Wait(job)));
+        let Some((wait, _)) = wait.transpose()?.flatten() else {
+            return Ok(Loss::Mended);
+        };
+        if wait.state != WaitState::Open {
+            return Ok(Loss::Ended);
+        }
+        let since = known.1.unwrap_or(wait.created_at);
+        *known = (Some(wait.task), Some(since));
+        let missing = match event {
+            Some(event) => !self.holds_payload(&event)?,
+            None => {
+                let (blobs, home) = (&self.ports.blob_store, wait.compartment);
+                let command = self.command_of(&wait)?;
+                let stored = command.map(|command| blobs.get_within(home, &command, 0));
+                let stored = stored.transpose().map_err(unavailable)?;
+                stored == Some(BoundedBlob::Absent)
+            }
+        };
+        let holds = Loss::Holds(wait.task, since);
+        Ok(if missing { holds } else { Loss::Mended })
     }
 
     pub fn job_log(

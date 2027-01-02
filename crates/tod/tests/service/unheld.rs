@@ -7,15 +7,17 @@ use std::sync::Arc;
 
 use tod::serve::setup::Opened;
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::records::{
-    Alert, Authority, Budget, CompartmentId, ContentHash, Cost, DeliveryId, DeliveryKey,
-    DestinationId, EffectKind, Event, EventId, EventKind, Key, Note, Operation, OperationId,
-    OperationState, Scope, ScopeId, Serves, Task, TaskId, Timestamp,
+    Alert, Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
+    DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, Key, Note,
+    Operation, OperationId, OperationState, Scope, ScopeId, Serves, Task, TaskId, TaskState,
+    Timestamp, Trigger, Wait, WaitState,
 };
 use tod_core::run::{RunReply, RunRequest};
-use tod_core::verbs::EffectRequest;
+use tod_core::verbs::{CallKind, EffectRequest, call_note_id};
 
 use super::support::{START, source};
 
@@ -127,4 +129,57 @@ pub fn runner() -> Arc<InMemoryRunner> {
     let runner = InMemoryRunner::default();
     runner.on_submit(Box::new(|_| Box::new(Asking)));
     Arc::new(runner)
+}
+
+/// Plants a wait of `task`, `open` or timed out, and its loss. A `call` has a note whose command no store holds, and each
+/// other loss is a pending completion whose payload no store holds. A task that has a row keeps it.
+pub fn lose(
+    opened: &Opened,
+    nth: u128,
+    (task, until): (TaskId, Timestamp),
+    call: bool,
+    open: bool,
+) {
+    let (scope, now) = (super::support::registered(&*opened.records), at(START));
+    let (home, arrival) = (CompartmentId::of(scope), completion(&nth.to_string(), nth));
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let mut wait = Wait::new(job(nth), task, trigger, until, rule, scope, home, now);
+    if !open {
+        wait.state = WaitState::TimedOut;
+    }
+    let hash = ContentHash::of(arrival.payload());
+    let row = if call {
+        let id = call_note_id(CallKind::Tool, job(nth), now).expect("a note id");
+        let mut note = Note::new(id, hash, scope, home, now);
+        note.sources = vec![Key::Wait(job(nth))];
+        Record::Note(note)
+    } else {
+        let delivery = DeliveryId::new(source(), arrival.key().clone());
+        let kind = arrival.kind().clone();
+        let mut event = Event::new(event(nth), delivery, kind, hash, scope, home, now);
+        (event.task, event.correlation_id) = (Some(task), Some(job(nth)));
+        Record::Event(event)
+    };
+    let mut parked = Task::new(task, Serves::Goal, scope, home, now);
+    parked.state = TaskState::Waiting;
+    let put = |rows: Transaction, row| rows.put(row, Expect::Absent);
+    let _ = opened
+        .records
+        .commit(put(Transaction::new(), Record::Task(parked)));
+    let rows = [Record::Wait(wait), row]
+        .into_iter()
+        .fold(Transaction::new(), put);
+    opened.records.commit(rows).expect("the rows of the loss");
+}
+
+pub fn completion(id: &str, nth: u128) -> Arrival {
+    super::support::arrival(id).with_correlation_id(job(nth))
+}
+
+pub fn job(nth: u128) -> CorrelationId {
+    CorrelationId::mint(at(START), nth).expect("a job's id")
+}
+
+pub fn event(nth: u128) -> EventId {
+    EventId::mint(at(START), nth).expect("an event id")
 }

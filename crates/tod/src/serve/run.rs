@@ -20,6 +20,7 @@ use super::Stops;
 use super::agent::UnitDirectory;
 use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
 use super::layout::{SANDBOX, SPOOL};
+use super::losses::{LossLog, Losses};
 use super::projects;
 use super::setup::{Opened, root_of, scope_of};
 use super::stop::Stop;
@@ -304,6 +305,8 @@ pub type Refused = Box<dyn Fn() -> GateCounts + Send>;
 /// `Board` holds what the loop builds the health document from after each pass, and the slot it shows it in.
 pub struct Board {
     pub shown: Shown,
+    /// `run` hands the lines of `Losses::tell` to this writer, and with `None` it writes none.
+    pub log: Option<LossLog>,
     spool: Arc<IntakeSpool>,
     refused: Refused,
 }
@@ -323,6 +326,7 @@ impl Board {
         shown.routed = listed.len() > 1;
         Self {
             shown,
+            log: None,
             spool,
             refused,
         }
@@ -490,6 +494,7 @@ pub fn run(
     let streak = &mut (health.layout.data().join(SANDBOX), false);
     let mut seen = vec![None; stepper.worker_sources.len()];
     let mut told = Vec::new();
+    let mut losses = Losses::default();
     loop {
         if stop_asked() {
             return 0;
@@ -512,9 +517,8 @@ pub fn run(
             faults.blobs.arrivals();
         }
         faults.counted(&stepped);
-        if let Ok(now) = store.now()
-            && due(called, now)
-        {
+        let period = store.now().ok().filter(|now| due(called, *now));
+        if let Some(now) = period {
             for source in &stepper.worker_sources {
                 let _ = stepper.reader.raise_alerts(source);
             }
@@ -523,8 +527,18 @@ pub fn run(
             }
             called = Some(now);
         }
+        let met = stepper.worker.take_lost();
+        let ask = |key: &Key| stepper.reader.held_by_loss(key);
+        let changed = losses.look(&ask, met, period.is_some());
+        if changed {
+            health.lost = losses.lines();
+        }
         stepper.pass_held = faults.blobs.pass_held();
         tell(&mut told, board.post(&stepper, health));
+        if changed && let Some(log) = &board.log {
+            let blobs = health.layout.data().join(BLOBS);
+            losses.tell(&blobs, |key, line| log.say(key, line));
+        }
         stops(Stop::Stepped(&stepped));
         if faults.any() {
             return ended(&stepper, health, board);

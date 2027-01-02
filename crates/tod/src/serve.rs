@@ -11,6 +11,7 @@ pub mod host;
 #[cfg(feature = "agent")]
 pub mod launch;
 pub mod layout;
+pub mod losses;
 pub mod peer;
 #[cfg_attr(
     not(all(feature = "host-os", feature = "listener-https")),
@@ -53,6 +54,7 @@ use self::{
     agent::Names,
     endpoints::{Endpoints, Sink},
     health::{HealthFile, Reason, Refusal, Status},
+    losses::LossLog,
     run::{Board, Faults, GateCounts, Stepper},
 };
 #[cfg(feature = "host-os")]
@@ -290,7 +292,7 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// `root`. If `wire::wire` returns `None`, `entry` returns 1. If `Stepper::for_projects` fails, `entry` returns the
 /// status of `run::unhealthy`. `entry` writes `healthy` to the health file for a wired listener and `unhealthy` with
 /// the reason `gate` for an unwired one; if that write fails, `entry` returns 1. If listener startup or the
-/// spawn of the writer thread fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
+/// spawn of `announce` or of `LossLog::start` fails, `entry` attempts to record `Status::Unhealthy(Reason::Listener)`, stops the
 /// listener's workers, and returns 1. If `projects::gain_locked` fails for a nonempty list, `entry` passes `down` a `Refusal` of
 /// `Reason::Stores` and returns the status of `down`.
 /// When `args.projects` is nonempty and `Stepper::list_projects` fails, `entry` passes the error to `down` via
@@ -298,6 +300,7 @@ fn rooted(entry: impl Display, found: impl Display) -> String {
 /// The steps of `run::run` can begin before the thread that `announce` spawns completes the `STARTED` write.
 /// When the loop returns 0, `entry` waits up to 100 ms for the writer's confirmation that it flushed the line
 /// and returns 1 if the confirmation is absent; otherwise `entry` returns the status of `run::run`.
+/// Behind the loop, `entry` waits for the lines of `board.log` until `run::IDLE` has passed since the loop's end.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 #[must_use]
 pub fn entry(
@@ -394,7 +397,7 @@ fn served(
             verified: read.verified,
         }
     });
-    let board = Board::new(&stepper, &health, wired.opened.spool.clone(), refused);
+    let mut board = Board::new(&stepper, &health, wired.opened.spool.clone(), refused);
     let (clock, entropy) = (ports.clock.clone(), ports.entropy.clone());
     let settled_flag = Arc::new(AtomicBool::new(false));
     let endpoints = Endpoints {
@@ -416,6 +419,10 @@ fn served(
     };
     let announcer = match announce(address) {
         Ok(announcer) => announcer,
+        Err(error) => return listener_down(&mut health, address, error),
+    };
+    board.log = match LossLog::start() {
+        Ok(log) => Some(log),
         Err(error) => return listener_down(&mut health, address, error),
     };
     let records = &*wired.opened.records;
@@ -449,10 +456,12 @@ fn served(
         &mut health,
         &board,
     );
+    let until = std::time::Instant::now() + run::IDLE;
     if status != 0 {
         if let Some(refusal) = faults.named(wired.layout.data()) {
             said(refusal);
         }
+        board.log.map(|log| log.close(until));
         return status;
     }
     let status = if receipt.recv_timeout(Duration::from_millis(100)).is_err() {
@@ -462,6 +471,7 @@ fn served(
         status
     };
     drop(serving);
+    board.log.map(|log| log.close(until));
     if let Some(refusal) = faults.named(wired.layout.data()) {
         let status = run::unhealthy(&mut health);
         said(refusal);

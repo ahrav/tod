@@ -54,7 +54,9 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let clock = ports.clock.clone();
     let failure = |source: &SourceId| endpoints.shown.failure(source);
+    let mut lost = Default::default();
     let spooled = matches!(command, cli::Command::Status { .. }).then(|| {
+        lost = endpoints.shown.lost();
         let (failed, since) = failure(&Source::Held.id());
         status::read(&endpoints.spool, failed, since)
     });
@@ -66,6 +68,7 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
         host: Some(Box::new(move || clock.now())),
         service: None,
         spooled,
+        lost,
     };
     let exit = operator::run_over(&command, ports, &beside, &projects, &mut out, &mut err);
     let lines = |text: &[u8]| {
