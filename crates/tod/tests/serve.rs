@@ -3020,7 +3020,6 @@ mod an_effect_refused_for_a_missing_payload {
 
     struct Lost {
         events: Vec<EventId>,
-        ids: Vec<String>,
         file: std::path::PathBuf,
     }
 
@@ -3031,43 +3030,36 @@ mod an_effect_refused_for_a_missing_payload {
 
         fn taken_in(opened: &Opened, case: &Case) -> Self {
             let ids: Vec<_> = (0..35).map(|nth| format!("delivery-{nth}")).collect();
+            let (spool, source) = (&opened.spool, support::source());
             for id in &ids {
-                let appended = opened
-                    .spool
-                    .append(&support::source(), &support::arrival(id));
+                let appended = spool.append(&source, &support::arrival(id));
                 appended.expect("the append returns");
             }
             let (records, blobs) = (opened.records.clone(), opened.blobs.clone());
             let mut ports = tod::operator::ports(records, blobs);
-            ports.intake = opened.spool.clone();
+            ports.intake = spool.clone();
             let taker = WorkerId::mint(Timestamp::from_millis(START), 2).expect("a worker id");
-            let taken = Kernel::new(ports, taker).intake(&support::source(), 64);
+            let taken = Kernel::new(ports, taker).intake(&source, 64);
             let events = taken.expect("the take-in").stored;
             let home = CompartmentId::of(support::registered(&*opened.records));
             let file = format!("blobs/{}.db", home.scope());
             let file = case.layout().data().join(file);
-            Self { events, ids, file }
+            let made = Self { events, file };
+            for nth in (0..ids.len()).filter(|nth| !Self::is_sound(*nth)) {
+                let hash = ContentHash::of(support::arrival(&ids[nth]).payload());
+                made.stored("DELETE FROM blob WHERE hash = ?1", &hash);
+            }
+            made
         }
 
         fn stored(&self, act: &str, hash: &ContentHash) {
-            let file = rusqlite::Connection::open(&self.file).expect("the compartment's file");
+            let file = support::standing_db(&self.file);
             assert_eq!(file.execute(act, [hash.as_bytes()]), Ok(1), "{act}");
         }
 
-        fn lose(&self) {
-            for (nth, id) in self.ids.iter().enumerate() {
-                if !Self::is_sound(nth) {
-                    let hash = ContentHash::of(support::arrival(id).payload());
-                    self.stored("DELETE FROM blob WHERE hash = ?1", &hash);
-                }
-            }
-        }
-
         fn rows(&self, opened: &Opened, sound: bool) -> Vec<(Event, Task)> {
-            let (events, tasks) = (
-                support::events(&*opened.records),
-                support::tasks(&*opened.records),
-            );
+            let events = support::events(&*opened.records);
+            let tasks = support::tasks(&*opened.records);
             let chosen = (0..self.events.len()).filter(|nth| Self::is_sound(*nth) == sound);
             let row = |nth: usize| {
                 let event = events.iter().find(|one| one.id == self.events[nth]);
@@ -3097,10 +3089,8 @@ mod an_effect_refused_for_a_missing_payload {
                 task.id, event.id
             ))
         };
-        let rows = lost.iter().enumerate();
-        rows.filter(|(nth, _)| !but.contains(nth))
-            .map(line)
-            .collect()
+        let rows = lost.iter().enumerate().filter(|(n, _)| !but.contains(n));
+        rows.map(line).collect()
     }
 
     fn unheld_lines<M>(watch: &Watch<M>) -> Vec<Value> {
@@ -3127,11 +3117,7 @@ mod an_effect_refused_for_a_missing_payload {
             let asked = asked.lock().unwrap_or_else(PoisonError::into_inner);
             asked.clone()
         };
-        let made = |opened: &Opened| {
-            let lost = Lost::taken_in(opened, &case);
-            lost.lose();
-            lost
-        };
+        let made = |opened: &Opened| Lost::taken_in(opened, &case);
         let at_first = sessions.clone();
         let stages = |watch: &Arc<Watch<Lost>>| -> Vec<Stage> {
             let mut stages: Vec<Stage> = Vec::new();
@@ -3178,18 +3164,16 @@ mod an_effect_refused_for_a_missing_payload {
             }));
             stages.push(Box::new(move || {
                 let (did, _) = second.since();
-                let turn = |request| {
-                    PassKind::Relayed(Turn {
-                        request,
-                        refused: None,
-                        dispatched: false,
-                    })
-                };
+                let asks = PassKind::Relayed(Turn {
+                    request: RequestKind::WakeContext,
+                    refused: None,
+                    dispatched: false,
+                });
                 let run = [
                     PassKind::Idle,
                     PassKind::Claimed,
                     PassKind::Started,
-                    turn(RequestKind::WakeContext),
+                    asks,
                     PassKind::Ended(EndCause::Finished),
                     PassKind::Idle,
                 ];
@@ -4445,7 +4429,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     fn change(file: &Path, sql: &str) {
-        let connection = Connection::open(file).expect("open the compartment's file");
+        let connection = support::standing_db(file);
         let changed = connection.execute(sql, []).expect("the statement runs");
         assert_eq!(changed, 1, "{sql}");
     }

@@ -1267,7 +1267,11 @@ impl Up {
 }
 
 pub fn spool_file(layout: &Layout) -> rusqlite::Connection {
-    let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
+    standing_db(&layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME))
+}
+
+/// Opens the database that stands at `file`, and refuses an absent one and a link in its path.
+pub fn standing_db(file: &Path) -> rusqlite::Connection {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
     rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case")

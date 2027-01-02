@@ -3,15 +3,15 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::record_store::{Expect, IndexEntry, PageLimit, Record, RecordStore};
+use tod_core::ports::record_store::{DueIndex, Expect, IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::records::{
     Alert, CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event,
-    EventId, EventKind, EventStatus, Key, Serves, Task, TaskId, TaskState, Trigger, Wait,
-    WaitState, WorkerId,
+    EventId, EventKind, EventStatus, Key, ScopeId, Serves, Task, TaskId, TaskState, Timestamp,
+    Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::RunRequest;
-use tod_core::verbs::{LEASE_TERM_MS, StepEnd};
+use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND, StepEnd};
 use tod_kernel::{
     EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, StandingAlert, Turn, Worker,
 };
@@ -24,17 +24,20 @@ use script::{Role, Step};
 use support::*;
 
 const GONE: [&[u8]; 2] = [b"gone", b"also gone"];
+const ASKS: Step = Step::Ask(RunRequest::WakeContext);
 
+/// A lost `gone` reads absent, and each other lost body reads as other bytes.
 struct Lossy {
     inner: Arc<dyn BlobStore>,
-    lost: Mutex<BTreeSet<ContentHash>>,
-    unread: Mutex<BTreeSet<ContentHash>>,
+    lost: Mutex<BTreeSet<(CompartmentId, ContentHash)>>,
+    unread: Mutex<BTreeSet<(CompartmentId, ContentHash)>>,
 }
 
 impl BlobStore for Lossy {
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
-        locked(&self.lost).remove(&ContentHash::of(bytes));
-        self.inner.put(compartment, bytes)
+        let hash = self.inner.put(compartment, bytes)?;
+        locked(&self.lost).remove(&(compartment, hash));
+        Ok(hash)
     }
 
     fn get(
@@ -42,11 +45,14 @@ impl BlobStore for Lossy {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        if locked(&self.unread).contains(hash) {
+        let key = (compartment, *hash);
+        if locked(&self.unread).contains(&key) {
             return Err(PortError::new(PortErrorKind::Unavailable, "a failed read"));
         }
-        let held = self.inner.get(compartment, hash)?;
-        Ok(held.filter(|_| !locked(&self.lost).contains(hash)))
+        if !locked(&self.lost).contains(&key) {
+            return self.inner.get(compartment, hash);
+        }
+        Ok((*hash != ContentHash::of(GONE[0])).then(|| b"other bytes".to_vec()))
     }
 }
 
@@ -72,15 +78,12 @@ impl Stage {
         });
         (ports.record_store, ports.blob_store) = (store.clone(), blobs.clone());
         let runner = Arc::new(InMemoryRunner::default());
-        let asks = Step::Ask(RunRequest::WakeContext);
-        let role = Role::once(vec![asks, Step::Handle(StepEnd::Finish)]);
-        runner.on_submit(Box::new(move |_| script::peer(role.clone(), 0)));
         let limits = RunLimits::new(200, 600_000, PageLimit::MAX);
         let sources = vec![rig.source.clone()];
         let kernel = Kernel::new(ports.clone(), WorkerId::mint(rig.at(), 9).unwrap());
         let worker = Worker::new(ports, runner.clone(), sources, limits).unwrap();
         let home = CompartmentId::of(rig.scope);
-        Self {
+        let stage = Self {
             rig,
             store,
             blobs,
@@ -88,7 +91,15 @@ impl Stage {
             worker,
             kernel,
             home,
-        }
+        };
+        stage.each_run(vec![ASKS, Step::Handle(StepEnd::Finish)]);
+        stage
+    }
+
+    fn each_run(&self, steps: Vec<Step>) {
+        let role = Role::once(steps);
+        let make = move |_| script::peer(role.clone(), 0);
+        self.runner.on_submit(Box::new(make));
     }
 
     fn task(&self) -> TaskId {
@@ -113,7 +124,28 @@ impl Stage {
     }
 
     fn lose(&self, bodies: &[&[u8]]) {
-        locked(&self.blobs.lost).extend(bodies.iter().map(|body| ContentHash::of(body)));
+        let keys = bodies.iter().map(|body| (self.home, ContentHash::of(body)));
+        locked(&self.blobs.lost).extend(keys);
+    }
+
+    /// A task behind `grants` grants to another worker, whose last lease ends now.
+    fn granted(&self, grants: u32) -> TaskId {
+        let (task, at) = (self.task(), self.rig.observer().now().unwrap());
+        let (mut row, _) = self.rig.task(task);
+        (row.state, row.grants_since_step) = (TaskState::Running, grants);
+        row.fencing_token = row.fencing_token.successor().unwrap();
+        (row.lease_holder, row.lease_expires_at) = (WorkerId::mint(at, 8), Some(at));
+        self.rig.put(Record::Task(row));
+        task
+    }
+
+    fn noted(&self) -> TaskId {
+        let task = self.granted(1);
+        let event = self.event(task, GONE[0], None);
+        let (alert, at) = (self.standing(task, event).alert, self.rig.at());
+        let note = alert.note(self.rig.scope, self.home, at).unwrap();
+        self.rig.put(Record::Note(note));
+        task
     }
 
     fn standing(&self, task: TaskId, event: EventId) -> StandingAlert {
@@ -186,12 +218,13 @@ fn each_lost_payload_of_a_task_raises_its_own_note_and_the_task_is_passed_by_unt
     assert_eq!(stage.passes(), not_started());
     let lost = [0, 2, 3].map(|nth| stage.standing(task, events[nth]));
     let note = |one: &StandingAlert| Key::Note(one.alert.id().unwrap());
-    let planned = lost.each_ref();
-    let planned = planned.map(|one| (vec![(note(one), Expect::Absent)], 0));
-    assert_eq!(*locked(&commits), planned, "each note alone in its commit");
+    let planned: Vec<_> = lost.iter().map(|one| (note(one), Expect::Absent)).collect();
+    assert_eq!(*locked(&commits), [(planned, 0)], "one commit of the notes");
     assert_eq!(stage.kernel.unheld_alerts(), Ok(lost.to_vec()));
 
     let row = stage.rig.row(&Key::Task(task));
+    let away = CompartmentId::of(ScopeId::mint(stage.rig.at(), 99).unwrap());
+    stage.blobs.put(away, b"gone").unwrap();
     stage.lease_ends();
     assert_eq!(stage.passes(), [PassKind::Idle]);
     stage.blobs.put(stage.home, b"gone").unwrap();
@@ -199,6 +232,7 @@ fn each_lost_payload_of_a_task_raises_its_own_note_and_the_task_is_passed_by_unt
     stage.lease_ends();
     assert_eq!(stage.passes(), [PassKind::Idle], "one is still gone");
     assert_eq!(stage.rig.row(&Key::Task(task)), row, "no grant, no write");
+    assert_eq!(locked(&commits).len(), 1, "and no note");
 
     stage.blobs.put(stage.home, b"also gone").unwrap();
     assert_eq!(stage.kernel.unheld_alerts(), Ok(vec![]), "each is back");
@@ -211,7 +245,7 @@ fn a_failed_read_of_a_payload_is_no_loss_at_the_look_and_ends_the_pass_at_the_cl
     let task = stage.task();
     let event = stage.event(task, b"gone", None);
     stage.lose(&GONE[..1]);
-    let unread = ContentHash::of(b"gone");
+    let unread = (stage.home, ContentHash::of(b"gone"));
     locked(&stage.blobs.unread).insert(unread);
     assert_eq!(stage.passes(), not_started());
     assert!(!stage.is_noted(task, event), "a failed read raises no note");
@@ -226,14 +260,15 @@ fn a_failed_read_of_a_payload_is_no_loss_at_the_look_and_ends_the_pass_at_the_cl
     assert_eq!(stage.kernel.unheld_alerts(), Ok(line), "the line stays");
     let (asked, failed) = (IndexEntry::PendingEventTask, PortErrorKind::Unavailable);
     stage.store.fail_read_of(asked(task), failed);
-    let unlisted = stage.kernel.unheld_alerts();
-    assert_eq!(unlisted, Err(KernelError::Unavailable));
+    assert_eq!(stage.kernel.unheld_alerts(), Err(KernelError::Unavailable));
 
     stage.lease_ends();
     let sound = [(); 2].map(|()| stage.task());
-    for task in sound {
-        stage.event(task, b"held", None);
-    }
+    let held = sound.map(|task| stage.event(task, b"held", None));
+    let foreign = stage.rig.row(&Key::Event(held[0]));
+    stage.store.answer_read_of(asked(task), vec![foreign]);
+    let unlisted = stage.kernel.unheld_alerts();
+    assert_eq!(unlisted, Err(KernelError::Unavailable), "another's event");
     let listed = stage.kernel.next_work(PageLimit::MAX).unwrap().claimable;
     assert_eq!(listed[0], task, "the noted task stands first");
     stage.store.fail_read_of(asked(task), failed);
@@ -251,15 +286,17 @@ fn a_failed_read_of_a_payload_is_no_loss_at_the_look_and_ends_the_pass_at_the_cl
 }
 
 /// `prepare` ends ahead of `begin_run` for an event whose payload is missing, also where the load of its row fails,
-/// where `raise` fails and where its note stands.
+/// where `raise` fails and where its note stands. A failed commit leaves no note of two losses, and the next one both.
 #[test]
 fn a_start_over_a_lost_payload_ends_ahead_of_its_run_s_entry_whatever_the_state_of_the_note() {
     let mut stage = Stage::new();
     let task = stage.task();
     let event = stage.event(task, b"gone", None);
-    stage.lose(&GONE[..1]);
+    let other = stage.event(task, b"also gone", None);
+    stage.lose(&GONE);
     let mut apart = stage.rig.event(event);
-    apart.scope = tod_core::records::ScopeId::mint(stage.rig.at(), 99).unwrap();
+    let scope = ScopeId::mint(stage.rig.at(), 99).unwrap();
+    apart.scope = scope;
     stage.rig.put(Record::Event(apart));
     let (row, unread) = (Key::Event(event), PortErrorKind::Unavailable);
     stage.store.fail_get_of(row, unread);
@@ -270,15 +307,17 @@ fn a_start_over_a_lost_payload_ends_ahead_of_its_run_s_entry_whatever_the_state_
     let refused = tod_core::ports::record_store::CommitError::Unavailable;
     stage.store.refuse_attempt_after(made, refused);
     assert_eq!(stage.passes(), not_started()[1..], "an unwritten note");
-    assert!(!stage.is_noted(task, event));
+    let noted = |stage: &Stage| [event, other].map(|event| stage.is_noted(task, event));
+    assert_eq!(noted(&stage), [false; 2], "neither without the other");
     stage.lease_ends();
     assert_eq!(stage.passes(), not_started());
+    assert_eq!(noted(&stage), [true; 2]);
     let alert = stage.standing(task, event).alert;
     let note = stage.rig.row(&Key::Note(alert.id().unwrap()));
     let Record::Note(note) = note.into_record() else {
         panic!("a note under its key");
     };
-    assert_eq!(note.compartment, stage.home, "the event's own");
+    assert_eq!((note.scope, note.compartment), (scope, stage.home));
     let text = stage.blobs.get(stage.home, &note.body).unwrap();
     assert_eq!(text.as_deref(), Some(alert.text().as_bytes()));
     let (mut row, _) = stage.rig.task(task);
@@ -287,6 +326,11 @@ fn a_start_over_a_lost_payload_ends_ahead_of_its_run_s_entry_whatever_the_state_
     stage.lease_ends();
     assert_eq!(stage.passes(), not_started(), "a standing note");
     assert_eq!(stage.rig.trace_entries(), [], "no entry of a run");
+    let (mut torn, _) = stage.rig.task(task);
+    (torn.state, torn.lease_holder) = (TaskState::Cancelled, None);
+    stage.rig.put(Record::Task(torn));
+    let lines = stage.kernel.unheld_alerts().map(|lines| lines.len());
+    assert_eq!(lines, Ok(2), "half a lease shows no cancel");
 }
 
 #[test]
@@ -302,9 +346,7 @@ fn a_lost_completion_of_a_timed_out_wait_raises_no_note_and_stops_no_session() {
     let sound = stage.event(task, b"held", None);
     stage.lose(&GONE[..1]);
     let step = tod_core::verbs::Step::new(vec![sound], vec![], vec![], StepEnd::Finish);
-    let role = Role::once(vec![Step::Ask(RunRequest::CommitStep(step))]);
-    let make = move |_| script::peer(role.clone(), 0);
-    stage.runner.on_submit(Box::new(make));
+    stage.each_run(vec![Step::Ask(RunRequest::CommitStep(step))]);
     let mut run = finished();
     run.remove(2);
     assert_eq!(stage.passes(), run);
@@ -318,8 +360,11 @@ fn a_lost_completion_of_a_timed_out_wait_raises_no_note_and_stops_no_session() {
 fn a_payload_that_goes_behind_the_look_is_noted_by_the_refused_step() {
     let mut stage = Stage::new();
     let task = stage.task();
-    let bodies = [&b"gone"[..], b"held", b"also gone"];
+    let bodies = [&b"gone"[..], b"held", b"also gone", b"also gone"];
     let events = bodies.map(|body| stage.event(task, body, None));
+    let handled = [0, 1, 2, 0].map(|nth| events[nth]).to_vec();
+    let step = tod_core::verbs::Step::new(handled, vec![], vec![], StepEnd::Finish);
+    stage.each_run(vec![ASKS, Step::Ask(RunRequest::CommitStep(step))]);
     let context = |stage: &mut Stage| [(); 3].map(|()| stage.worker.pass().did);
     assert_eq!(context(&mut stage)[..], finished()[..3]);
     stage.lose(&GONE);
@@ -328,7 +373,7 @@ fn a_payload_that_goes_behind_the_look_is_noted_by_the_refused_step() {
     let gone = PassKind::Ended(EndCause::PeerGone);
     assert_eq!(stage.passes(), [refused.clone(), gone, PassKind::Idle]);
     let noted = events.map(|event| stage.is_noted(task, event));
-    assert_eq!(noted, [true, false, true], "one note for each lost payload");
+    assert_eq!(noted, [true, false, true, false], "each that it lists");
     for _ in 0..2 {
         stage.lease_ends();
         assert_eq!(stage.passes(), [PassKind::Idle]);
@@ -350,22 +395,55 @@ fn a_payload_that_goes_behind_the_look_is_noted_by_the_refused_step() {
 fn a_full_page_of_noted_tasks_ends_no_walk() {
     let mut stage = Stage::new();
     stage.lose(&GONE[..1]);
-    let noted: Vec<_> = (0..4 * 64).map(|_| stage.task()).collect();
-    for &task in &noted {
-        let event = stage.event(task, b"gone", None);
-        let (alert, at) = (stage.standing(task, event).alert, stage.rig.at());
-        let note = alert.note(stage.rig.scope, stage.home, at).unwrap();
-        stage.rig.put(Record::Note(note));
-        let (mut row, _) = stage.rig.task(task);
-        (row.state, row.grants_since_step) = (TaskState::Running, 1);
-        row.lease_holder = Some(WorkerId::mint(at, 8).unwrap());
-        row.lease_expires_at = Some(at);
-        stage.rig.put(Record::Task(row));
-    }
+    let noted: Vec<_> = (0..4 * 64).map(|_| stage.noted()).collect();
     stage.lease_ends();
     let sound = stage.task();
     let listed = stage.kernel.next_work(PageLimit::MAX).unwrap().claimable;
     assert_eq!(listed, noted[..64], "the first of four full pages");
     assert_eq!(stage.worker.pass().did, PassKind::Claimed, "in one pass");
     assert_eq!(stage.grants(sound), 1);
+}
+
+/// The pass behind the unread task comes round to it as a new walk, which drops the oldest refusals at the restart bound.
+#[test]
+fn a_walk_behind_an_unread_task_comes_round_as_a_new_walk() {
+    let mut stage = Stage::new();
+    stage.noted();
+    let ended = [(); 3 * 64 + 1].map(|()| stage.granted(RESTART_BOUND))[192];
+    let event = stage.event(ended, b"held", None);
+    let unread = (stage.home, ContentHash::of(b"gone"));
+    locked(&stage.blobs.unread).insert(unread);
+    stage.lease_ends();
+    let idle = [const { PassKind::Idle }; 3];
+    assert_eq!([(); 2].map(|()| stage.worker.pass().did), idle[1..]);
+    let pages = stage.store.due_reads(DueIndex::ClaimableFrom);
+    assert_eq!(pages, 1 + 4 + 1, "the second pass comes round");
+    let (mut row, _) = stage.rig.task(ended);
+    (row.state, row.lease_holder, row.lease_expires_at) = (TaskState::Cancelled, None, None);
+    stage.rig.put(Record::Task(row));
+    assert_eq!([(); 3].map(|()| stage.worker.pass().did), idle);
+    assert_eq!(stage.rig.event_status(event), EventStatus::Handled);
+}
+
+#[test]
+fn a_kept_task_s_claim_leaves_the_walk_behind_an_unread_task() {
+    let mut stage = Stage::new();
+    let kept = stage.task();
+    let (deadline, in_step) = (Timestamp::from_millis(1 << 47), true);
+    let wait = Step::Wait { deadline, in_step };
+    stage.each_run(vec![ASKS, wait, Step::Handle(StepEnd::Park)]);
+    let parked = [(); 5].map(|()| stage.worker.pass().did);
+    assert_eq!(parked[4], PassKind::Ended(EndCause::Parked));
+    stage.noted();
+    stage.rig.observer().advance(2);
+    let sound = stage.task();
+    let unread = (stage.home, ContentHash::of(b"gone"));
+    locked(&stage.blobs.unread).insert(unread);
+    assert_eq!(stage.worker.pass().did, PassKind::Idle, "the unread task");
+    let (mut row, _) = stage.rig.task(kept);
+    row.state = TaskState::Pending;
+    stage.rig.put(Record::Task(row));
+    let run = [(); 6].map(|()| stage.worker.pass().did);
+    assert_eq!([&run[0], &run[5]], [&PassKind::Claimed; 2], "{run:?}");
+    assert_eq!(stage.grants(sound), 1, "behind the kept task's run");
 }

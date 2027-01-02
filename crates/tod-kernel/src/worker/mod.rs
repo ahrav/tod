@@ -425,9 +425,10 @@ impl Worker {
 
     fn claim(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
         let page = self.limits.page;
-        // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
+        // Where `claim_kept` ends the pass, `self.claim_after` keeps its place only while `self.claim_unread` is set.
         let mut after = self.claim_after.take();
         if let Some(ended) = self.claim_kept(now) {
+            self.claim_after = after.filter(|_| self.claim_unread);
             return Some(ended);
         }
         if after.is_none() {
@@ -481,8 +482,8 @@ impl Worker {
             passed_pages += usize::from(!called);
             let last = listed.last().filter(|_| listed.len() == page.get());
             after = last.map(|(row, at)| (*at, Key::Task(row.id)));
-            if after.is_none() && std::mem::take(&mut self.claim_unread) {
-                continue;
+            if after.is_none() && self.claim_unread {
+                return self.claim(now);
             }
             if after.is_none() || !all_bound {
                 break;
