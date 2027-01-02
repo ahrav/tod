@@ -2,14 +2,16 @@
 //! states for each. Both stages read the task's operations, the finding's links and its results through indexed
 //! entries and load the scope chain and each named operation by key.
 
-use tod_core::ports::record_store::{IndexEntry, PageLimit};
+use std::collections::{BTreeMap, BTreeSet};
+
+use tod_core::ports::record_store::{Expect, IndexEntry, PageLimit};
 use tod_core::records::{
     Claim, ClaimState, ContentHash, EvidenceRef, Key, Link, Operation, OperationId, OperationState,
     Origin, Serves, Task,
 };
 
 use crate::gate::chain_reads;
-use crate::{CheckStage, Kernel, KernelError, Stored};
+use crate::{CheckStage, Kernel, KernelError, Plan, Stored};
 
 /// The kind text of a judge link.
 const JUDGES: &str = "judges";
@@ -39,6 +41,36 @@ impl Kernel {
         requested: impl Iterator<Item = &'a OperationId>,
     ) -> Result<Option<Vec<(Key, u64)>>, KernelError> {
         if self.holds_unconfirmed(task, requested)? {
+            return Err(KernelError::Unproven(CheckStage::Evidence));
+        }
+        self.protected_check(task)
+    }
+
+    /// `judge_finish` for a run's step, which names the operations `named` in its order. It loads each once, in the
+    /// order of the ids, up to the first that is no evidence. Each loaded row of another task in the task's
+    /// compartment is then served through `inherit`, in the step's order, ahead of the verdict.
+    pub(super) fn judge_own_finish(
+        &self,
+        (task, version): (&mut Task, &mut u64),
+        named: &[OperationId],
+    ) -> Result<Option<Vec<(Key, u64)>>, KernelError> {
+        let (mut ids, mut others) = (named.iter().collect::<BTreeSet<_>>(), BTreeMap::new());
+        let mut unconfirmed = self.holds_unconfirmed(task, [].iter())?;
+        while !unconfirmed && let Some(&id) = ids.pop_first() {
+            let row = self.load::<Operation>(&Key::Operation(id))?;
+            let row = row.filter(|(row, _)| row.compartment == task.compartment);
+            unconfirmed = !matches!(&row, Some((row, _)) if row.state == OperationState::Confirmed);
+            let other = row.filter(|(row, _)| row.task != task.id);
+            others.extend(other.map(|(_, at)| (id, Expect::Version(at))));
+        }
+        for id in named {
+            if let Some(at) = others.remove(id)
+                && let Plan::Retry = self.inherit((task, version), (*id, at), Ok(()))?
+            {
+                return Ok(None);
+            }
+        }
+        if unconfirmed {
             return Err(KernelError::Unproven(CheckStage::Evidence));
         }
         self.protected_check(task)

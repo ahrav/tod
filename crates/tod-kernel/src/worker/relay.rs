@@ -457,6 +457,8 @@ fn register(
     Ok(RunReply::Wait(state))
 }
 
+/// A settled operation of another task is told by the state that the verb's plan judged. One that the run lost behind
+/// that plan, or that is in flight, is refused by the mark and judged by `taken_over`.
 fn effect_request(
     kernel: &Kernel,
     lease: &Lease,
@@ -464,15 +466,19 @@ fn effect_request(
     turn: &mut Turn,
 ) -> Result<RunReply, Refused> {
     let (task, _) = verb(kernel.leased(lease))?;
-    let id = verb(kernel.request_effect(lease, effect))?;
+    let (id, other) = verb(kernel.ask_effect(lease, effect, true))?;
+    if let Some(state) = other {
+        return Ok(RunReply::Effect(id, state));
+    }
     let Some((operation, _)) = verb(kernel.stored_operation(&task, id))? else {
         return Err(Refused::ByRelay(RunRefusal::OutcomeUnknown));
     };
+    let own = operation.task == task.id;
     match operation.state {
-        OperationState::Confirmed | OperationState::Failed | OperationState::Unknown => {
+        OperationState::Confirmed | OperationState::Failed | OperationState::Unknown if own => {
             Ok(RunReply::Effect(id, operation.state))
         }
-        OperationState::Intended | OperationState::Dispatched => {
+        _ => {
             turn.dispatched = true;
             match kernel.dispatch(lease, id) {
                 Ok(state) => Ok(RunReply::Effect(id, state)),
@@ -482,6 +488,10 @@ fn effect_request(
                 Err(error @ KernelError::PayloadMissing) => {
                     let _ = kernel.raise_unheld(&operation);
                     verb(Err(error))
+                }
+                Err(KernelError::WrongTask) => {
+                    let state = verb(kernel.taken_over(lease, id))?;
+                    Ok(RunReply::Effect(id, state))
                 }
                 Err(error) => verb(Err(error)),
             }

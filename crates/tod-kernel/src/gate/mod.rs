@@ -4,7 +4,7 @@ use tod_core::message::is_owner_bound;
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::records::{
     ClaimState, CompartmentId, ContentHash, CorrelationId, DestinationId, Key, Note, Operation,
-    Scope, ScopeId, Task, TaskId,
+    OperationId, Scope, ScopeId, Task, TaskId,
 };
 use tod_core::verbs::{ChangeRequest, Lease, NOTE_CHAIN_DEPTH};
 
@@ -15,7 +15,7 @@ const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
 /// `admitted` records the greatest citation depth at which the pass admitted each source. `rows` records the
 /// key and store version of every row the pass read, `None` for a key it found absent. `exposed` and
 /// `read_private` are the facts the closure owes the actor's task: an event or a flagged claim, and a row of a
-/// compartment other than the task's own.
+/// compartment other than the task's own. A task row that `admit` takes in also owes the two facts that it holds.
 #[derive(Default)]
 struct Pass {
     admitted: BTreeMap<Key, usize>,
@@ -151,8 +151,9 @@ fn compartment(record: &Record) -> CompartmentId {
     }
 }
 
-/// The actor of a read: its task's scope chain, its task's scope and its task's compartment.
+/// The actor of a read: its task, its task's scope chain, its task's scope and its task's compartment.
 struct Reader<'a> {
+    task: TaskId,
     chain: &'a [(Scope, u64)],
     scope: ScopeId,
     home: CompartmentId,
@@ -168,6 +169,10 @@ impl Reader<'_> {
         }
         pass.exposed |= untrusted(record);
         pass.read_private |= at != self.home;
+        if let Record::Task(task) = record {
+            pass.exposed |= task.exposed;
+            pass.read_private |= task.read_private;
+        }
         Ok(())
     }
 }
@@ -192,13 +197,31 @@ impl Kernel {
     /// `Unavailable` and serves nothing.
     /// The fact commit conflicts if any judged scope's version differs from the version the pass read.
     ///
+    /// A wait, an operation or a trace entry of another task also takes that task's row into the closure, and an
+    /// absent one denies the read. The task row of `actor` owes each of `exposed` and `read_private` that a task row
+    /// of the closure holds. An event's `task` is the task it is bound to, and its row stays outside the closure.
+    ///
     /// For an operation to `owner`, the returned row's `payload_hash` is `ContentHash::of(&[])`, and the stored
     /// row keeps its own.
     pub fn read(&self, actor: TaskId, key: &Key) -> Result<Record, KernelError> {
+        self.gate(actor, key, &[]).map(|(record, ..)| record)
+    }
+
+    /// `gate` is `read` behind a plan that read each row of `first` at the version beside it. Once one of them has
+    /// moved it answers `Contended` and stores no fact. It also gives the actor's row as the read leaves it.
+    fn gate(
+        &self,
+        actor: TaskId,
+        key: &Key,
+        first: &[(Key, Expect)],
+    ) -> Result<(Record, Task, u64), KernelError> {
         let served = self.attempt(|| {
             let mut pass = Pass::default();
             let judged = self.read_pass(actor, key, &mut pass);
             let decided = judged.is_ok() || judged.as_ref().err() == Some(&DENIED);
+            if decided && !self.hold(first.iter().map(|(key, at)| (key, *at)))? {
+                return Err(KernelError::Contended);
+            }
             if decided && !self.unchanged(&pass.rows)? {
                 return Ok(Plan::Retry);
             }
@@ -217,20 +240,39 @@ impl Kernel {
                 task.read_private || pass.read_private,
             );
             if facts == (task.exposed, task.read_private) {
-                return Ok(Plan::Done(record));
+                return Ok(Plan::Done((record, task, version)));
             }
             (task.exposed, task.read_private) = facts;
             let mut commit = Transaction::new();
             for (scope, scope_version) in chain {
                 commit = commit.check(Key::Scope(scope.id), Expect::Version(scope_version));
             }
-            let put = commit.put(Record::Task(task), Expect::Version(version));
-            Ok(Plan::Commit(put, record))
+            let put = commit.put(Record::Task(task.clone()), Expect::Version(version));
+            Ok(Plan::Commit(put, (record, task, version.saturating_add(1))))
         });
         match served {
             Err(KernelError::TooLarge) => Err(KernelError::Unavailable),
             other => other,
         }
+    }
+
+    /// Gives a plan's `answer` once `task`, which the plan read at `version`, was served the operation `id` of another
+    /// task, which it read at `at`. The put of a fact changes `task` and raises `version`. Where either row has moved,
+    /// the plan runs again.
+    pub(crate) fn inherit<T>(
+        &self,
+        (task, version): (&mut Task, &mut u64),
+        (id, at): (OperationId, Expect),
+        answer: Result<T, KernelError>,
+    ) -> Result<Plan<T>, KernelError> {
+        let (own, key) = (Key::Task(task.id), Key::Operation(id));
+        let first = [(own, Expect::Version(*version)), (key.clone(), at)];
+        match self.gate(task.id, &key, &first) {
+            Ok((_, row, now)) => (*task, *version) = (row, now),
+            Err(KernelError::Contended) => return Ok(Plan::Retry),
+            Err(error) => return Err(error),
+        }
+        answer.map(Plan::Done)
     }
 
     fn read_pass(&self, actor: TaskId, key: &Key, pass: &mut Pass) -> Result<Served, KernelError> {
@@ -245,6 +287,7 @@ impl Kernel {
             .scope_chain(task.scope, &mut pass.rows)?
             .ok_or(DENIED)?;
         let reader = Reader {
+            task: actor,
             chain: &chain,
             scope: task.scope,
             home: task.compartment,
@@ -274,12 +317,34 @@ impl Kernel {
             .push((key.clone(), row.as_ref().map(Versioned::version)));
         let record = row.ok_or(DENIED)?.into_record();
         reader.admit(&record, pass)?;
+        let named = match &record {
+            Record::Wait(wait) => wait.task,
+            Record::Operation(operation) => operation.task,
+            Record::TraceEntry(entry) => entry.task,
+            Record::Scope(_)
+            | Record::Event(_)
+            | Record::Task(_)
+            | Record::Subject(_)
+            | Record::Link(_)
+            | Record::Claim(_)
+            | Record::SourceCursor(_)
+            | Record::Note(_)
+            | Record::Spend(_)
+            | Record::Connection(_) => return Ok(record),
+        };
+        if named != reader.task {
+            let key = Key::Task(named);
+            let row = self.load::<Task>(&key)?;
+            let version = row.as_ref().map(|(_, version)| *version);
+            pass.rows.push((key, version));
+            reader.admit(&Record::Task(row.ok_or(DENIED)?.0), pass)?;
+        }
         Ok(record)
     }
 
     /// The sources of `note` sit `depth` citations from the note the read names. A source admitted at a depth
     /// of `depth` or more fits the bound from here too, so the pass skips it; a source reached deeper is
-    /// checked again, so each key is read at most once for each depth.
+    /// checked again, so each cited key is read at most once for each depth.
     fn check_cited(
         &self,
         note: &Note,
