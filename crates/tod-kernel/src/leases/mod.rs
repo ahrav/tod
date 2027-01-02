@@ -64,7 +64,7 @@ impl Kernel {
     /// the two `OutOfRange` checks of the token and the expiry. Past a lease's
     /// expiry each of these answers still applies, so the expiry ends `LeaseHeld` alone.
     ///
-    /// A note's commit that answers
+    /// A note's commit also puts the stand's `restart-bound` trace entry. One that answers
     /// `Unavailable` can have applied, and a later refusal of the stand then finds the note. A refusal that finds
     /// the stand's note answers from its reads and commits nothing, so a step, a renewal or a pause that commits
     /// between its read of the task and its read of the note leaves that answer `RestartBound`, and the next claim

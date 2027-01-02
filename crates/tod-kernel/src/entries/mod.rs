@@ -2,6 +2,8 @@
 //! includes the receipt or error entry. If the commit settles an attempt left open, it also includes that
 //! attempt's entry. An entry's id derives from its role, its task's id and its operation's id. A verb computes
 //! the key of the task's first entry from the operation's `task` field, and the outcome's entries cite that key.
+//! `decided` builds the entry of a refusal, a stand, a timeout, a cancel and a failed wake:
+//! `docs/decisions/815-each-decision-of-the-host-has-a-trace-entry-with-its-ground.md`.
 //!
 //! `docs/decisions/205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md` specifies the id framing
 //! and its known answers. `docs/decisions/205-each-error-a-verb-records-on-an-operation-has-a-class-and-a.md`

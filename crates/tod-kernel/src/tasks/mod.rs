@@ -628,7 +628,8 @@ impl Kernel {
     /// store version, and a timeout offered to it answers `AlreadySettled` at any store time.
     /// A `Pending` completion moves to `Handled` after `payload_stands` returns `Ok(())`. Its `PayloadMissing` or
     /// `Unavailable` ends the call with the store unchanged and the event still `Pending`. A
-    /// `Settlement::Timeout` offered to the `Open` wait at or past `wait.deadline` settles it `TimedOut`.
+    /// `Settlement::Timeout` offered to the `Open` wait at or past `wait.deadline` settles it `TimedOut` and puts the
+    /// wait's `timeout` trace entry.
     pub fn settle_wait(
         &self,
         correlation_id: CorrelationId,
@@ -774,8 +775,9 @@ impl Kernel {
         Ok(())
     }
 
-    /// When a node transitions to `Cancelled`, the same commit advances its `fencing_token`. The plan's value is
-    /// `true` where the node ends `Cancelled` and `false` where it stands `Done` below the root.
+    /// When a node transitions to `Cancelled`, the same commit advances its `fencing_token` and, where `traced` holds,
+    /// puts its `cancel` trace entry. The plan's value is `true` where the node ends `Cancelled` and `false` where it
+    /// stands `Done` below the root.
     fn cancel_node(
         &self,
         node: TaskId,
