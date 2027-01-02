@@ -615,7 +615,9 @@ the unit stopped, and record that the mark is not shown to last. The mark bars n
 whatever starts the unit stays held off beside it. This is for a mark that you lay again: act 1 itself stops where a mark
 stands already.
 
-- **Good end:** status 0 with one line that opens with `check records=whole` and holds `serves=1`. Go on with
+- **Good end:** status 0 with a last line that opens with `check records=whole` and holds `serves=1`. Lines
+  `check task=<id> undecoded pending=no` can stand ahead of it, as the good end of that word in
+  `a-copy-of-the-data-directory.md` has them. Go on with
   the senders' records below, and then with `tod status`.
 - **Status 0 with `check records=whole pages=<n> frames=<n> rows=<n> indexes=14` and nothing behind it** (not played): this
   `tod` walked the record store whole and holds no read across the stores and the sink. Record the line, and that the
@@ -635,7 +637,9 @@ stands already.
   Point 4 of `a-copy-of-the-data-directory.md` says what a line with `class=operation` or `class=trace` means. On a laid
   root this stop stands at it: "`<root>` serves on" there is of a root that stands beside `<new>`. A line with
   `class=receipt` or `class=shared` names at most two tasks, which can be of two projects. No word pairs a task with a
-  project (not played).
+  project (not played). A line with `class=task` says that an event waits on a task whose stored body this `tod` cannot read, and
+  the lines `check task=<id> undecoded pending=yes` name each: hand them over too. The act for such a task is point 10 of
+  `a-first-configured-start-on-a-fresh-root.md`, behind this stop and its copy (not played).
 
 The good end says that the record store's rows and indexes agree. The word walks the record store alone. Behind the walk it
 compares the stores and the sink of this root with each other (`read`, `crates/tod/src/serve/across.rs`). With
@@ -735,10 +739,14 @@ does not say so, the list is incomplete. With an incomplete list run no `tod res
 one that you did not read, stop the unit by step 1, lay the mark again by the command of act 1, and stop, with every
 directory kept, no cancel and no step 7, and with "The hand-over of a stop" below (not played).
 
-Then replay each recorded cancel since the copy, those of an incomplete list too:
-`env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>`. Read its end (`cancel`, `crates/tod/src/operator.rs`):
+Then replay each recorded cancel since the copy, those of an incomplete list too. Where `tod check` printed the line
+`check task=<id> undecoded` for its task, read point 10 of `a-first-configured-start-on-a-fresh-root.md` first: behind a later
+build, cancel nothing there, and stop as at any other end. Else say
+`env -u TOD_FRONT_FOR tod cancel "${data:?}" <task id>` and read its end (`cancel`, `crates/tod/src/operator.rs`):
 
 - **Status 0 with `task id=<id> state=cancelled`:** a good end.
+- **Status 0 with `task id=<id> state=undecoded`:** a good end, also where the word is said again. The task's waits and events are
+  ended, and its row stands as it was (not played).
 - **Status 1 with `tod cancel: <id>: the task is done`:** a good end.
 - **Status 1 with `tod cancel: <id>: no task stands at the id`:** read from the deployment's record on which side of the
   copy the arrival stands whose task the cancel names. The arrival's time is when this root, or a root that its data was
@@ -926,7 +934,8 @@ id together, in this order:
   `healthy` shows no sound store: `tod check`, on a root as laid (step 6), and check 1 of step 5 alone look for a damaged
   page. Behind a kill or a stop that left a log at 448 MiB ("A held log" below) the service first copies that log whole. The
   health document, the answer of `GET /v1/health` and not `health.json`, reads `"passes":0` until the copy ends (72 s in one
-  outside run, no bound), and each post is answered 202 and waits in the spool. Read it by what the deployment's record names,
+  outside run, no bound), and from 90 s on `degraded` with `pass_standing`, which is no fault there (read in the code). Each post is
+  answered 202 and waits in the spool. Read the document by what the deployment's record names,
   and wait for a `passes` above 0. Where nothing reads it, no line tells that end: report it as unread. End the process neither
   by TERM, which waits for that copy too, nor by a kill, behind which the next start begins it anew.
 - **`unhealthy`:** the start was refused, or, with the reason `gate` while the process of its `pid` runs, the service runs
@@ -941,9 +950,13 @@ change. Identify the invocation before acting on a line: read the manager's star
 with `-o short-iso` in place of `-o cat`, as in step 2. Count only lines attributable to the requested start or a retry
 that its restart policy launched. If you cannot attribute a line that would change the decision, stop. Among those lines
 the refusal is the newest that opens with `tod serve: ` and is neither a start line, `tod serve: started on <address>`,
-nor a line of a running service. Such a line opens with `tod serve: blobs: compartment ` (`turned`,
+nor a line of a running service. Such a line opens with `tod serve: the store's time stands ` (`Board::tell`,
+`crates/tod/src/serve/run.rs`; `README.md` has its row), with `tod serve: blobs: compartment ` (`turned`,
 `crates/tod/src/serve/run.rs`), or opens with `tod serve: task ` and holds `: no session is launched: ` (`wire`,
-`crates/tod/src/serve/wire.rs`), or is that of a sweep that failed, `tod serve: stores: <data>/sandbox: <error>`: behind
+`crates/tod/src/serve/wire.rs`), or opens with `tod serve: records: task ` and holds `does not decode and is passed by` or
+`the service no longer reports it as undecoded` (`Board::tell`, `crates/tod/src/serve/run.rs`; the first has its act in point 10
+of `a-first-configured-start-on-a-fresh-root.md`), or is that of a sweep that failed,
+`tod serve: stores: <data>/sandbox: <error>`: behind
 it, read the next older one. The last form can end the process too: it is the refusal where the manager says of that
 process `code=exited, status=1` and no later line of it stands (read in the code). Behind step 5, read the refusal as
 step 5 says; a failed check then takes steps 1 and 6.
@@ -1084,11 +1097,13 @@ Every row that neither these lists nor its own bullet puts on a built form, and 
   `HealthFile::document`, `crates/tod/src/serve/health.rs`) do not tell it. The document's `host_ms` against the clock
   does. In seven rows, five on the second built form and two on `7ca134c7b9d6` itself, the document stood up to 331 s old
   while it read `healthy`, and its `state` first read `stale` 85 to 390 s behind the start of the hold. Every post was
-  answered 202 through a hold of 600 s and handled behind its end. From the build that holds
+  answered 202 through a hold of 600 s and handled behind its end. From the build that holds decision file 784 on, as read in the
+  code, such a document reads `degraded` with `pass_standing` once it is over 90 s old. From the build that holds
   `docs/decisions/670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md` on, as read in the code and in none
   of these rows, a hold of the log of a compartment of the blob store at its bound, 256 MiB, or 448 MiB where the first use
   left a long log and its rounds have not caught up yet, shows in the document, whose
-  `status` reads `degraded` with the `reason` `log_pass_held` while a listed source or project has a delivery unread, and
+  `status` reads `degraded` with the `reason` `log_pass_held` while a listed source or project has a delivery unread or, from
+  the build that holds decision file 784 on, an `unread` that did not read, and
   in a line of standard error that opens with `tod serve: blobs: compartment ` and names the compartment, and both can
   come again behind the end of the hold until that compartment's next commit (`HealthFile::listing`,
   `crates/tod/src/serve/health.rs`; `turned`, `crates/tod/src/serve/run.rs`). By later outside runs, each on one host, at commits not recorded here: the first such

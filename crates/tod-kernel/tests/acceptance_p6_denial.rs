@@ -3,7 +3,7 @@
 //!
 //! The case seeds its choice stream with `TOD_SEED` and its label. Each row uses a fresh rig backed by
 //! `Hooked`.
-//! Each read uses a kernel that forwards only `RecordStore::get` to that read's `Hooked` store.
+//! Each read uses a kernel that forwards only the record store's two point reads to that read's `Hooked` store.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -25,7 +25,8 @@ use support::*;
 
 const PUBLISH: KernelError = KernelError::Denied(DenialKind::Publish);
 const LABEL: &str = "denial_names_the_rule_and_what_is_allowed";
-const GETS_ALONE: &str = "the denial read calls no port but the record store's get (N2)";
+const GETS_ALONE: &str =
+    "the denial read calls no port but the record store's two point reads (N2)";
 const MOVES: usize = 64;
 /// Row 5's chain holds 16 to 18 scopes, twice `NOTE_CHAIN_DEPTH` and more: a well-formed chain resolves at
 /// that depth.

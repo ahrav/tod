@@ -12,12 +12,12 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::InMemoryIntake;
 use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::record_store::{
-    CommitError, Expect, Record, RecordStore, Transaction, Versioned,
+    CommitError, Expect, Record, RecordStore, TaskRow, Transaction, Versioned,
 };
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{Alert, Key, Scope, ScopeId, SourceId, TaskId, Timestamp, WorkerId};
-use tod_kernel::{Kernel, KernelError};
+use tod_kernel::{CancelOutcome, Kernel, KernelError};
 
 use crate::cli::Command;
 use crate::render;
@@ -369,20 +369,22 @@ fn set_paused(ports: &Ports, paused: bool) -> Result<Header, Failure> {
 fn cancel(ports: &Ports, task: TaskId) -> Result<String, Failure> {
     let refused = |reason: &str| Failure(format!("{task}: {reason}").into());
     let absent = "no task stands at the id";
-    kernel(ports)
-        .cancel_task(task)
-        .map_err(|error| match error {
-            KernelError::NotFound(Key::Task(id)) if id == task => refused(absent),
-            KernelError::IllegalTransition => refused("the task is done"),
-            KernelError::Unavailable | KernelError::Contended => {
-                refused("the cancel stopped and may stand in part")
-            }
-            _ => refused("the cancel failed"),
-        })?;
-    let row = ports
-        .record_store
-        .get(&Key::Task(task))
-        .map_err(|_| refused(UNAVAILABLE))?;
+    let outcome = kernel(ports).cancel(task).map_err(|error| match error {
+        KernelError::NotFound(Key::Task(id)) if id == task => refused(absent),
+        KernelError::IllegalTransition => refused("the task is done"),
+        KernelError::Unavailable | KernelError::Contended | KernelError::TooLarge => {
+            refused("the cancel stopped and may stand in part")
+        }
+        KernelError::NotCorrelated => refused("an event's wait is not settled"),
+        _ => refused("the cancel failed"),
+    })?;
+    if outcome == CancelOutcome::SetAside {
+        return Ok(format!("task id={task} state=undecoded"));
+    }
+    let row = ports.record_store.task_row(task);
+    let row = TaskRow::sound(row.map_err(|_| refused(UNAVAILABLE))?);
+    let broken = "the task is cancelled, and its stored body no longer decodes";
+    let row = row.map_err(|_| refused(broken))?;
     let Some(Record::Task(held)) = row.map(Versioned::into_record) else {
         return Err(refused(absent));
     };

@@ -45,6 +45,26 @@ sends events to one. One file holds one procedure:
   further `tod status` beside the service, since each can end it again. Stop, and hand over that line with the unit's last.
 - `a-first-configured-start-on-a-fresh-root.md`, its point 10: `tod status` prints `alert kind=unheld subject=<task id>`, or
   the health document, not `health.json`, reads `degraded` with `operations_unheld`. Read it ahead of any `tod cancel`.
+- `a-first-configured-start-on-a-fresh-root.md`, its point 10: a line of the running service holds `does not decode and is
+  passed by`, the health document, not `health.json`, holds the member `undecoded`, or `tod check` prints a line
+  `check task=<id> undecoded` or one that holds `class=task`. Read it ahead of any `tod cancel`.
+- No page holds this state: the health document, not `health.json`, reads `degraded` with `store_clock_ahead`,
+  `store_clock_unreadable` or `pass_standing`, or a line of a start opens with `tod serve: the store's time stands `. Take no
+  silence of this root for a good one while one of these words stands (read in the code, not played).
+  - At `store_clock_ahead`, and at the line, no source turns stale and no work grows old, and for up to 70 s behind the word's end a
+    source that broke under it can still read as a sound one. Read `store_ahead_ms`, by which the store's time stands ahead of the
+    host's clock. Hold that clock against a second clock ahead of any change of it. Where it is behind, have it set right, and where
+    the two agree, change nothing: the word ends by itself once 10,000 ms or less are left.
+  - At `store_clock_unreadable` look at the store: read the unit's last lines by `journalctl -r -o cat -u <unit>`, and where the word
+    stays, hand them over with the document.
+  - At `pass_standing` no pass of the service's loop has ended for 90 s. Read `passes` twice, 10 s apart. Where it stands still, look
+    for two causes ahead of any new start, which mends neither:
+    - `<data>/records/store.db-wal` stands at 256 MiB or a little above: an outside reader can hold that log. Start nothing anew, since a
+      start beside that reader is refused, and read "In the measured size-limit case" of `the-replacement-word.md`.
+    - The service was started behind a kill or a stop, and its first new delivery came since: it can be copying a long log. Read the
+      entry `healthy` of step 7 of `a-start-refused-by-the-word-rows.md`, since a new start begins that copy anew.
+
+    Where neither stands, look at the unit by its last lines, and start it anew by steps 1 and 7 of that page.
 - `a-scope-at-its-cap.md`: `tod status` prints the line `alert kind=budget`, while the service's health document reads
   `healthy`: a call of that scope was denied. Where the service writes no report, ask `tod status`, beside a running
   service at the operator's endpoint: the lines `spend` show each scope's settled sum, reserved sum and cap. Or the line
@@ -120,6 +140,7 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   (measured; the row "Old work in the health document" of `the-replacement-word.md`). Of the three `tod status` prints the
   last alone, on the line that opens with `source=`, and that is the typed read. With no front named, as
   `env -u TOD_FRONT_FOR tod status "${data:?}"` has it (check 3 of step 5 of `a-start-refused-by-the-word-rows.md`), it
-  needs a stopped root: beside a running service that form ends at status 3 with no such line. No bound stands on the
-  document's age: it can read `healthy` while it is old, so read its `host_ms` against the clock. No line of these pages
+  needs a stopped root: beside a running service that form ends at status 3 with no such line. A document that reads `healthy`
+  reads `degraded` with `pass_standing` once it is over 90 s old, and up to then it can read `healthy` while it is old. No other
+  word has a bound on its age, so read its `host_ms` against the clock. No line of these pages
   and no code gives a command that reads the document.

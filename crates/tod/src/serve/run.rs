@@ -1,14 +1,15 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tod_blob_fs::FsBlobStore;
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{CompartmentId, Key, Position, Scope, SourceId, Timestamp};
+use tod_core::records::{CompartmentId, Key, Position, Scope, SourceId, TaskId, Timestamp};
 use tod_core::verbs::ProviderPolicy;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
@@ -59,6 +60,7 @@ impl Stepped {
 
 pub struct Stepper {
     worker: Worker,
+    /// It shares the worker's set of undecoded tasks, and its worker id is another than the worker's.
     reader: Kernel,
     store: Arc<dyn RecordStore>,
     sources: Vec<Source>,
@@ -118,8 +120,8 @@ impl Stepper {
             worker = worker.with_provider(policy, super::agent::WAIT_BUDGET);
         }
         Ok(Self {
+            reader: worker.shares(operator::kernel(&ports)),
             worker,
-            reader: operator::kernel(&ports),
             store: ports.record_store,
             sources,
             worker_sources,
@@ -301,6 +303,10 @@ pub struct GateCounts {
 
 pub type Refused = Box<dyn Fn() -> GateCounts + Send>;
 
+/// The compartments that the last document covered, and the tasks whose last line said that they began.
+pub type Told = (Vec<CompartmentId>, BTreeSet<TaskId>);
+pub type Posted<'a> = (&'a [CompartmentId], Option<u64>);
+
 /// `Board` holds what the loop builds the health document from after each pass, and the slot it shows it in.
 pub struct Board {
     pub shown: Shown,
@@ -329,8 +335,8 @@ impl Board {
     }
 
     /// `listing` joins the file's last status with the figures that `post` samples and `stepper.pass_held`.
-    /// `post` returns the held compartments that `listing` returns beside the document.
-    pub fn post<'a>(&self, stepper: &'a Stepper, health: &HealthFile) -> &'a [CompartmentId] {
+    /// `post` returns the held compartments that `listing` returns, and the second field of its `HealthDocument`.
+    pub fn post<'a>(&self, stepper: &'a Stepper, health: &HealthFile) -> Posted<'a> {
         let still = self.shown.still();
         let mut listed = stepper.listed(&self.spool, (self.refused)());
         for (source, figures) in &mut listed {
@@ -341,8 +347,48 @@ impl Board {
             self.failing(&still, source, figures);
         }
         let (document, covered) = health.listing(&listed, &projects, &stepper.pass_held);
+        let ahead = document.1;
         self.shown.show(document);
-        covered
+        (covered, ahead)
+    }
+
+    /// In a pass that ends a period of the alerts, `tell` reads the undecoded tasks again. It shows the document ahead of
+    /// the first line, and hands `say` one deadline for every line of the call. A task whose line `say` answers with
+    /// `false` is told at the next period that finds it changed, and a compartment's line is said once. At the first pass
+    /// of `stepper` the line of a store's time past `AHEAD_MS` is said ahead of the others, once.
+    pub fn tell(
+        &self,
+        stepper: &Stepper,
+        health: &mut HealthFile,
+        (passes, tasks): &mut Told,
+        period: bool,
+        say: &mut dyn FnMut(String, Instant) -> bool,
+    ) {
+        if period {
+            health.undecoded = stepper.reader.undecoded();
+        }
+        let (held, ahead) = self.post(stepper, health);
+        let until = Instant::now() + IDLE;
+        if let Some(ahead) = ahead.filter(|_| stepper.passes == 1) {
+            let line = format!(
+                "the store's time stands {ahead} ms ahead of the host's clock: until the host's clock has passed it no source turns stale and no work grows old"
+            );
+            say(line, until);
+        }
+        for line in turned(passes, held) {
+            say(line, until);
+        }
+        *passes = held.to_vec();
+        let changed = period.then(|| &*tasks ^ &health.undecoded);
+        for task in changed.iter().flatten() {
+            let ended = ": the service no longer reports it as undecoded";
+            let begun =
+                " does not decode and is passed by: its event waits until the task is cancelled";
+            let text = [ended, begun][usize::from(health.undecoded.contains(task))];
+            if say(format!("{RECORDS}: task {task}{text}"), until) && !tasks.remove(task) {
+                tasks.insert(*task);
+            }
+        }
     }
 
     /// `figures` takes the failure of `still`, and `self.shown.sample` sets or clears the `since_ms` that `Shown::failure`
@@ -489,7 +535,7 @@ pub fn run(
     #[cfg(feature = "agent")]
     let streak = &mut (health.layout.data().join(SANDBOX), false);
     let mut seen = vec![None; stepper.worker_sources.len()];
-    let mut told = Vec::new();
+    let mut told = Told::default();
     loop {
         if stop_asked() {
             return 0;
@@ -512,9 +558,8 @@ pub fn run(
             faults.blobs.arrivals();
         }
         faults.counted(&stepped);
-        if let Ok(now) = store.now()
-            && due(called, now)
-        {
+        let period = store.now().ok().filter(|now| due(called, *now));
+        if let Some(now) = period {
             for source in &stepper.worker_sources {
                 let _ = stepper.reader.raise_alerts(source);
             }
@@ -524,7 +569,11 @@ pub fn run(
             called = Some(now);
         }
         stepper.pass_held = faults.blobs.pass_held();
-        tell(&mut told, board.post(&stepper, health));
+        #[cfg(all(feature = "host-os", feature = "listener-https"))]
+        let mut say = super::said_by;
+        #[cfg(not(all(feature = "host-os", feature = "listener-https")))]
+        let mut say = |_, _| true;
+        board.tell(&stepper, health, &mut told, period.is_some(), &mut say);
         stops(Stop::Stepped(&stepped));
         if faults.any() {
             return ended(&stepper, health, board);
@@ -554,17 +603,6 @@ pub fn run(
     }
 }
 
-/// `told` stores a copy of the previous `now` so `turned` can identify compartments that entered or left the covered
-/// slice.
-fn tell(told: &mut Vec<CompartmentId>, now: &[CompartmentId]) {
-    #[cfg(all(feature = "host-os", feature = "listener-https"))]
-    for line in turned(told, now) {
-        super::said(line);
-    }
-    *told = now.to_vec();
-}
-
-#[cfg(any(test, all(feature = "host-os", feature = "listener-https")))]
 fn turned(told: &[CompartmentId], now: &[CompartmentId]) -> Vec<String> {
     let begun = "a connection outside the service refused the pass at its log's cut length when it was last tried: no new payload is taken in while that connection stands";
     let ended = "the service no longer reports a held pass";

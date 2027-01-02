@@ -5,11 +5,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::record_store::{DueIndex, PageLimit};
+use tod_core::ports::record_store::{DueIndex, PageLimit, TaskRow};
 use tod_core::ports::runner::{RunPoll, Runner, Submitted};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, Task, TaskId, TaskState,
+    CorrelationId, Cost, FencingToken, Key, Position, RunId, SourceId, TaskId, TaskState,
     Timestamp, Wait, WorkerId,
 };
 use tod_core::run::RunRequest;
@@ -17,7 +17,8 @@ use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy, ProviderPolicy};
 
 use crate::intake::Taking;
 use crate::leases::resting;
-use crate::{Kernel, KernelError, Plan, unpack};
+use crate::undecoded::decoded;
+use crate::{Kernel, KernelError, Plan};
 use inbox::Ahead;
 
 mod inbox;
@@ -438,12 +439,18 @@ impl Worker {
             let Ok(listed) = self.claimable_page(after.as_ref()) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
+            // The next page begins behind the last row listed, whether that row decodes or not.
+            let last = listed.last().filter(|_| listed.len() == page.get());
+            after = last.map(|(at, row)| (*at, row.key()));
             let (mut all_bound, mut called) = (true, false);
-            for (row, _) in &listed {
+            for (_, row) in listed {
+                let Ok(Some((row, _))) = decoded(row) else {
+                    continue;
+                };
                 let (task, token) = (row.id, row.fencing_token);
                 if let Some((refused, walk)) = self.resting_set.get_mut(&task)
                     && *refused == token
-                    && resting(row, now)
+                    && resting(&row, now)
                 {
                     *walk = self.claim_walk;
                     continue;
@@ -453,6 +460,7 @@ impl Worker {
                     Ok(lease) => {
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
                     }
+                    Err(KernelError::Unavailable) if self.kernel.broke(task) => {}
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
                     }
@@ -464,8 +472,6 @@ impl Worker {
             }
             called_pages += usize::from(called);
             passed_pages += usize::from(!called);
-            let last = listed.last().filter(|_| listed.len() == page.get());
-            after = last.map(|(row, at)| (*at, Key::Task(row.id)));
             if after.is_none() || !all_bound {
                 break;
             }
@@ -477,7 +483,7 @@ impl Worker {
     fn claim_kept(&mut self, now: Timestamp) -> Option<(Phase, PassKind)> {
         let mut at = 0;
         while let Some(&task) = self.kept.get(at) {
-            let Ok(row) = self.kernel.load::<Task>(&Key::Task(task)) else {
+            let Ok(row) = self.kernel.load_decoded(task) else {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
             let held = row.map(|(row, _)| row).filter(|row| {
@@ -490,6 +496,9 @@ impl Worker {
                     Ok(lease) => {
                         self.kept.remove(at);
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
+                    }
+                    Err(KernelError::Unavailable) if self.kernel.broke(task) => {
+                        self.kept.remove(at);
                     }
                     Err(KernelError::Unavailable | KernelError::Paused) => {
                         return Some((Phase::Seeking, PassKind::Idle));
@@ -508,15 +517,17 @@ impl Worker {
     fn claimable_page(
         &self,
         after: Option<&(Timestamp, Key)>,
-    ) -> Result<Vec<(Task, Timestamp)>, KernelError> {
-        let index = DueIndex::ClaimableFrom;
-        let rows = inbox::due_page(&self.kernel, index, after, self.limits.page)?;
-        let listed = rows.into_iter().map(|row| {
-            let at = index.time_of(row.record());
-            let (task, _) = unpack::<Task>(row)?;
-            Ok((task, at.ok_or(KernelError::Unavailable)?))
-        });
-        listed.collect()
+    ) -> Result<Vec<(Timestamp, TaskRow)>, KernelError> {
+        let (index, page) = (DueIndex::ClaimableFrom, self.limits.page);
+        self.kernel
+            .due_tasks(index, self.kernel.now()?, after, page)
+    }
+
+    /// `shares` gives `reader` the set that this worker's loads note in. `reader` keeps a worker id of its own.
+    #[must_use]
+    pub fn shares(&self, mut reader: Kernel) -> Kernel {
+        reader.undecoded = Arc::clone(&self.kernel.undecoded);
+        reader
     }
 
     fn wake(

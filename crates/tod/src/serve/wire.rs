@@ -154,6 +154,7 @@ pub fn wire(
         Err(Unlocked::Failed(kind)) => return said(layout.tod().display(), kind),
     };
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
+    health.host = Arc::new(tod_host_os::system_millis);
     if let Err(error) = health.write(Status::Starting) {
         return said(layout.health().display(), error);
     }

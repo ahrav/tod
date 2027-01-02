@@ -23,21 +23,25 @@
 //! A recheck commit that answers `Unavailable` may still have applied.
 //! `next_work` lists a due `Open` wait with the settlement a host can offer to `settle_wait`.
 //!
-//! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`.
+//! `cancel_task` visits the named task and its descendants in parent-first order through `IndexEntry::ChildOf`. For a
+//! named task whose body does not decode, it commits groups of that task's waits and bound events alone.
 
 #![forbid(unsafe_code)]
 
 use std::borrow::Borrow;
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use tod_core::machines;
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{
-    CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordKind, Transaction, Versioned,
+    CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordKind, TaskRow, Transaction,
+    Versioned,
 };
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
-    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, Timestamp,
+    Claim, Event, Key, Link, Note, Operation, Scope, SourceCursor, Spend, Task, TaskId, Timestamp,
     TraceEntry, Wait, WorkerId,
 };
 use tod_core::trace::TraceError;
@@ -60,10 +64,12 @@ mod spend;
 mod tasks;
 mod tools;
 mod trace;
+mod undecoded;
 mod worker;
 
 pub use connectors::{Connectors, Consulted, HostRefusal, Kept, Need, Reading, Reuse};
 pub use spend::CALL_BOUND_MS;
+pub use tasks::CancelOutcome;
 pub use worker::{
     EndCause, PassKind, RequestKind, RunLimits, TAKE_IN_MS, TakeIn, Turn, Worker, WorkerPass,
 };
@@ -84,12 +90,18 @@ const ATTEMPTS: usize = 8;
 pub struct Kernel {
     ports: Ports,
     worker: WorkerId,
+    /// Each task whose body `note_undecoded` met undecoded, with `true` once `undecoded` found work that waits on it.
+    undecoded: Arc<Mutex<BTreeMap<TaskId, bool>>>,
 }
 
 impl Kernel {
     #[must_use]
-    pub const fn new(ports: Ports, worker: WorkerId) -> Self {
-        Self { ports, worker }
+    pub fn new(ports: Ports, worker: WorkerId) -> Self {
+        Self {
+            ports,
+            worker,
+            undecoded: Arc::default(),
+        }
     }
 }
 
@@ -316,7 +328,10 @@ impl Kernel {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, KernelError> {
-        self.ports.record_store.get(key).map_err(unavailable)
+        let Key::Task(task) = key else {
+            return self.ports.record_store.get(key).map_err(unavailable);
+        };
+        TaskRow::sound(self.task_row(*task)?).map_err(unavailable)
     }
 
     /// The record at `key` with its store version, or `None` when `key` is absent. `key` is of `T::KIND`.

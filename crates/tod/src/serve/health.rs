@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -6,10 +6,12 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
-use tod_core::records::{CompartmentId, SourceId};
+use tod_core::records::{CompartmentId, SourceId, TaskId};
+use tod_store_sqlite::HostClock;
 
 use super::Stops;
 use super::args::Region;
@@ -17,6 +19,7 @@ use super::layout::{DATA, HEALTH, Layout, TOD};
 use super::stop::Stop;
 use crate::operator::{LastWord, Process};
 use crate::render::UNHELD;
+use crate::stores::RECORDS;
 use crate::triage::route;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,13 +123,18 @@ impl Status {
 pub struct HealthFile {
     pub(super) layout: Layout,
     clock: Arc<dyn Clock>,
+    /// `listing` calls `host` once for a document's `host_ms`, and its readings can fall. `new` sets it to read `clock`,
+    /// and `wire::wire` sets it to `tod_host_os::system_millis`.
+    pub host: HostClock,
     started_at_ms: u64,
     region: Region,
     stops: Stops,
     last: Option<Status>,
     /// When `unheld` is true and `last` is `Some(Status::Healthy)`, the health document reports `degraded` with reason
-    /// `UNHELD` when neither `source_refuses_posts` nor `log_pass_held` holds.
+    /// `UNHELD` when none of the reasons that `listing` takes ahead of `UNHELD` holds.
     pub(super) unheld: bool,
+    /// The tasks that the loop's last `Kernel::undecoded` returned.
+    pub(super) undecoded: BTreeSet<TaskId>,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
     tried: Option<u8>,
@@ -136,14 +144,17 @@ pub struct HealthFile {
 impl HealthFile {
     pub fn new(layout: &Layout, region: Region, clock: Arc<dyn Clock>, stops: Stops) -> Self {
         let started_at_ms = clock.now().as_millis();
+        let host = Arc::clone(&clock);
         Self {
             layout: layout.clone(),
             clock,
+            host: Arc::new(move || host.now()),
             started_at_ms,
             region,
             stops,
             last: None,
             unheld: false,
+            undecoded: BTreeSet::new(),
             kept: None,
             staged: None,
             tried: None,
@@ -312,6 +323,14 @@ fn reason(status: Status, tenth: Option<u8>) -> Option<String> {
     }
 }
 
+/// `AHEAD_MS` stands between `run::IDLE`, the 5,000 ms of the loop's longest wait, and `setup::STALE_AFTER_MS`, the
+/// 60,000 ms of a stale source.
+const AHEAD_MS: u64 = 10_000;
+
+/// `Shown::bytes` answers a `healthy` document as `pass_standing` once its post is more than `STANDING_MS` old.
+/// `serve/agent.rs` asserts that `STANDING_MS` is above a provider's call, the end of a run and one `run::IDLE` together.
+pub(super) const STANDING_MS: u64 = 90_000;
+
 const WORD_BYTES: u64 = 4_096;
 
 #[derive(serde::Deserialize)]
@@ -428,6 +447,15 @@ struct Document<'a> {
     gate: Gate,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     projects: Vec<Project<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undecoded: Option<Undecoded>,
+}
+
+#[derive(serde::Serialize)]
+struct Undecoded {
+    store: &'static str,
+    count: usize,
+    tasks: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -474,8 +502,10 @@ struct Gate {
     refused_verified: u64,
 }
 
-/// `HealthFile::document` produces the serialized JSON that `Shown` accepts.
-pub struct HealthDocument(Vec<u8>);
+/// `HealthFile::document` produces the serialized JSON that `Shown` accepts. The second field is the document's
+/// `store_ahead_ms` where it is above `AHEAD_MS`. The third field is a second encoding of a `healthy` document, which reads
+/// `degraded` with the reason `pass_standing` and is equal in every other member.
+pub struct HealthDocument(Vec<u8>, pub(super) Option<u64>, Option<Vec<u8>>);
 
 impl HealthDocument {
     #[must_use]
@@ -485,7 +515,8 @@ impl HealthDocument {
 }
 
 impl HealthFile {
-    /// `document` derives `status` and `reason` from `last`, `unheld`, `written` and `figures.append_failure_kind`.
+    /// `document` derives `status` and `reason` from `last`, `undecoded`, `unheld`, `written`, `host`, `figures.at_ms` and
+    /// `figures.append_failure_kind`.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         self.listing(&[(route::Source::Held, *figures)], &[], &[]).0
@@ -493,10 +524,12 @@ impl HealthFile {
 
     /// When `last` is `Status::Healthy`, the document reads `degraded` with the first reason that holds:
     /// `source_refuses_posts` when a listed source or project has an `append_failure_kind`, `log_pass_held` when
-    /// `pass_held` has an entry and a listed source or project has `unread` above 0, `UNHELD` when `unheld` is true. In
-    /// every other case it reports `last.unwrap_or(Status::Starting)` with the reason computed from that status and
-    /// `written`. `listing` also returns `pass_held` when `last` is `Status::Healthy` and the condition of
-    /// `log_pass_held` holds, whichever reason the document shows, and an empty slice otherwise.
+    /// `pass_held` has an entry and a listed source or project has an `unread` other than `Some(0)`,
+    /// `store_clock_unreadable` when `at_ms` of `sources[0]` is `None`, `store_clock_ahead` when that `at_ms` stands more
+    /// than `AHEAD_MS` ahead of `host_ms`, `task_undecoded` when `undecoded` has an entry, `UNHELD` when `unheld` is true.
+    /// In every other case it reports `last.unwrap_or(Status::Starting)` with the
+    /// reason computed from that status and `written`. `listing` also returns `pass_held` when `last` is `Status::Healthy`
+    /// and the condition of `log_pass_held` holds, whichever reason the document shows, and an empty slice otherwise.
     pub(super) fn listing<'a>(
         &self,
         sources: &[(route::Source, Figures)],
@@ -505,18 +538,30 @@ impl HealthFile {
     ) -> (HealthDocument, &'a [CompartmentId]) {
         let (_, figures) = &sources[0];
         let status = self.last.unwrap_or(Status::Starting);
-        let (word, reason) = if self.unheld && status == Status::Healthy {
-            ("degraded", Some(UNHELD.to_owned()))
-        } else {
-            (status.word(), reason(status, self.written))
+        let host_ms = (self.host)().as_millis();
+        // `OsClock` holds its greatest reading, so an `at_ms` that `put` writes later stands at or above this one.
+        let _ = self.clock.now();
+        let store_ahead_ms = figures.at_ms.map(|at| at.saturating_sub(host_ms));
+        let ahead = store_ahead_ms.filter(|ahead| *ahead > AHEAD_MS);
+        let clock = match store_ahead_ms {
+            None => Some("store_clock_unreadable"),
+            Some(_) => ahead.map(|_| "store_clock_ahead"),
         };
+        let undecoded = !self.undecoded.is_empty();
+        let (word, reason) = match status {
+            Status::Healthy if clock.is_some() => ("degraded", clock.map(str::to_owned)),
+            Status::Healthy if undecoded => ("degraded", Some("task_undecoded".to_owned())),
+            Status::Healthy if self.unheld => ("degraded", Some(UNHELD.to_owned())),
+            _ => (status.word(), reason(status, self.written)),
+        };
+        let sample = self.undecoded.iter().take(2);
         let listed = sources.iter().map(|(_, figures)| figures);
         let mut listed = listed.chain(projects.iter().map(|(_, _, figures)| figures));
         let mut all = listed.clone();
         let refuses = status == Status::Healthy && all.any(|one| one.append_failure_kind.is_some());
         let degraded = status == Status::Healthy
             && !pass_held.is_empty()
-            && listed.any(|figures| figures.unread > Some(0));
+            && listed.any(|figures| figures.unread != Some(0));
         let (word, reason, covered) = if degraded {
             ("degraded", Some("log_pass_held"), pass_held)
         } else {
@@ -524,14 +569,13 @@ impl HealthFile {
         };
         let refused = ("degraded", Some("source_refuses_posts"));
         let (word, reason) = if refuses { refused } else { (word, reason) };
-        let host_ms = self.clock.now().as_millis();
-        let document = Document {
+        let mut document = Document {
             v: 1,
             status: word,
             reason,
             at_ms: figures.at_ms,
             host_ms,
-            store_ahead_ms: figures.at_ms.map(|at| at.saturating_sub(host_ms)),
+            store_ahead_ms,
             started_at_ms: self.started_at_ms,
             pid: std::process::id(),
             mode: "shadow",
@@ -552,15 +596,27 @@ impl HealthFile {
                 name,
                 source: Source::of(source.as_str(), figures),
             })),
+            undecoded: undecoded.then(|| Undecoded {
+                store: RECORDS,
+                count: self.undecoded.len(),
+                tasks: sample.map(TaskId::to_string).collect(),
+            }),
         };
         let bytes = serde_json::to_vec(&document).expect("the document's members encode");
-        (HealthDocument(bytes), covered)
+        (document.status, document.reason) = ("degraded", Some("pass_standing"));
+        let standing = (word == "healthy").then(|| serde_json::to_vec(&document));
+        let standing = standing.transpose();
+        let standing = standing.expect("the document's members encode");
+        (HealthDocument(bytes, ahead, standing), covered)
     }
 }
 
 #[derive(Clone)]
 pub struct Shown {
-    slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
+    /// The last posted document, behind the reading of `clock` at its post.
+    slot: Arc<std::sync::Mutex<(Instant, HealthDocument)>>,
+    /// `show` and `bytes` read `clock`. `new` sets it to `Instant::now`, the process's monotonic clock.
+    pub clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     route: Arc<std::sync::Mutex<BTreeMap<SourceId, Route>>>,
     pub(super) routed: bool,
     appending: Arc<std::sync::Mutex<()>>,
@@ -579,7 +635,8 @@ impl Shown {
     #[must_use]
     pub fn new(first: HealthDocument) -> Self {
         Self {
-            slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
+            slot: Arc::new(std::sync::Mutex::new((Instant::now(), first))),
+            clock: Arc::new(Instant::now),
             route: Arc::default(),
             routed: false,
             appending: Arc::default(),
@@ -621,15 +678,23 @@ impl Shown {
     }
 
     pub fn show(&self, document: HealthDocument) {
-        *self.slot() = Arc::from(document.0);
+        *self.slot() = ((self.clock)(), document);
     }
 
+    /// `bytes` returns the last posted document, or the third field of its `HealthDocument` where that is `Some` and the
+    /// post is more than `STANDING_MS` old.
     #[must_use]
     pub fn bytes(&self) -> Arc<[u8]> {
-        Arc::clone(&self.slot())
+        let now = (self.clock)();
+        let slot = self.slot();
+        let (posted, HealthDocument(own, _, standing)) = &*slot;
+        let stands = now.saturating_duration_since(*posted);
+        let old = stands > Duration::from_millis(STANDING_MS);
+        let bytes = standing.as_ref().filter(|_| old).unwrap_or(own);
+        Arc::from(&bytes[..])
     }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, (Instant, HealthDocument)> {
         held(&self.slot)
     }
 }
@@ -647,7 +712,7 @@ mod tests {
     use std::sync::Arc;
 
     use tod_core::ports::clock::InMemoryClock;
-    use tod_core::records::{CompartmentId, ScopeId, SourceId, Timestamp};
+    use tod_core::records::{CompartmentId, ScopeId, SourceId, TaskId, Timestamp};
 
     use super::{Figures, HealthFile, Reason, Status, judge};
     use crate::operator::Process;
@@ -692,16 +757,14 @@ mod tests {
         assert_eq!(judge(denied(), false), Process::Unknown);
     }
 
-    #[test]
-    fn a_held_pass_beside_an_unread_delivery_degrades_whatever_each_other_figure_reads() {
+    /// A healthy file, and the figures of a source with one unread delivery.
+    fn made() -> (HealthFile, Figures) {
         let words = "--mode shadow --port 1 --destination private --region r1".split(' ');
         let args = args::parse(words.map(Into::into)).expect("the words of a start");
         let layout = Layout::new(Path::new("/")).expect("a layout");
         let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(1)));
         let mut file = HealthFile::new(&layout, args.region().clone(), clock, Arc::new(|_| {}));
         file.last = Some(Status::Healthy);
-        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
-        let held = [CompartmentId::of(scope)];
         let read = Figures {
             at_ms: Some(1),
             paused: Some(false),
@@ -719,6 +782,14 @@ mod tests {
             refused_verified: 0,
             passes: 1,
         };
+        (file, read)
+    }
+
+    #[test]
+    fn a_held_pass_beside_an_unread_delivery_degrades_whatever_each_other_figure_reads() {
+        let (file, read) = made();
+        let scope = ScopeId::mint(Timestamp::from_millis(1), 1).expect("an id");
+        let held = [CompartmentId::of(scope)];
         for figures in [
             read,
             Figures {
@@ -737,7 +808,10 @@ mod tests {
                 append_failure_kind: Some("full"),
                 ..read
             },
-        ] {
+        ]
+        .map(|row| [row.at_ms, Some(10_002), None].map(|at_ms| Figures { at_ms, ..row }))
+        .concat()
+        {
             let (document, told) = file.listing(&[(route::Source::Held, figures)], &[], &held);
             let text = String::from_utf8(document.bytes().to_vec()).expect("a text");
             let refused = figures.append_failure_kind;
@@ -803,7 +877,7 @@ mod tests {
                 let whole = whole.replacen(r#"kind":null"#, r#"kind":"outcome_unknown""#, 1);
                 let refused = (refused.bytes(), told);
                 assert_eq!(refused, (whole.as_bytes(), covered), "{counts:?}");
-                if status != Status::Healthy || !counts.contains(&Some(1)) {
+                if status != Status::Healthy || counts == [Some(0); 3] {
                     let plain = (landed, &held[..0]);
                     assert_eq!((text, covered), plain, "{status:?} {counts:?}");
                     continue;
@@ -814,6 +888,62 @@ mod tests {
                 let degraded = (format!("{opening}{rest}"), &held[..]);
                 assert_eq!((text, covered), degraded, "{counts:?}");
             }
+        }
+    }
+
+    #[test]
+    fn an_undecoded_task_is_told_behind_a_held_pass_and_ahead_of_an_unheld_operation() {
+        let (mut file, mut figures) = made();
+        let at = Timestamp::from_millis(1);
+        let passes = [CompartmentId::of(ScopeId::mint(at, 1).expect("an id"))];
+        let tasks = [1, 2, 3].map(|draw| TaskId::mint(at, draw).expect("an id"));
+        file.unheld = true;
+        let gate = Status::Unhealthy(Reason::Gate);
+        let (level, ahead) = (Some(10_001), Some(10_002));
+        for (last, count, held, at_ms, reason) in [
+            (Status::Healthy, 3, &passes[..], None, "log_pass_held"),
+            (Status::Healthy, 3, &passes, ahead, "log_pass_held"),
+            (Status::Healthy, 2, &passes, level, "source_refuses_posts"),
+            (Status::Healthy, 1, &[], None, "store_clock_unreadable"),
+            (Status::Healthy, 1, &[], ahead, "store_clock_ahead"),
+            (Status::Healthy, 1, &[], level, "task_undecoded"),
+            (Status::Healthy, 0, &[], level, "operations_unheld"),
+            (gate, 2, &passes, None, "gate"),
+            (gate, 2, &passes, ahead, "gate"),
+        ] {
+            file.last = Some(last);
+            file.undecoded = tasks[..count].iter().copied().collect();
+            figures.append_failure_kind = (reason == "source_refuses_posts").then_some("refused");
+            let listed = [(route::Source::Held, Figures { at_ms, ..figures })];
+            let (document, _) = file.listing(&listed, &[], held);
+            let document: serde_json::Value =
+                serde_json::from_slice(document.bytes()).expect("a document");
+            let word = ["degraded", "unhealthy"][usize::from(last == gate)];
+            assert_eq!(document["status"], word);
+            assert_eq!(document["reason"], reason);
+            let first = Vec::from_iter(tasks[..count].iter().take(2).map(TaskId::to_string));
+            let member = serde_json::json!({ "store": "records", "count": count, "tasks": first });
+            let member = (count > 0).then_some(&member);
+            assert_eq!(document.get("undecoded"), member, "{reason}");
+        }
+    }
+
+    /// The first listed source alone dates the document and is held against the host's clock.
+    #[test]
+    fn the_first_of_two_sources_alone_is_held_against_the_hosts_clock() {
+        let (file, read) = made();
+        let ahead = "\"store_clock_ahead\"";
+        for (first, second, reason) in [(10_001, 10_002, "null"), (10_002, 10_001, ahead)] {
+            let at = |at| Figures {
+                at_ms: Some(at),
+                ..read
+            };
+            let (one, last) = (at(first), at(second));
+            let listed = [(route::Source::Triage, one), (route::Source::Held, last)];
+            let document = file.listing(&listed, &[], &[]).0;
+            let text = String::from_utf8_lossy(document.bytes());
+            let read = format!(r#""reason":{reason},"at_ms":{first},"#);
+            assert!(text.contains(&read), "{text}");
         }
     }
 
