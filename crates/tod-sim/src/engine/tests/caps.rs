@@ -787,6 +787,7 @@ fn a_step_over_the_bound_raises_the_run_s_cap_by_its_first_read_of_each_intent_s
         (Oracle::Off, 62, StepEnd::Continue, true, 255, 62),
         (Oracle::Off, 61, StepEnd::Continue, false, 185, 0),
         (Oracle::Off, 63, StepEnd::Finish, false, 5, 1),
+        (Oracle::Off, 62, StepEnd::Finish, false, 5, 0),
     ] {
         let (mut hooks, cell) = run_handle();
         let seen = Arc::clone(&cell);

@@ -23,7 +23,7 @@ use tod_kernel::Kernel;
 
 use super::blobs::BlobLog;
 use super::destination::Scripted;
-use super::store::{Hooked, NoScan};
+use super::store::{APPLIED, Applied, Hooked, NoScan};
 
 pub const START: u64 = 1_000_000;
 pub const STALE_AFTER_MS: u64 = 10_000;
@@ -48,6 +48,8 @@ pub struct Rig {
     pub source: SourceId,
     draws: Cell<u128>,
     opened: RefCell<BTreeMap<TaskId, EventId>>,
+    /// What the `Hooked` and `NoScan` stores over this rig's handles applied, in order.
+    pub applied: Applied,
 }
 
 pub fn arrival(key: &str) -> Arrival {
@@ -85,6 +87,8 @@ impl Rig {
         ports.record_store().set(at);
         ports.clock().set(at);
         let scope = ScopeId::mint(at, 1).unwrap();
+        let applied = Applied::default();
+        APPLIED.set(applied.clone());
         let store = store(ports.record_store().worker());
         let mut wired: Ports = ports.ports();
         let destination = Scripted::named("rig", wired.destination.clone(), vec![]);
@@ -103,6 +107,7 @@ impl Rig {
             source,
             draws: Cell::new(3),
             opened: RefCell::default(),
+            applied,
         };
         rig.put(Record::Scope(rig.scope_record(scope, None, &[scope])));
         let compartment = CompartmentId::of(scope);
@@ -118,6 +123,7 @@ impl Rig {
 
     /// A further handle over the rig's records, with its own commit count and kill.
     pub fn worker_store(&self) -> InMemoryRecordStore {
+        APPLIED.set(self.applied.clone());
         self.ports.record_store().worker()
     }
 
@@ -309,13 +315,14 @@ impl Rig {
         entries.collect()
     }
 
-    /// `entry` requires exactly one stored trace entry with an `outcome` matching `task`, `kind` and `inputs`.
+    /// `entry` requires exactly one stored trace entry matching `task`, `kind` and `inputs`, which has no `outcome`
+    /// under the kind `effect` and has one under every other kind.
     #[track_caller]
     pub fn entry(&self, task: TaskId, kind: &str, inputs: &[Key]) -> TraceEntry {
         let mut found = self.trace_entries();
         found.retain(|entry| {
             let own = (entry.task, entry.kind.as_str(), &entry.inputs[..]);
-            own == (task, kind, inputs) && entry.outcome.is_some()
+            own == (task, kind, inputs) && entry.outcome.is_some() == (kind != "effect")
         });
         assert_eq!(
             found.len(),

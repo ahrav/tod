@@ -10,8 +10,9 @@ use tod_core::records::{
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
+use crate::entries::{self, Place};
 use crate::ledger::{has_version_room, operation_id};
-use crate::{Kernel, KernelError, Plan, advances, entries, unavailable, unpack};
+use crate::{Kernel, KernelError, Plan, advances, unavailable, unpack};
 
 mod finish;
 mod wake;
@@ -355,11 +356,11 @@ impl Kernel {
             // The bound check reserves one entry for the task before `plan_effect` stores any payload. `rest`
             // holds the puts that follow in the commit, in its order: each intent, each handled event and the
             // task. The size refusal applies only to a plan whose completion choices and row expectations
-            // still hold. `traced` is the entry that names the intents: it takes one more place, behind them.
-            let entry = Key::TraceEntry(entries::effect_id(task.id, version));
-            let traced = (!intents.is_empty()).then_some((entry, Expect::Absent));
-            let fixed = 1 + usize::from(traced.is_some());
+            // still hold. The entry that names the intents takes one more place, behind them.
+            let fixed = 1 + usize::from(!intents.is_empty());
             if transaction.len() + intents.len() + events.len() + fixed > TRANSACTION_BOUND {
+                let entry = Key::TraceEntry(entries::effect_id(task.id, version));
+                let traced = (!intents.is_empty()).then_some((entry, Expect::Absent));
                 let puts = intents.iter().map(|(request, current)| {
                     let expect = current
                         .as_ref()
@@ -383,7 +384,7 @@ impl Kernel {
                     transaction = transaction.put(Record::Operation(operation), expect);
                 }
             }
-            transaction = self.put_effect(transaction, &task, version)?;
+            transaction = entries::put_effect(transaction, Place::of(&task), version);
         }
         for (_, (event, event_version)) in events {
             let expect = Expect::Version(event_version);

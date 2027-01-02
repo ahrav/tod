@@ -2,6 +2,7 @@
 //! and the publish check through scope chains and notes (invariant 4), intake health (invariant 5), steps,
 //! cancels and claims, the outcomes of a send, and a dead store.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
@@ -28,7 +29,7 @@ use tod_core::records::{
 use tod_core::trace::{Manifest, TraceContext, TraceError};
 use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, NOTE_CHAIN_DEPTH, SettleOutcome, Settlement,
-    Step, StepEnd, WakeContext,
+    Step, StepEnd, WaitRequest, WakeContext,
 };
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError, RunLimits, Worker};
 
@@ -5825,50 +5826,69 @@ fn an_outcome_s_entries_hold_the_scope_and_the_compartment_of_the_operation_s_ro
     assert_eq!(stored, entries.len(), "two intents and three outcomes");
 }
 
-fn effect_entries(rig: &Rig) -> Vec<TraceEntry> {
-    let mut entries = rig.trace_entries();
-    entries.retain(|entry| entry.kind.as_str() == "effect");
-    entries
+/// The id that decision file 205 on the ids gives the `effect` entry of the commit that replaces the row of `task`
+/// at `version`. Each task of these cases is made at the rig's first time.
+fn effect_id(rig: &Rig, task: TaskId, version: u64) -> TraceId {
+    let mut frame = vec![1];
+    for field in [&b"effect"[..], &task.to_bytes(), &version.to_le_bytes()] {
+        frame.extend((field.len() as u64).to_le_bytes());
+        frame.extend(field);
+    }
+    let digest = ContentHash::of(&frame);
+    let head = digest.as_bytes()[..16].try_into().unwrap();
+    TraceId::mint(rig.at(), u128::from_be_bytes(head)).unwrap()
 }
 
-/// Beside the `effect` entries of `before` the store holds one more, of `task`. It names `operations` alone, in
-/// ascending order, holds the store's time, and its path ends at the event that `task`'s first entry cites.
+/// The version of the row of a task, and the row of each `effect` entry in key order.
+type Standing = (u64, Vec<Versioned>);
+
+fn standing(rig: &Rig, task: TaskId) -> Standing {
+    let mut rows = rig.observer().scan(RecordKind::TraceEntry).unwrap();
+    rows.retain(
+        |row| matches!(row.record(), Record::TraceEntry(entry) if entry.kind.as_str() == "effect"),
+    );
+    (rig.task(task).1, rows)
+}
+
+/// The last applied commit replaced the row of `task` that `before` holds, and `puts` are its operations, each with its
+/// expectation. The `effect` rows of `before` stand as they were, and one more names those operations, holds the time
+/// `at` and the place of `task`, and its path ends at the event that the first entry of `task` cites.
 #[track_caller]
-fn named_since(
-    rig: &Rig,
-    before: &[TraceEntry],
-    task: TaskId,
-    operations: &[OperationId],
-) -> TraceEntry {
-    let mut entries = effect_entries(rig);
-    entries.retain(|entry| !before.contains(entry));
-    let [entry] = &entries[..] else {
-        panic!("one new effect entry: {entries:?}")
-    };
+fn named_since(rig: &Rig, before: Standing, task: TaskId, puts: &[(Key, Expect)], at: Timestamp) {
+    let (replaced, mut rows) = before;
+    let commit = locked(&rig.applied).last().expect("a commit").clone();
+    let held = commit.puts().iter().map(|put| (put.key(), put.expect()));
+    let held: Vec<_> = held
+        .filter(|(key, _)| matches!(key, Key::Operation(_)))
+        .collect();
+    assert_eq!(held, puts, "the operations of the commit");
     let first = rig.entry(task, "bind", &[]);
-    let Cause::By(event) = first.cause.clone() else {
-        panic!("the first entry cites no event: {first:?}")
-    };
-    let mut inputs: Vec<Key> = operations.iter().copied().map(Key::Operation).collect();
-    inputs.sort();
-    let now = rig.observer().now().unwrap();
+    let (row, _) = rig.task(task);
     let want = TraceEntry {
-        id: entry.id,
+        id: effect_id(rig, task, replaced),
         kind: TraceKind::new("effect").unwrap(),
         cause: Cause::By(Key::TraceEntry(first.id)),
-        inputs,
+        inputs: puts.iter().map(|(key, _)| key.clone()).collect(),
         outcome: None,
-        created_at: now,
+        scope: row.scope,
+        compartment: row.compartment,
+        created_at: at,
         ..first
     };
-    assert_eq!(*entry, want);
-    let whole = Snapshot::new(now, snapshot(rig.observer()), [], []);
-    let root = causal_root(&whole, entry.id);
-    assert_eq!(root, Ok(Root::Record(event)), "the path of {entry:?}");
-    want
+    let whole = Snapshot::new(at, snapshot(rig.observer()), [], []);
+    let root = causal_root(&whole, want.id).map(|root| match root {
+        Root::Record(event @ Key::Event(_)) => Cause::By(event),
+        other => panic!("the path ends at {other:?}"),
+    });
+    assert_eq!(root, Ok(first.cause), "the path of {want:?}");
+    rows.push(Versioned::new(Record::TraceEntry(want), 1));
+    rows.sort_by_key(|row| row.record().key());
+    assert_eq!(standing(rig, task), (replaced + 1, rows));
 }
 
-/// Each road runs twice: the store first refuses its commit, and then applies it and loses the reply.
+/// Each road runs twice: the store first refuses its commit, and then applies it and loses the reply. Ahead of a road
+/// over stored intents alone the clock of the caller's store is set to fail its next reading, and that fault stands
+/// behind both runs.
 #[test]
 fn a_request_and_a_step_each_name_the_intents_of_their_own_commit_ahead_of_any_send() {
     let (rig, store) = Rig::over(Hooked::over);
@@ -5884,25 +5904,58 @@ fn a_request_and_a_step_each_name_the_intents_of_their_own_commit_ahead_of_any_s
     assert_eq!(rig.kernel.request_effect(&lease, effect("sent")), Ok(sent));
     let confirmed = rig.kernel.dispatch(&lease, sent);
     assert_eq!(confirmed, Ok(OperationState::Confirmed));
-    let step = |texts: &[&str]| {
+    let commit = |texts: &[&str], waits: Vec<WaitRequest>, then: StepEnd| {
         let effects = texts.iter().map(|text| effect(text)).collect();
-        let step = Step::new(vec![], vec![], effects, StepEnd::Continue);
+        let step = Step::new(vec![], waits, effects, then);
         rig.kernel.commit_step(&lease, step)
+    };
+    let step = |texts: &[&str]| commit(texts, vec![], StepEnd::Continue);
+    let park = |texts: &[&str]| {
+        let wait = wait_on(rig.correlation(), START + 50);
+        commit(texts, vec![wait], StepEnd::Park)
     };
     let request = |texts: &[&str]| {
         let asked = rig.kernel.request_effect(&lease, effect(texts[0]));
         asked.map(|made| assert_eq!(made, id(texts[0])))
     };
+    let (_, entries) = standing(&rig, lease.task);
+    for texts in [&[][..], &["sent"]] {
+        assert_eq!(step(texts), Ok(()), "{texts:?}");
+        let (_, after) = standing(&rig, lease.task);
+        assert_eq!(after, entries, "{texts:?}: no intent stored");
+    }
     type Road<'a> = &'a dyn Fn(&[&str]) -> Result<(), KernelError>;
-    let roads: [(Road<'_>, &[&str], &[&str]); 3] = [
-        (&request, &["asked"], &["asked"]),
-        (&step, &["one", "two", "one", "sent"], &["one", "two"]),
-        (&step, &["three", "one"], &["three", "one"]),
+    type Named<'a> = &'a [(&'a str, Expect)];
+    let (new, once, twice) = (Expect::Absent, Expect::Version(1), Expect::Version(2));
+    let roads: [(Road<'_>, &[&str], Named<'_>); 6] = [
+        (&request, &["asked"], &[("asked", new)]),
+        (&request, &["asked"], &[("asked", once)]),
+        (
+            &step,
+            &["one", "two", "one", "sent"],
+            &[("one", new), ("two", new)],
+        ),
+        (&step, &["three", "one"], &[("three", new), ("one", once)]),
+        (&step, &["one", "three"], &[("one", twice), ("three", once)]),
+        (&park, &["four", "two"], &[("four", new), ("two", once)]),
     ];
+    let mut made = BTreeMap::new();
     for (road, texts, named) in roads {
         rig.observer().advance(1);
-        let named: Vec<OperationId> = named.iter().map(|text| id(text)).collect();
-        let (before, entries) = (snapshot(rig.observer()), effect_entries(&rig));
+        let now = rig.observer().now().unwrap();
+        let times = named
+            .iter()
+            .map(|(text, _)| *made.entry(*text).or_insert(now));
+        let at = times.max().expect("an operation");
+        let puts = named
+            .iter()
+            .map(|(text, expect)| (Key::Operation(id(text)), *expect));
+        let mut puts: Vec<_> = puts.collect();
+        puts.sort_by_key(|(key, _)| key.clone());
+        if at < now {
+            store.fail_next_clock(PortErrorKind::Unavailable);
+        }
+        let (before, entries) = (snapshot(rig.observer()), standing(&rig, lease.task));
         let attempts = store.commit_attempts().len();
         store.refuse_attempt_after(attempts, CommitError::Unavailable);
         let cut = road(texts);
@@ -5912,47 +5965,72 @@ fn a_request_and_a_step_each_name_the_intents_of_their_own_commit_ahead_of_any_s
         store.lose_commit_reply_after(0);
         let lost = road(texts);
         assert_eq!(lost, Err(KernelError::Unavailable), "{texts:?}: applied");
-        named_since(&rig, &entries, lease.task, &named);
-        for made in named {
-            let state = rig.operation(made).state;
+        let armed = store.now().is_err();
+        assert_eq!(armed, at < now, "{texts:?}: no call took the clock's fault");
+        named_since(&rig, entries, lease.task, &puts, at);
+        for (text, _) in named {
+            let state = rig.operation(id(text)).state;
             assert_eq!(state, OperationState::Intended, "{texts:?}");
         }
     }
-    let entries = effect_entries(&rig);
-    for texts in [&[][..], &["sent"]] {
-        assert_eq!(step(texts), Ok(()), "{texts:?}");
-        assert_eq!(effect_entries(&rig), entries, "{texts:?}: no intent stored");
-    }
+}
+
+/// The bound check of an oversized step reads the key that its own entry would take. Where that key holds a row, the
+/// plan does not stand, and each attempt plans again.
+#[test]
+fn a_step_over_the_bound_reads_the_key_of_its_entry_ahead_of_its_refusal() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("goal");
+    let payloads = rig.blobs.stored();
+    let step = || {
+        let kind = |n| EffectKind::new(&format!("effect-{n}")).unwrap();
+        let effects =
+            (0..TRANSACTION_BOUND - 2).map(|n| EffectRequest::new(kind(n), tracker(), vec![]));
+        let step = Step::new(vec![], vec![], effects.collect(), StepEnd::Continue);
+        rig.kernel.commit_step(&lease, step)
+    };
+    assert_eq!(step(), Err(KernelError::TooLarge), "a key with no row");
+    let mut taken = rig.entry(lease.task, "bind", &[]);
+    taken.id = effect_id(&rig, lease.task, rig.task(lease.task).1);
+    rig.put(Record::TraceEntry(taken));
+    assert_eq!(step(), Err(KernelError::Contended), "a key with a row");
+    assert_eq!(rig.blobs.stored(), payloads, "no payload");
 }
 
 #[test]
 fn each_put_of_a_shared_intent_stands_in_an_entry_of_the_task_that_asked() {
     let rig = Rig::new();
     let serves = Serves::Finding(SubjectId::mint(rig.at(), rig.draw()).unwrap());
-    let claimed = |key: &str| {
+    let (_, child) = rig.leased_apart();
+    let claimed = |key: &str, scope: ScopeId| {
         let event = rig.take_in(arrival(key));
         let id = rig.kernel.bind(event).unwrap().expect("a new task");
-        let (task, _) = rig.task(id);
-        rig.put(Record::Task(Task { serves, ..task }));
+        let (mut task, _) = rig.task(id);
+        (task.serves, task.scope) = (serves, scope);
+        rig.put(Record::Task(task));
         rig.kernel.claim(id).unwrap()
     };
-    let (first, second) = (claimed("first"), claimed("second"));
-    let mut entries = vec![];
+    let (first, second) = (claimed("first", rig.scope), claimed("second", child));
+    rig.observer().advance(1);
+    let stored = rig.observer().now().unwrap();
     let mut shared = None;
-    for (lease, words) in [
-        (&first, b"its words"),
-        (&second, b"new words"),
-        (&first, b"its words"),
-        (&first, b"its words"),
+    for (lease, words, scope, expect) in [
+        (&first, b"its words", rig.scope, Expect::Absent),
+        (&second, b"new words", child, Expect::Version(1)),
+        (&first, b"its words", rig.scope, Expect::Version(2)),
+        (&first, b"its words", rig.scope, Expect::Version(3)),
     ] {
-        rig.observer().advance(1);
+        let before = standing(&rig, lease.task);
         let asked = rig.kernel.request_effect(lease, comment(words)).unwrap();
         assert_eq!(*shared.get_or_insert(asked), asked, "one operation");
         let row = rig.operation(asked);
-        let held = (row.task, row.payload_hash, row.state);
-        let want = (lease.task, ContentHash::of(words), OperationState::Intended);
+        let held = (row.task, row.scope, row.payload_hash, row.state);
+        let payload = ContentHash::of(words);
+        let want = (lease.task, scope, payload, OperationState::Intended);
         assert_eq!(held, want);
-        entries.push(named_since(&rig, &entries, lease.task, &[asked]));
+        let named = [(Key::Operation(asked), expect)];
+        named_since(&rig, before, lease.task, &named, stored);
+        rig.observer().advance(1);
     }
     let shared = shared.expect("an operation");
     let versions = rig.row(&Key::Operation(shared)).version();

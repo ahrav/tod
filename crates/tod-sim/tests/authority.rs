@@ -84,12 +84,8 @@ fn each_case_of_the_file_is_listed_under_the_invariant_of_its_name() {
 
 #[test]
 fn dev_seeds_reach_every_witness_of_moved_authority() {
-    let found = sweep(
-        &cases(),
-        ORACLE_SEED,
-        &WITNESSES,
-        &[("admitted", "sim::i4::")],
-    );
+    let premises = [("admitted", "sim::i4::"), ("effect_entries", "sim::i4::")];
+    let found = sweep(&cases(), ORACLE_SEED, &WITNESSES, &premises);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 

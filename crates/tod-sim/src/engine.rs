@@ -327,9 +327,8 @@ struct Core {
     parked: BTreeMap<TaskId, WorkerId>,
     paths: Paths,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
-    /// Each start mark of a slot drops the slot's held grounds; with the oracle on, a bind, a dispatch, a finishing
-    /// step or a `CommitStep` with `destinations.len() + 2 > TRANSACTION_BOUND` then holds its own grounds and
-    /// their windows.
+    /// Each start mark of a slot drops the slot's held grounds; with the oracle on, a verb for which `opens` is `true`
+    /// then holds its own grounds and their windows.
     windows: BTreeMap<SlotId, Vec<Held>>,
     sought: BTreeMap<SlotId, Sought>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
@@ -2684,6 +2683,8 @@ impl Run {
         }
     }
 
+    /// Each task that the commit of `puts` created, at version 1, beside the one event of `puts` that is bound to it. A
+    /// task of an earlier commit, and one with no such event or with two, gives no pair.
     fn starts(&self, puts: &[Key]) -> Vec<(TaskId, EventId)> {
         if !puts.iter().any(|key| matches!(key, Key::Task(_))) {
             return Vec::new();
@@ -2698,6 +2699,7 @@ impl Run {
         let bound: Vec<_> = puts.iter().filter_map(bound).collect();
         let start = |key: &Key| {
             let Key::Task(task) = key else { return None };
+            self.world.stored(key).filter(|row| row.version() == 1)?;
             let mut events = bound.iter().filter(|(of, _)| of == task);
             let start = *events.next()?;
             events.next().is_none().then_some(start)

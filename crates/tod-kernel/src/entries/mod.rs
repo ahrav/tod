@@ -2,20 +2,20 @@
 //! includes the receipt or error entry. If the commit settles an attempt left open, it also includes that
 //! attempt's entry. An entry's id derives from its role, its task's id and its operation's id. A verb computes
 //! the key of the task's first entry from the operation's `task` field, and the outcome's entries cite that key.
-//! A commit that puts operations as `Intended` includes one entry that names them and cites the same key.
+//! A commit that puts operations as `Intended` includes one `effect` entry, which names them and cites the same key.
+//! Its id takes the version of the task's row that the commit replaces in the place of an operation's id. These six
+//! roles are the verbs' own: `TraceLabel` gives a run's entries their ids, and `record_trace` stores any kind label.
 //!
 //! `docs/decisions/205-the-ids-the-run-and-the-payload-of-an-entry-a-verb-writes.md` specifies the id framing
 //! and its known answers. `docs/decisions/205-each-error-a-verb-records-on-an-operation-has-a-class-and-a.md`
 //! specifies the table of recorded errors.
 
-use tod_core::ports::record_store::{Expect, Record, Transaction};
+use tod_core::ports::record_store::{Expect, Put, Record, Transaction};
 use tod_core::records::{
     Cause, CompartmentId, ContentHash, ContentHasher, Cost, EventId, FaultClass, FaultCode, Key,
     OperationId, Outcome, PayloadRef, RunId, ScopeId, Task, TaskId, Timestamp, TraceEntry, TraceId,
     TraceKind,
 };
-
-use crate::{Kernel, KernelError};
 
 /// The version byte that opens the digest input of every id this module derives. A stored entry's key follows
 /// from this byte, the role texts and the framing of [`derive`], so a build that changes one of them derives
@@ -193,6 +193,16 @@ pub(crate) struct Place {
     pub(crate) compartment: CompartmentId,
 }
 
+impl Place {
+    pub(crate) const fn of(task: &Task) -> Self {
+        Self {
+            task: task.id,
+            scope: task.scope,
+            compartment: task.compartment,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fact {
     First(EventId),
@@ -205,11 +215,7 @@ enum Fact {
     clippy::match_wildcard_for_single_variants
 )]
 fn put(transaction: Transaction, place: Place, fact: Fact, at: Timestamp) -> Transaction {
-    let Place {
-        task,
-        scope,
-        compartment,
-    } = place;
+    let task = place.task;
     let first = || first_key(task);
     let (role, operation, cause, outcome) = match fact {
         Fact::First(event) => (Role::First, None, Key::Event(event), Outcome::Completed),
@@ -218,17 +224,22 @@ fn put(transaction: Transaction, place: Place, fact: Fact, at: Timestamp) -> Tra
     };
     let id = entry_id(role, task, operation);
     let named = operation.map(Key::Operation).into_iter().collect();
-    let (place, of) = ((task, scope, compartment), (id, role.label(), cause));
+    let of = (id, role.label(), cause);
     put_entry(transaction, place, of, (named, Some(outcome)), at)
 }
 
 fn put_entry(
     transaction: Transaction,
-    (task, scope, compartment): (TaskId, ScopeId, CompartmentId),
+    place: Place,
     (id, label, cause): (TraceId, &'static str, Key),
     (inputs, outcome): (Vec<Key>, Option<Outcome>),
     at: Timestamp,
 ) -> Transaction {
+    let Place {
+        task,
+        scope,
+        compartment,
+    } = place;
     let payload = PayloadRef::Stored(ContentHash::of(&[]));
     let cost = Cost::from_billionths(0);
     let run = host_run(task);
@@ -240,31 +251,22 @@ fn put_entry(
     transaction.put(Record::TraceEntry(entry), Expect::Absent)
 }
 
-impl Kernel {
-    /// Adds the entry that names the operations `transaction` puts, in put order, where it puts one. `version` is
-    /// that of `task`'s row, which the commit replaces. `created_at` is a new operation's, or else a clock reading.
-    pub(crate) fn put_effect(
-        &self,
-        transaction: Transaction,
-        task: &Task,
-        version: u64,
-    ) -> Result<Transaction, KernelError> {
-        let (mut named, mut read) = (Vec::new(), None);
-        for put in transaction.puts() {
-            if let Record::Operation(operation) = put.record() {
-                named.push(Key::Operation(operation.id));
-                let new = put.expect() == Expect::Absent;
-                read = read.max(new.then_some(operation.created_at));
-            }
-        }
-        if named.is_empty() {
-            return Ok(transaction);
-        }
-        let at = read.map_or_else(|| self.now(), Ok)?;
-        let of = (effect_id(task.id, version), EFFECT, first_key(task.id));
-        let place = (task.id, task.scope, task.compartment);
-        Ok(put_entry(transaction, place, of, (named, None), at))
-    }
+/// Adds the entry that names the operations `transaction` puts, in put order, where it puts one. The commit replaces
+/// the task's row at `version`. `created_at` is the latest `created_at` of these operations: a clock reading of the
+/// same plan where one is new, and else the time, ahead of this commit, at which the youngest was first stored.
+pub(crate) fn put_effect(transaction: Transaction, place: Place, version: u64) -> Transaction {
+    let operation = |put: &Put| match put.record() {
+        Record::Operation(held) => Some((Key::Operation(held.id), held.created_at)),
+        _ => None,
+    };
+    let puts = transaction.puts().iter().filter_map(operation);
+    let (named, times): (Vec<Key>, Vec<Timestamp>) = puts.unzip();
+    let Some(at) = times.into_iter().max() else {
+        return transaction;
+    };
+    let task = place.task;
+    let of = (effect_id(task, version), EFFECT, first_key(task));
+    put_entry(transaction, place, of, (named, None), at)
 }
 
 pub(crate) fn put_first(

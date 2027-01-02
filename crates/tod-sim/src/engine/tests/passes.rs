@@ -391,6 +391,8 @@ fn a_pass_s_commit_starts_a_task_from_the_one_event_it_binds_to_it() {
         ctx.marked(None, &[], || {
             commit(Some(20), &[(30, 20), (31, 20)]);
             assert_eq!(start(20), None, "two events of one task");
+            commit(Some(20), &[(37, 20)]);
+            assert_eq!(start(20), None, "an update of the task beside one event");
             commit(Some(21), &[(32, 20)]);
             assert_eq!(start(21), None, "no event of the task");
             commit(None, &[(33, 21)]);

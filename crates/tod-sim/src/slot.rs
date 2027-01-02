@@ -730,10 +730,19 @@ pub const fn opens(verb: &Verb) -> bool {
     }
 }
 
+/// A finish puts its fence and its task beside what it names. A step that goes on or parks also puts the entry of its
+/// intents.
 #[must_use]
 pub const fn over_bound(verb: &Verb) -> bool {
-    matches!(verb, Verb::CommitStep { destinations, .. }
-        if destinations.len() + 3 > TRANSACTION_BOUND)
+    match verb {
+        Verb::CommitStep {
+            then: StepEnd::Finish,
+            destinations,
+            ..
+        } => destinations.len() + 2 > TRANSACTION_BOUND,
+        Verb::CommitStep { destinations, .. } => destinations.len() + 3 > TRANSACTION_BOUND,
+        _ => false,
+    }
 }
 
 /// `least(beside)` is the minimum chain length at which a commit with `beside` entries beside the chain passes

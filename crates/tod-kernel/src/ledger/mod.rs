@@ -144,11 +144,12 @@ impl Kernel {
             let Some((operation, expect)) = planned? else {
                 return self.answer_under(task.id, version, Ok(id));
             };
+            let place = Place::of(&task);
             let transaction = Transaction::new()
-                .put(Record::Task(task.clone()), Expect::Version(version))
+                .put(Record::Task(task), Expect::Version(version))
                 .fence(lease.task, lease.token)
                 .put(Record::Operation(operation), expect);
-            let transaction = self.put_effect(transaction, &task, version)?;
+            let transaction = entries::put_effect(transaction, place, version);
             Ok(Plan::Commit(transaction, id))
         })
     }

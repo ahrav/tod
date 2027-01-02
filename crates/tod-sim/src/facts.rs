@@ -1,7 +1,8 @@
 //! `fact_paths` checks invariant 11 for one snapshot. It derives receipt and error facts from the snapshot's
 //! operations and `Paths::open`, finds the trace entries that stand for each fact, and walks each such entry's
 //! causal path once with the core's `causal_root`. `run_paths` judges the cause and the causal path of each entry of
-//! a run. `effect_entries` asks that an `effect` entry of its task names each stored operation.
+//! a run. `effect_entries` asks that an `effect` entry of its task names each stored operation of a task in
+//! `Paths::starts`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -687,36 +688,22 @@ mod tests {
     #[test]
     fn an_operation_passes_by_an_effect_entry_of_its_task_that_names_it_in_every_state() {
         use OperationState::{Confirmed, Dispatched, Failed, Intended, Unknown};
-        let edits: [(&str, Edit, bool); 7] = [
-            (
-                "an effect entry between two keys",
-                |f| {
-                    f.traced(41, |e| {
-                        e.inputs = [ops(2), ops(1), vec![by_key(11)]].concat()
-                    })
-                },
-                false,
-            ),
-            ("no entry", |f| f.unwrite(41), true),
-            ("no input", |f| f.traced(41, |e| e.inputs.clear()), true),
-            (
-                "another operation",
-                |f| f.traced(41, |e| e.inputs = ops(2)),
-                true,
-            ),
-            ("another task", |f| f.traced(41, |e| e.task = task(2)), true),
-            (
-                "another label",
-                |f| f.traced(41, |e| e.kind = TraceKind::new("send").expect("a label")),
-                true,
-            ),
-            (
-                "an entry that names the operation for the task it left",
-                |f| f.operation(1, |held| held.task = task(2)),
-                true,
-            ),
+        let edits: [(&str, Edit); 7] = [
+            ("an entry between two keys", |f| {
+                f.traced(41, |e| {
+                    e.inputs = [ops(2), ops(1), vec![by_key(11)]].concat()
+                })
+            }),
+            ("no entry", |f| f.unwrite(41)),
+            ("no input", |f| f.traced(41, |e| e.inputs.clear())),
+            ("another input", |f| f.traced(41, |e| e.inputs = ops(2))),
+            ("another task", |f| f.traced(41, |e| e.task = task(2))),
+            ("another label", |f| {
+                f.traced(41, |e| e.kind = TraceKind::new("send").expect("a label"));
+            }),
+            ("a later task", |f| f.operation(1, |o| o.task = task(2))),
         ];
-        for (name, edit, rejected) in edits {
+        for (nth, (name, edit)) in edits.into_iter().enumerate() {
             for state in [Intended, Dispatched, Unknown, Confirmed, Failed] {
                 let mut fixture = Fixture::new();
                 fixture.entry(41, 1, "effect", by(11), ops(1), None);
@@ -727,18 +714,24 @@ mod tests {
                 let held = tally.violations.iter();
                 let held = held.map(|held| (held.function, held.clause, held.concern.clone()));
                 let at = Concern::Key(ops(1).remove(0));
-                let want = rejected.then_some((EFFECT, "I11.W8", at));
+                let want = (nth > 0).then_some((EFFECT, "I11.W8", at));
                 assert!(held.eq(want), "{name}, {state:?}: {:?}", tally.violations);
                 assert_eq!(tally.premise_count(EFFECT), 2, "{name}, {state:?}");
             }
         }
         let mut fixture = Fixture::new();
-        fixture.paths.starts.clear();
-        let tally = effect_entries(&fixture.snapshot(), &fixture.paths);
-        assert_eq!(
-            (tally.violations.len(), tally.premise_count(EFFECT)),
-            (0, 0)
-        );
+        for (unmapped, judged) in [(task(1), &[2][..]), (task(2), &[])] {
+            fixture.paths.starts.remove(&unmapped);
+            let tally = effect_entries(&fixture.snapshot(), &fixture.paths);
+            let held: Vec<_> = tally.violations.iter().map(|held| &held.concern).collect();
+            let want: Vec<_> = judged
+                .iter()
+                .flat_map(|&n| ops(n))
+                .map(Concern::Key)
+                .collect();
+            assert_eq!(held, want.iter().collect::<Vec<_>>(), "{unmapped:?}");
+            assert_eq!(tally.premise_count(EFFECT), judged.len() as u64);
+        }
     }
 
     /// Operation 1 has separate receipt and error obligations; failed entry 23 stands for its error.
