@@ -14,31 +14,37 @@ can make its step without it, and entry 384 leaves a lost one pending.
 **The note.** `Alert::EventUnheld { task, onset, event }` has the kind, the code 6 and the text of `OperationUnheld`, since an
 operator's state is one: work that waits for a payload. Its onset is the event's `created_at`, and the digest's third field is
 the event id's 16 bytes. In this id alone an onset past 2^48 - 1 ms is held to it: the event's id keeps two such notes apart.
-The notes of one look stand together or not at all: it reads each payload, puts the text's blob and then, in one commit under
-`Expect::Absent`, each note that is not there. Where that commit fails it leaves none, and the next grant looks again. The
-relay makes this call behind a step refused with `PayloadMissing`, for the events of the step.
+The look reads each payload, puts the text's blob and then, under `Expect::Absent`, each note that is not there, 64 to a
+commit. Such a commit stands or falls as one. A conflict plans it anew without the notes that stand by then, and each other
+failure ends the notes of that look: the next grant looks again. A commit whose answer is lost can stand though it reads as
+failed. The relay makes this call behind a step refused with `PayloadMissing`, for the events of the step.
 
 **The pass.** Ahead of a claim the worker asks a listed task with `grants_since_step` above 0 for a needed event whose note
 stands and whose payload is missing. It passes such a task by with no grant and no write, and a full page of them too. A
 failed read at that question, of a page, a note or a payload, ends the pass with no claim. The next one goes on behind that
-task and comes round to it last. The count stays as granted: at the restart bound it would rest with its payload back.
+task and comes round to it at its end. Behind a grant the walk starts at the front, so that task can end one pass more. The
+count stays as granted: at the restart bound it would rest with its payload back.
 
-**What a dead run left.** A task is passed by only where it left nothing for a start to settle: no hold of a call of its own
-in its scope's spend row, and no operation `Dispatched` or `Unknown`. Else it is granted as before, and its start looks the
-effects up, clears the holds by entry 528 where the look refuses, under an id that no run takes, and ends with no session. So
-such a task takes a grant or two more than a clean one, a call with no end being held for `CALL_BOUND_MS`, and never more than
-the restart bound allows. "With no grant" in issue 743, item 3, holds for a task that left nothing.
+**What a dead run left.** A task is passed by only where it left nothing for a start to settle: no operation `Dispatched` or
+`Unknown`, and no hold of a call of its own that `clear_dead_holds` settles, now or at `CALL_BOUND_MS`. The first such hold
+decides. A hold whose checkpoint, request or end entry is of another task, run or kind is none, since that sweep leaves it.
+Else the task is granted as before. Its start looks the effects up, looks at the payloads also where that lookup failed, and
+ends with no session on the first error of the two. Ahead of that end it clears the holds by entry 528, with no run left out.
+An effect that is never resolved keeps its task granted for as long as it is open, at the pace of the restart bound as
+before, and each time with no session. "With no grant" in issue 743, item 3, holds for a task that left nothing.
 
 **The readers.** `Kernel::unheld_of_task` lists those same events behind the task's operations, so `tod status`,
 `Kernel::unheld_alerts` and the health document follow. The line reads `reason=payload_missing event=<id>` ahead of `cancel=`.
 A noted event whose payload fails to read keeps its line, since nothing shows that the payload is back; each other failed read
-ends the answer as `Unavailable`. Two ways end a line: a repeat of the delivery with the same bytes (entry 407), and a cancel
-of the task. No cancel ends the line of a task that is done: it leaves when the payload is back.
+ends the answer as `Unavailable`. Two ways end a line: a repeat of the delivery with the same bytes, where the payload is
+absent (entry 407), and a cancel of the task. No cancel ends the line of a task that is done: it leaves when the payload is
+back.
 
 **Limits.**
 
 - Each task with an unread payload ahead of a sound one costs its claim one idle pass and the loop's wait of up to 5 s.
-- A commit holds 64 notes. Where a later one of a larger look fails, its losses have no line while an earlier one is missing.
+- Where a later commit of a look with over 64 missing notes fails, its losses have no line while an earlier one is missing.
+- A walk that comes round to an unread task has page bounds of its own, so its pass can read twice the pages of another.
 - A walk over a listing older than another worker's note gives that task one more grant, whose look ends it.
 - An event whose read failed beside a noted loss, and that is lost too, has no line while that loss is missing.
 - A payload that goes, or an event that comes, between the look's wake context and the step costs that one session. Where an
@@ -50,9 +56,9 @@ of the task. No cancel ends the line of a task that is done: it leaves when the 
   are passed by can end its source's read in a seeking pass; the next pass reads on.
 - The look loads a row for each listed event and a payload for each needed one. A walk makes a paged scan for each task that
   it asks, and loads a note for each needed event and a payload for each noted one. Behind a noted loss it scans the task's
-  operations and loads the spend row and a checkpoint for each hold of a call. The counts of entries 473, 500 and 528
-  grow by these. The simulation's `PER_WAKE` and `PER_GRANT`, credits and no exact costs, stay: over its seeds 0 to 39,999 no
-  run of its worker cases fails.
+  operations and loads the spend row, a checkpoint for each hold of a call and, for its own, what the sweep loads. The
+  counts of entries 473, 500 and 528 grow by these. The simulation's `PER_WAKE` and `PER_GRANT`, credits and no exact costs,
+  stay: over its seeds 0 to 39,999 no run of its worker cases fails.
 
 **The sentences this ends.** Each keeps its bytes where it stands.
 
@@ -67,8 +73,8 @@ of the task. No cancel ends the line of a task that is done: it leaves when the 
   for a step's turn over a needed event, as it does for an effect's by entry 660. A registration's turn prints none.
 - 660: "A step or a registration refused for an event's payload raises nothing here." It stands for a registration.
 - 660: "A line for `lost` and for the turn of a step or a registration stays left." It stands for `lost` and a registration.
-- 528: "`Kernel::clear_dead_holds` runs once in `Worker::prepare`, behind `begin_run`." A start that the look refuses runs it
-  with no `begin_run`.
+- 528: "`Kernel::clear_dead_holds` runs once in `Worker::prepare`, behind `begin_run`." A start that its lookup or its look
+  ends runs it with no `begin_run`.
 - 660: "An alert leaves the list where its operation is settled or its task is cancelled, with no wait for the event's
   retiring." An event's leaves it with the payload's return too, and the document's word can then end with no cancel.
 - 660: "A failed read ends the status as a failed walk does." A noted event's payload is the one exception.
