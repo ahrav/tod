@@ -552,9 +552,9 @@ taken out starts unconfigured and needs none of it.
     Good end: status 0 with the line `spend source=triage`, where `cap_billionths=` is the figure. Then set `TOD_SPEND_CAP`
     to it, and start the unit by step 7. The word refuses a figure below the root's spend with its reserved sum, or below
     the sum of the shares, at status 1. At any other end read `cap_billionths=` by `tod status`, and stop where it is not
-    the figure. A line `alert kind=budget` of the root leaves behind the word, and a bundle that was denied can be claimed again once its
-    task's lease is over: up to 30 s later, or behind its rest where `alert kind=restarts` names it (point 10). Under a backlog it can
-    come last (read in the code). With no project's
+    the figure. A line `alert kind=budget` of the root leaves behind the word, and a bundle that was denied can be claimed again once the
+    store's clock has passed its task's lease, up to 30 s of that clock later (point 7 of `a-deploy-of-a-new-build.md`), or behind its
+    rest where `alert kind=restarts` names it (point 10). Under a backlog it can come last (read in the code). With no project's
     name the word moves the root's cap alone: `a-scope-at-its-cap.md` has a project's share.
 
   Played: a start at status 1 with the line, 8 of 8 and 26 of 26. The cure by the stored `<cap>` was not played.

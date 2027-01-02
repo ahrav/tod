@@ -31,7 +31,8 @@ reservation. So where the unit serves and the line `status` reads `paused=no`, s
 `GET /v1/health` until it holds both `"paused":true` and `"leases_held":0`. This sign has a bound of 60 s, since no call
 lasts so long: with no sign by then say `tod resume`, and stop. The stop behind the sign charges no other project, and
 the pause itself cuts the session at work: it runs anew behind the resume and pays its calls a second time (123 for a
-bundle of 82 in a play). Then stop the unit by step 1 of the first procedure, and write down each `spend` line of:
+bundle of 82 in a play), unless the root holds a report on that failure by then (`held`, `crates/tod/src/triage/course.rs`; read in the
+code). Then stop the unit by step 1 of the first procedure, and write down each `spend` line of:
 
     env -u TOD_FRONT_FOR tod status "$data"
 
