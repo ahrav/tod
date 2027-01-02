@@ -9,7 +9,8 @@ use tod_core::port_error::PortError;
 use tod_core::ports::model_access::{ModelFault, ModelRecovery, StopReason};
 use tod_core::ports::record_store::Record;
 use tod_core::records::{
-    CorrelationId, Cost, IntakeFailure, Key, OperationState, RunId, TaskId, Wait, WaitState,
+    CorrelationId, Cost, IntakeFailure, Key, Operation, OperationId, OperationState, RunId, TaskId,
+    Wait, WaitState,
 };
 use tod_core::run::{
     MAX_FRAME_BODY_LEN, MAX_RESULT_STORED_LEN, MAX_ROW_KEYS, RunRefusal, RunReply, RunRequest,
@@ -20,6 +21,7 @@ use tod_core::verbs::{
 };
 
 use super::{EndCause, RequestKind, Turn};
+use crate::ledger::operation_id;
 use crate::model::{KeptRun, MAX_ANSWER_LEN};
 use crate::{Kernel, KernelError};
 
@@ -243,7 +245,8 @@ fn joined(
 }
 
 /// Each wait the step names whose load found it absent joins the run's wait set before the next wait's load,
-/// even if `commit_own_step` later fails.
+/// even if `commit_own_step` later fails. Ahead of a finish, `commit` serves the run's task each operation that the
+/// step names and that stands in the task's compartment under another task.
 fn commit(
     kernel: &Kernel,
     lease: &Lease,
@@ -252,7 +255,25 @@ fn commit(
 ) -> Result<RunReply, Refused> {
     let waits = step.waits.iter().map(|wait| wait.correlation_id);
     owned(kernel, lease.task, waits, RunRefusal::Busy, rule, true).map_err(Refused::ByRelay)?;
+    if step.then == StepEnd::Finish && !step.effects.is_empty() {
+        let (task, _) = verb(kernel.leased(lease))?;
+        for effect in &step.effects {
+            let (id, home) = (operation_id(&task, effect), task.compartment);
+            let stored = verb(kernel.load::<Operation>(&Key::Operation(id)))?;
+            if stored.is_some_and(|(row, _)| row.task != task.id && row.compartment == home) {
+                told(kernel, task.id, id)?;
+            }
+        }
+    }
     verb(kernel.commit_own_step(lease, step)).map(|()| RunReply::Stepped)
+}
+
+/// `told` returns the operation `id` as `Kernel::read` served it to `task`, behind the facts that the read owes.
+fn told(kernel: &Kernel, task: TaskId, id: OperationId) -> Result<Operation, Refused> {
+    match verb(kernel.read(task, &Key::Operation(id)))? {
+        Record::Operation(operation) => Ok(operation),
+        _ => verb(Err(KernelError::Unavailable)),
+    }
 }
 
 const fn stepped_end(then: StepEnd) -> Option<EndCause> {
@@ -457,25 +478,26 @@ fn register(
     Ok(RunReply::Wait(state))
 }
 
-/// Where the stored operation of the run's compartment names another task, `effect_request` answers its state or
-/// `WrongTask` only after `Kernel::read` served the row to the run's task, so that task holds the facts the read
-/// owes.
+/// Where the stored operation of the run's compartment names another task, `effect_request` answers by the row that
+/// `told` returns: its state once it is settled, and `WrongTask` while it is in flight. Where `dispatch` refuses as
+/// `WrongTask` and the row returned names the run's own task or is settled, the call answers `Contended`. A row in
+/// another compartment answers `WrongTask` with no read.
 fn effect_request(
     kernel: &Kernel,
     lease: &Lease,
     effect: EffectRequest,
     turn: &mut Turn,
 ) -> Result<RunReply, Refused> {
+    use OperationState::{Dispatched, Intended};
     let (task, _) = verb(kernel.leased(lease))?;
     let id = verb(kernel.request_effect(lease, effect))?;
-    let Some((operation, _)) = verb(kernel.stored_operation(&task, id))? else {
+    let Some((mut operation, _)) = verb(kernel.stored_operation(&task, id))? else {
         return Err(Refused::ByRelay(RunRefusal::OutcomeUnknown));
     };
-    let key = Key::Operation(id);
     match operation.state {
         OperationState::Confirmed | OperationState::Failed | OperationState::Unknown => {
             if operation.task != task.id {
-                verb(kernel.read(task.id, &key))?;
+                operation = told(kernel, task.id, id)?;
             }
             Ok(RunReply::Effect(id, operation.state))
         }
@@ -491,8 +513,10 @@ fn effect_request(
                     verb(Err(error))
                 }
                 Err(error @ KernelError::WrongTask) => {
-                    verb(kernel.read(task.id, &key))?;
-                    verb(Err(error))
+                    verb(kernel.stored_operation(&task, id))?;
+                    let row = told(kernel, task.id, id)?;
+                    let fits = row.task != task.id && matches!(row.state, Intended | Dispatched);
+                    verb(Err(if fits { error } else { KernelError::Contended }))
                 }
                 Err(error) => verb(Err(error)),
             }
