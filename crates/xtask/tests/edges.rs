@@ -82,8 +82,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The inputs on which the definition of `name` and `edge` differ. `None` says that `model` holds no single
-/// definition of that name in the form that `Reader` reads, up to the next definition.
+/// The inputs on which the definition of `name` and `edge` differ. `None` says that `model` holds a block comment, or
+/// no single definition of that name in the form that `Reader` reads, up to the next definition.
 fn differences<S: Copy + PartialEq>(
     model: &str,
     name: &str,
@@ -118,7 +118,10 @@ fn differences<S: Copy + PartialEq>(
             }
         }
     }
-    (model.matches(&format!("def {name}")).count() == 1).then_some(found)
+    let words = model.split_whitespace().collect::<Vec<_>>();
+    let defined = |pair: &&[&str]| pair[0].ends_with("def") && pair[1].starts_with(name);
+    let single = words.windows(2).filter(defined).count() == 1;
+    (single && !model.contains("/*")).then_some(found)
 }
 
 /// The differences of `waitEdge`, `opEdge` and `taskEdge`, in this order.
@@ -159,5 +162,7 @@ fn a_relation_that_differs_is_named_and_another_form_is_refused() {
     ] {
         assert_eq!(task(other), None, "{other}");
     }
-    assert_eq!(compared(&format!("{MODEL}// pure def taskEdge"))[2], None);
+    for more in ["// pure def taskEdge", "pure def  taskEdge", "/* */"] {
+        assert_eq!(compared(&format!("{MODEL}{more}"))[2], None, "{more}");
+    }
 }
