@@ -25,8 +25,8 @@ use std::thread;
 use agent::Act;
 use support::{Case, Child, DEADLINE};
 use tod::link::{
-    BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, TurnEnd, http, read_link, run::result,
-    write_answer, write_call,
+    BODY_MAX, DOCUMENT_MAX, FrameFault, LinkFrame, ProgramEnd, TurnEnd, http, read_link,
+    run::result, write_answer, write_call,
 };
 
 const VARIABLE: &str = "TOD_SESSION_TEST_NO_UNIT";
@@ -514,6 +514,16 @@ impl Linked {
         frame.expect("a whole frame").expect("a frame")
     }
 
+    fn failed(&self) -> ProgramEnd {
+        match self.frame() {
+            LinkFrame::Failed { ended, words } => {
+                assert!(!support::found(&words, &[DOCUMENT.into()]), "no document");
+                ended
+            }
+            frame => panic!("a failed turn's frame: {frame:?}"),
+        }
+    }
+
     fn gone(fifo: File) {
         let rest = started(move || io::read_to_string(fifo));
         let rest = guarded("the program's end", &rest).expect("the FIFO reads");
@@ -632,7 +642,7 @@ fn a_failed_turn_ends_the_program_and_hands_no_document() {
     ];
     let linked = Linked::new("link-failed", &acts);
     let fifo = guarded("the program's start", &linked.fifo);
-    assert_eq!(linked.frame(), LinkFrame::End(TurnEnd::Failed, Vec::new()));
+    assert_eq!(linked.failed(), ProgramEnd::Killed);
     closed(&linked.frames);
     Linked::gone(fifo);
     assert_eq!(linked.child.ended().status.code(), Some(0));
@@ -677,7 +687,12 @@ fn a_pairs_name_and_the_programs_path_keep_a_literal_port() {
     link.args(["N{port}=v{port}", "--"]).arg(program);
     link.args(["/proc/self/environ", "environ"]);
     let linked = Linked::of(case, link);
-    assert_eq!(linked.frame(), LinkFrame::End(TurnEnd::Failed, Vec::new()));
+    // `cp` closes its output ahead of its exit, so the link can find it running.
+    let ended = linked.failed();
+    assert!(
+        matches!(ended, ProgramEnd::Exit(0) | ProgramEnd::Killed),
+        "{ended:?}"
+    );
     closed(&linked.frames);
     assert_eq!(linked.child.ended().status.code(), Some(0));
     let environ = fs::read_to_string(place(&linked.case).join("environ"));
@@ -923,7 +938,7 @@ fn a_body_cut_short_of_its_stated_length_ends_the_link_as_a_failed_turn() {
     let linked = Linked::new("link-cut", &[Act::Cut, Act::Hang]);
     let fifo = guarded("the program's start", &linked.fifo);
     let fifo = marked(fifo);
-    assert_eq!(linked.frame(), LinkFrame::End(TurnEnd::Failed, Vec::new()));
+    assert_eq!(linked.failed(), ProgramEnd::Killed);
     closed(&linked.frames);
     Linked::gone(fifo);
     assert_eq!(linked.child.ended().status.code(), Some(0));
@@ -1336,6 +1351,7 @@ fn a_build_without_the_test_switch_refuses_the_peers_run_ahead_of_its_input_wher
         let inputs = tod::cli::Inputs {
             file: "inputs".into(),
             task: TaskId::mint(Timestamp::from_millis(5), 1).expect("an id"),
+            errors: None,
         };
         let ended = host::run(link, None, Some(inputs), true);
         return eprintln!("{ended:?}");

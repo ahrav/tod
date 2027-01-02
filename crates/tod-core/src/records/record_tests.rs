@@ -30,14 +30,18 @@ fn task_id() -> TaskId {
     TaskId::mint(at(3), 1).unwrap()
 }
 
+fn granting() -> Authority {
+    let elsewhere = CompartmentId::of(ScopeId::mint(at(1), 3).unwrap());
+    Authority::empty()
+        .with_read(elsewhere)
+        .with_publish(DestinationId::new("tracker").unwrap())
+}
+
 #[test]
 fn scope_builds_empty_and_full() {
     let (_, compartment, created_at) = common();
     let id = ScopeId::mint(at(1), 7).unwrap();
-    let elsewhere = CompartmentId::of(ScopeId::mint(at(1), 3).unwrap());
-    let authority = Authority::empty()
-        .with_read(elsewhere)
-        .with_publish(DestinationId::new("tracker").unwrap());
+    let authority = granting();
     let budget = Budget::capped_at(Cost::from_billionths(5));
     let mut scope = Scope::new(id, authority.clone(), budget, compartment, created_at);
     let expected = Scope {
@@ -60,6 +64,11 @@ fn scope_builds_empty_and_full() {
     assert!(scope.is_well_formed());
     let bare = Scope::new(id, Authority::empty(), budget, compartment, created_at);
     assert_eq!(bare.authority, Authority::empty());
+    let bare_expected = Scope {
+        authority: Authority::empty(),
+        ..expected
+    };
+    assert_eq!(bare, bare_expected);
     let parent = ScopeId::mint(at(0), 9).unwrap();
     scope.parent = Some(parent);
     assert_eq!(scope.parent, Some(parent));
@@ -110,6 +119,12 @@ fn a_full_archived_scope_is_well_formed() {
                     well_formed,
                     "setting {setting:#06b} under {parent:?} with scope {own:?}"
                 );
+                scope.authority = granting();
+                assert_eq!(
+                    scope.is_well_formed(),
+                    well_formed,
+                    "setting {setting:#06b} under {parent:?} with scope {own:?} and a grant"
+                );
             }
         }
     }
@@ -127,6 +142,23 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
         compartment,
         created_at,
     );
+    let expected = Scope {
+        id,
+        parent: None,
+        goal_version: GoalVersion::INITIAL,
+        authority: Authority::empty(),
+        budget: Budget::capped_at(Cost::from_billionths(0)),
+        name: ScopeName::of(id),
+        aliases: AliasSet::empty(),
+        purpose: None,
+        state: ScopeState::Active,
+        paused_at: None,
+        scope: id,
+        compartment,
+        created_at,
+        schema_version: SchemaVersion::INITIAL,
+    };
+    assert_eq!(root, expected);
     let later = ScopeId::mint(at(2), 0).unwrap();
     for wrong in [other, later, compartment.scope()] {
         assert_ne!(wrong, id);
@@ -137,6 +169,14 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
                 ..root.clone()
             };
             assert!(!scope.is_well_formed(), "scope {wrong:?} under {parent:?}");
+            let grants = Scope {
+                authority: granting(),
+                ..scope
+            };
+            assert!(
+                !grants.is_well_formed(),
+                "scope {wrong:?} under {parent:?} with a grant"
+            );
         }
     }
     let delegated = Scope {
@@ -144,11 +184,16 @@ fn scope_check_refuses_a_scope_other_than_its_id() {
         ..root.clone()
     };
     assert!(delegated.is_well_formed());
+    let mut grants = delegated.clone();
+    grants.authority = granting();
+    assert!(grants.is_well_formed());
     let names_its_parent = Scope {
         scope: parent,
         ..delegated
     };
     assert!(!names_its_parent.is_well_formed());
+    grants.scope = parent;
+    assert!(!grants.is_well_formed());
 }
 
 #[test]
@@ -233,6 +278,12 @@ fn task_builds_empty_and_full() {
     assert_eq!(task.lease_holder, Some(lease_holder));
     assert_eq!(task.lease_expires_at, Some(at(30_100)));
     assert!(task.is_well_formed());
+    let for_goal = Task::new(task_id(), Serves::Goal, scope, compartment, created_at);
+    let for_goal_expected = Task {
+        serves: Serves::Goal,
+        ..expected
+    };
+    assert_eq!(for_goal, for_goal_expected);
 }
 
 #[test]
@@ -260,6 +311,19 @@ fn task_check_refuses_half_a_lease() {
                     well_formed,
                     "{serves:?}, parent {parent_task:?}, holder {lease_holder:?}, expiry {lease_expires_at:?}"
                 );
+                for state in [
+                    TaskState::Running,
+                    TaskState::Waiting,
+                    TaskState::Done,
+                    TaskState::Cancelled,
+                ] {
+                    let moved = Task {
+                        state,
+                        fencing_token: FencingToken::new(2).unwrap(),
+                        ..task.clone()
+                    };
+                    assert_eq!(moved.is_well_formed(), well_formed, "{moved:?}");
+                }
             }
         }
     }
@@ -591,10 +655,24 @@ fn source_cursor_builds_empty_and_full() {
         at(150),
         PortError::new(PortErrorKind::Unavailable, "timed out"),
     );
+    let mut filled = SourceCursor {
+        checked_at: Some(at(140)),
+        last_failure: Some(last_failure.clone()),
+        ..expected.clone()
+    };
     cursor.checked_at = Some(at(140));
+    assert_ne!(cursor, expected, "checked_at alone differs");
+    let checked = cursor.clone();
     cursor.last_failure = Some(last_failure.clone());
+    assert_ne!(cursor, checked, "last_failure alone differs");
     assert_eq!(cursor.checked_at, Some(at(140)));
     assert_eq!(cursor.last_failure, Some(last_failure));
+    assert_ne!(cursor, expected);
+    assert_eq!(cursor, filled);
+    cursor.pending_alert_at = Some(at(160));
+    assert_ne!(cursor, filled, "pending_alert_at alone differs");
+    filled.pending_alert_at = Some(at(160));
+    assert_eq!(cursor, filled);
 }
 
 #[test]
@@ -619,9 +697,19 @@ fn note_builds_empty_and_full() {
         Key::Note(NoteId::mint(at(10), 2).unwrap()),
     ];
     note.subjects = vec![subject(8)];
+    assert_ne!(note, expected, "subjects alone differ");
+    let with_subjects = note.clone();
     note.sources = sources.clone();
+    assert_ne!(note, with_subjects, "sources alone differ");
     assert_eq!(note.subjects, [subject(8)]);
     assert_eq!(note.sources, sources);
+    assert_ne!(note, expected);
+    let filled = Note {
+        subjects: vec![subject(8)],
+        sources,
+        ..expected
+    };
+    assert_eq!(note, filled);
 }
 
 #[test]
