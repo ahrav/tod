@@ -5986,3 +5986,63 @@ mod ep_8_the_wake_follows_each_command {
         case.finish();
     }
 }
+
+mod the_word_of_the_holders {
+    use super::*;
+    use support::watch::{ALL_EVENTS, Queue};
+    use tod::serve::host::HostFns;
+
+    #[test]
+    fn beside_a_service_it_opens_no_entry_and_the_service_works_on() {
+        let case = Case::new("holders-beside");
+        let (layout, keys) = (case.layout(), support::keys());
+        let (data, tod) = (layout.data(), layout.tod().display());
+        let word = || {
+            let mut word = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+            let ran = word.arg("holders").arg(data).output().unwrap();
+            (ran.status.code(), String::from_utf8(ran.stdout).unwrap())
+        };
+        let client = support::client(&keys, true);
+        let stand_in = support::StandIn::serving(&keys);
+        let mut up = Up::start(case.root(), "up", &stand_in);
+        up.idle();
+        let dirs = ["", "records", "blobs", "spool"].map(|part| data.join(part));
+        let mut queue = Queue::new(dirs.into(), ALL_EVENTS);
+        let id = up.child.id();
+        let told = format!("pid={id} path={tod}\ntod holders: held: {tod}\n");
+        assert_eq!(word(), (Some(1), told));
+        assert_eq!(queue.drain(), [], "the word opens no entry of the root");
+        let body = event("mail", "one", "first");
+        assert_eq!(up.exchange(&client, &post("/v1/intake", &body)), ACCEPTED);
+        up.idle();
+        assert_eq!(up.finish().status.code(), Some(0));
+        assert_eq!(word(), (Some(0), "tod holders: none\n".to_owned()));
+        support::delivered_arrivals(&layout, &StoreClock::at(START), &[sent(&body)]);
+        case.finish();
+    }
+
+    #[test]
+    fn a_start_meets_its_locks_up_to_the_last_lease_and_a_later_start_serves() {
+        let case = Case::new("holders-start");
+        settle(&case);
+        let mut fns = HostFns::system();
+        fns.leased = |lease| {
+            let path = std::fs::read_link(tod::stores::path_of(lease)).unwrap();
+            let root = (path.ancestors().find(|dir| dir.join("var").is_dir())).unwrap();
+            let health = root.join("var/tod/health.json");
+            let stamp = || tod::stores::stamp(&health.metadata().unwrap());
+            let before = stamp();
+            let ran = support::spawn(CHILD, "up", root, &LINE);
+            assert_eq!(ran.stderr, b"tod serve: another process holds the root\n");
+            assert_eq!((ran.status.code(), stamp()), (Some(1), before));
+            (HostFns::system().leased)(lease)
+        };
+        let (layout, mut out) = (case.layout(), Vec::new());
+        let said = tod::serve::holders::run(layout.data(), &fns, Path::new("/proc"), &mut out);
+        assert_eq!((said.unwrap(), &out[..]), (0, &b"tod holders: none\n"[..]));
+        let stand_in = support::StandIn::serving(&support::keys());
+        let up = Up::start(case.root(), "up", &stand_in);
+        assert_eq!(up.finish().status.code(), Some(0));
+        case.finish();
+    }
+}

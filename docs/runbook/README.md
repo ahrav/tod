@@ -101,6 +101,15 @@ ends mean; a cleanup, where the steps leave paths behind; and "What was measured
   Two programs stand outside this rule, since neither has a store's file open. The flush session of step 3 of
   `a-start-refused-by-the-word-rows.md` ends by its `quit`. A pass of `the-carry-word.md` that you started ends by `kill <pid>`. A mark
   *played* or *measured* of an end is of the rule at its play: a plain `kill <pid>`, but for a compartment's file on a stopped root.
+- *The word of the holders* is `tod holders "${data:?}"`. Say it with the unit stopped and every launcher held off until the
+  copy or the move ends, by the service's user or with root's rights. `none` is the kernel's word for that instant on a tree
+  that nobody changes, and no more. Its last line is the answer (decision file 778):
+  - `tod holders: none`, status 0: no process had a file of `<data>` open, and nobody held its lock or the lock of `<root>/var/tod`.
+  - `tod holders: held: <path>`, status 1: somebody has that path. Each line `pid=<id> path=<path>` ahead of it names a process.
+    `unseen: <n> lists did not read` in their place says that the search found none: somebody is there all the same. Without
+    root's rights say it again with them, since `tod serve` hides its lists from its own user too (measured).
+  - `tod holders: unread: <path>: <why>`, status 3: the word cannot tell. That is no `none`. So is status 3 with no such line,
+    where standard output failed.
 - *Stop* means: where a start of these steps was refused, or its process ended, first stop the unit by step 1 of
   `a-start-refused-by-the-word-rows.md`, since a restart policy can start it again. Then run no further command, start
   nothing, remove nothing, and hand the command, its status and its lines to whoever owns the deployment. Where the text

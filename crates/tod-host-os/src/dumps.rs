@@ -36,3 +36,25 @@ pub fn forbid() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// `raise_files` sets the soft limit of `RLIMIT_NOFILE` to its hard limit.
+///
+/// # Errors
+///
+/// `raise_files` returns the OS error if `libc::getrlimit` or `libc::setrlimit` fails.
+pub fn raise_files() -> io::Result<()> {
+    let mut held = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `held` is valid for writing throughout the call, and `libc::getrlimit` keeps no pointer to it.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut held) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    held.rlim_cur = held.rlim_max;
+    // SAFETY: `held` is valid for reading throughout the call, and `libc::setrlimit` keeps no pointer to it.
+    match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const held) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}

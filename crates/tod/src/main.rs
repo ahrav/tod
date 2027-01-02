@@ -231,6 +231,14 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Ok(Line::Holders(root)) => {
+            let (fns, proc) = (HostFns::system(), Path::new("/proc"));
+            let said = tod::serve::holders::run(&root, &fns, proc, &mut out);
+            return ExitCode::from(said.unwrap_or_else(|_| {
+                let _ = writeln!(err, "tod holders: standard output failed");
+                3
+            }));
+        }
         Ok(Line::Carry(directory, word)) => {
             let (path, client) = (word.as_deref(), Client::system());
             carry::carry(&directory, path, front(), client, &mut out, &mut err)
