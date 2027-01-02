@@ -139,9 +139,54 @@ impl Kernel {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::records::{CompartmentId, ScopeId, SourceCursor, SourceId, Timestamp};
+    use std::sync::Arc;
+
+    use tod_core::port_error::{PortError, PortErrorKind};
+    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::ports::wiring::{InMemoryPorts, Ports};
+    use tod_core::records::{
+        CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind,
+        FencingToken, ScopeId, SourceCursor, SourceId, TaskId, Timestamp, WorkerId,
+    };
+    use tod_core::verbs::Lease;
 
     use super::conditions;
+    use crate::{Kernel, KernelError};
+
+    struct Unread;
+
+    impl BlobStore for Unread {
+        fn put(&self, _: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            Ok(ContentHash::of(bytes))
+        }
+
+        fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
+            Err(PortError::new(PortErrorKind::Refused, "other bytes"))
+        }
+    }
+
+    #[test]
+    fn a_look_answers_unavailable_over_an_unread_payload_and_payload_missing_over_a_lost_one() {
+        let (wired, at) = (InMemoryPorts::new(0), Timestamp::from_millis(1));
+        let (scope, task) = (ScopeId::mint(at, 1).unwrap(), TaskId::mint(at, 2).unwrap());
+        let home = CompartmentId::of(scope);
+        let (id, source) = (EventId::mint(at, 3).unwrap(), SourceId::new("ci").unwrap());
+        let delivery = DeliveryId::new(source, DeliveryKey::new("d").unwrap());
+        let (kind, hash) = (EventKind::new("build").unwrap(), ContentHash::of(b"gone"));
+        let mut event = Event::new(id, delivery, kind, hash, scope, home, at);
+        event.task = Some(task);
+        let put = Transaction::new().put(Record::Event(event), Expect::Absent);
+        assert_eq!(wired.record_store().commit(put), Ok(()));
+        let look = |ports: Ports| {
+            let kernel = Kernel::new(ports, WorkerId::mint(at, 4).unwrap());
+            kernel.payloads_stand(&Lease::new(task, FencingToken::INITIAL, at), &[id])
+        };
+        assert_eq!(look(wired.ports()), Err(KernelError::PayloadMissing));
+        let mut unread = wired.ports();
+        unread.blob_store = Arc::new(Unread);
+        assert_eq!(look(unread), Err(KernelError::Unavailable));
+    }
 
     /// A base or an oldest pending time after `now` reads as zero milliseconds old, so neither condition holds
     /// at zero thresholds.

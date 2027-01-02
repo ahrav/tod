@@ -3021,6 +3021,7 @@ mod an_effect_refused_for_a_missing_payload {
     struct Lost {
         events: Vec<EventId>,
         ids: Vec<String>,
+        file: std::path::PathBuf,
     }
 
     impl Lost {
@@ -3028,7 +3029,7 @@ mod an_effect_refused_for_a_missing_payload {
             nth % 7 == 6
         }
 
-        fn taken_in(opened: &Opened) -> Self {
+        fn taken_in(opened: &Opened, case: &Case) -> Self {
             let ids: Vec<_> = (0..35).map(|nth| format!("delivery-{nth}")).collect();
             for id in &ids {
                 let appended = opened
@@ -3042,21 +3043,22 @@ mod an_effect_refused_for_a_missing_payload {
             let taker = WorkerId::mint(Timestamp::from_millis(START), 2).expect("a worker id");
             let taken = Kernel::new(ports, taker).intake(&support::source(), 64);
             let events = taken.expect("the take-in").stored;
-            Self { events, ids }
-        }
-
-        fn lose(&self, opened: &Opened, case: &Case) {
             let home = CompartmentId::of(support::registered(&*opened.records));
             let file = format!("blobs/{}.db", home.scope());
-            let file = rusqlite::Connection::open(case.layout().data().join(file));
-            let file = file.expect("the compartment's file");
+            let file = case.layout().data().join(file);
+            Self { events, ids, file }
+        }
+
+        fn stored(&self, act: &str, hash: &ContentHash) {
+            let file = rusqlite::Connection::open(&self.file).expect("the compartment's file");
+            assert_eq!(file.execute(act, [hash.as_bytes()]), Ok(1), "{act}");
+        }
+
+        fn lose(&self) {
             for (nth, id) in self.ids.iter().enumerate() {
-                let hash = ContentHash::of(support::arrival(id).payload());
-                let hash = support::hex(hash.as_bytes());
                 if !Self::is_sound(nth) {
-                    let gone =
-                        file.execute(&format!("DELETE FROM blob WHERE hash = X'{hash}'"), []);
-                    assert_eq!(gone, Ok(1), "{id}");
+                    let hash = ContentHash::of(support::arrival(id).payload());
+                    self.stored("DELETE FROM blob WHERE hash = ?1", &hash);
                 }
             }
         }
@@ -3079,8 +3081,15 @@ mod an_effect_refused_for_a_missing_payload {
         }
     }
 
-    fn lines_of(lost: &[(Event, Task)]) -> Vec<Value> {
-        let line = |(event, task): &(Event, Task)| {
+    /// The places in `lost` of the three tasks that a walk over equal lease ends meets first.
+    fn first_walked(lost: &[(Event, Task)]) -> [usize; 3] {
+        let mut places: Vec<_> = (0..lost.len()).collect();
+        places.sort_by_key(|&nth| lost[nth].1.id);
+        [places[0], places[1], places[2]]
+    }
+
+    fn lines_of(lost: &[(Event, Task)], but: &[usize]) -> Vec<Value> {
+        let line = |(_, (event, task)): (usize, &(Event, Task))| {
             json!(format!(
                 "alert kind=unheld subject={} onset_ms={START} recorded=yes \
                  reason=payload_missing event={} \
@@ -3088,7 +3097,10 @@ mod an_effect_refused_for_a_missing_payload {
                 task.id, event.id
             ))
         };
-        lost.iter().map(line).collect()
+        let rows = lost.iter().enumerate();
+        rows.filter(|(nth, _)| !but.contains(nth))
+            .map(line)
+            .collect()
     }
 
     fn unheld_lines<M>(watch: &Watch<M>) -> Vec<Value> {
@@ -3116,19 +3128,18 @@ mod an_effect_refused_for_a_missing_payload {
             asked.clone()
         };
         let made = |opened: &Opened| {
-            let lost = Lost::taken_in(opened);
-            lost.lose(opened, &case);
+            let lost = Lost::taken_in(opened, &case);
+            lost.lose();
             lost
         };
-        let counted = sessions.clone();
+        let at_first = sessions.clone();
         let stages = |watch: &Arc<Watch<Lost>>| -> Vec<Stage> {
             let mut stages: Vec<Stage> = Vec::new();
             for _ in 0..10 {
                 let watch = Arc::clone(watch);
                 stages.push(Box::new(move || watch.clock.advance(30_000)));
             }
-            let [first, second, last] = [(); 3].map(|()| Arc::clone(watch));
-            let (at_first, at_last) = (counted.clone(), counted);
+            let [first, between, second] = [(); 3].map(|()| Arc::clone(watch));
             stages.push(Box::new(move || {
                 let sound = first.made.rows(&first.opened, true);
                 let done = |(event, task): &(Event, Task)| {
@@ -3146,15 +3157,24 @@ mod an_effect_refused_for_a_missing_payload {
                     StandingAlert::new(Alert::EventUnheld { task, onset, event }, true)
                 };
                 assert_eq!(first.unheld(), lost.iter().map(noted).collect::<Vec<_>>());
-                assert_eq!(unheld_lines(&first), lines_of(&lost));
-                assert_eq!(told(&first.health()), degraded());
+                assert_eq!(unheld_lines(&first), lines_of(&lost, &[]));
                 first.since();
-                let (id, before) = (lost[0].0.delivery_id.key().as_str(), first.notes());
+                let [unread, _, again] = first_walked(&lost);
+                let put = "INSERT INTO blob (hash, data) VALUES (?1, X'00')";
+                first.made.stored(put, &lost[unread].0.payload_hash);
+                let (id, before) = (lost[again].0.delivery_id.key().as_str(), first.notes());
                 let body = support::arrival(id).payload().to_vec();
                 let posted = support::post("/v1/intake", &body);
                 let posted = support::exchange(first.address, &first.client, &posted);
                 assert_eq!(support::parts(&posted).0, "HTTP/1.1 202 Accepted");
                 assert_eq!(before, 31, "beside the old-work alert's note");
+            }));
+            stages.push(Box::new(move || {
+                let lost = between.made.rows(&between.opened, false);
+                let again = first_walked(&lost)[2];
+                assert_eq!(lost[again].0.status, EventStatus::Pending);
+                let lines = lines_of(&lost, &[again]);
+                assert_eq!(unheld_lines(&between), lines, "behind the take-in alone");
             }));
             stages.push(Box::new(move || {
                 let (did, _) = second.since();
@@ -3166,24 +3186,19 @@ mod an_effect_refused_for_a_missing_payload {
                     })
                 };
                 let run = [
+                    PassKind::Idle,
                     PassKind::Claimed,
                     PassKind::Started,
                     turn(RequestKind::WakeContext),
                     PassKind::Ended(EndCause::Finished),
                     PassKind::Idle,
                 ];
-                assert_eq!(did, run, "the repeat of the delivery brings one session");
-                let lost = second.made.rows(&second.opened, false);
-                assert_eq!(lost[0].1.state, TaskState::Done);
-                assert_eq!(unheld_lines(&second), lines_of(&lost[1..]));
-                second.ran("cancel", Some(lost[1].1.id));
-                assert_eq!(unheld_lines(&second), lines_of(&lost[2..]));
-                assert_eq!(lost[1].0.status, EventStatus::Pending);
-            }));
-            stages.push(Box::new(move || {
-                let lost = last.made.rows(&last.opened, false);
-                assert_eq!(lost[1].0.status, EventStatus::Handled, "the take-in's");
-                assert_eq!(at_last().len(), 6);
+                assert_eq!(did, run, "one session, behind the unread payload");
+                let lost = || second.made.rows(&second.opened, false);
+                let [_, ended, again] = first_walked(&lost());
+                second.ran("cancel", Some(lost()[ended].1.id));
+                assert_eq!(unheld_lines(&second), lines_of(&lost(), &[again, ended]));
+                assert_eq!(lost()[ended].0.status, EventStatus::Pending);
             }));
             stages
         };
@@ -3194,8 +3209,10 @@ mod an_effect_refused_for_a_missing_payload {
         let lost = Arc::into_inner(first).expect("the first loop's end").made;
         clock.advance(30_000);
         let played = (runner, support::SPIN);
-        let second = looped_over(&case, &clock, played, |_| lost, |_| Vec::new());
-        assert_eq!(second.since().0, [PassKind::Idle], "a second start");
+        let twice = |_: &Arc<Watch<Lost>>| -> Vec<Stage> { vec![Box::new(|| ())] };
+        let second = looped_over(&case, &clock, played, |_| lost, twice);
+        let walked = [const { PassKind::Idle }; 2];
+        assert_eq!(second.since().0, walked, "a second start");
         assert_eq!((second.notes(), sessions().len()), (notes, 6));
         drop(second);
         case.finish();

@@ -140,8 +140,8 @@ impl Kernel {
     /// leased task.
     /// With `refuse_foreign_waits` enabled, the planner returns `WrongTask` when a pending event's correlation ID
     /// resolves through storage to another task's wait.
-    pub(crate) fn commit_own_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
-        self.commit(lease, &step, true)
+    pub(crate) fn commit_own_step(&self, lease: &Lease, step: &Step) -> Result<(), KernelError> {
+        self.commit(lease, step, true)
     }
 
     fn commit(

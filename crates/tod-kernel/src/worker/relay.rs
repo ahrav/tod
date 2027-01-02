@@ -252,10 +252,9 @@ fn commit(
 ) -> Result<RunReply, Refused> {
     let waits = step.waits.iter().map(|wait| wait.correlation_id);
     owned(kernel, lease.task, waits, RunRefusal::Busy, rule, true).map_err(Refused::ByRelay)?;
-    let handled = step.handled.clone();
-    let stepped = kernel.commit_own_step(lease, step);
+    let stepped = kernel.commit_own_step(lease, &step);
     if stepped == Err(KernelError::PayloadMissing) {
-        let _ = kernel.payloads_stand(lease, &handled);
+        let _ = kernel.payloads_stand(lease, &step.handled);
     }
     verb(stepped).map(|()| RunReply::Stepped)
 }

@@ -21,8 +21,7 @@ pub enum AlertKind {
     Budget,
     /// `claim` refuses a task at or above `RESTART_BOUND` grants since its last committed step.
     RestartBound,
-    /// `dispatch` answered `PayloadMissing` for an operation, or `payloads_stand` found a pending event's payload
-    /// missing.
+    /// `dispatch` or `payloads_stand` found the payload of an operation or of a pending event missing.
     OperationUnheld,
 }
 
@@ -124,8 +123,8 @@ impl Alert {
         }
     }
 
-    /// The scope's creation time for a budget alert, the task's creation time for a restart alert, the creation time
-    /// of the operation or the event for an unheld alert, or the start of the condition for other kinds.
+    /// The scope's creation time for a budget alert, the task's creation time for a restart alert, the operation's
+    /// or event's creation time for an unheld alert, or the start of the condition for other kinds.
     #[must_use]
     pub const fn onset(&self) -> Timestamp {
         match self {

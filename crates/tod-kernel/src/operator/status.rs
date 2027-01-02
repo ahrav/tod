@@ -118,11 +118,8 @@ const fn unheld_alert(operation: &Operation) -> Alert {
 fn unheld_event_alert(event: &Event, task: TaskId) -> Option<Alert> {
     let needed = (event.status, event.task, event.correlation_id)
         == (EventStatus::Pending, Some(task), None);
-    needed.then_some(Alert::EventUnheld {
-        task,
-        onset: event.created_at,
-        event: event.id,
-    })
+    let (onset, event) = (event.created_at, event.id);
+    needed.then_some(Alert::EventUnheld { task, onset, event })
 }
 
 impl Kernel {
@@ -263,38 +260,37 @@ impl Kernel {
             let note = self.load::<Note>(&Key::Note(note))?;
             Ok(note.map(|_| StandingAlert::new(alert, true)))
         })?;
-        standing.extend(self.unheld_events(id)?);
+        standing.extend(self.unheld_events(id, Some(false))?);
         Ok(standing)
     }
 
-    /// `unheld_events` returns the alert of each pending event of `task` whose note stands and whose payload is missing.
-    /// It reads the payload of an event only where its note stands.
-    pub(crate) fn unheld_events(&self, task: TaskId) -> Result<Vec<StandingAlert>, KernelError> {
+    /// The alert of each pending event of `task` whose note stands and whose payload is missing. `unread` says whether a
+    /// payload stands where its read fails, and with `None` that failure ends the call.
+    pub(crate) fn unheld_events(
+        &self,
+        task: TaskId,
+        unread: Option<bool>,
+    ) -> Result<Vec<StandingAlert>, KernelError> {
         self.select_indexed(&IndexEntry::PendingEventTask(task), |row| {
             let (event, _) = unpack::<Event>(row)?;
-            let Some(alert) = unheld_event_alert(&event, task) else {
-                return Ok(None);
-            };
-            let noted = match alert.id() {
-                Some(id) => self.load::<Note>(&Key::Note(id))?.is_some(),
-                None => false,
-            };
-            let lost = noted && !self.holds_payload(&event)?;
+            let alert = unheld_event_alert(&event, task);
+            let Some(alert) = alert else { return Ok(None) };
+            let note = alert.id().map(|id| self.load::<Note>(&Key::Note(id)));
+            let noted = note.transpose()?.flatten().is_some();
+            let lost = noted && !self.holds_payload(&event).or_else(|e| unread.ok_or(e))?;
             Ok(lost.then(|| StandingAlert::new(alert, true)))
         })
     }
 
     fn holds_payload(&self, event: &Event) -> Result<bool, KernelError> {
         match self.payload_stands(event) {
-            Ok(()) => Ok(true),
             Err(KernelError::PayloadMissing) => Ok(false),
-            Err(error) => Err(error),
+            stands => stands.map(|()| true),
         }
     }
 
-    /// `payloads_stand` raises the alert of each event in `events` that `unheld_event_alert` selects and whose payload
-    /// is missing, and then returns `PayloadMissing`. An error from `load` or `holds_payload` ends the call at that
-    /// event. `payloads_stand` drops an error from `raise`.
+    /// Raises an alert for each of `events` that `unheld_event_alert` selects and whose payload is missing, and answers
+    /// `PayloadMissing` behind the last. An error of `load` or `holds_payload` ends the call there; one of `raise` does not.
     pub(crate) fn payloads_stand(
         &self,
         lease: &Lease,
@@ -302,13 +298,11 @@ impl Kernel {
     ) -> Result<(), KernelError> {
         let mut answer = Ok(());
         for &id in events {
-            let Some((event, _)) = self.load::<Event>(&Key::Event(id))? else {
-                continue;
-            };
-            if let Some(alert) = unheld_event_alert(&event, lease.task)
+            if let Some((event, _)) = self.load::<Event>(&Key::Event(id))?
+                && let Some(alert) = unheld_event_alert(&event, lease.task)
                 && !self.holds_payload(&event)?
             {
-                let _ = self.raise(&alert, event.scope, event.compartment);
+                let _ = self.raise(&alert, (event.scope, event.compartment));
                 answer = Err(KernelError::PayloadMissing);
             }
         }
@@ -317,15 +311,11 @@ impl Kernel {
 
     pub(crate) fn raise_unheld(&self, operation: &Operation) -> Result<(), KernelError> {
         let alert = unheld_alert(operation);
-        self.raise(&alert, operation.scope, operation.compartment)
+        self.raise(&alert, (operation.scope, operation.compartment))
     }
 
-    fn raise(
-        &self,
-        alert: &Alert,
-        scope: ScopeId,
-        compartment: CompartmentId,
-    ) -> Result<(), KernelError> {
+    fn raise(&self, alert: &Alert, placed: (ScopeId, CompartmentId)) -> Result<(), KernelError> {
+        let (scope, compartment) = placed;
         let id = alert.id().ok_or(KernelError::OutOfRange)?;
         if self.load::<Note>(&Key::Note(id))?.is_some() {
             return Ok(());

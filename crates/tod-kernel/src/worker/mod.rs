@@ -191,6 +191,8 @@ pub struct Worker {
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(Wait, tod_core::records::EventId)>,
     claim_after: Option<(Timestamp, Key)>,
+    /// The walk goes on behind a task whose payload, note or page failed to read, and has yet to come round to it.
+    claim_unread: bool,
     /// Maps each task whose claim returned `RestartBound` in `claim` to the fencing token of its listed row and the
     /// number of the walk that last refused or skipped it.
     resting_set: BTreeMap<TaskId, (FencingToken, u64)>,
@@ -255,6 +257,7 @@ impl Worker {
             due_after: None,
             completion_after: None,
             claim_after: None,
+            claim_unread: false,
             resting_set: BTreeMap::new(),
             claim_walk: 0,
             midway_passes: 0,
@@ -428,6 +431,7 @@ impl Worker {
             return Some(ended);
         }
         if after.is_none() {
+            self.claim_unread = false;
             self.claim_walk += 1;
             // An entry stays while either of the two walks before this one refused or skipped its task.
             self.resting_set
@@ -439,7 +443,7 @@ impl Worker {
                 return Some((Phase::Seeking, PassKind::Idle));
             };
             let (mut all_bound, mut called) = (true, false);
-            for (row, _) in &listed {
+            for (row, at) in &listed {
                 let (task, token) = (row.id, row.fencing_token);
                 if let Some((refused, walk)) = self.resting_set.get_mut(&task)
                     && *refused == token
@@ -449,10 +453,14 @@ impl Worker {
                     continue;
                 }
                 if row.grants_since_step > 0 {
-                    match self.kernel.unheld_events(task) {
+                    match self.kernel.unheld_events(task, None) {
                         Ok(lost) if lost.is_empty() => {}
                         Ok(_) => continue,
-                        Err(_) => return Some((Phase::Seeking, PassKind::Idle)),
+                        Err(_) => {
+                            self.claim_after = Some((*at, Key::Task(task)));
+                            self.claim_unread = true;
+                            return Some((Phase::Seeking, PassKind::Idle));
+                        }
                     }
                 }
                 called = true;
@@ -473,6 +481,9 @@ impl Worker {
             passed_pages += usize::from(!called);
             let last = listed.last().filter(|_| listed.len() == page.get());
             after = last.map(|(row, at)| (*at, Key::Task(row.id)));
+            if after.is_none() && std::mem::take(&mut self.claim_unread) {
+                continue;
+            }
             if after.is_none() || !all_bound {
                 break;
             }
@@ -571,9 +582,11 @@ impl Worker {
     /// worker's policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
-        self.kernel.payloads_stand(lease, &wake.pending_events)?;
-        let owner = wake.task;
+        let owner = {
+            let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
+            self.kernel.payloads_stand(lease, &wake.pending_events)?;
+            wake.task
+        };
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;

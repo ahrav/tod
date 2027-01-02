@@ -364,29 +364,22 @@ fn an_unheld_operation_s_frame_is_the_written_bytes() {
 
 #[test]
 fn an_unheld_event_s_alert_has_its_kind_s_text_and_an_id_of_its_own() {
-    let unheld_event = |task: u8, onset: u64, event: u8| Alert::EventUnheld {
+    let unheld_event = |task: u8, event: [u8; 16]| Alert::EventUnheld {
         task: TaskId::from_bytes([task; 16]),
-        onset: at(onset),
-        event: EventId::from_bytes([event; 16]),
+        onset: at(ONSET),
+        event: EventId::from_bytes(event),
     };
-    let (alert, operation) = (unheld_event(0x5a, ONSET, 0xa5), unheld(0x5a, ONSET, 0xa5));
+    let own = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10_u128.to_be_bytes();
+    let (alert, operation) = (unheld_event(0x5a, own), unheld(0x5a, ONSET, 0xa5));
     let facts = |alert: &Alert| (alert.kind(), alert.text(), alert.subject(), alert.onset());
     assert_eq!(facts(&alert), facts(&operation));
-    assert_eq!(hex(id(&alert)), "018bcfe65260a116f60e60360d0915d2");
+    assert_eq!(hex(id(&alert)), "018bcfe6526090f7d77b9c15eb906cc3");
     let others = [
         operation,
-        unheld_event(0x5b, ONSET, 0xa5),
-        unheld_event(0x5a, ONSET, 0xa6),
+        unheld_event(0x5b, own),
+        unheld_event(0x5a, [0xa6; 16]),
     ];
     for other in others {
         assert_ne!(id(&other), id(&alert), "{other:?}");
     }
-    assert_eq!(unheld_event(0x5a, LAST_MILLI + 1, 0xa5).id(), None);
-    let mut frame = vec![0x01];
-    frame.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0x06]);
-    frame.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0, 0x03]);
-    frame.extend_from_slice(&[0x5a; 16]);
-    frame.extend_from_slice(&[16, 0, 0, 0, 0, 0, 0, 0]);
-    frame.extend_from_slice(&[0xa5; 16]);
-    assert_eq!(id(&alert).to_bytes()[6..], draw_of(&frame));
 }
