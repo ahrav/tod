@@ -325,7 +325,8 @@ type Configured = (
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn configured(names: Names) -> Result<Configured, String> {
-    let [_, _, _, _, _, _, _, _, _, named, _, _] = names.clone();
+    let [_, _, _, _, _, _, _, _, _, named, _, _] = &names;
+    let named = named.clone();
     let rule = agent::ruled(&names)?;
     let agent = match rule {
         Some(_) => None,

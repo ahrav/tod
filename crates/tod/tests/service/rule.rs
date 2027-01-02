@@ -12,6 +12,8 @@ use super::support::{twelve::*, *};
 /// `SHOWN` holds the seed's place twice, two words that stand in a bundle and a name that the agent's values may not hold.
 const SHOWN: &str = "env -u TOD_SESSION_TEST_NO_UNIT run {build} --seed {seed} {invariant} {seed}";
 
+const KEYLESS: &str = "listener: the key reference: absent";
+
 /// The judgment of the delivery `key` with the bytes `body`, in the form of `judgments`, with `rest` behind its delivery.
 fn told(verdict: &str, key: &str, body: &str, rest: &str) -> String {
     let payload = hex(ContentHash::of(body.as_bytes()).as_bytes());
@@ -61,8 +63,8 @@ impl Up {
         Some(Self(child, address, keys, stand_in))
     }
 
-    /// Posts `bodies` and returns once the sink holds `count` lines and no delivery is pending. The answer is the time
-    /// from the first post to the first read that finds the last line.
+    /// Posts `bodies` and returns once the sink holds `count` lines and no delivery of `triage` is pending. The answer is
+    /// the time from the first of `bodies`, a bundle or not, to the first read that finds line `count`.
     fn judges(&mut self, case: &Case, bodies: &[(&str, String)], count: usize) -> Duration {
         let (at, client) = (self.1, client(&self.2, true));
         let (begun, mut last) = (Instant::now(), None);
@@ -160,10 +162,10 @@ fn each_of_86_bundles_posted_with_no_wait_for_a_judgment_is_reported() {
     let bodies = (0..86).map(own).map(|(key, of)| ("", bundle(&key, of)));
     let bodies: Vec<_> = [("", HELD.to_owned())].into_iter().chain(bodies).collect();
     let last = up.judges(&case, &bodies, 86);
-    println!("{last:?} from the first post to the last report");
+    println!("{last:?} from the first post, that of HELD, to the first read of line 86");
     up.stop();
     let records = open_records(&case.layout(), &StoreClock::at(START));
-    held(&records);
+    held(&records, "item");
     let told = |(key, of): (String, Of)| (key.clone(), report(&key, of, ""));
     let expected: BTreeMap<_, _> = (0..86).map(own).map(told).collect();
     assert_eq!(judgments(&records, &case.layout()), expected);
@@ -196,8 +198,9 @@ fn a_setting_that_the_rule_does_not_take_ends_the_start_with_one_line_ahead_of_a
     refused_start(&with(4, None), "TOD_SPEND_CAP: absent");
 }
 
-/// The sink holds a part line and the record store's log holds frames at each refused start. A start over an open wait
-/// has no key reference.
+/// The sink holds a part line and the record store's log holds frames at each refused start, and only the first has a key
+/// reference. Each start writes the health document, which stands beside the data directory. `Laid::stands` passes over
+/// an index there and takes an absent log for one of no bytes.
 #[test]
 fn a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_each_file_kept() {
     let (case, project) = (Case::new("rule-refused"), Some("acme/alpha:5"));
@@ -206,8 +209,9 @@ fn a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_each_file_kept
     let main = records.join(tod_store_sqlite::FILE_NAME);
     let refused = |names: &Names, key: bool, found: &str| {
         run_keeping(&main, "UPDATE meta SET id = id");
-        let line = format!("stores: {}: {found}", records.display());
-        Laid::of(&case).refuses_two_starts(&case, &line, || {
+        let stored = format!("stores: {}: {found}", records.display());
+        let line = if found == KEYLESS { found } else { &stored };
+        Laid::of(&case).refuses_two_starts(&case, line, || {
             let stand_in = StandIn::serving(&keys());
             let mut start = built(case.root(), &stand_in, names);
             if !key {
@@ -225,8 +229,6 @@ fn a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_each_file_kept
     other[4] = Some("8".into());
     let cap = "TOD_SPEND_CAP is unset or differs from the stored triage cap, 9000000000";
     refused(&other, true, cap);
-    let found = "TOD_PROJECTS lacks acme/alpha:5, which the root holds";
-    refused(&by_rule(None, None), true, found);
 
     let store = open_records(&layout, &clock);
     let own = rows(&store, RecordKind::Scope).into_iter();
@@ -252,10 +254,17 @@ fn a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_each_file_kept
     assert_eq!(run_keeping(&main, &damage), 1);
     refused(&more, false, "the open waits did not read");
     stood.lay();
-    let cursors = RecordKind::SourceCursor.code();
-    run_keeping(&main, &format!("DELETE FROM record WHERE kind = {cursors}"));
+    let drop_rows = |kind: RecordKind, rest: &str| {
+        let sql = format!("DELETE FROM record WHERE kind = {}{rest}", kind.code());
+        assert_ne!(run_keeping(&main, &sql), 0, "{sql}");
+    };
+    let rest = " AND key != CAST('intake' AS BLOB)";
+    drop_rows(RecordKind::SourceCursor, rest);
     let alone = "the root holds intake alone, and a configured service needs a fresh root";
     refused(&more, false, alone);
+    drop_rows(RecordKind::SourceCursor, "");
+    let none = "the store holds another count of source cursors than one";
+    refused(&more, false, none);
     stood.lay();
     let found = format!(
         "task {task} holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has ended"
@@ -275,8 +284,12 @@ fn a_root_that_the_rule_cannot_serve_is_refused_with_its_line_and_each_file_kept
     wait.state = WaitState::Cancelled;
     put(&wait, 2);
     step_back(&main);
+    drop_rows(RecordKind::Connection, "");
     refused(&other, false, cap);
+    let found = "TOD_PROJECTS lacks acme/alpha:5, which the root holds";
+    refused(&by_rule(None, None), false, found);
     assert!(!layout.client().exists());
+    refused(&by_rule(project, None), false, KEYLESS);
     let mut up = Up::start(&case, &by_rule(project, None)).expect("a root that serves");
     let line = format!("tod serve: task {task} ended with no result: host");
     up.0.line(ERR, &line);

@@ -107,10 +107,11 @@ impl Rule {
     /// `with_replay` takes at most `REPLAY_MAX` bytes of printable ASCII that hold `SEED`.
     #[must_use]
     pub fn with_replay(text: &str) -> Option<Self> {
-        let printable = text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
-        let formed = printable && text.len() <= REPLAY_MAX && text.contains(SEED);
-        let replay = Some(text.to_owned());
-        formed.then_some(Self { replay })
+        let printable = || text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+        let formed = text.len() <= REPLAY_MAX && printable() && text.contains(SEED);
+        formed.then(|| Self {
+            replay: Some(text.to_owned()),
+        })
     }
 
     fn line(&self, seed: u64) -> Option<String> {

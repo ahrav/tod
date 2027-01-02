@@ -135,12 +135,12 @@ pub fn wire(
 ) -> Option<Wired> {
     let agent = args.agent.as_ref().map(|(agent, _)| agent.cap);
     let rule = args.rule.as_ref().map(|(cap, _)| *cap);
-    if agent.and(rule).is_some() {
-        return said("agent", "TOD_TRIAGE: beside TOD_AGENT");
-    }
     let cap = agent.or(rule);
-    if cap == Some(Cost::from_billionths(0)) {
-        return said("agent", "TOD_SPEND_CAP: outside its form");
+    let zero = cap == Some(Cost::from_billionths(0));
+    let both = agent.and(rule).map(|_| "TOD_TRIAGE: beside TOD_AGENT");
+    if let Some(found) = both.or(zero.then_some("TOD_SPEND_CAP: outside its form")) {
+        super::said(format!("agent: {found}"));
+        return None;
     }
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
@@ -175,14 +175,26 @@ pub fn wire(
     #[cfg(feature = "agent")]
     let program = reads.client.clone();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
-    let started = open(args, &layout, store_clock, &clock, stops, fns, &mut health).and_then(
+    let door = || {
+        let client = layout.client().display();
+        layout
+            .make_client()
+            .map_err(refused(Reason::Listener, client))?;
+        let listener = bound(args, &reader, &reads.references)?;
+        Ok(listener)
+    };
+    let mut listener = None;
+    let ahead = || {
+        if args.rule.is_some() && listener.is_none() {
+            listener = Some(door()?);
+        }
+        Ok(())
+    };
+    let host = (stops, fns);
+    let started = open(args, &layout, store_clock, &clock, host, &mut health, ahead).and_then(
         // When both bindings remain in scope, Rust drops `producer` before `opened`.
         |(opened, entropy, producer, differs)| {
-            let client = layout.client().display();
-            layout
-                .make_client()
-                .map_err(refused(Reason::Listener, client))?;
-            let listener = bound(args, &reader, &reads.references)?;
+            let listener = listener.map_or_else(door, Ok)?;
             #[cfg(not(feature = "agent"))]
             let made: Option<Result<Made, Refusal>> = None;
             #[cfg(feature = "agent")]
@@ -203,7 +215,7 @@ pub fn wire(
                     .map_err(refused(Reason::Stores, "the process's descriptors"))
             });
             let made = made.transpose()?;
-            if layout.triage_cap.is_some() {
+            if made.is_some() {
                 projects::compared(&*opened.records, &args.projects)
                     .map_err(|found| at_records(layout.data(), found))?;
             }
@@ -348,20 +360,23 @@ const KEY: &str = "the key reference";
 #[cfg(feature = "listener-https")]
 const CHAIN: &str = "the chain reference";
 
+/// Under `args.rule`, `open` calls `ahead` in front of a fresh root's build. On a standing root it compares the rows with
+/// `args` and then calls `ahead`, both in front of the layout step, the sink's repair and the connection rows.
 #[cfg(feature = "listener-https")]
 fn open(
     args: &Args,
     layout: &Layout,
     store_clock: &HostClock,
     clock: &Arc<OsClock>,
-    stops: &Stops,
-    fns: HostFns,
+    (stops, fns): (&Stops, HostFns),
     health: &mut HealthFile,
+    mut ahead: impl FnMut() -> Result<(), Refusal>,
 ) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool, Option<String>), Refusal> {
     let device = tod_host_os::RANDOM_DEVICE;
     let entropy = Arc::new(OsEntropy::system().map_err(refused(Reason::Stores, device))?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
-    let steps = setup::set_up_held(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
+    let none = BTreeSet::new();
+    let steps = setup::set_up_held(layout, store_clock, &none, ids, stops, fns, &mut ahead)?;
     let (data, records) = (layout.data(), &steps.stores.records);
     if args.rule.is_some() {
         capped(layout, records)?;
@@ -370,13 +385,17 @@ fn open(
     let spool = data.join(SPOOL);
     let producer =
         IntakeSpool::open_sole(&spool).map_err(refused(Reason::Spool, spool.display()))?;
-    if records.layout_pending() {
+    if args.rule.is_none() && records.layout_pending() {
         steps.fold(data)?;
     }
     let scope = registered_in(data, steps.handles(), &BTreeSet::new(), Some(health))?.scope();
     capped(layout, records)?;
+    if args.rule.is_some() {
+        projects::compared(records, &args.projects).map_err(|found| at_records(data, found))?;
+        ahead()?;
+    }
     let compared = |_| projects::compared(records, &args.projects).err();
-    let differs = layout.triage_cap.and_then(compared);
+    let differs = args.agent.as_ref().and_then(compared);
     if differs.is_some() {
         let destination = steps.sink(data, |_| Ok(()))?;
         return Ok((steps.opened(destination), entropy, producer, differs));
@@ -397,11 +416,13 @@ fn capped(layout: &Layout, records: &SqliteStore) -> Result<(), Refusal> {
     if stored == layout.triage_cap && (row.is_none() || stored.is_some()) {
         return Ok(());
     }
-    let found = if row.is_none() {
-        "the root holds intake alone, and a configured service needs a fresh root".to_owned()
-    } else {
+    let found = if row.is_some() {
         let cap = stored.map_or("unread".to_owned(), |cap| cap.billionths().to_string());
         format!("TOD_SPEND_CAP is unset or differs from the stored triage cap, {cap}")
+    } else if projects::listed(records).unwrap_or_default().others == [Source::Held.id()] {
+        "the root holds intake alone, and a configured service needs a fresh root".to_owned()
+    } else {
+        COUNT.to_owned()
     };
     Err(at_records(data, found))
 }
@@ -421,6 +442,8 @@ fn waited(records: &SqliteStore) -> Result<(), String> {
         ))
     })
 }
+
+const COUNT: &str = "the store holds another count of source cursors than one";
 
 pub(super) fn at_records(data: &Path, found: impl std::fmt::Display) -> super::health::Refusal {
     let records = data.join(crate::stores::RECORDS);
@@ -486,7 +509,7 @@ fn registered_in(
             spooled(data, opened, cursor, health.as_deref_mut())?;
         }
     } else if listed.others.len() != 1 || !listed.stored.is_empty() {
-        return refused("the store holds another count of source cursors than one");
+        return refused(COUNT);
     }
     placed(data, opened, &Source::Held.id(), publish, paired, health)
 }

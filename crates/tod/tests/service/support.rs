@@ -233,7 +233,11 @@ pub fn tasks(records: &dyn RecordStore) -> Vec<Task> {
 }
 
 pub fn ended(records: &dyn RecordStore, count: usize) {
-    let events = events(records);
+    ended_of(records, &events(records), count);
+}
+
+/// `ended_of` takes `events` for the events of the tasks of `records`.
+pub fn ended_of(records: &dyn RecordStore, events: &[Event], count: usize) {
     assert_eq!(events.len(), count, "{events:?}");
     assert!(
         events

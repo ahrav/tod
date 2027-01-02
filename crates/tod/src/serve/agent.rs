@@ -68,6 +68,9 @@ pub fn version(goal: &[u8], max_output: u32) -> InstructionVersion {
         .expect("a hash and a limit stand inside the bound")
 }
 
+/// `judged` answers for an agent alone. A caller that takes a rule asks `ruled` first: names that `ruled` takes as a rule
+/// hold no agent, and `judged` refuses them by the line on the absent `agent` or on the absent feature.
+///
 /// # Errors
 ///
 /// The refusals of `ruled` come first, so a name of `NINE` beside `triage` and a `replay` alone are refused here too.

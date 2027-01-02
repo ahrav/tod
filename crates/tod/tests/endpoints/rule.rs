@@ -6,17 +6,24 @@ use tod_core::{ports::wiring::InMemoryPorts, records::*};
 use tod_core::{records::Cost, verbs::LEASE_TERM_MS, verbs::ProviderPolicy};
 use tod_kernel::RequestKind;
 
-/// At `grant` the peer reads the task and its scope alone. At `report` the second run reads as many rows as the first.
+/// At `grant` the peer reads the task and its scope alone. At `report` the second run reads as many rows as the first. The
+/// last member of a row gives the worker a provider's policy and no list of projects.
 #[test]
 fn a_store_that_fails_under_the_rule_leaves_the_task_s_line_and_the_next_grant_ends_it() {
     let (at, sink) = (Timestamp::from_millis(1), DestinationId::new("private"));
     let (scope, sink) = (ScopeId::mint(at, 9).unwrap(), sink.unwrap());
     let (home, triage) = (CompartmentId::of(scope), SourceId::new("triage").unwrap());
-    for (point, cause, behind) in [
-        ("grant", ": no session is launched: Read(", 1),
-        ("snapshot", ": no session is launched: Session(Read(", 1),
-        ("report", " ended with no result: host", 1),
-        ("finish", " ended with no result: host", 2),
+    for (point, cause, behind, policed) in [
+        ("grant", ": no session is launched: Read(", 1, false),
+        (
+            "snapshot",
+            ": no session is launched: Session(Read(",
+            1,
+            false,
+        ),
+        ("report", " ended with no result: host", 1, false),
+        ("report", " ended with no result: host", 1, true),
+        ("finish", " ended with no result: host", 2, false),
     ] {
         let (family, cap) = (InMemoryPorts::new(756), Cost::from_billionths(9));
         let own = Authority::empty()
@@ -40,7 +47,7 @@ fn a_store_that_fails_under_the_rule_leaves_the_task_s_line_and_the_next_grant_e
         ports.record_store = Arc::new(Counted { inner, calls });
         let (model, rules) = (ModelVersion::new("m"), InstructionVersion::new("i"));
         let policy = ProviderPolicy::new(model.unwrap(), rules.unwrap(), 1);
-        let policy = (point == "report").then_some(policy);
+        let policy = policed.then_some(policy);
         let projects = policy.is_none().then(Vec::new);
         let stepper = Stepper::for_projects(ports, runner, policy, projects);
         let mut stepper = stepper.expect("a worker");
@@ -102,12 +109,16 @@ fn a_store_that_fails_under_the_rule_leaves_the_task_s_line_and_the_next_grant_e
             peers.blob.store(true, Ordering::SeqCst);
             let (ended, _, asked) = run("");
             assert!(ended != EndCause::Finished && asked == 0);
+            let (task, error) = (held(), Calls::planted());
+            let line = format!("task {task}: no session is launched: Session(Read({error:?}))");
+            assert_eq!(told.lock().unwrap()[1..], [line]);
             family.record_store().advance(LEASE_TERM_MS + 1);
         }
-        let (lines, (ended, again, _)) = (told.lock().unwrap().len(), run(""));
+        let (ended, again, _) = run("");
         assert_eq!(ended, EndCause::Finished);
         assert!(point != "grant" || reads == 2, "{reads} reads");
         assert!(point != "report" || reads == again, "{reads}, {again}");
+        let lines = 1 + usize::from(point == "finish");
         assert_eq!(stood(), (2, 1, lines), "{point}");
         support::ended(family.record_store(), 2);
     }

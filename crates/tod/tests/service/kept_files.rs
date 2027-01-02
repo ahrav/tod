@@ -281,29 +281,32 @@ impl Laid {
 
     pub fn refuses_in_process(&self, case: &Case, line: &str, start: impl FnOnce() -> u8) {
         let log = case.root().join("start.stderr");
-        let status = self.around("a start in process", || {
-            let file = fs::File::create(&log).expect("the diagnostic file");
-            let stderr = std::io::stderr();
-            let saved = stderr.as_fd().try_clone_to_owned().expect("a saved stderr");
-            let redirect = |from: BorrowedFd<'_>| {
-                // SAFETY: Both descriptors are open. Each nextest case has its own process.
-                let target = unsafe { libc::dup2(from.as_raw_fd(), libc::STDERR_FILENO) };
-                assert_eq!(target, libc::STDERR_FILENO);
-            };
-            redirect(file.as_fd());
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
-            redirect(saved.as_fd());
-            match result {
-                Ok(status) => status,
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        });
+        let status = self.around("a start in process", || captured(&log, start));
         assert_eq!(status, 1, "{line}");
         assert_eq!(
             fs::read_to_string(log).expect("the diagnostic"),
             format!("tod serve: {line}\n")
         );
         unhealthy(case, line);
+    }
+}
+
+/// Runs `start` with this process's standard error in the file `log`.
+pub fn captured<T>(log: &Path, start: impl FnOnce() -> T) -> T {
+    let file = fs::File::create(log).expect("the diagnostic file");
+    let stderr = std::io::stderr();
+    let saved = stderr.as_fd().try_clone_to_owned().expect("a saved stderr");
+    let redirect = |from: BorrowedFd<'_>| {
+        // SAFETY: Both descriptors are open. Each nextest case has its own process.
+        let target = unsafe { libc::dup2(from.as_raw_fd(), libc::STDERR_FILENO) };
+        assert_eq!(target, libc::STDERR_FILENO);
+    };
+    redirect(file.as_fd());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
+    redirect(saved.as_fd());
+    match result {
+        Ok(status) => status,
+        Err(panic) => std::panic::resume_unwind(panic),
     }
 }
 

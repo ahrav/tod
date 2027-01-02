@@ -202,7 +202,9 @@ fn listening(case: &Case, names: Names, port: u16, key: bool) -> Option<Wired> {
     let mut args = tod::serve::args::parse(support::words(&line)).expect("the deployment's line");
     let stand_in = StandIn::serving(&support::keys());
     let (clock, stops) = (StoreClock::at(START), support::no_stops());
-    args.agent = judged(names).map(|agent| (agent, configured::child("fixed")));
+    args.rule = agent::ruled(&names).expect("each name stands in its form");
+    let agent = args.rule.is_none().then(|| judged(names)).flatten();
+    args.agent = agent.map(|agent| (agent, configured::child("fixed")));
     let mut reads = support::reads(&stand_in);
     if !key {
         reads.references.key = None;
@@ -227,13 +229,34 @@ fn a_library_caller_meets_the_refusals_of_the_entry_ahead_of_any_path() {
         let own = judged(configured::names()).expect("an agent");
         Some((Agent { cap, ..own }, configured::child("fixed")))
     };
-    for (agent, rule) in [(own(of(9)), rule(9)), (None, rule(0)), (own(of(0)), None)] {
+    let log = case.root().join("said");
+    let both = (own(of(9)), rule(9), "TOD_TRIAGE: beside TOD_AGENT");
+    let zero = |agent, rule| (agent, rule, "TOD_SPEND_CAP: outside its form");
+    for (agent, rule, found) in [both, zero(None, rule(0)), zero(own(of(0)), None)] {
         let mut args = tod::serve::args::parse(support::line()).expect("the deployment's line");
         (args.agent, args.rule) = (agent, rule);
         let stand_in = StandIn::serving(&support::keys());
         let (reads, fns, at) = (support::reads(&stand_in), support::fns(), clock.host());
-        assert!(wire::wire(&args, case.root(), &at, &support::no_stops(), reads, fns).is_none());
-        assert_eq!(support::listing(case.root()), []);
+        let root = case.root().join("none");
+        let wired = || wire::wire(&args, &root, &at, &support::no_stops(), reads, fns).is_none();
+        assert!(crate::refused_root::kept_files::captured(&log, wired));
+        let said = std::fs::read_to_string(&log).expect("the diagnostic");
+        assert_eq!(said, format!("tod serve: agent: {found}\n"));
+        assert!(!root.exists());
+    }
+    case.finish();
+}
+
+#[test]
+fn a_listener_refused_under_the_rule_leaves_a_fresh_root_with_no_data() {
+    let (case, names) = (Case::new("start-rule-fresh"), support::by_rule(None, None));
+    let held = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = held.local_addr().expect("its address").port();
+    for (port, key) in [(0, false), (port, true)] {
+        assert!(listening(&case, names.clone(), port, key).is_none());
+        let status = support::status(&case.layout());
+        assert_eq!(status, support::unhealthy("listener"), "port {port}");
+        assert!(!case.layout().data().exists(), "port {port}");
     }
     case.finish();
 }

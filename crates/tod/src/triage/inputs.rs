@@ -259,8 +259,7 @@ fn delivered(records: &dyn RecordStore, blobs: &dyn BlobStore, task: TaskId) -> 
 }
 
 fn typed(blobs: &dyn BlobStore, task: &Task, event: &Event) -> Read {
-    let strayed = event.correlation_id.is_none() && event.scope != task.scope;
-    if strayed || !owns(task, event.task, event.compartment) {
+    if event.scope != task.scope || !owns(task, event.task, event.compartment) {
         return Ok(None);
     }
     let payload = blobs.get_within(task.compartment, &event.payload_hash, ENVELOPE_MAX)?;
@@ -501,6 +500,8 @@ mod tests {
         assert_eq!(typed(&Bounded(None), &stores.task, &foreign), Ok(None));
         let mut strayed = stores.event(1, BUNDLE.as_bytes());
         strayed.scope = scope(2);
+        assert_eq!(typed(&Bounded(None), &stores.task, &strayed), Ok(None));
+        strayed.correlation_id = Some(job(1));
         assert_eq!(typed(&Bounded(None), &stores.task, &strayed), Ok(None));
         let mut away = stores.event(1, BUNDLE.as_bytes());
         away.compartment = CompartmentId::of(scope(2));

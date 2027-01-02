@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use tod::serve::layout::{AGENT, Layout, SANDBOX};
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-use tod_core::records::EventStatus;
+use tod_core::records::{ContentHash, DeliveryId, DeliveryKey, EventStatus};
 use tod_core::trace::TraceLabel;
 
 /// The build, the seed and the invariant of a bundle.
@@ -36,12 +36,15 @@ pub fn twelve(paths: [&'static str; 2]) -> Vec<(&'static str, String)> {
 /// A delivery that no task takes.
 pub const HELD: &str = r#"{"v":1,"feed":"tracker","id":"item","body":{"item":7}}"#;
 
-/// The one event with no task is that of `HELD`, pending on `intake`.
-pub fn held(records: &dyn RecordStore) {
-    let held = super::events(records).into_iter();
-    let held = held.filter(|event| event.task.is_none());
-    let held = held.map(|event| (event.status, event.delivery_id.source().clone()));
-    assert!(held.eq([(EventStatus::Pending, super::source())]));
+/// The event of `HELD` is pending on `intake` under `key` with no task. Each other one is handled and its task done.
+pub fn held(records: &dyn RecordStore, key: &str) {
+    let events = super::events(records).into_iter();
+    let (held, bound): (Vec<_>, Vec<_>) = events.partition(|event| event.task.is_none());
+    let id = DeliveryId::new(super::source(), DeliveryKey::new(key).expect("a key"));
+    let own = (EventStatus::Pending, id, ContentHash::of(HELD.as_bytes()));
+    let held = (held.into_iter()).map(|one| (one.status, one.delivery_id, one.payload_hash));
+    assert_eq!(held.collect::<Vec<_>>(), [own]);
+    super::ended_of(records, &bound, bound.len());
 }
 
 /// Each judgment of the sink by its delivery's key. `judgments` checks the delivery's event against `records` and leaves

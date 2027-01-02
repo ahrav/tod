@@ -114,17 +114,21 @@ fn a_root_changes_hands_with_a_finished_an_intended_and_two_dispatched_reports()
         let host = |keys: &Keys| (configured::wait(keys, later), support::no_stops());
         service.road(!rule, None, |_, own| own, host);
         assert_eq!((!rule).then(kept), agents);
-        let lines: BTreeMap<_, _> = service.lines().into_iter().map(keyed).collect();
+        let by_key = |(id, text): (String, String)| (keyed(text.clone()).0, (id, text));
+        let lines = support::lines(&layout).into_iter().map(by_key);
+        let lines: BTreeMap<_, _> = lines.collect();
         assert_eq!([service.lines().len(), lines.len()], [6, 6]);
+        let id = |key: &str| support::hex(stood[key].0.id.as_bytes());
         for (key, (_, text)) in &stood {
-            assert_eq!(lines[key], *text);
+            assert_eq!(lines[key], (id(key), text.clone()));
         }
-        assert!(lines["again"].starts_with(r#"{"verdict":"repeat""#));
-        assert!(lines["again"].contains(&support::hex(stood["2"].0.id.as_bytes())));
+        let again: Value = serde_json::from_str(&lines["again"].1).expect("a judgment");
+        assert_eq!(again["verdict"], "repeat");
+        assert_eq!(again["repeats"]["operation"], id("2"));
         for (key, seed, rule) in [("2", 2, rule), ("4", 4, rule), ("fresh", 5, !rule)] {
             let own = format!(r#""suspected_cause":null,"by":"rule","replay":"run {seed}"}}"#);
             let landed = r#""suspected_cause":"a guess"}"#;
-            assert!(lines[key].ends_with(if rule { &own } else { landed }));
+            assert!(lines[key].1.ends_with(if rule { &own } else { landed }));
         }
         support::ended(&service.records(), 6);
         assert_eq!(word_lines(&service, "check").0, Some(0));
@@ -147,7 +151,7 @@ fn the_rule_judges_as_the_course_does_with_an_agent_that_answers_new() {
         if rule {
             unstarted(&records, &layout);
         }
-        held(&records);
+        held(&records, &held_key(ALPHA, "item"));
         let judged = judgments(&records, &layout);
         drop(records);
         service.finish();
