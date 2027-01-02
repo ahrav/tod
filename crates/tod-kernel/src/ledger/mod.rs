@@ -144,9 +144,10 @@ impl Kernel {
                 return self.answer_under(task.id, version, Ok(id));
             };
             let transaction = Transaction::new()
-                .put(Record::Task(task), Expect::Version(version))
+                .put(Record::Task(task.clone()), Expect::Version(version))
                 .fence(lease.task, lease.token)
                 .put(Record::Operation(operation), expect);
+            let transaction = self.put_effect(transaction, &task, version)?;
             Ok(Plan::Commit(transaction, id))
         })
     }
