@@ -2192,7 +2192,7 @@ mod dead_holds_plants {
 mod dead_holds {
     use super::*;
     use std::collections::BTreeSet;
-    use tod_core::records::{Hold, TraceEntry, TraceId};
+    use tod_core::records::{Cause, Hold, TraceEntry, TraceId};
     use tod_core::verbs::ProviderPolicy;
 
     type Held = (u64, u64, Option<(RunId, u64)>);
@@ -3431,12 +3431,22 @@ mod dead_holds {
         assert_eq!(after, 2, "a later start writes no second entry");
     }
 
+    /// `aged` stores `cause` in the one `label` entry of `task` and returns the row's key and the row.
+    fn aged(world: &World, task: TaskId, label: TraceLabel, cause: &Cause) -> (Key, Versioned) {
+        let mut entry = entries(world, task, label).remove(0);
+        entry.cause = cause.clone();
+        let key = Key::TraceEntry(entry.id);
+        world.rig.put(Record::TraceEntry(entry));
+        let row = world.rig.row(&key);
+        (key, row)
+    }
+
     #[test]
     fn a_dead_call_of_an_older_build_gains_a_traced_fault_and_keeps_its_request() {
-        use tod_core::records::Cause;
         let name = "a_dead_call_of_an_older_build_gains_a_traced_fault_and_keeps_its_request";
         let mut draws = Stream::new(tod_seed(), name);
-        for cause in [Cause::Unrecorded, Cause::Legacy] {
+        let (none, legacy) = (Cause::Unrecorded, Cause::Legacy);
+        for causes in [[&none, &none], [&none, &legacy], [&legacy, &legacy]] {
             let policy = provider_policy(&mut draws);
             let bodies = [(); 2].map(|()| drawn_bytes(&mut draws, 1, 400));
             let world = World::new();
@@ -3444,23 +3454,19 @@ mod dead_holds {
             let task = world.task("older");
             let mut first = started(&world, &policy, &bodies[..1]);
             dies_in_its_call(&mut first, 3);
-            let mut request = entries(&world, task, TraceLabel::Request).remove(0);
-            request.cause = cause.clone();
-            let (old, key) = (request.id, Key::TraceEntry(request.id));
-            world.rig.put(Record::TraceEntry(request));
-            let held = world.rig.row(&key);
+            let (checkpoint, began) = aged(&world, task, TraceLabel::Checkpoint, causes[0]);
+            let (request, asked) = aged(&world, task, TraceLabel::Request, causes[1]);
 
             world.at(START + 60_000);
             let mut second = started(&world, &policy, &bodies[1..]);
             answers(&mut second, 1);
-            let stands = world.rig.row(&key);
-            assert_eq!(encode(stands.record()), encode(held.record()), "{cause:?}");
-            assert_eq!(stands.version(), held.version(), "{cause:?}");
+            let stand = [&checkpoint, &request].map(|key| world.rig.row(key));
+            assert_eq!(stand, [began, asked], "{causes:?}");
             let fault = entries(&world, task, TraceLabel::Fault).remove(0);
-            assert_eq!(fault.inputs, [key], "{cause:?}");
-            let both = world.rig.runs_traced(task, &[old]).join(" ");
-            let runs = "checkpoint checkpoint fault output request";
-            assert_eq!(both, runs, "{cause:?}: the new entries of both runs");
+            assert_eq!(fault.inputs, std::slice::from_ref(&request), "{causes:?}");
+            let both = world.rig.runs_traced(task, &[checkpoint, request]);
+            let new = "checkpoint fault output request";
+            assert_eq!(both.join(" "), new, "{causes:?}: both runs' new entries");
         }
     }
 
@@ -3764,15 +3770,17 @@ mod dead_holds {
         let cut = world.task("cut");
         let mut first = started(&world, &policy, &bodies);
         dies_in_its_call(&mut first, 3);
-        let mut request = entries(&world, cut, TraceLabel::Request).remove(0);
-        request.cause = tod_core::records::Cause::Unrecorded;
-        let old = request.id;
-        world.rig.put(Record::TraceEntry(request));
+        let labels = [TraceLabel::Checkpoint, TraceLabel::Request];
+        let old = labels.map(|label| aged(&world, cut, label, &Cause::Unrecorded));
         world.rig.kernel.cancel_task(cut).unwrap();
         world.at(START + 60_000);
         world.task("starts");
         let _second = started(&world, &policy, &[]);
-        assert_eq!(world.rig.runs_traced(cut, &[old]), ["checkpoint", "fault"]);
+        let old = old.map(|(key, row)| {
+            assert_eq!(world.rig.row(&key), row);
+            key
+        });
+        assert_eq!(world.rig.runs_traced(cut, &old), ["fault"]);
     }
 
     #[test]

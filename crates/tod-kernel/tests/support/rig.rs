@@ -15,8 +15,8 @@ use tod_core::records::{
     Authority, Budget, CancelRule, Cause, CompartmentId, Connection, ConnectionId, ConnectionState,
     ConnectorName, ConnectorVersion, ContentHash, CorrelationId, Cost, DeliveryKey, DestinationId,
     Event, EventId, EventKind, EventStatus, Key, Note, NoteId, Operation, OperationId, Outcome,
-    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, TraceId,
-    Trigger, Wait, WorkerId,
+    Scope, ScopeId, Serves, SourceCursor, SourceId, Task, TaskId, Timestamp, TraceEntry, Trigger,
+    Wait, WorkerId,
 };
 use tod_core::verbs::{Lease, WaitRequest};
 use tod_kernel::Kernel;
@@ -309,13 +309,12 @@ impl Rig {
         entries.collect()
     }
 
-    /// `entry` requires exactly one stored trace entry with an `outcome` matching `task`, `kind` and `inputs`.
+    /// `entry` requires exactly one stored trace entry matching `task`, `kind` and `inputs`.
     #[track_caller]
     pub fn entry(&self, task: TaskId, kind: &str, inputs: &[Key]) -> TraceEntry {
         let mut found = self.trace_entries();
         found.retain(|entry| {
-            let own = (entry.task, entry.kind.as_str(), &entry.inputs[..]);
-            own == (task, kind, inputs) && entry.outcome.is_some()
+            (entry.task, entry.kind.as_str(), &entry.inputs[..]) == (task, kind, inputs)
         });
         assert_eq!(
             found.len(),
@@ -325,19 +324,24 @@ impl Rig {
         found.remove(0)
     }
 
-    /// Each trace entry of a run of `task` outside `old` cites the task's `bind` entry and has stored inputs. That
-    /// `bind` entry cites the event that `new_task` bound. `runs_traced` returns the run entries' labels, sorted.
+    /// Each trace entry of a run of `task` whose key is outside `old` cites the task's first entry and has stored
+    /// inputs. The first entry is a `bind` entry with an `outcome`; it cites the event that `new_task` bound.
+    /// `runs_traced` returns the run entries' labels, sorted.
     #[track_caller]
-    pub fn runs_traced(&self, task: TaskId, old: &[TraceId]) -> Vec<String> {
-        let bind = self.entry(task, "bind", &[]);
+    pub fn runs_traced(&self, task: TaskId, old: &[Key]) -> Vec<String> {
         let event = self.opened.borrow()[&task];
-        assert_eq!(bind.cause, Cause::By(Key::Event(event)), "the bound event");
         assert_eq!(self.event(event).task, Some(task), "the event's task");
-        let first = Cause::By(Key::TraceEntry(bind.id));
-        let hosts = ["bind", "receipt", "send"];
         let mut entries = self.trace_entries();
-        entries.retain(|entry| entry.task == task && !old.contains(&entry.id));
-        entries.retain(|entry| entry.outcome.is_none() || !hosts.contains(&entry.kind.as_str()));
+        entries.retain(|e| e.task == task && !old.contains(&Key::TraceEntry(e.id)));
+        let is_first = |e: &TraceEntry| e.kind.as_str() == "bind" && e.outcome.is_some();
+        let bind = entries.iter().position(is_first).expect("a first entry");
+        let bind = entries.remove(bind);
+        assert_eq!(bind.cause, Cause::By(Key::Event(event)), "the bound event");
+        let first = Cause::By(Key::TraceEntry(bind.id));
+        let own = |key: &Key| matches!(key, Key::Operation(id) if self.operation(*id).task == task);
+        let failed = |e: &TraceEntry| matches!(e.outcome, Some(Outcome::Failed { .. }));
+        let fact = |e: &TraceEntry| failed(e) || e.kind.as_str() == "receipt";
+        entries.retain(|e| !(fact(e) && e.inputs.iter().any(own)));
         let labels = entries.iter().map(|entry| {
             assert_eq!(entry.cause, first, "the cause of {entry:?}");
             let stored = |key| self.observer().get(key).unwrap().is_some();
