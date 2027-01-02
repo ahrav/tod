@@ -27,7 +27,8 @@ Beside `TOD_TRIAGE` the start needs `TOD_SPEND_CAP`, since the root stores the c
 Each of the other eight of the agent's nine names ends the start, set to an empty value too, so one unit says one thing:
 `tod serve: agent: TOD_TRIAGE: beside TOD_AGENT`. `TOD_REPLAY` with no `TOD_TRIAGE` ends it with
 `tod serve: agent: TOD_REPLAY: without TOD_TRIAGE`, whatever else is set. The other lines are the landed `absent` and
-`outside its form`. With both names unset `ruled` passes and the landed judgment follows.
+`outside its form`, and `TOD_PROJECTS` keeps its own, such as `one name twice`. The name that no value of the agent may hold
+can stand in `TOD_REPLAY`, whose form is the table's alone. With both names unset the landed judgment follows.
 
 **No agent is no longer no triage.** Whether a service has the triage source is read from the configured cap
 (`Layout::triage_cap`) for the two compares with the stored rows and for the worker's list. `Stepper::for_projects` takes
@@ -61,14 +62,14 @@ word safe at every place of it. The service never runs it.
 
 Both roads share the stored rows, so a root changes hands at a stop. An `Intended` judgment of the other road is sent as it
 was composed, and a `Dispatched` one is settled under its id (`523-a-killed-run-is-finished-from-the-task-s-own-rows.md`).
+The agent's directories `var/tod/agent` and `data/sandbox` stay as they are.
 
 **An open wait is refused.** The rule has no store of jobs, and the worker would take a job at work for gone. So a start by
-the rule reads the first open wait beside the two compares, ends at status 1 and leaves the stored rows as they stand:
-`task <id> holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait has
-ended`. Every task of a root with a triage source is a task of triage, so the read asks for no source. A failed read of the
-waits ends the start too.
-
-The agent's directories `var/tod/agent` and `data/sandbox` stay as they are.
+the rule compares the stored cap and reads the first open wait on the held store as it stands. Both come ahead of a pending
+layout step, of the client's directory, of each reference and of the sink. At an open wait it ends at status 1 with no row
+changed: `task <id> holds an open wait, which TOD_TRIAGE=rule does not carry: the root goes on with the agent until that wait
+has ended`. Every task of a root with a triage source is a task of triage, so the read asks for no source. A failed read of the
+waits ends the start too. The read goes by the index of the deadlines, so a damaged row with no cell there is not seen.
 
 ## An earlier build
 
@@ -79,6 +80,11 @@ unconfigured start does, by the line on the stored cap. With the agent's names a
 ## Sentences that this file narrows
 
 - `550-a-service-configured-for-the-agent-holds-two-sources-and-ano.md`: what it says of a configured service's root,
-  sources and scopes holds under the rule too. What it says of the runner, the adapter and the policy holds for the agent.
+  sources and scopes holds under the rule too. What it says of the runner, the adapter and the policy holds for the agent, as
+  the one `tod peer` of each grant does (`551-a-triage-session-is-handed-the-prompt-and-three-typed-values.md`).
+- `550-the-agent-s-names-the-construction-site-and-its-working-figu.md`: a build without the feature `agent` refuses each name.
+  Beside `TOD_TRIAGE` it takes `TOD_SPEND_CAP` and `TOD_PROJECTS`.
+- `607-each-judgment-names-its-task-s-project-and-the-projects-whos.md`: a task of the triage root writes the landed bytes on
+  every root. That holds for the agent; a report of the rule has the two members there too.
 - `605-a-project-is-a-scope-and-a-source-cursor-below-the-triage-ro.md`: `TOD_PROJECTS` with none of the nine names is
   refused. With `TOD_TRIAGE` it stands beside `TOD_SPEND_CAP` alone.

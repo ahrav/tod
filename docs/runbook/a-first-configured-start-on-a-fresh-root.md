@@ -89,7 +89,7 @@ new unit now, also where nothing was changed, again at point 8, and on a unit be
 refusal lines". Compare each of the nine names with the record, `TOD_SPEND_CAP` digit for digit, and see that
 `TOD_PROJECTS` is absent for this first start. On a root that has served configured, keep the deployment's recorded `TOD_PROJECTS`
 and compare it too: a restart refuses a list missing a stored project or giving it another share (`projects::compared`).
-The standing unconfigured unit is to receive none of the ten. Stop where one differs. A start compares its
+The standing unconfigured unit is to receive none of the ten and neither name of point 11. Stop where one differs. A start compares its
 cap with the root's stored one alone, and a first configured start stores it. The read says that
 the values were equal at its time, and no more.
 
@@ -397,7 +397,7 @@ waits for the recorded word of whoever owns the deployment.
   2,234 of 2,234 health documents. The measurement scripts ran the service without a unit on one aarch64 XFS host at
   `c68eefe9b67e`. Two of the four runs used a build with changes outside `crates/tod/src/serve` only. These runs are
   separate from the play below.
-- **What the service starts:** "each grant of a task of the source `triage` starts one `tod peer`, whose course hosts
+- **What the service starts** under the names of the agent: "each grant of a task of the source `triage` starts one `tod peer`, whose course hosts
   at most one session" (the launch's file). The entry's "So a configured service starts no session and makes no
   provider call." held until that launch landed. A session can start now, and its provider calls are charged.
 - **While tasks wait for a region's units,** `triage` reads `pending` above 0 with the document's `leases_held` at 0,
@@ -453,7 +453,7 @@ waits for the recorded word of whoever owns the deployment.
 - **Retained copies and moved-aside data** beside a configured `<data>` are readable by sessions running as the service's
   user. Before a start or a `tod resume` that lets a session run, apply point 6 to those copies and moved-aside directories.
   Leave `var/tod/client` and `var/tod/agent` in place under the service's user: the start checks their ownership
-  (`make_client` and `make_agent`, `crates/tod/src/serve/layout.rs`). Stop where the record does not say how to protect a copy,
+  (`make_client`, and under the agent's names `make_agent`, `crates/tod/src/serve/layout.rs`). Stop where the record does not say how to protect a copy,
   or where the act does not read as done. What
   moves one or changes its user: no line. The record then holds its place and its user. For a copy that step 6 may lay,
   point 6 says what is left as it is.
@@ -463,6 +463,7 @@ waits for the recorded word of whoever owns the deployment.
 Run "Set the names" first, for the root that changes. With `TOD_TRIAGE=rule` in its environment a unit judges its bundles
 with no session and no provider call: one report for each build, seed and invariant, and a `repeat` behind it
 (`docs/decisions/756-a-first-sighting-is-reported-by-the-service-itself-under-tod.md`). The build needs no feature `agent`.
+What the other points say of sessions, of `tod peer`, of `var/tod/agent` and of the nine names together is of the agent.
 
 - `TOD_TRIAGE`: `rule`. Beside it stand `TOD_SPEND_CAP`, with the root's stored cap, and `TOD_PROJECTS` as the root holds
   it. Each of the other eight names of the agent has to be out of the unit's lines, an empty value too.
@@ -470,7 +471,8 @@ with no session and no provider call: one report for each build, seed and invari
   `cargo run --release --locked --bin tod-sim -- --seed {seed}`. Run it at the build that the report names.
 
 **From the agent to the rule,** on a root that serves configured. What changes the unit's lines: no line. Read it in the
-deployment's record, with the eight values that the way back needs, and stop where it does not say.
+deployment's record, and write down there the unit's environment ahead of the change: of the nine names and `TOD_PROJECTS`
+each value as it stands, and each name that is not set as not set (`TOD_AGENT_ENV` can be one). Stop where it does not say.
 
 1. Take step 1 on the unit, to its good end.
 2. `env -u TOD_FRONT_FOR tod status "$data"`. Good end: status 0. Write down `cap_billionths=` of `spend source=triage`.
@@ -479,21 +481,23 @@ deployment's record, with the eight values that the way back needs, and stop whe
 4. Start the unit by step 7. Good end: healthy, and the document lists `triage` and `intake`. A judgment that the agent
    left at work is sent as it was composed.
 
-**The way back** is the same four acts, with the eight names in at act 3 and the two of this section out. What point 1
-asks of a configured unit's build and host holds again ahead of act 4. An earlier build serves the root with the agent's
-names, and refuses it with these two.
+**The way back** is the same four acts. At act 3 the two names of this section go out, and the recorded environment comes
+back: each value as written down, and a name that was not set stays out, since an empty one is refused. What point 1 asks
+of a configured unit's build and host holds again ahead of act 4. An earlier build takes the same environment.
 
-**Where the start ends at status 1,** the root's rows stand as they were.
+**Where the start ends at status 1** with a line of this table, or of row 3 or 4 below, the rows and the sink stand as they were.
+Behind another line the rows can have changed: a start stores connections and new projects ahead of its last refusals.
 
 | The line holds | Act |
 |---|---|
-| `holds an open wait, which TOD_TRIAGE=rule does not carry` | a task waits for a replay job. Take the way back; the agent's service ends the wait, at its deadline at the latest. Then begin again at act 1 |
+| `holds an open wait, which TOD_TRIAGE=rule does not carry` | a task waits for a replay job. Take the way back. Begin again at act 1 once act 2 reads `pending=0` for `triage` and each project: the wait's deadline alone does not end it |
+| `the open waits did not read` | a stored row does not read. Run `tod check "$data"` on the stopped root, by point 4 of `a-copy-of-the-data-directory.md` |
 | `TOD_TRIAGE: beside <NAME>` | take `<NAME>` out |
 | `TOD_REPLAY: without TOD_TRIAGE` | set both or neither |
 | `TOD_TRIAGE: outside its form`, or the same of `TOD_REPLAY` | set it by the forms above |
 
-`tod serve: task <id> ended with no result: host` behind a stop names the task that was at work. The next
-start ends it, up to 30 s on, when its lease has run out.
+`tod serve: task <id> ended with no result: host` behind a stop names the task that was at work. A later start ends it, and
+`pending=0` of its source shows that. No time does: a lease, a rest, a pause or a backlog can hold it.
 
 ## The refusal lines
 
@@ -528,7 +532,7 @@ taken out starts unconfigured and needs none of it.
 - **Row 1** (`capped`, `crates/tod/src/serve/wire.rs`). Where the refused unit is that of a copy, lay its hold first, as
   point 1 has it, since the next sentence can stop. Read in the deployment's record which root is to serve, and stop
   where it does not say or names another than `<root>`. Where the refused unit is that of `<root>`, take the nine names
-  out of its lines, and `TOD_PROJECTS` where it is set. A name with an empty value is still set (`judged`,
+  out of its lines, and `TOD_PROJECTS`, `TOD_TRIAGE` and `TOD_REPLAY` where one is set. A name with an empty value is still set (`judged`,
   `crates/tod/src/serve/agent.rs`), so the name itself has to go, and the line of a build without the feature `agent`
   prints no name that is left. What takes them out: no line. Read it in the record, and stop where it does not say. Where
   the refused unit is that of a copy, hold it off as point 1 has it: that `<new>` is not fresh, and point 1 asks for
