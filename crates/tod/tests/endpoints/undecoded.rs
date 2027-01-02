@@ -234,3 +234,40 @@ fn a_line_that_a_full_standard_error_holds_back_is_written_at_the_next_period() 
     assert_eq!(up.finish().status.code(), Some(0));
     case.finish();
 }
+
+/// A pending completion waits on the task that its open wait names, so the word refuses the root as for a bound event.
+#[test]
+fn a_pending_completion_of_a_parked_task_that_does_not_decode_refuses_the_root() {
+    use tod_core::records::{CancelRule, Trigger, Wait};
+    let (case, clock) = planted("undecoded-completion", 1, 0);
+    let stores = tod::stores::open_on(case.layout().data(), clock.host()).expect("the stores");
+    let held = |kind| support::rows(&stores.records, kind).remove(0);
+    let (task, event) = (held(RecordKind::Task), held(RecordKind::Event));
+    let (Record::Task(mut task), Record::Event(mut event)) = (task, event) else {
+        panic!("a task and its event");
+    };
+    let made = task.created_at;
+    let (wait, due) = (
+        CorrelationId::mint(made, 5),
+        Timestamp::from_millis(2 * START),
+    );
+    let (wait, own, home) = (wait.expect("a wait's id"), task.scope, task.compartment);
+    let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+    let wait = Wait::new(wait, task.id, trigger, due, rule, own, home, made);
+    (event.task, event.correlation_id) = (None, Some(wait.correlation_id));
+    task.state = TaskState::Waiting;
+    let rows = Transaction::new()
+        .put(Record::Task(task), Expect::Version(1))
+        .put(Record::Event(event), Expect::Version(1))
+        .put(Record::Wait(wait), Expect::Absent);
+    stores
+        .records
+        .commit(rows)
+        .expect("a parked task and its completion");
+    drop(stores);
+    cut(&case, id(1));
+    let (status, out, err) = check(&case);
+    let line = format!("check task={} undecoded pending=yes\n", id(1));
+    assert_eq!((status, out), (Some(1), line), "{err}");
+    case.finish();
+}

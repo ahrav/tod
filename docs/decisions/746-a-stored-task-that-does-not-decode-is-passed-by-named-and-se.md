@@ -31,7 +31,8 @@ answers `Unavailable`, the worker reads the row again, and goes on to the next t
   period that finds the change, so it stands twice where the first write ends late, and not at all where the change is undone.
 - *The health document,* at `v` 1: `degraded` with `task_undecoded`, and while an id is held, whatever the reason,
   `"undecoded":{"store":"records","count":<n>,"tasks":[<up to 2 ids>]}`. `count` is the number of all held ids.
-- *`tod check`,* the full list: a line `check task=<id> undecoded pending=<yes|no>` for each row, on standard output, and the members
+- *`tod check`,* the full list: a line `check task=<id> undecoded pending=<yes|no>` for each row, on standard output, with `yes`
+  where a pending event is bound to the task or completes an open wait of it, and the members
   `tasks_undecoded=<n> pending_undecoded=<m>` at the end of the members of each class and of a whole root. Above 0, `m` refuses
   the root at status 1 with `class=task` ahead of every other class, and with the ids of at most two such tasks. The counts of
   the other classes stand beside it. A row whose body does not decode is `not judged: a stored body` at a version below 1, a
@@ -39,21 +40,20 @@ answers `Unavailable`, the worker reads the row again, and goes on to the next t
 
 The worker and the loop's read of the alerts share one set, which takes each task that any of their loads meets undecoded.
 So a parked one is named too once its completion is served. In the period of its alerts the loop looks at each again. An id is
-named once an open wait or a pending event names the task, and let go once the row decodes or neither does. A failed look
-changes nothing.
+named once an open wait or a pending event names the task, and let go once the row decodes or neither does. A failed look changes
+nothing.
 
 The document shows the first reason that holds: `source_refuses_posts`, `log_pass_held`, `task_undecoded`, `operations_unheld`.
 
 ## Set aside
 
 `Kernel::cancel` returns what it did, and `cancel_task` is the same act with that answer left out. Each plan reads the root
-once. For an undecoded root it cancels the open waits and then marks each bound pending event `Handled`, in commits of at most
+first. For an undecoded root it cancels the open waits and then marks each bound pending event `Handled`, in commits of at most
 63 puts beside the check `Expect::Undecoded`: the row stands at the version that was read, and its body still does not decode.
 So a mend behind that read is judged anew, also one of the bytes alone, and the last plan reads the row again. A commit ahead of
 a mend stands: where the mended task is done, the word says that the cancel may stand in part. By invariant I3 an event whose
 correlation id names no settled wait stays pending, and the word ends at status 1 and says so. Else it prints
-`task id=<id> state=undecoded` at status 0. A second call changes no row. Where a sound task's body breaks behind its cancel, the
-word says so at status 1.
+`task id=<id> state=undecoded` at status 0. A second call changes no row. A sound body that breaks behind its cancel is status 1.
 
 Set aside is a derived state: no open wait and no pending event names the task. Their rows stay, cancelled and handled. A stored
 state needs a body to be written, and the row's own bytes are the only evidence of what broke.
@@ -84,7 +84,7 @@ state needs a body to be written, and the row's own bytes are the only evidence 
 - `273-a-seeking-pass-ends-at-the-first-claim-that-the-store-s-paus.md`: "A claim answered `Unavailable`, `LeaseHeld`, `RestartBound` or any other refusal is handled as before: `Unavailable` ends the pass, the walk keeps the task and goes on behind every other refusal, and the loop over a page moves on to the next listed task, with a full page whose every claim answered `RestartBound` read on." `Unavailable` passes a task by whose row reads undecoded behind the claim. So it does in entry 418.
 - `527-an-operator-s-word-opens-the-record-store-at-the-form-level.md`: "`pause` puts `Scope` and `Note`, `resume` puts `Scope`, and `cancel` puts `Task` and `Wait`." and "Each of those kinds stands at level 1, so each word lands over a store at level 1." For a task that does not decode `cancel` puts `Wait` and `Event`, and `Event` stands at level 2.
 - `528-a-run-s-start-clears-the-holds-that-dead-runs-left.md`: "Two more shapes stand: a hold whose checkpoint names a task with no row, and a hold where an entry that the pass reads at the call's position names another task or run or holds another kind." A hold whose checkpoint names a task that does not decode stands as well.
-- `620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md`: "Rows of other kinds are passed over." The word decodes tasks.
-- `653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md`: "The kinds that `Stored::row` decodes are four, and it passes over the rest." They are five. "With a record and every line `done`, entry 626's eleven members follow `traces_unheld=0` and end the line." They follow `pending_undecoded=0`. "A refusal by the fourth read, on standard error at status 1 with nothing on standard output:" and "A landed refusal gains neither member." Each refusal by a class gains the two task counts, and the tasks' lines stand on standard output beside it. "The four reads found none of the six classes." There are seven.
+- `620-the-word-check-reads-across-a-stopped-root-s-stores-and-its.md`: "Rows of other kinds are passed over." The word decodes tasks and waits, and passes over a wait that does not decode.
+- `653-the-word-check-reads-the-payloads-of-operations-and-trace-en.md`: "The kinds that `Stored::row` decodes are four, and it passes over the rest." They are six. "With a record and every line `done`, entry 626's eleven members follow `traces_unheld=0` and end the line." They follow `pending_undecoded=0`. "A refusal by the fourth read, on standard error at status 1 with nothing on standard output:" and "A landed refusal gains neither member." Each refusal by a class gains the two task counts, and the tasks' lines stand on standard output beside it. "The four reads found none of the six classes." There are seven.
 - `660-an-effect-refused-for-a-missing-payload-raises-one-alert-and.md`: "While the list holds an alert and the file's last write reads `healthy`, the document reads `"status":"degraded","reason":"operations_unheld"`." It does where no undecoded task is held. "It reads each task that such an event is bound to once, and passes over an absent task and one stored `Cancelled`." It passes over an undecoded one too.
 - `670-the-health-document-and-two-lines-tell-a-reader-that-holds-a.md`: "A document reads one reason: the file's, then `log_pass_held`, then `operations_unheld`, which issue #660 adds." `task_undecoded` stands between the last two.
